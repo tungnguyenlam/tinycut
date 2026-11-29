@@ -5,19 +5,30 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 
 /** Commands */
 export const commands = {
+	pickMediaFile: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_media_file", undefined, options),
+	pickSavePath: (defaultName: string, extension: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_save_path", { defaultName, extension }, options),
+	getBundledDemoPath: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_bundled_demo_path", undefined, options),
 	probeMedia: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<MediaRef>("probe_media", { path }, options),
 	openProjectFromPath: (path: string, isNdaPrivate: boolean, options?: InvokeOptions) => __TAURI_INVOKE<Project>("open_project_from_path", { path, isNdaPrivate }, options),
 	listRecentProjects: (options?: InvokeOptions) => __TAURI_INVOKE<Project[]>("list_recent_projects", undefined, options),
 	saveProject: (project: Project, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_project", { project }, options),
+	deleteProject: (projectId: string, options?: InvokeOptions) => __TAURI_INVOKE<Project[]>("delete_project", { projectId }, options),
+	saveWorkspaceState: (workspace: ProjectWorkspaceState, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_workspace_state", { workspace }, options),
+	loadWorkspaceState: (projectId: string, options?: InvokeOptions) => __TAURI_INVOKE<ProjectWorkspaceState | null>("load_workspace_state", { projectId }, options),
 	preparePreviewProxy: (media: MediaRef, options?: InvokeOptions) => __TAURI_INVOKE<string>("prepare_preview_proxy", { media }, options),
 	extractWaveform: (media: MediaRef, buckets: number, options?: InvokeOptions) => __TAURI_INVOKE<number[]>("extract_waveform", { media, buckets }, options),
-	transcribeLocal: (media: MediaRef, options?: InvokeOptions) => __TAURI_INVOKE<Transcript>("transcribe_local", { media }, options),
+	transcribeLocal: (media: MediaRef, locale: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Transcript>("transcribe_local", { media, locale }, options),
 	fixSubtitlesLocal: (transcript: Transcript, options?: InvokeOptions) => __TAURI_INVOKE<Transcript>("fix_subtitles_local", { transcript }, options),
+	detectSilencesLocal: (media: MediaRef, minSilenceMs: number, options?: InvokeOptions) => __TAURI_INVOKE<CutSpan[]>("detect_silences_local", { media, minSilenceMs }, options),
+	detectRepeatedTakesLocal: (transcript: Transcript, options?: InvokeOptions) => __TAURI_INVOKE<CutSpan[]>("detect_repeated_takes_local", { transcript }, options),
 	upsertGlossaryTerm: (spokenVariant: string, preferredTerm: string, options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("upsert_glossary_term", { spokenVariant, preferredTerm }, options),
 	deleteGlossaryTerm: (spokenVariant: string, options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("delete_glossary_term", { spokenVariant }, options),
 	listGlossary: (options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("list_glossary", undefined, options),
-	exportSubtitles: (transcript: Transcript, media: MediaRef, format: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_subtitles", { transcript, media, format }, options),
-	exportRedactedVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redacted_video", { media, tracks, config, outputPath }, options),
+	exportSubtitles: (transcript: Transcript, media: MediaRef, format: string, cutSpans: CutSpan[] | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_subtitles", { transcript, media, format, cutSpans }, options),
+	exportRedactionXml: (tracks: RedactionTrack[], media: MediaRef, config: ShieldConfig, format: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redaction_xml", { tracks, media, config, format }, options),
+	exportRedactedVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, audioRedactions: AudioRedactRange[], outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redacted_video", { media, tracks, config, audioRedactions, outputPath }, options),
+	exportAlphaMaskVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_alpha_mask_video", { media, tracks, config, outputPath }, options),
+	exportSmartCutVideo: (media: MediaRef, cutSpans: CutSpan[], audioRedactions: AudioRedactRange[], outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_smart_cut_video", { media, cutSpans, audioRedactions, outputPath }, options),
 	saveTextFile: (path: string, contents: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("save_text_file", { path, contents }, options),
 	detectPrivacyLocal: (media: MediaRef, config: ShieldConfig, options?: InvokeOptions) => __TAURI_INVOKE<RedactionTrack[]>("detect_privacy_local", { media, config }, options),
 	listModels: (options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("list_models", undefined, options),
@@ -25,12 +36,36 @@ export const commands = {
 	downloadAllDefaultModels: (options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("download_all_default_models", undefined, options),
 	deleteModel: (task: ModelType, options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("delete_model", { task }, options),
 	whitelistCreatorFace: (id: string, label: string, embedding: number[], options?: InvokeOptions) => __TAURI_INVOKE<number>("whitelist_creator_face", { id, label, embedding }, options),
+	whitelistFaceFromTrack: (media: MediaRef, track: RedactionTrack, label: string, options?: InvokeOptions) => __TAURI_INVOKE<WhitelistedFaceInfo[]>("whitelist_face_from_track", { media, track, label }, options),
+	listWhitelistedFaces: (options?: InvokeOptions) => __TAURI_INVOKE<WhitelistedFaceInfo[]>("list_whitelisted_faces", undefined, options),
+	deleteWhitelistedFace: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<WhitelistedFaceInfo[]>("delete_whitelisted_face", { id }, options),
 	recordEditDiff: (project: Project, diff: EditDiff, optInTelemetry: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("record_edit_diff", { project, diff, optInTelemetry }, options),
 	scrubTextPreview: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("scrub_text_preview", { text }, options),
 };
 
 /* Types */
+/**  Audio redaction behavior for Spoken PII Auto-Beep. */
+export type AudioRedactMode = "beep" | "mute";
+
+/**  Time range in milliseconds to censor in exported audio. */
+export type AudioRedactRange = {
+	start_ms: number,
+	end_ms: number,
+	mode: AudioRedactMode,
+};
+
 export type BlurStyle = "gaussian" | "pixelate" | "solid_mask";
+
+/**  Why a timeline span was marked for Smart Auto-Cut removal. */
+export type CutReason = "silence" | "repeated_take" | "manual";
+
+/**  A silence or bad-take span targeted by Smart Auto-Cut. */
+export type CutSpan = {
+	start_ms: number,
+	end_ms: number,
+	reason: CutReason,
+	enabled: boolean,
+};
 
 export type DefaultModelSpec = {
 	task: ModelType,
@@ -122,6 +157,16 @@ export type Project = {
 	content_domain: string | null,
 };
 
+/**  Full editable Studio workspace state persisted per project in SQLite. */
+export type ProjectWorkspaceState = {
+	project_id: string,
+	transcript: Transcript,
+	tracks: RedactionTrack[],
+	shield_config: ShieldConfig,
+	beeped_segment_ids?: string[],
+	cut_spans?: CutSpan[],
+};
+
 export type RedactionKeyframe = {
 	frame_index: number,
 	bbox: NormalizedBox,
@@ -164,6 +209,13 @@ export type TranscriptSegment = {
 	text: string,
 	speaker: string | null,
 	words: WordTiming[],
+};
+
+/**  Summary metadata of a locally whitelisted creator face embedding. */
+export type WhitelistedFaceInfo = {
+	id: string,
+	label: string,
+	embedding_dim: number,
 };
 
 export type WordTiming = {

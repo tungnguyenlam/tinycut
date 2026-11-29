@@ -2360,7 +2360,7 @@ textarea:focus-visible {
 
 .tc-export-section-sep {
   height: 1px;
-  background: var(--hairline);
+  background: var(--sep);
   margin: 4px 0;
 }
 
@@ -2375,4 +2375,133 @@ textarea:focus-visible {
 .tc-tl-canvas {
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* ============================================================================
+ * Studio Polish — Progress Bar, Inline Timing/Speaker, Select & Pro Export
+ * ============================================================================ */
+
+.tc-status__progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tc-progress-bar {
+  position: relative;
+  width: 96px;
+  height: 5px;
+  border-radius: var(--r-full);
+  background: var(--bg-sunken);
+  border: 1px solid var(--stroke);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.tc-progress-bar__fill {
+  height: 100%;
+  border-radius: var(--r-full);
+  background: var(--accent);
+  transition: width 160ms ease;
+}
+
+.tc-progress-bar__fill--indeterminate {
+  width: 42%;
+  animation: tc-progress-slide 1.25s ease-in-out infinite;
+}
+
+@keyframes tc-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.tc-status__pct {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: var(--t-xs);
+  flex-shrink: 0;
+}
+
+.tc-status__job-msg {
+  color: var(--fg-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 360px;
+}
+
+/* Inline Subtitle Timing & Speaker Editor */
+.tc-timing-row {
+  display: grid;
+  grid-template-columns: 76px 76px 1fr;
+  gap: 6px;
+  align-items: end;
+}
+
+.tc-timing-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tc-timing-field__label {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--fg-3);
+  padding-left: 2px;
+}
+
+.tc-timing-input {
+  height: var(--h-sm);
+  padding: 0 6px;
+  font-size: var(--t-xs);
+}
+
+/* Native Select (Locale Selector) */
+.tc-select {
+  height: var(--h-sm);
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  background: var(--bg-sunken);
+  border: 1px solid var(--stroke);
+  color: var(--fg-1);
+  font-size: var(--t-xs);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.tc-select:hover {
+  border-color: var(--stroke-strong);
+}
+
+.tc-select:focus {
+  border-color: var(--accent);
+  background: var(--bg-raised);
+  outline: none;
+}
+
+.tc-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Export Drawer Path & Action Rows */
+.tc-export-path-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+}
+
+.tc-export-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }

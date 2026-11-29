@@ -97,6 +97,77 @@ pub struct Transcript {
     pub segments: Vec<TranscriptSegment>,
 }
 
+/// Why a timeline span was marked for Smart Auto-Cut removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum CutReason {
+    Silence,
+    RepeatedTake,
+    Manual,
+}
+
+/// A silence or bad-take span targeted by Smart Auto-Cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct CutSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub reason: CutReason,
+    pub enabled: bool,
+}
+
+/// Audio redaction behavior for Spoken PII Auto-Beep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum AudioRedactMode {
+    Beep,
+    Mute,
+}
+
+/// Time range in milliseconds to censor in exported audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AudioRedactRange {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub mode: AudioRedactMode,
+}
+
+/// Summary metadata of a locally whitelisted creator face embedding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct WhitelistedFaceInfo {
+    pub id: String,
+    pub label: String,
+    pub embedding_dim: u32,
+}
+
+/// Progress update emitted for long-running local jobs (downloads, scans, exports).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct JobProgressUpdate {
+    pub job: String,
+    pub stage: String,
+    pub percent: u8,
+    pub message: String,
+}
+
+/// Full editable Studio workspace state persisted per project in SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ProjectWorkspaceState {
+    pub project_id: Uuid,
+    pub transcript: Transcript,
+    pub tracks: Vec<RedactionTrack>,
+    pub shield_config: ShieldConfig,
+    #[serde(default)]
+    pub beeped_segment_ids: Vec<String>,
+    #[serde(default)]
+    pub cut_spans: Vec<CutSpan>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct GlossaryEntry {

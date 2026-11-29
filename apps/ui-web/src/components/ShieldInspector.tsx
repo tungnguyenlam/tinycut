@@ -1,13 +1,20 @@
 import { For, Show, type Component } from "solid-js";
-import type { BlurStyle, RedactionTrack } from "../bindings";
+import type { BlurStyle, RedactionKind, RedactionTrack } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import { formatSegTime, frameToMs } from "../domainExt";
 import { sampleTracks, useStudio } from "../state";
+import { IconClose, IconPlus } from "./Icons";
 
 const BLUR_STYLES: [BlurStyle, string][] = [
   ["gaussian", "Gaussian"],
   ["pixelate", "Pixelate"],
   ["solid_mask", "Solid"],
+];
+
+const MANUAL_MASK_KINDS: [RedactionKind, string][] = [
+  ["screen_pii", "Screen PII"],
+  ["license_plate", "Plate"],
+  ["face", "Face"],
 ];
 
 export const ShieldInspector: Component = () => {
@@ -299,13 +306,134 @@ export const ShieldInspector: Component = () => {
             </div>
           </div>
 
-          <div class="tc-group__title">
-            <span>Tracked Objects</span>
-            <span class="tc-group__sub">Click row to seek</span>
+          {/* 3. Creator Face Whitelist Group */}
+          <div class="tc-group">
+            <div class="tc-group__title">
+              <span>Creator Face Whitelist</span>
+              <span class="tc-group__sub tc-mono">
+                {state.whitelistedFaces().length} enrolled
+              </span>
+            </div>
+            <div class="tc-group__card">
+              <Show
+                when={state.whitelistedFaces().length > 0}
+                fallback={
+                  <div class="tc-form-row">
+                    <span class="tc-form-row__sub">
+                      No creator faces enrolled. Select a face track and click
+                      Keep Unblurred.
+                    </span>
+                  </div>
+                }
+              >
+                <For each={state.whitelistedFaces()}>
+                  {(face) => (
+                    <div class="tc-form-row">
+                      <div class="tc-form-row__label">
+                        <span class="tc-swatch tc-swatch--wl" />
+                        <span>{face.label}</span>
+                        <span class="tc-form-row__sub tc-mono">
+                          {face.embedding_dim}d SFace
+                        </span>
+                      </div>
+                      <button
+                        class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                        title={`Remove ${face.label} from Creator Face Whitelist`}
+                        onClick={() => {
+                          if (isTauriRuntime()) {
+                            void commands
+                              .deleteWhitelistedFace(face.id)
+                              .then((updated) => {
+                                state.setWhitelistedFaces(updated);
+                                state.notify(
+                                  "info",
+                                  `Removed ${face.label} from Creator Whitelist`
+                                );
+                              })
+                              .catch((e) => {
+                                state.notify(
+                                  "error",
+                                  `Remove failed: ${String(e)}`
+                                );
+                              });
+                          } else {
+                            state.setWhitelistedFaces((prev) =>
+                              prev.filter((f) => f.id !== face.id)
+                            );
+                            state.notify(
+                              "info",
+                              `Removed ${face.label} from Creator Whitelist`
+                            );
+                          }
+                        }}
+                      >
+                        <IconClose />
+                      </button>
+                    </div>
+                  )}
+                </For>
+              </Show>
+            </div>
+          </div>
+
+          {/* 4. Manual Mask Draw Toolbar + Tracked Objects Heading */}
+          <div class="tc-group">
+            <div class="tc-group__title">
+              <span>Tracked Objects</span>
+              <button
+                class={
+                  state.drawingMaskKind() !== null
+                    ? "tc-btn tc-btn--sm tc-btn--active"
+                    : "tc-btn tc-btn--sm"
+                }
+                title="Draw a manual redaction mask directly on the video"
+                onClick={() =>
+                  state.setDrawingMaskKind(
+                    state.drawingMaskKind() !== null ? null : "screen_pii"
+                  )
+                }
+              >
+                <IconPlus />
+                {state.drawingMaskKind() !== null ? "Drawing…" : "Draw Mask"}
+              </button>
+            </div>
+            <Show when={state.drawingMaskKind() !== null}>
+              <div class="tc-group__card">
+                <div class="tc-form-row tc-form-row--stack">
+                  <div class="tc-seg">
+                    <For each={MANUAL_MASK_KINDS}>
+                      {([kindOpt, label]) => (
+                        <button
+                          class={
+                            state.drawingMaskKind() === kindOpt
+                              ? "tc-seg__btn tc-seg__btn--active"
+                              : "tc-seg__btn"
+                          }
+                          onClick={() => state.setDrawingMaskKind(kindOpt)}
+                        >
+                          {label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                  <div class="tc-flex-between">
+                    <span class="tc-form-row__sub">
+                      Drag on video to draw mask · Esc to cancel
+                    </span>
+                    <button
+                      class="tc-btn tc-btn--ghost tc-btn--sm"
+                      onClick={() => state.setDrawingMaskKind(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </Show>
           </div>
         </div>
 
-        {/* 3. Flat Track List Rows */}
+        {/* 5. Flat Track List Rows */}
         <div class="tc-insp-body--list">
           <For each={tracks()}>
             {(track) => {
@@ -353,7 +481,10 @@ export const ShieldInspector: Component = () => {
                     </div>
 
                     <Show when={isSelected()}>
-                      <div class="tc-track-row__controls">
+                      <div
+                        class="tc-track-row__controls"
+                        style={{ "flex-wrap": "wrap" }}
+                      >
                         <button
                           class={
                             isBlurring()
@@ -401,11 +532,10 @@ export const ShieldInspector: Component = () => {
                             onClick={(e) => {
                               e.stopPropagation();
                               state.pushUndo();
-                              let becomingWl = false;
+                              const becomingWl = !track.whitelisted;
                               state.setTracks((prev) =>
                                 prev.map((t) => {
                                   if (t.track_id === tid) {
-                                    becomingWl = !t.whitelisted;
                                     return {
                                       ...t,
                                       whitelisted: becomingWl,
@@ -426,12 +556,22 @@ export const ShieldInspector: Component = () => {
                                 );
                                 if (isTauriRuntime()) {
                                   void commands
-                                    .whitelistCreatorFace(
-                                      `creator-${tid}`,
-                                      "Host",
-                                      [0.6, 0.8]
+                                    .whitelistFaceFromTrack(
+                                      state.project().media,
+                                      track,
+                                      "Host"
                                     )
-                                    .catch(() => {});
+                                    .then((list) => {
+                                      state.setWhitelistedFaces(list);
+                                    })
+                                    .catch((err) => {
+                                      if (!state.isDemoMedia()) {
+                                        state.notify(
+                                          "warning",
+                                          `Whitelisted Face #${tid} in project (SFace: ${String(err)})`
+                                        );
+                                      }
+                                    });
                                 }
                               } else {
                                 state.setTrackVerdicts((v) => {
@@ -490,6 +630,29 @@ export const ShieldInspector: Component = () => {
                           }}
                         >
                           {isRejected() ? "Restore" : "Not PII"}
+                        </button>
+
+                        <button
+                          class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                          title={`Delete Track #${tid}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            state.pushUndo();
+                            state.setTracks((prev) =>
+                              prev.filter((t) => t.track_id !== tid)
+                            );
+                            state.setTrackVerdicts((v) => {
+                              const next = { ...v };
+                              delete next[tid];
+                              return next;
+                            });
+                            if (state.selectedTrackId() === tid) {
+                              state.setSelectedTrackId(null);
+                            }
+                            state.notify("info", `Deleted Track #${tid}`);
+                          }}
+                        >
+                          <IconClose />
                         </button>
                       </div>
                     </Show>

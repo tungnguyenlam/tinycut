@@ -1,5 +1,8 @@
+#[cfg(feature = "onnx")]
 use std::path::Path;
-use tinycut_core_domain::{DomainResult, NormalizedBox, RedactionKind, ShieldConfig};
+use tinycut_core_domain::{DomainResult, ShieldConfig};
+#[cfg(any(feature = "onnx", feature = "qr"))]
+use tinycut_core_domain::{NormalizedBox, RedactionKind};
 use tinycut_media_engine::DecodedFrame;
 
 #[cfg(feature = "onnx")]
@@ -129,6 +132,27 @@ impl OnnxDetectorBundle {
             face_conf_threshold: engine.face_conf_threshold,
             plate_conf_threshold: engine.plate_conf_threshold,
         })
+    }
+
+    /// Loads only the SFace face identity embedder session (skipping YuNet, RT-DETRv2, and OCR).
+    /// Returns `Ok(None)` cleanly if `face_embedder_onnx` is unset or does not exist on disk.
+    pub fn load_sface_only(engine: &crate::LocalVisionEngine) -> DomainResult<Option<Self>> {
+        let sface = load_optional_session(
+            engine.face_embedder_onnx.as_deref(),
+            "SFace face embedder",
+        )?;
+        if sface.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            yunet: None,
+            sface,
+            plate: None,
+            ocr_det: None,
+            ocr_rec: None,
+            face_conf_threshold: engine.face_conf_threshold,
+            plate_conf_threshold: engine.plate_conf_threshold,
+        }))
     }
 
     pub fn detect_frame(

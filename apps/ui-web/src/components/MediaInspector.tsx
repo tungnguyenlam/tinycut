@@ -1,9 +1,18 @@
-import { For, Show, createSignal, type Component } from "solid-js";
+import { For, Show, createEffect, createSignal, type Component } from "solid-js";
 import type { ModelType, Project } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import { formatSegTime } from "../domainExt";
-import { newUuid, sampleMedia, useStudio } from "../state";
-import { IconLock, IconUpload } from "./Icons";
+import { useStudio } from "../state";
+import { IconClose, IconLock, IconUpload } from "./Icons";
+
+const DEMO_MEDIA_PATH = "/videos/saigon_street_vlog_4k.mp4";
+
+const LOCALE_OPTIONS: { code: string; label: string }[] = [
+  { code: "vi-VN", label: "vi-VN · Vietnamese" },
+  { code: "en-US", label: "en-US · English" },
+  { code: "ja-JP", label: "ja-JP · Japanese" },
+  { code: "ko-KR", label: "ko-KR · Korean" },
+];
 
 function formatModelSize(bytes: number): string {
   if (bytes >= 1_000_000) {
@@ -22,51 +31,109 @@ export const MediaInspector: Component = () => {
     state.project().is_nda_private
   );
 
+  createEffect(() => {
+    setPathInput(state.project().media.path);
+  });
+
   const installedCount = () => state.models().filter((m) => m.installed).length;
   const busy = () => state.busyJob() !== null;
 
   async function onOpenPath(): Promise<void> {
-    const p = pathInput().trim();
-    if (!p) {
-      state.notify("warning", "Enter a local video or audio path");
+    const ok = await state.openMediaPath(pathInput(), openAsNda());
+    if (ok && isTauriRuntime()) {
+      state.setMode("subtitles");
+    }
+  }
+
+  async function onBrowseMedia(): Promise<void> {
+    if (!isTauriRuntime()) {
+      state.notify(
+        "info",
+        "Native file picker requires the TinyCut desktop app."
+      );
       return;
     }
-    const nda = openAsNda();
+    try {
+      const picked = await commands.pickMediaFile();
+      if (!picked) return;
+      setPathInput(picked);
+      const ok = await state.openMediaPath(picked, openAsNda());
+      if (ok) {
+        state.setMode("subtitles");
+      }
+    } catch (e) {
+      state.notify("error", `File picker failed: ${String(e)}`);
+    }
+  }
+
+  async function onLoadDemo(): Promise<void> {
     if (isTauriRuntime()) {
       try {
-        const proj = await commands.openProjectFromPath(p, nda);
-        state.setProject(proj);
-        state.setIsDemoMedia(false);
-        state.setCurrentMs(0);
-        state.setPlaying(false);
-        state.setRecentProjects((rec) => [
-          proj,
-          ...rec.filter((x) => x.id !== proj.id),
-        ]);
-        state.hydrateMediaAssets(proj.media);
-        state.notify(
-          "success",
-          `Opened ${proj.title} (${proj.media.width}×${proj.media.height} · ${Math.round(proj.media.fps)}fps)`
-        );
-        state.setMode("subtitles");
-      } catch (e) {
-        state.notify("error", `Open failed: ${String(e)}`);
+        const demoPath = await commands.getBundledDemoPath();
+        if (demoPath) {
+          setPathInput(demoPath);
+          const ok = await state.openMediaPath(demoPath, false);
+          if (ok) {
+            state.setMode("subtitles");
+            return;
+          }
+        }
+      } catch {
+        // Fall through to interactive sandbox demo
       }
-    } else {
-      const fname = p.split(/[\\/]/).pop() ?? "project";
-      const title = fname.split(".")[0] || "project";
-      const proj: Project = {
-        id: newUuid(),
-        title,
-        media: sampleMedia(p),
-        is_nda_private: nda,
-        inference_mode: "local",
-        locale: "vi-VN",
-        content_domain: "creator",
-      };
-      state.setProject(proj);
-      state.setRecentProjects((rec) => [proj, ...rec]);
-      state.notify("info", `Loaded '${title}' (browser preview)`);
+      state.loadDemo();
+      state.notify(
+        "info",
+        "Bundled demo MP4 not found — loaded interactive 4K sandbox demo"
+      );
+      return;
+    }
+    state.loadDemo();
+  }
+
+  async function onChangeLocale(nextLocale: string): Promise<void> {
+    const updated: Project = { ...state.project(), locale: nextLocale };
+    state.setProject(updated);
+    state.setTranscript((tr) => ({ ...tr, locale: nextLocale }));
+    state.setRecentProjects((rec) =>
+      rec.map((p) => (p.id === updated.id ? updated : p))
+    );
+    if (isTauriRuntime() && !state.isDemoMedia()) {
+      try {
+        await commands.saveProject(updated);
+      } catch (e) {
+        state.notify("error", `Failed to save locale: ${String(e)}`);
+        return;
+      }
+    }
+    state.notify("info", `Locale set to ${nextLocale}`);
+  }
+
+  async function onDeleteRecentProject(
+    proj: Project,
+    e: MouseEvent
+  ): Promise<void> {
+    e.stopPropagation();
+    const wasCurrent = proj.id === state.project().id;
+    try {
+      let updated: Project[];
+      if (isTauriRuntime()) {
+        updated = await commands.deleteProject(proj.id);
+      } else {
+        updated = state.recentProjects().filter((p) => p.id !== proj.id);
+      }
+      state.setRecentProjects(updated);
+      state.notify("info", `Removed ${proj.title} from recent projects`);
+      if (wasCurrent) {
+        if (updated.length > 0) {
+          setPathInput(updated[0].media.path);
+          void state.loadProjectWorkspace(updated[0]);
+        } else {
+          state.loadDemo();
+        }
+      }
+    } catch (err) {
+      state.notify("error", `Delete project failed: ${String(err)}`);
     }
   }
 
@@ -144,9 +211,28 @@ export const MediaInspector: Component = () => {
         <div class="tc-insp-header__title">
           <span>Media &amp; Projects</span>
         </div>
-        <button class="tc-btn tc-btn--sm" onClick={() => state.loadDemo()}>
-          Load Demo
-        </button>
+        <div class="tc-flex-row tc-gap-1">
+          <Show when={isTauriRuntime()}>
+            <button
+              class="tc-btn tc-btn--ghost tc-btn--sm"
+              title="Load interactive synthetic 4K street-vlog sandbox"
+              onClick={() => state.loadDemo()}
+            >
+              Sandbox
+            </button>
+          </Show>
+          <button
+            class="tc-btn tc-btn--sm"
+            title={
+              isTauriRuntime()
+                ? "Open bundled tinycut_demo.mp4 (falls back to sandbox)"
+                : "Load interactive 4K street-vlog demo"
+            }
+            onClick={() => void onLoadDemo()}
+          >
+            {isTauriRuntime() ? "Demo Video" : "Load Demo"}
+          </button>
+        </div>
       </div>
 
       <div class="tc-insp-body">
@@ -157,7 +243,7 @@ export const MediaInspector: Component = () => {
             </div>
             <div class="tc-dropzone__title">Open Local Video or Audio</div>
             <div class="tc-dropzone__hint">
-              MP4, MOV, MKV, WAV, M4A · raw 4K stays local
+              Drop video/audio file anywhere or browse · raw 4K stays local
             </div>
             <div class="tc-flex-row tc-w-full">
               <input
@@ -171,7 +257,12 @@ export const MediaInspector: Component = () => {
                   if (e.key === "Enter" && !e.isComposing) void onOpenPath();
                 }}
               />
-              <button class="tc-btn" onClick={() => void onOpenPath()}>
+              <Show when={isTauriRuntime()}>
+                <button class="tc-btn" onClick={() => void onBrowseMedia()}>
+                  Browse…
+                </button>
+              </Show>
+              <button class="tc-btn tc-btn--primary" onClick={() => void onOpenPath()}>
                 Open
               </button>
             </div>
@@ -216,9 +307,29 @@ export const MediaInspector: Component = () => {
               </div>
               <div class="tc-form-row">
                 <span class="tc-form-row__label">Locale</span>
-                <span class="tc-form-row__sub tc-mono">
-                  {state.project().locale}
-                </span>
+                <select
+                  class="tc-select tc-mono"
+                  aria-label="Transcription Locale"
+                  value={state.project().locale}
+                  onFocus={() => state.setEditingText(true)}
+                  onBlur={() => state.setEditingText(false)}
+                  onChange={(e) => void onChangeLocale(e.currentTarget.value)}
+                >
+                  <For each={LOCALE_OPTIONS}>
+                    {(opt) => <option value={opt.code}>{opt.label}</option>}
+                  </For>
+                  <Show
+                    when={
+                      !LOCALE_OPTIONS.some(
+                        (o) => o.code === state.project().locale
+                      )
+                    }
+                  >
+                    <option value={state.project().locale}>
+                      {state.project().locale}
+                    </option>
+                  </Show>
+                </select>
               </div>
             </div>
           </div>
@@ -369,18 +480,13 @@ export const MediaInspector: Component = () => {
           <For each={state.recentProjects()}>
             {(proj) => {
               const isCur = () => proj.id === state.project().id;
+              const isDemoProj = () => proj.media.path === DEMO_MEDIA_PATH;
               return (
                 <div
                   class={isCur() ? "tc-row tc-row--active" : "tc-row"}
                   onClick={() => {
                     setPathInput(proj.media.path);
-                    state.setProject(proj);
-                    const isDemo =
-                      proj.media.path === "/videos/saigon_street_vlog_4k.mp4";
-                    state.setIsDemoMedia(isDemo);
-                    if (!isDemo) {
-                      state.hydrateMediaAssets(proj.media);
-                    }
+                    void state.loadProjectWorkspace(proj);
                     state.notify("info", `Switched to ${proj.title}`);
                   }}
                 >
@@ -392,11 +498,23 @@ export const MediaInspector: Component = () => {
                         {formatSegTime(proj.media.duration_ms)}
                       </div>
                     </div>
-                    <Show when={proj.is_nda_private}>
-                      <span class="tc-privacy-btn__nda">
-                        <IconLock />
-                      </span>
-                    </Show>
+                    <div class="tc-flex-row tc-gap-1">
+                      <Show when={proj.is_nda_private}>
+                        <span class="tc-privacy-btn__nda">
+                          <IconLock />
+                        </span>
+                      </Show>
+                      <Show when={!isDemoProj()}>
+                        <button
+                          class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                          title={`Remove ${proj.title}`}
+                          aria-label={`Remove ${proj.title}`}
+                          onClick={(e) => void onDeleteRecentProject(proj, e)}
+                        >
+                          <IconClose />
+                        </button>
+                      </Show>
+                    </div>
                   </div>
                 </div>
               );

@@ -3,7 +3,9 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::UNIX_EPOCH;
-use tinycut_core_domain::{DomainError, DomainResult, MediaRef};
+use tinycut_core_domain::{
+    AudioRedactMode, AudioRedactRange, DomainError, DomainResult, MediaRef,
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -124,8 +126,103 @@ impl Drop for SampledFrameStream {
     }
 }
 
-/// Streaming RGBA-to-MP4 video writer backed by a child `ffmpeg` process.
-/// Accepts raw RGBA frames over stdin and optionally muxes audio copied from an existing source.
+/// Builds an FFmpeg audio filtergraph for spoken PII redactions on input `[1:a]`,
+/// outputting the redacted stream as `[aout]`.
+///
+/// - Invalid ranges (`end_ms <= start_ms`) are ignored; valid ranges are sorted by `start_ms`.
+/// - Returns `None` if no valid ranges remain.
+/// - Mutes `[1:a]` during all ranges (`Mute` and `Beep`).
+/// - If any `AudioRedactMode::Beep` ranges are present, overlays a 1000 Hz censor tone
+///   gated strictly to the `Beep` ranges and mixes it with the muted source audio.
+pub fn build_audio_redaction_filter(ranges: &[AudioRedactRange]) -> Option<String> {
+    build_audio_redaction_filter_for("[1:a]", "[aout]", ranges)
+}
+
+fn build_audio_redaction_filter_for(
+    input_pad: &str,
+    output_pad: &str,
+    ranges: &[AudioRedactRange],
+) -> Option<String> {
+    let mut valid: Vec<AudioRedactRange> = ranges
+        .iter()
+        .copied()
+        .filter(|r| r.end_ms > r.start_ms)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_by_key(|r| (r.start_ms, r.end_ms));
+
+    let format_between = |r: &AudioRedactRange| -> String {
+        let start_s = r.start_ms as f64 / 1000.0;
+        let end_s = r.end_ms as f64 / 1000.0;
+        format!("between(t,{start_s:.3},{end_s:.3})")
+    };
+
+    let all_expr = valid
+        .iter()
+        .map(format_between)
+        .collect::<Vec<_>>()
+        .join("+");
+
+    let beep_exprs: Vec<String> = valid
+        .iter()
+        .filter(|r| r.mode == AudioRedactMode::Beep)
+        .map(format_between)
+        .collect();
+
+    if beep_exprs.is_empty() {
+        Some(format!(
+            "{input_pad}volume=enable='{all_expr}':volume=0{output_pad}"
+        ))
+    } else {
+        let beep_expr = beep_exprs.join("+");
+        Some(format!(
+            "{input_pad}volume=enable='{all_expr}':volume=0[muted];\
+             aevalsrc=0.22*sin(2*PI*1000*t):s=48000:c=stereo,volume=enable='not({beep_expr})':volume=0[beep];\
+             [muted][beep]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{output_pad}"
+        ))
+    }
+}
+
+fn probe_has_audio_stream(ffprobe_bin: &str, path: &Path) -> bool {
+    let Some(path_str) = path.to_str() else {
+        return false;
+    };
+    Command::new(ffprobe_bin)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            path_str,
+        ])
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+        })
+}
+
+fn derive_ffprobe_bin(ffmpeg_bin: &str) -> String {
+    let path = Path::new(ffmpeg_bin);
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some("ffmpeg") => path.with_file_name("ffprobe").to_string_lossy().into_owned(),
+        Some("ffmpeg.exe") => path
+            .with_file_name("ffprobe.exe")
+            .to_string_lossy()
+            .into_owned(),
+        _ => "ffprobe".into(),
+    }
+}
+
+/// Streaming RGBA video writer backed by a child `ffmpeg` process.
+/// Accepts raw RGBA frames over stdin and encodes MP4 (with optional copied/redacted audio)
+/// or transparent alpha-channel overlay videos (`.mov` / `.webm`).
 pub struct FrameVideoWriter {
     child: Option<Child>,
     stdin: Option<BufWriter<ChildStdin>>,
@@ -133,14 +230,12 @@ pub struct FrameVideoWriter {
 }
 
 impl FrameVideoWriter {
-    pub fn new(
-        ffmpeg_bin: &str,
+    fn prepare_output(
         width: u32,
         height: u32,
         fps: f32,
-        audio_source: Option<&Path>,
         output_path: &Path,
-    ) -> DomainResult<Self> {
+    ) -> DomainResult<&str> {
         if width == 0 || height == 0 {
             return Err(DomainError::Media(
                 "video writer requires non-zero width and height".into(),
@@ -164,6 +259,89 @@ impl FrameVideoWriter {
                 ))
             })?;
         }
+        Ok(output_str)
+    }
+
+    fn spawn_pipe_writer(
+        ffmpeg_bin: &str,
+        args: &[String],
+        width: u32,
+        height: u32,
+    ) -> DomainResult<Self> {
+        let mut child = Command::new(ffmpeg_bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| DomainError::Media(format!("failed to spawn {ffmpeg_bin}: {e}")))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| DomainError::Media("failed to open ffmpeg stdin pipe".into()))?;
+
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(BufWriter::new(stdin)),
+            expected_frame_bytes: (width as usize) * (height as usize) * 4,
+        })
+    }
+
+    pub fn new(
+        ffmpeg_bin: &str,
+        width: u32,
+        height: u32,
+        fps: f32,
+        audio_source: Option<&Path>,
+        output_path: &Path,
+    ) -> DomainResult<Self> {
+        Self::new_with_audio_redactions(
+            ffmpeg_bin,
+            width,
+            height,
+            fps,
+            audio_source,
+            &[],
+            output_path,
+        )
+    }
+
+    pub fn new_with_audio_redactions(
+        ffmpeg_bin: &str,
+        width: u32,
+        height: u32,
+        fps: f32,
+        audio_source: Option<&Path>,
+        audio_redactions: &[AudioRedactRange],
+        output_path: &Path,
+    ) -> DomainResult<Self> {
+        let ffprobe_bin = derive_ffprobe_bin(ffmpeg_bin);
+        let audio_with_probe = audio_source.map(|path| {
+            let has_audio = !audio_redactions.is_empty() && probe_has_audio_stream(&ffprobe_bin, path);
+            (path, has_audio)
+        });
+        Self::new_with_audio_redactions_inner(
+            ffmpeg_bin,
+            width,
+            height,
+            fps,
+            audio_with_probe,
+            audio_redactions,
+            output_path,
+        )
+    }
+
+    fn new_with_audio_redactions_inner(
+        ffmpeg_bin: &str,
+        width: u32,
+        height: u32,
+        fps: f32,
+        audio_source: Option<(&Path, bool)>,
+        audio_redactions: &[AudioRedactRange],
+        output_path: &Path,
+    ) -> DomainResult<Self> {
+        let output_str = Self::prepare_output(width, height, fps, output_path)?;
 
         let size = format!("{width}x{height}");
         let fps_str = format!("{fps:.3}");
@@ -183,20 +361,37 @@ impl FrameVideoWriter {
             "pipe:0".into(),
         ];
 
-        if let Some(audio_path) = audio_source {
+        if let Some((audio_path, has_audio_stream)) = audio_source {
             let audio_str = audio_path
                 .to_str()
                 .ok_or_else(|| DomainError::Media("non-UTF-8 audio source path".into()))?;
-            args.extend([
-                "-i".into(),
-                audio_str.into(),
-                "-map".into(),
-                "0:v:0".into(),
-                "-map".into(),
-                "1:a?".into(),
-                "-c:a".into(),
-                "copy".into(),
-            ]);
+            args.extend(["-i".into(), audio_str.into()]);
+
+            if has_audio_stream
+                && let Some(filter) = build_audio_redaction_filter(audio_redactions)
+            {
+                args.extend([
+                    "-filter_complex".into(),
+                    filter,
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-map".into(),
+                    "[aout]".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                ]);
+            } else {
+                args.extend([
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-map".into(),
+                    "1:a?".into(),
+                    "-c:a".into(),
+                    "copy".into(),
+                ]);
+            }
         }
 
         args.extend([
@@ -213,24 +408,58 @@ impl FrameVideoWriter {
             output_str.into(),
         ]);
 
-        let mut child = Command::new(ffmpeg_bin)
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| DomainError::Media(format!("failed to spawn {ffmpeg_bin}: {e}")))?;
+        Self::spawn_pipe_writer(ffmpeg_bin, &args, width, height)
+    }
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| DomainError::Media("failed to open ffmpeg stdin pipe".into()))?;
+    /// Opens a transparent alpha-channel video writer accepting raw RGBA frames over stdin.
+    /// Encodes VP9 (`yuva420p`) when `output_path` ends with `.webm`, or lossless PNG-in-MOV (`rgba`) otherwise.
+    pub fn new_alpha_mask(
+        ffmpeg_bin: &str,
+        width: u32,
+        height: u32,
+        fps: f32,
+        output_path: &Path,
+    ) -> DomainResult<Self> {
+        let output_str = Self::prepare_output(width, height, fps, output_path)?;
 
-        Ok(Self {
-            child: Some(child),
-            stdin: Some(BufWriter::new(stdin)),
-            expected_frame_bytes: (width as usize) * (height as usize) * 4,
-        })
+        let size = format!("{width}x{height}");
+        let fps_str = format!("{fps:.3}");
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-v".into(),
+            "error".into(),
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            "rgba".into(),
+            "-s".into(),
+            size,
+            "-r".into(),
+            fps_str,
+            "-i".into(),
+            "pipe:0".into(),
+        ];
+
+        let is_webm = output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("webm"));
+
+        if is_webm {
+            args.extend([
+                "-c:v".into(),
+                "libvpx-vp9".into(),
+                "-pix_fmt".into(),
+                "yuva420p".into(),
+                "-auto-alt-ref".into(),
+                "0".into(),
+            ]);
+        } else {
+            args.extend(["-c:v".into(), "png".into(), "-pix_fmt".into(), "rgba".into()]);
+        }
+
+        args.push(output_str.into());
+        Self::spawn_pipe_writer(ffmpeg_bin, &args, width, height)
     }
 
     /// Writes a single raw RGBA frame (`width * height * 4` bytes) to the encoder pipe.
@@ -654,6 +883,11 @@ impl FfmpegMediaExtractor {
         Ok(peaks)
     }
 
+    /// Returns `true` if `path` contains at least one audio stream according to `ffprobe`.
+    pub fn has_audio_stream(&self, path: &Path) -> bool {
+        probe_has_audio_stream(&self.ffprobe_bin, path)
+    }
+
     /// Opens a streaming `FrameVideoWriter` configured with this extractor's `ffmpeg` binary.
     pub fn open_video_writer(
         &self,
@@ -663,14 +897,244 @@ impl FfmpegMediaExtractor {
         audio_source: Option<&Path>,
         output_path: &Path,
     ) -> DomainResult<FrameVideoWriter> {
-        FrameVideoWriter::new(
-            &self.ffmpeg_bin,
+        self.open_video_writer_with_audio_redactions(
             width,
             height,
             fps,
             audio_source,
+            &[],
             output_path,
         )
+    }
+
+    /// Opens a streaming `FrameVideoWriter` with optional spoken PII audio redactions (mute/beep).
+    pub fn open_video_writer_with_audio_redactions(
+        &self,
+        width: u32,
+        height: u32,
+        fps: f32,
+        audio_source: Option<&Path>,
+        audio_redactions: &[AudioRedactRange],
+        output_path: &Path,
+    ) -> DomainResult<FrameVideoWriter> {
+        let audio_with_probe = audio_source.map(|path| {
+            let has_audio = !audio_redactions.is_empty() && self.has_audio_stream(path);
+            (path, has_audio)
+        });
+        FrameVideoWriter::new_with_audio_redactions_inner(
+            &self.ffmpeg_bin,
+            width,
+            height,
+            fps,
+            audio_with_probe,
+            audio_redactions,
+            output_path,
+        )
+    }
+
+    /// Opens a streaming transparent alpha-channel overlay video writer (`.mov` PNG/RGBA or `.webm` VP9/YUVA).
+    pub fn open_alpha_mask_writer(
+        &self,
+        width: u32,
+        height: u32,
+        fps: f32,
+        output_path: &Path,
+    ) -> DomainResult<FrameVideoWriter> {
+        FrameVideoWriter::new_alpha_mask(&self.ffmpeg_bin, width, height, fps, output_path)
+    }
+
+    /// Exports a Smart Auto-Cut jump-cut MP4 containing only `keep_ranges_ms`, optionally applying
+    /// `audio_redactions` (in source timeline coordinates) before trimming and concatenating.
+    pub fn export_smart_cut_video(
+        &self,
+        media: &MediaRef,
+        keep_ranges_ms: &[(u64, u64)],
+        audio_redactions: &[AudioRedactRange],
+        output_path: &Path,
+    ) -> DomainResult<PathBuf> {
+        let valid_ranges: Vec<(u64, u64)> = keep_ranges_ms
+            .iter()
+            .copied()
+            .filter(|&(start_ms, end_ms)| end_ms > start_ms)
+            .collect();
+        if valid_ranges.is_empty() {
+            return Err(DomainError::Media(
+                "export_smart_cut_video requires at least one valid keep range".into(),
+            ));
+        }
+
+        let output_str = output_path
+            .to_str()
+            .ok_or_else(|| DomainError::Media("non-UTF-8 output path".into()))?;
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                DomainError::Media(format!(
+                    "failed to create output directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+
+        let has_audio = self.has_audio_stream(Path::new(&media.path));
+        let k = valid_ranges.len();
+        let mut filter_parts: Vec<String> = Vec::new();
+        let mut audio_is_redacted = false;
+
+        if has_audio
+            && let Some(audio_filter) =
+                build_audio_redaction_filter_for("[0:a]", "[ared]", audio_redactions)
+        {
+            filter_parts.push(audio_filter);
+            audio_is_redacted = true;
+            if k > 1 {
+                let split_labels: String = (0..k).map(|i| format!("[asrc{i}]")).collect();
+                filter_parts.push(format!("[ared]asplit={k}{split_labels}"));
+            }
+        }
+
+        for (i, &(start_ms, end_ms)) in valid_ranges.iter().enumerate() {
+            let start_s = start_ms as f64 / 1000.0;
+            let end_s = end_ms as f64 / 1000.0;
+            filter_parts.push(format!(
+                "[0:v]trim=start={start_s:.3}:end={end_s:.3},setpts=PTS-STARTPTS[v{i}]"
+            ));
+            if has_audio {
+                let audio_in = if audio_is_redacted {
+                    if k > 1 {
+                        format!("[asrc{i}]")
+                    } else {
+                        "[ared]".to_string()
+                    }
+                } else {
+                    "[0:a]".to_string()
+                };
+                filter_parts.push(format!(
+                    "{audio_in}atrim=start={start_s:.3}:end={end_s:.3},asetpts=PTS-STARTPTS[a{i}]"
+                ));
+            }
+        }
+
+        if has_audio {
+            let concat_inputs: String = (0..k).map(|i| format!("[v{i}][a{i}]")).collect();
+            filter_parts.push(format!("{concat_inputs}concat=n={k}:v=1:a=1[vout][aout]"));
+        } else {
+            let concat_inputs: String = (0..k).map(|i| format!("[v{i}]")).collect();
+            filter_parts.push(format!("{concat_inputs}concat=n={k}:v=1:a=0[vout]"));
+        }
+
+        let filter_complex = filter_parts.join(";");
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-v".into(),
+            "error".into(),
+            "-i".into(),
+            media.path.clone(),
+            "-filter_complex".into(),
+            filter_complex,
+            "-map".into(),
+            "[vout]".into(),
+        ];
+        if has_audio {
+            args.extend(["-map".into(), "[aout]".into()]);
+        }
+        args.extend([
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-crf".into(),
+            "18".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+        ]);
+        if has_audio {
+            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+        }
+        args.extend(["-movflags".into(), "+faststart".into(), output_str.into()]);
+
+        let output = Command::new(&self.ffmpeg_bin)
+            .args(&args)
+            .output()
+            .map_err(|e| DomainError::Media(format!("failed to spawn {}: {e}", self.ffmpeg_bin)))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(DomainError::Media(format!(
+                "ffmpeg smart-cut export exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+
+        Ok(output_path.to_path_buf())
+    }
+
+    /// Extracts a single decoded RGBA frame at `frame_index`, downscaled to at most `max_width`
+    /// while preserving aspect ratio (with even dimensions).
+    pub fn extract_single_frame_rgba(
+        &self,
+        media: &MediaRef,
+        frame_index: u64,
+        max_width: u32,
+    ) -> DomainResult<DecodedFrame> {
+        if media.width == 0 || media.height == 0 {
+            return Err(DomainError::Media("media has no video dimensions".into()));
+        }
+        let effective_max_w = if max_width == 0 {
+            media.width
+        } else {
+            max_width
+        };
+        let target_w = media.width.min(effective_max_w).max(2) & !1;
+        let target_h = (((media.height as f64) * (target_w as f64) / (media.width as f64)).round()
+            as u32)
+            .max(2)
+            & !1;
+
+        let fps = if media.fps.is_finite() && media.fps > 1.0 {
+            media.fps as f64
+        } else {
+            1.0
+        };
+        let secs = frame_index as f64 / fps;
+        let secs_str = format!("{secs:.6}");
+        let vf = format!("scale={target_w}:{target_h}");
+
+        let rgba = self.run_ffmpeg_bytes(&[
+            "-v",
+            "error",
+            "-ss",
+            &secs_str,
+            "-i",
+            &media.path,
+            "-frames:v",
+            "1",
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])?;
+
+        let expected_bytes = (target_w as usize) * (target_h as usize) * 4;
+        if rgba.len() != expected_bytes {
+            return Err(DomainError::Media(format!(
+                "extracted single frame byte length {} does not match expected {}",
+                rgba.len(),
+                expected_bytes
+            )));
+        }
+
+        Ok(DecodedFrame {
+            frame_index,
+            width: target_w,
+            height: target_h,
+            rgba,
+        })
     }
 }
 
@@ -1095,5 +1559,346 @@ mod tests {
         assert!(probed.duration_ms >= 800 && probed.duration_ms <= 1200);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn build_audio_redaction_filter_handles_empty_mute_beep_and_mixed() {
+        // Empty and invalid ranges return None
+        assert_eq!(build_audio_redaction_filter(&[]), None);
+        assert_eq!(
+            build_audio_redaction_filter(&[
+                AudioRedactRange {
+                    start_ms: 1000,
+                    end_ms: 1000,
+                    mode: AudioRedactMode::Mute,
+                },
+                AudioRedactRange {
+                    start_ms: 2000,
+                    end_ms: 1500,
+                    mode: AudioRedactMode::Beep,
+                },
+            ]),
+            None
+        );
+
+        // Mute-only ranges are sorted and produce a single volume filter without tone mixing
+        let mute_only = build_audio_redaction_filter(&[
+            AudioRedactRange {
+                start_ms: 5000,
+                end_ms: 6000,
+                mode: AudioRedactMode::Mute,
+            },
+            AudioRedactRange {
+                start_ms: 1250,
+                end_ms: 2500,
+                mode: AudioRedactMode::Mute,
+            },
+        ])
+        .expect("mute-only filter should be Some");
+        assert_eq!(
+            mute_only,
+            "[1:a]volume=enable='between(t,1.250,2.500)+between(t,5.000,6.000)':volume=0[aout]"
+        );
+
+        // Beep-only generates 1000 Hz tone gated to beep range and mixed with muted source
+        let beep_only = build_audio_redaction_filter(&[AudioRedactRange {
+            start_ms: 500,
+            end_ms: 1250,
+            mode: AudioRedactMode::Beep,
+        }])
+        .expect("beep-only filter should be Some");
+        assert!(beep_only.starts_with("[1:a]volume=enable='between(t,0.500,1.250)':volume=0[muted];"));
+        assert!(beep_only.contains("sin(2*PI*1000*t)"));
+        assert!(beep_only.contains("volume=enable='not(between(t,0.500,1.250))':volume=0[beep];"));
+        assert!(
+            beep_only.ends_with(
+                "[muted][beep]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+            )
+        );
+
+        // Mixed ranges mute all ranges, but only gate the beep tone during Beep ranges
+        let mixed = build_audio_redaction_filter(&[
+            AudioRedactRange {
+                start_ms: 3000,
+                end_ms: 3500,
+                mode: AudioRedactMode::Beep,
+            },
+            AudioRedactRange {
+                start_ms: 1000,
+                end_ms: 1500,
+                mode: AudioRedactMode::Mute,
+            },
+            AudioRedactRange {
+                start_ms: 500,
+                end_ms: 500,
+                mode: AudioRedactMode::Beep,
+            },
+        ])
+        .expect("mixed filter should be Some");
+        assert!(mixed.contains(
+            "[1:a]volume=enable='between(t,1.000,1.500)+between(t,3.000,3.500)':volume=0[muted];"
+        ));
+        assert!(mixed.contains("volume=enable='not(between(t,3.000,3.500))':volume=0[beep];"));
+    }
+
+    #[test]
+    fn frame_video_writer_with_audio_redactions_produces_valid_mp4_with_redacted_audio() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_redact_writer_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("source.mp4");
+        let out_mp4 = tmp_dir.join("redacted.mp4");
+        let silent_src_mp4 = tmp_dir.join("video_only.mp4");
+        let silent_out_mp4 = tmp_dir.join("video_only_redacted.mp4");
+
+        let w = 64_u32;
+        let h = 48_u32;
+        let fps = 10_u32;
+        generate_test_video(&src_mp4, w, h, fps, 2);
+
+        let extractor = FfmpegMediaExtractor::default();
+        assert!(extractor.has_audio_stream(&src_mp4));
+
+        let redactions = vec![
+            AudioRedactRange {
+                start_ms: 200,
+                end_ms: 600,
+                mode: AudioRedactMode::Mute,
+            },
+            AudioRedactRange {
+                start_ms: 1100,
+                end_ms: 1500,
+                mode: AudioRedactMode::Beep,
+            },
+        ];
+
+        let mut writer = FrameVideoWriter::new_with_audio_redactions(
+            &extractor.ffmpeg_bin,
+            w,
+            h,
+            fps as f32,
+            Some(&src_mp4),
+            &redactions,
+            &out_mp4,
+        )
+        .expect("new_with_audio_redactions should succeed");
+
+        let frame = vec![128_u8; (w * h * 4) as usize];
+        for _ in 0..20 {
+            writer
+                .write_frame_rgba(&frame)
+                .expect("write_frame_rgba should succeed");
+        }
+        writer.finish().expect("writer finish should succeed");
+
+        assert!(out_mp4.exists());
+        assert!(extractor.has_audio_stream(&out_mp4));
+        let probed = extractor
+            .probe_media(&out_mp4)
+            .expect("redacted mp4 should be probeable");
+        assert_eq!(probed.width, w);
+        assert_eq!(probed.height, h);
+        assert!(probed.duration_ms >= 1800 && probed.duration_ms <= 2300);
+
+        // Verify audio amplitudes: muted window near zero, beep window clearly audible
+        let pcm = extractor
+            .extract_pcm_16k(&probed)
+            .expect("extract_pcm_16k on redacted mp4 should succeed");
+        let peak_in = |start_s: f64, end_s: f64| -> f32 {
+            let s = ((start_s * 16_000.0) as usize).min(pcm.len());
+            let e = ((end_s * 16_000.0) as usize).min(pcm.len());
+            pcm[s..e].iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()))
+        };
+        assert!(
+            peak_in(0.25, 0.55) < 0.01,
+            "expected muted window near 0, got {}",
+            peak_in(0.25, 0.55)
+        );
+        assert!(
+            peak_in(1.15, 1.45) > 0.15,
+            "expected audible beep window, got {}",
+            peak_in(1.15, 1.45)
+        );
+        assert!(
+            peak_in(0.70, 1.00) > 0.05,
+            "expected preserved source audio outside redaction windows, got {}",
+            peak_in(0.70, 1.00)
+        );
+
+        // Verify graceful fallback when audio_source has no audio stream
+        let mut video_only_writer = extractor
+            .open_video_writer(w, h, fps as f32, None, &silent_src_mp4)
+            .expect("video-only writer should succeed");
+        for _ in 0..10 {
+            video_only_writer.write_frame_rgba(&frame).unwrap();
+        }
+        video_only_writer.finish().unwrap();
+        assert!(!extractor.has_audio_stream(&silent_src_mp4));
+
+        let mut fallback_writer = extractor
+            .open_video_writer_with_audio_redactions(
+                w,
+                h,
+                fps as f32,
+                Some(&silent_src_mp4),
+                &redactions,
+                &silent_out_mp4,
+            )
+            .expect("writer with video-only source should gracefully fallback");
+        for _ in 0..10 {
+            fallback_writer.write_frame_rgba(&frame).unwrap();
+        }
+        fallback_writer
+            .finish()
+            .expect("video-only redacted fallback finish should succeed");
+        assert!(silent_out_mp4.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn open_alpha_mask_writer_produces_valid_rgba_mov() {
+        let tmp_dir = std::env::temp_dir().join(format!("tinycut_alpha_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let out_mov = tmp_dir.join("mask.mov");
+
+        let w = 64_u32;
+        let h = 48_u32;
+        let fps = 10.0_f32;
+        let extractor = FfmpegMediaExtractor::default();
+
+        let mut writer = extractor
+            .open_alpha_mask_writer(w, h, fps, &out_mov)
+            .expect("open_alpha_mask_writer should succeed");
+
+        // Transparent frame with a 16x16 opaque red mask box in the top-left corner
+        let mut frame = vec![0_u8; (w * h * 4) as usize];
+        for y in 0..16_usize {
+            for x in 0..16_usize {
+                let idx = (y * (w as usize) + x) * 4;
+                frame[idx] = 255;
+                frame[idx + 1] = 0;
+                frame[idx + 2] = 0;
+                frame[idx + 3] = 255;
+            }
+        }
+        for _ in 0..5 {
+            writer
+                .write_frame_rgba(&frame)
+                .expect("write_frame_rgba should succeed");
+        }
+        writer
+            .finish()
+            .expect("alpha mask writer finish should succeed");
+
+        assert!(out_mov.exists());
+        let probed = extractor
+            .probe_media(&out_mov)
+            .expect("alpha mask mov should be probeable");
+        assert_eq!(probed.width, w);
+        assert_eq!(probed.height, h);
+
+        // Verify ffprobe reports rgba pixel format and png codec
+        let pix_fmt_out = Command::new(&extractor.ffprobe_bin)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,pix_fmt",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                out_mov.to_str().unwrap(),
+            ])
+            .output()
+            .expect("ffprobe should succeed");
+        assert!(pix_fmt_out.status.success());
+        let info = String::from_utf8_lossy(&pix_fmt_out.stdout);
+        assert!(info.contains("png"), "expected png codec, got: {info}");
+        assert!(info.contains("rgba"), "expected rgba pix_fmt, got: {info}");
+
+        // Decode frame 0 back and confirm alpha transparency is preserved losslessly
+        let decoded = extractor
+            .extract_single_frame_rgba(&probed, 0, w)
+            .expect("decoding alpha mov frame should succeed");
+        // Pixel (4, 4) inside mask is opaque red
+        let opaque_idx = (4 * (w as usize) + 4) * 4;
+        assert_eq!(&decoded.rgba[opaque_idx..opaque_idx + 4], &[255, 0, 0, 255]);
+        // Pixel (40, 40) outside mask is fully transparent
+        let transparent_idx = (40 * (w as usize) + 40) * 4;
+        assert_eq!(decoded.rgba[transparent_idx + 3], 0);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn export_smart_cut_video_trims_and_concatenates_keep_ranges() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_smart_cut_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("source_2s.mp4");
+        let cut_mp4 = tmp_dir.join("nested").join("smart_cut.mp4");
+        generate_test_video(&src_mp4, 160, 120, 10, 2);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor.probe_media(&src_mp4).expect("probe should succeed");
+        assert!(media.duration_ms >= 1800);
+
+        // Empty keep_ranges should fail validation
+        assert!(
+            extractor
+                .export_smart_cut_video(&media, &[], &[], &cut_mp4)
+                .is_err()
+        );
+
+        // Keep two 500ms ranges (~1000ms total) with an audio beep in the first range
+        let keep_ranges = vec![(0, 500), (1200, 1700)];
+        let redactions = vec![AudioRedactRange {
+            start_ms: 100,
+            end_ms: 400,
+            mode: AudioRedactMode::Beep,
+        }];
+        let out_path = extractor
+            .export_smart_cut_video(&media, &keep_ranges, &redactions, &cut_mp4)
+            .expect("export_smart_cut_video should succeed");
+        assert_eq!(out_path, cut_mp4);
+        assert!(out_path.exists());
+        assert!(extractor.has_audio_stream(&out_path));
+
+        let cut_media = extractor
+            .probe_media(&out_path)
+            .expect("probe on smart-cut mp4 should succeed");
+        assert_eq!(cut_media.width, 160);
+        assert_eq!(cut_media.height, 120);
+        assert!(
+            (850..=1200).contains(&cut_media.duration_ms),
+            "expected ~1000ms cut duration, got {}ms",
+            cut_media.duration_ms
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn extract_single_frame_rgba_returns_exact_scaled_rgba_bytes() {
+        let tmp_mp4 =
+            std::env::temp_dir().join(format!("tinycut_single_frame_{}.mp4", Uuid::new_v4()));
+        generate_test_video(&tmp_mp4, 160, 120, 10, 1);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor.probe_media(&tmp_mp4).expect("probe should succeed");
+
+        let frame = extractor
+            .extract_single_frame_rgba(&media, 4, 80)
+            .expect("extract_single_frame_rgba should succeed");
+        assert_eq!(frame.frame_index, 4);
+        assert_eq!(frame.width, 80);
+        assert_eq!(frame.height, 60);
+        assert_eq!(frame.rgba.len(), 80 * 60 * 4);
+        // Synthetic testsrc frame should not be all zeros
+        assert!(frame.rgba.iter().any(|&b| b != 0));
+
+        let _ = std::fs::remove_file(&tmp_mp4);
     }
 }

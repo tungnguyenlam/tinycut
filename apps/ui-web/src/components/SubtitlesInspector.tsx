@@ -3,6 +3,7 @@ import {
   Show,
   createEffect,
   createMemo,
+  createSignal,
   type Component,
 } from "solid-js";
 import type { EditDiff, TranscriptSegment } from "../bindings";
@@ -18,6 +19,7 @@ import { newUuid, sampleTranscript, useStudio } from "../state";
 import {
   IconClose,
   IconMerge,
+  IconPlus,
   IconScissors,
   IconSearch,
   IconSparkle,
@@ -73,6 +75,167 @@ const ImeSafeTextarea: Component<{
   );
 };
 
+/**
+ * Inline timing & speaker editor for the active subtitle segment.
+ * Commits timing on blur or Enter with `end_ms > start_ms` validation.
+ */
+const SegmentTimingEditor: Component<{
+  segment: TranscriptSegment;
+  durationMs: number;
+  onFocusField: () => void;
+  onBlurField: () => void;
+  onCommitTiming: (startMs: number, endMs: number) => void;
+  onCommitSpeaker: (speaker: string | null) => void;
+}> = (props) => {
+  const [startDraft, setStartDraft] = createSignal(
+    (props.segment.start_ms / 1000).toFixed(2)
+  );
+  const [endDraft, setEndDraft] = createSignal(
+    (props.segment.end_ms / 1000).toFixed(2)
+  );
+  const [speakerDraft, setSpeakerDraft] = createSignal(
+    props.segment.speaker ?? ""
+  );
+  let editingStart = false;
+  let editingEnd = false;
+  let editingSpeaker = false;
+
+  createEffect(() => {
+    const s = (props.segment.start_ms / 1000).toFixed(2);
+    if (!editingStart) setStartDraft(s);
+  });
+
+  createEffect(() => {
+    const e = (props.segment.end_ms / 1000).toFixed(2);
+    if (!editingEnd) setEndDraft(e);
+  });
+
+  createEffect(() => {
+    const sp = props.segment.speaker ?? "";
+    if (!editingSpeaker) setSpeakerDraft(sp);
+  });
+
+  function commitTimes(): void {
+    const sSec = Number.parseFloat(startDraft().trim());
+    const eSec = Number.parseFloat(endDraft().trim());
+    const maxDur = Math.max(100, props.durationMs);
+
+    if (!Number.isFinite(sSec) || !Number.isFinite(eSec) || sSec < 0 || eSec <= 0) {
+      setStartDraft((props.segment.start_ms / 1000).toFixed(2));
+      setEndDraft((props.segment.end_ms / 1000).toFixed(2));
+      return;
+    }
+
+    const nextStart = Math.max(0, Math.min(maxDur, Math.round(sSec * 1000)));
+    const nextEnd = Math.max(0, Math.min(maxDur, Math.round(eSec * 1000)));
+
+    if (nextEnd <= nextStart) {
+      setStartDraft((props.segment.start_ms / 1000).toFixed(2));
+      setEndDraft((props.segment.end_ms / 1000).toFixed(2));
+      props.onCommitTiming(nextStart, nextEnd);
+      return;
+    }
+
+    if (
+      nextStart !== props.segment.start_ms ||
+      nextEnd !== props.segment.end_ms
+    ) {
+      props.onCommitTiming(nextStart, nextEnd);
+    }
+    setStartDraft((nextStart / 1000).toFixed(2));
+    setEndDraft((nextEnd / 1000).toFixed(2));
+  }
+
+  function commitSpeaker(): void {
+    const trimmed = speakerDraft().trim();
+    const nextSpeaker = trimmed.length > 0 ? trimmed : null;
+    if (nextSpeaker !== props.segment.speaker) {
+      props.onCommitSpeaker(nextSpeaker);
+    }
+  }
+
+  return (
+    <div class="tc-timing-row" onClick={(e) => e.stopPropagation()}>
+      <label class="tc-timing-field">
+        <span class="tc-timing-field__label">Start (s)</span>
+        <input
+          type="number"
+          step="0.1"
+          min="0"
+          class="tc-input tc-timing-input tc-mono"
+          value={startDraft()}
+          onFocus={() => {
+            editingStart = true;
+            props.onFocusField();
+          }}
+          onInput={(e) => setStartDraft(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.isComposing) {
+              e.currentTarget.blur();
+            }
+          }}
+          onBlur={() => {
+            editingStart = false;
+            commitTimes();
+            props.onBlurField();
+          }}
+        />
+      </label>
+
+      <label class="tc-timing-field">
+        <span class="tc-timing-field__label">End (s)</span>
+        <input
+          type="number"
+          step="0.1"
+          min="0"
+          class="tc-input tc-timing-input tc-mono"
+          value={endDraft()}
+          onFocus={() => {
+            editingEnd = true;
+            props.onFocusField();
+          }}
+          onInput={(e) => setEndDraft(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.isComposing) {
+              e.currentTarget.blur();
+            }
+          }}
+          onBlur={() => {
+            editingEnd = false;
+            commitTimes();
+            props.onBlurField();
+          }}
+        />
+      </label>
+
+      <label class="tc-timing-field tc-timing-field--speaker">
+        <span class="tc-timing-field__label">Speaker</span>
+        <input
+          type="text"
+          class="tc-input tc-timing-input"
+          placeholder="Host"
+          value={speakerDraft()}
+          onFocus={() => {
+            editingSpeaker = true;
+            props.onFocusField();
+          }}
+          onInput={(e) => setSpeakerDraft(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.isComposing) {
+              e.currentTarget.blur();
+            }
+          }}
+          onBlur={() => {
+            editingSpeaker = false;
+            commitSpeaker();
+            props.onBlurField();
+          }}
+        />
+      </label>
+    </div>
+  );
+};
+
 export const SubtitlesInspector: Component = () => {
   const state = useStudio();
 
@@ -101,7 +264,7 @@ export const SubtitlesInspector: Component = () => {
     state.setBusyJob("Transcribe + Clean");
     try {
       if (isTauriRuntime()) {
-        const t = await commands.transcribeLocal(media);
+        const t = await commands.transcribeLocal(media, state.project().locale);
         state.pushUndo();
         state.setTranscript(t);
         state.setSelectedSegmentId(t.segments[0]?.id ?? null);
@@ -121,6 +284,33 @@ export const SubtitlesInspector: Component = () => {
     } finally {
       state.setBusyJob(null);
     }
+  }
+
+  function onAddSegment(): void {
+    const dur = Math.max(500, state.project().media.duration_ms);
+    const startMs = Math.max(
+      0,
+      Math.min(Math.round(state.currentMs()), Math.max(0, dur - 250))
+    );
+    const endMs = Math.min(dur, startMs + 2500);
+    const newSeg: TranscriptSegment = {
+      id: newUuid(),
+      start_ms: startMs,
+      end_ms: endMs,
+      raw_asr: "",
+      llm_draft: null,
+      text: "New subtitle",
+      speaker: null,
+      words: [],
+    };
+    state.pushUndo();
+    state.setTranscript((tr) => ({
+      ...tr,
+      segments: [...tr.segments, newSeg].sort((a, b) => a.start_ms - b.start_ms),
+    }));
+    state.setSelectedSegmentId(newSeg.id);
+    state.seekMs(startMs);
+    state.notify("info", `Added subtitle at ${formatSegTime(startMs)}`);
   }
 
   async function onFixSubtitles(): Promise<void> {
@@ -195,6 +385,15 @@ export const SubtitlesInspector: Component = () => {
         <div class="tc-flex-row tc-gap-1">
           <button
             class="tc-btn tc-btn--ghost tc-btn--sm"
+            disabled={busy()}
+            title="Insert new subtitle segment at current playhead"
+            onClick={onAddSegment}
+          >
+            <IconPlus />
+            Add
+          </button>
+          <button
+            class="tc-btn tc-btn--ghost tc-btn--sm"
             disabled={busy() || segments().length === 0}
             title="Run local Qwen2.5 + Glossary subtitle polish"
             onClick={() => void onFixSubtitles()}
@@ -262,6 +461,29 @@ export const SubtitlesInspector: Component = () => {
             onClick={() => state.setSubOnlyPii(!state.subOnlyPii())}
           >
             PII ({piiCount()})
+          </button>
+        </Show>
+
+        <Show when={piiCount() > 0 || state.beepedSegments().size > 0}>
+          <button
+            class={
+              state.audioRedactMode() === "mute"
+                ? "tc-filter-btn tc-filter-btn--active"
+                : "tc-filter-btn"
+            }
+            title="Toggle Spoken PII audio redaction mode for export: 1 kHz censor beep vs silent mute"
+            onClick={() => {
+              const next = state.audioRedactMode() === "beep" ? "mute" : "beep";
+              state.setAudioRedactMode(next);
+              state.notify(
+                "info",
+                next === "beep"
+                  ? "Spoken PII audio mode: 1 kHz Beep"
+                  : "Spoken PII audio mode: Silent Mute"
+              );
+            }}
+          >
+            {state.audioRedactMode() === "beep" ? "Beep 1kHz" : "Mute"}
           </button>
         </Show>
       </div>
@@ -375,7 +597,13 @@ export const SubtitlesInspector: Component = () => {
                               }}
                             >
                               <IconVolumeOff />
-                              {isBeeped() ? "Beeped" : "Beep"}
+                              {isBeeped()
+                                ? state.audioRedactMode() === "mute"
+                                  ? "Muted"
+                                  : "Beeped"
+                                : state.audioRedactMode() === "mute"
+                                  ? "Mute"
+                                  : "Beep"}
                             </button>
                           )}
                         </Show>
@@ -472,6 +700,49 @@ export const SubtitlesInspector: Component = () => {
                         </button>
                       </div>
                     </div>
+
+                    <SegmentTimingEditor
+                      segment={seg()}
+                      durationMs={state.project().media.duration_ms}
+                      onFocusField={() => {
+                        state.setEditingText(true);
+                        state.setSelectedSegmentId(seg().id);
+                      }}
+                      onBlurField={() => state.setEditingText(false)}
+                      onCommitTiming={(nextStart, nextEnd) => {
+                        if (nextEnd <= nextStart) {
+                          state.notify(
+                            "warning",
+                            "End time must be greater than start time"
+                          );
+                          return;
+                        }
+                        const targetId = seg().id;
+                        state.pushUndo();
+                        state.setTranscript((tr) => ({
+                          ...tr,
+                          segments: tr.segments
+                            .map((s) =>
+                              s.id === targetId
+                                ? { ...s, start_ms: nextStart, end_ms: nextEnd }
+                                : s
+                            )
+                            .sort((a, b) => a.start_ms - b.start_ms),
+                        }));
+                      }}
+                      onCommitSpeaker={(nextSpeaker) => {
+                        const targetId = seg().id;
+                        state.pushUndo();
+                        state.setTranscript((tr) => ({
+                          ...tr,
+                          segments: tr.segments.map((s) =>
+                            s.id === targetId
+                              ? { ...s, speaker: nextSpeaker }
+                              : s
+                          ),
+                        }));
+                      }}
+                    />
 
                     <ImeSafeTextarea
                       value={seg().text}

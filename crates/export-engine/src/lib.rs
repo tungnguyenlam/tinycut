@@ -1,4 +1,8 @@
-use tinycut_core_domain::{MediaRef, Transcript};
+use std::path::Path;
+use tinycut_core_domain::{
+    BlurStyle, MediaRef, NormalizedBox, RedactionKeyframe, RedactionKind, RedactionTrack,
+    ShieldConfig, Transcript,
+};
 
 fn format_srt_timestamp(ms: u64) -> String {
     let hours = ms / 3_600_000;
@@ -20,15 +24,112 @@ fn format_ass_timestamp(ms: u64) -> String {
     format!("{hours}:{minutes:02}:{seconds:02}.{centis:02}")
 }
 
-fn format_smpte_timecode(ms: u64, fps: f32) -> String {
-    let fps_int = fps.round().max(1.0) as u64;
-    let total_frames = ((ms as f64 / 1000.0) * fps_int as f64).round() as u64;
-    let frames = total_frames % fps_int;
-    let total_secs = total_frames / fps_int;
+fn format_smpte_frames(total_frames: u64, fps_int: u64) -> String {
+    let fps = fps_int.max(1);
+    let frames = total_frames % fps;
+    let total_secs = total_frames / fps;
     let secs = total_secs % 60;
     let mins = (total_secs / 60) % 60;
     let hours = total_secs / 3600;
     format!("{hours:02}:{mins:02}:{secs:02}:{frames:02}")
+}
+
+fn format_smpte_timecode(ms: u64, fps: f32) -> String {
+    let fps_int = fps.round().max(1.0) as u64;
+    let total_frames = ((ms as f64 / 1000.0) * fps_int as f64).round() as u64;
+    format_smpte_frames(total_frames, fps_int)
+}
+
+fn media_dims_and_fps(media: &MediaRef) -> (u32, u32, f32, u64) {
+    let width = if media.width > 0 { media.width } else { 1920 };
+    let height = if media.height > 0 { media.height } else { 1080 };
+    let fps_f = if media.fps.is_finite() && media.fps > 0.0 {
+        media.fps
+    } else {
+        30.0
+    };
+    let fps_int = fps_f.round().max(1.0) as u64;
+    (width, height, fps_f, fps_int)
+}
+
+fn frame_to_ms(frame: u64, fps: f32) -> u64 {
+    ((frame as f64 / fps.max(1.0) as f64) * 1000.0).round() as u64
+}
+
+fn ms_to_frames(ms: u64, fps_int: u64) -> u64 {
+    ((ms as f64 / 1000.0) * fps_int.max(1) as f64).round() as u64
+}
+
+fn media_display_name(media: &MediaRef) -> String {
+    Path::new(&media.path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Media")
+        .to_string()
+}
+
+fn redaction_kind_label(kind: RedactionKind) -> &'static str {
+    match kind {
+        RedactionKind::LicensePlate => "LicensePlate",
+        RedactionKind::Face => "Face",
+        RedactionKind::ScreenPii => "ScreenPii",
+        RedactionKind::QrCode => "QrCode",
+    }
+}
+
+fn padded_track_keyframes(
+    track: &RedactionTrack,
+    cfg: &ShieldConfig,
+    max_frame_opt: Option<u64>,
+) -> Vec<RedactionKeyframe> {
+    let mut sorted: Vec<RedactionKeyframe> = track
+        .keyframes
+        .iter()
+        .map(|kf| RedactionKeyframe {
+            frame_index: kf.frame_index,
+            bbox: kf.bbox.expand(cfg.spatial_padding_ratio),
+            confidence: kf.confidence,
+        })
+        .collect();
+    sorted.sort_by_key(|kf| kf.frame_index);
+
+    if sorted.is_empty() {
+        return sorted;
+    }
+
+    let pad = u64::from(cfg.temporal_padding_frames);
+    if pad > 0 {
+        let first = sorted[0];
+        let last = sorted[sorted.len() - 1];
+
+        let padded_start = first.frame_index.saturating_sub(pad);
+        if padded_start < first.frame_index {
+            sorted.insert(
+                0,
+                RedactionKeyframe {
+                    frame_index: padded_start,
+                    bbox: first.bbox,
+                    confidence: first.confidence,
+                },
+            );
+        }
+
+        let raw_end = last.frame_index.saturating_add(pad);
+        let padded_end = match max_frame_opt {
+            Some(max_f) => raw_end.min(max_f.max(last.frame_index)),
+            None => raw_end,
+        };
+        if padded_end > last.frame_index {
+            sorted.push(RedactionKeyframe {
+                frame_index: padded_end,
+                bbox: last.bbox,
+                confidence: last.confidence,
+            });
+        }
+    }
+
+    sorted
 }
 
 fn escape_xml(input: &str) -> String {
@@ -206,6 +307,431 @@ pub fn export_edl(transcript: &Transcript, fps: f32) -> String {
     out
 }
 
+/// Exports non-destructive privacy redaction overlays as Final Cut Pro XML (`.fcpxml` v1.10)
+/// with keyframed `adjust-crop` and `filter-video` Gaussian Blur / Pixellate / Shape Mask clips.
+///
+/// Only active tracks (`enabled && !whitelisted && !keyframes.is_empty()`) are exported, with
+/// `cfg.spatial_padding_ratio` applied via `NormalizedBox::expand` and `cfg.temporal_padding_frames`
+/// applied at track start and end.
+pub fn export_redaction_fcpxml(
+    tracks: &[RedactionTrack],
+    media: &MediaRef,
+    cfg: &ShieldConfig,
+) -> String {
+    let (width, height, fps_f, fps_int) = media_dims_and_fps(media);
+    let max_frame_opt = (media.duration_ms > 0).then(|| ms_to_frames(media.duration_ms, fps_int));
+
+    let active_tracks: Vec<(&RedactionTrack, Vec<RedactionKeyframe>)> = tracks
+        .iter()
+        .filter(|t| t.enabled && !t.whitelisted && !t.keyframes.is_empty())
+        .map(|t| (t, padded_track_keyframes(t, cfg, max_frame_opt)))
+        .collect();
+
+    let max_track_ms = active_tracks
+        .iter()
+        .filter_map(|(_, kfs)| kfs.last())
+        .map(|kf| frame_to_ms(kf.frame_index.saturating_add(1), fps_f))
+        .max()
+        .unwrap_or(0);
+    let total_ms = media.duration_ms.max(max_track_ms).max(1);
+
+    let (effect_name, effect_uid, effect_amount) = match cfg.blur_style {
+        BlurStyle::Gaussian => (
+            "Gaussian Blur",
+            ".../Effects.localized/Blur.localized/Gaussian.localized/Gaussian.moef",
+            50,
+        ),
+        BlurStyle::Pixelate => (
+            "Pixellate",
+            ".../Effects.localized/Stylize.localized/Pixellate.localized/Pixellate.moef",
+            24,
+        ),
+        BlurStyle::SolidMask => (
+            "Shape Mask",
+            ".../Effects.localized/Masks.localized/Shape Mask.localized/Shape Mask.moef",
+            100,
+        ),
+    };
+
+    let clip_name = escape_xml(&media_display_name(media));
+    let escaped_path = escape_xml(&media.path);
+
+    let mut out = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE fcpxml>\n\
+         <fcpxml version=\"1.10\">\n\
+           <resources>\n\
+             <format id=\"r1\" name=\"FFVideoFormat{height}p{fps_int}\" frameDuration=\"1/{fps_int}s\" width=\"{width}\" height=\"{height}\"/>\n\
+             <asset id=\"r2\" name=\"{clip_name}\" src=\"file://{escaped_path}\" start=\"0/1000s\" duration=\"{total_ms}/1000s\" hasVideo=\"1\" format=\"r1\"/>\n\
+             <effect id=\"r3\" name=\"{effect_name}\" uid=\"{effect_uid}\"/>\n\
+           </resources>\n\
+           <library>\n\
+             <event name=\"TinyCut Privacy Shield\">\n\
+               <project name=\"TinyCut Redaction Overlay\">\n\
+                 <sequence format=\"r1\" duration=\"{total_ms}/1000s\">\n\
+                   <spine>\n\
+                     <asset-clip ref=\"r2\" name=\"{clip_name}\" offset=\"0/1000s\" start=\"0/1000s\" duration=\"{total_ms}/1000s\">\n"
+    );
+
+    for (idx, (track, kfs)) in active_tracks.iter().enumerate() {
+        let first = kfs[0];
+        let last = kfs[kfs.len() - 1];
+        let start_ms = frame_to_ms(first.frame_index, fps_f);
+        let end_frame = last.frame_index.max(first.frame_index.saturating_add(1));
+        let end_ms = frame_to_ms(end_frame, fps_f);
+        let dur_ms = end_ms.saturating_sub(start_ms).max(1);
+        let lane = idx + 1;
+        let kind_label = redaction_kind_label(track.kind);
+
+        let left0 = first.bbox.x * 100.0;
+        let right0 = (1.0 - (first.bbox.x + first.bbox.w)).max(0.0) * 100.0;
+        let top0 = first.bbox.y * 100.0;
+        let bottom0 = (1.0 - (first.bbox.y + first.bbox.h)).max(0.0) * 100.0;
+
+        out.push_str(&format!(
+            "                       <asset-clip ref=\"r2\" lane=\"{lane}\" name=\"Shield Track {} ({kind_label})\" offset=\"{start_ms}/1000s\" start=\"{start_ms}/1000s\" duration=\"{dur_ms}/1000s\">\n\
+                                     <adjust-crop mode=\"trim\">\n\
+                                       <trim-rect left=\"{left0:.4}\" right=\"{right0:.4}\" top=\"{top0:.4}\" bottom=\"{bottom0:.4}\"/>\n",
+            track.track_id
+        ));
+
+        for (param_name, extractor) in [
+            ("left", (|b: NormalizedBox| b.x * 100.0) as fn(NormalizedBox) -> f32),
+            ("right", |b: NormalizedBox| (1.0 - (b.x + b.w)).max(0.0) * 100.0),
+            ("top", |b: NormalizedBox| b.y * 100.0),
+            ("bottom", |b: NormalizedBox| (1.0 - (b.y + b.h)).max(0.0) * 100.0),
+        ] {
+            out.push_str(&format!(
+                "                                       <param name=\"{param_name}\">\n\
+                                                         <keyframeAnimation>\n"
+            ));
+            for kf in kfs {
+                let t_ms = frame_to_ms(kf.frame_index, fps_f);
+                let val = extractor(kf.bbox);
+                out.push_str(&format!(
+                    "                                           <keyframe time=\"{t_ms}/1000s\" value=\"{val:.4}\"/>\n"
+                ));
+            }
+            out.push_str(
+                "                                         </keyframeAnimation>\n\
+                                       </param>\n",
+            );
+        }
+
+        out.push_str(&format!(
+            "                                     </adjust-crop>\n\
+                                     <filter-video ref=\"r3\" name=\"{effect_name}\">\n\
+                                       <param name=\"Amount\" value=\"{effect_amount}\"/>\n\
+                                       <param name=\"Mask Center\">\n\
+                                         <keyframeAnimation>\n"
+        ));
+
+        for kf in kfs {
+            let t_ms = frame_to_ms(kf.frame_index, fps_f);
+            let cx = kf.bbox.x + kf.bbox.w * 0.5;
+            let cy = kf.bbox.y + kf.bbox.h * 0.5;
+            out.push_str(&format!(
+                "                                           <keyframe time=\"{t_ms}/1000s\" value=\"{cx:.4} {cy:.4}\"/>\n"
+            ));
+        }
+
+        out.push_str(
+            "                                         </keyframeAnimation>\n\
+                                       </param>\n\
+                                       <param name=\"Mask Size\">\n\
+                                         <keyframeAnimation>\n",
+        );
+
+        for kf in kfs {
+            let t_ms = frame_to_ms(kf.frame_index, fps_f);
+            out.push_str(&format!(
+                "                                           <keyframe time=\"{t_ms}/1000s\" value=\"{:.4} {:.4}\"/>\n",
+                kf.bbox.w, kf.bbox.h
+            ));
+        }
+
+        out.push_str(
+            "                                         </keyframeAnimation>\n\
+                                       </param>\n\
+                                     </filter-video>\n\
+                                   </asset-clip>\n",
+        );
+    }
+
+    out.push_str(
+        "                     </asset-clip>\n\
+                   </spine>\n\
+                 </sequence>\n\
+               </project>\n\
+             </event>\n\
+           </library>\n\
+         </fcpxml>\n",
+    );
+    out
+}
+
+/// Exports non-destructive privacy redaction overlays as Premiere Pro / DaVinci Resolve
+/// XMEML v5 (`<xmeml version="5">`) with keyframed `x`, `y`, `w`, `h` `<effect>` parameters
+/// in frame units per active track.
+pub fn export_redaction_premiere_xml(
+    tracks: &[RedactionTrack],
+    media: &MediaRef,
+    cfg: &ShieldConfig,
+) -> String {
+    let (width, height, _fps_f, timebase) = media_dims_and_fps(media);
+    let max_frame_opt = (media.duration_ms > 0).then(|| ms_to_frames(media.duration_ms, timebase));
+
+    let active_tracks: Vec<(&RedactionTrack, Vec<RedactionKeyframe>)> = tracks
+        .iter()
+        .filter(|t| t.enabled && !t.whitelisted && !t.keyframes.is_empty())
+        .map(|t| (t, padded_track_keyframes(t, cfg, max_frame_opt)))
+        .collect();
+
+    let max_track_frames = active_tracks
+        .iter()
+        .filter_map(|(_, kfs)| kfs.last())
+        .map(|kf| kf.frame_index.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let total_frames = ms_to_frames(media.duration_ms, timebase)
+        .max(max_track_frames)
+        .max(1);
+
+    let (effect_name, effect_id, effect_category) = match cfg.blur_style {
+        BlurStyle::Gaussian => ("Gaussian Blur", "Gaussian Blur", "Blur &amp; Sharpen"),
+        BlurStyle::Pixelate => ("Mosaic", "Mosaic", "Stylize"),
+        BlurStyle::SolidMask => ("Solid Privacy Mask", "SolidMask", "Privacy"),
+    };
+
+    let mut out = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <xmeml version=\"5\">\n\
+           <sequence>\n\
+             <name>TinyCut Privacy Shield</name>\n\
+             <duration>{total_frames}</duration>\n\
+             <rate><timebase>{timebase}</timebase><ntsc>FALSE</ntsc></rate>\n\
+             <media>\n\
+               <video>\n\
+                 <format>\n\
+                   <samplecharacteristics>\n\
+                     <width>{width}</width>\n\
+                     <height>{height}</height>\n\
+                   </samplecharacteristics>\n\
+                 </format>\n"
+    );
+
+    for (track, kfs) in &active_tracks {
+        let in_frame = kfs[0].frame_index;
+        let out_frame = kfs[kfs.len() - 1]
+            .frame_index
+            .max(in_frame.saturating_add(1));
+        let kind_label = redaction_kind_label(track.kind);
+
+        out.push_str(&format!(
+            "                 <track>\n\
+                               <clipitem id=\"shield-track-{}\">\n\
+                                 <name>Shield Track {} ({kind_label})</name>\n\
+                                 <duration>{total_frames}</duration>\n\
+                                 <rate><timebase>{timebase}</timebase><ntsc>FALSE</ntsc></rate>\n\
+                                 <start>{in_frame}</start>\n\
+                                 <end>{out_frame}</end>\n\
+                                 <in>{in_frame}</in>\n\
+                                 <out>{out_frame}</out>\n\
+                                 <filter>\n\
+                                   <effect>\n\
+                                     <name>{effect_name}</name>\n\
+                                     <effectid>{effect_id}</effectid>\n\
+                                     <effectcategory>{effect_category}</effectcategory>\n\
+                                     <effecttype>filter</effecttype>\n\
+                                     <mediatype>video</mediatype>\n",
+            track.track_id, track.track_id
+        ));
+
+        for (param_id, param_name, extractor) in [
+            ("x", "Mask X", (|b: NormalizedBox| b.x) as fn(NormalizedBox) -> f32),
+            ("y", "Mask Y", |b: NormalizedBox| b.y),
+            ("w", "Mask Width", |b: NormalizedBox| b.w),
+            ("h", "Mask Height", |b: NormalizedBox| b.h),
+        ] {
+            out.push_str(&format!(
+                "                                     <parameter>\n\
+                                                       <parameterid>{param_id}</parameterid>\n\
+                                                       <name>{param_name}</name>\n"
+            ));
+            for kf in kfs {
+                let val = extractor(kf.bbox);
+                out.push_str(&format!(
+                    "                                       <keyframe><when>{}</when><value>{val:.4}</value></keyframe>\n",
+                    kf.frame_index
+                ));
+            }
+            out.push_str("                                     </parameter>\n");
+        }
+
+        out.push_str(
+            "                                   </effect>\n\
+                                 </filter>\n\
+                               </clipitem>\n\
+                             </track>\n",
+        );
+    }
+
+    out.push_str(
+        "               </video>\n\
+             </media>\n\
+           </sequence>\n\
+         </xmeml>\n",
+    );
+    out
+}
+
+/// Renders a single RGBA alpha-mask frame of size `width * height * 4`.
+///
+/// Pixels default to transparent black `[0, 0, 0, 0]`; every valid [`NormalizedBox`] is painted
+/// as opaque white `[255, 255, 255, 255]`, clamped to frame bounds.
+pub fn render_alpha_mask_frame_rgba(
+    width: u32,
+    height: u32,
+    boxes: &[NormalizedBox],
+) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+
+    let len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    let mut buf = vec![0_u8; len];
+
+    for b in boxes {
+        if !b.x.is_finite()
+            || !b.y.is_finite()
+            || !b.w.is_finite()
+            || !b.h.is_finite()
+            || b.w <= 0.0
+            || b.h <= 0.0
+        {
+            continue;
+        }
+
+        let x1_norm = b.x.clamp(0.0, 1.0);
+        let y1_norm = b.y.clamp(0.0, 1.0);
+        let x2_norm = (b.x + b.w).clamp(0.0, 1.0);
+        let y2_norm = (b.y + b.h).clamp(0.0, 1.0);
+
+        let x1 = (x1_norm * width as f32).floor() as u32;
+        let y1 = (y1_norm * height as f32).floor() as u32;
+        let x2 = ((x2_norm * width as f32).ceil() as u32).min(width);
+        let y2 = ((y2_norm * height as f32).ceil() as u32).min(height);
+
+        if x2 <= x1 || y2 <= y1 {
+            continue;
+        }
+
+        for py in y1..y2 {
+            let row_start = (py as usize * width as usize + x1 as usize) * 4;
+            let row_end = (py as usize * width as usize + x2 as usize) * 4;
+            buf[row_start..row_end].fill(255);
+        }
+    }
+
+    buf
+}
+
+/// Exports Smart Auto-Cut keep ranges `(start_ms, end_ms)` as a CMX 3600 EDL with source IN/OUT
+/// timecodes and contiguous record IN/OUT timecodes for DaVinci Resolve and Premiere Pro.
+pub fn export_cut_edl(keep_ranges_ms: &[(u64, u64)], fps: f32) -> String {
+    let fps_int = if fps.is_finite() && fps > 0.0 {
+        fps.round().max(1.0) as u64
+    } else {
+        30
+    };
+
+    let mut out = String::from("TITLE: TinyCut Auto-Cut\nFCM: NON-DROP FRAME\n\n");
+    let mut record_cursor_frames = 0_u64;
+    let mut event_idx = 0_usize;
+
+    for &(start_ms, end_ms) in keep_ranges_ms {
+        if end_ms <= start_ms {
+            continue;
+        }
+        event_idx += 1;
+
+        let src_in_frames = ms_to_frames(start_ms, fps_int);
+        let src_out_frames = ms_to_frames(end_ms, fps_int).max(src_in_frames.saturating_add(1));
+        let dur_frames = src_out_frames - src_in_frames;
+
+        let rec_in_frames = record_cursor_frames;
+        let rec_out_frames = record_cursor_frames.saturating_add(dur_frames);
+        record_cursor_frames = rec_out_frames;
+
+        out.push_str(&format!(
+            "{:03}  AX       AA/V  C        {} {} {} {}\n* FROM CLIP NAME: Keep Segment {}\n\n",
+            event_idx,
+            format_smpte_frames(src_in_frames, fps_int),
+            format_smpte_frames(src_out_frames, fps_int),
+            format_smpte_frames(rec_in_frames, fps_int),
+            format_smpte_frames(rec_out_frames, fps_int),
+            event_idx
+        ));
+    }
+
+    out
+}
+
+/// Exports Smart Auto-Cut keep ranges `(start_ms, end_ms)` as Final Cut Pro XML (`.fcpxml` v1.10)
+/// with contiguous `<asset-clip>` entries inside `<spine>` using millisecond rational timebases.
+pub fn export_cut_fcpxml(keep_ranges_ms: &[(u64, u64)], media: &MediaRef) -> String {
+    let (width, height, _fps_f, fps_int) = media_dims_and_fps(media);
+    let valid_ranges: Vec<(u64, u64)> = keep_ranges_ms
+        .iter()
+        .copied()
+        .filter(|&(start, end)| end > start)
+        .collect();
+
+    let total_keep_ms: u64 = valid_ranges.iter().map(|&(s, e)| e - s).sum();
+    let max_range_end = valid_ranges.iter().map(|&(_, e)| e).max().unwrap_or(0);
+    let asset_duration_ms = media.duration_ms.max(max_range_end);
+
+    let clip_name = escape_xml(&media_display_name(media));
+    let escaped_path = escape_xml(&media.path);
+
+    let mut out = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE fcpxml>\n\
+         <fcpxml version=\"1.10\">\n\
+           <resources>\n\
+             <format id=\"r1\" name=\"FFVideoFormat{height}p{fps_int}\" frameDuration=\"1/{fps_int}s\" width=\"{width}\" height=\"{height}\"/>\n\
+             <asset id=\"r2\" name=\"{clip_name}\" src=\"file://{escaped_path}\" start=\"0/1000s\" duration=\"{asset_duration_ms}/1000s\" hasVideo=\"1\" hasAudio=\"1\" format=\"r1\"/>\n\
+           </resources>\n\
+           <library>\n\
+             <event name=\"TinyCut Auto-Cut\">\n\
+               <project name=\"TinyCut Smart Auto-Cut\">\n\
+                 <sequence format=\"r1\" duration=\"{total_keep_ms}/1000s\">\n\
+                   <spine>\n"
+    );
+
+    let mut offset_ms = 0_u64;
+    for (idx, (start_ms, end_ms)) in valid_ranges.into_iter().enumerate() {
+        let dur_ms = end_ms - start_ms;
+        out.push_str(&format!(
+            "                     <asset-clip ref=\"r2\" name=\"{clip_name} #{}\" offset=\"{offset_ms}/1000s\" start=\"{start_ms}/1000s\" duration=\"{dur_ms}/1000s\"/>\n",
+            idx + 1
+        ));
+        offset_ms = offset_ms.saturating_add(dur_ms);
+    }
+
+    out.push_str(
+        "                   </spine>\n\
+                 </sequence>\n\
+               </project>\n\
+             </event>\n\
+           </library>\n\
+         </fcpxml>\n",
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +800,247 @@ mod tests {
         let edl = export_edl(&sample_transcript(), 30.0);
         assert!(edl.contains("TITLE: TinyCut Subtitles"));
         assert!(edl.contains("001  AX       V     C        00:00:01:08 00:00:04:15"));
+    }
+
+    fn sample_tracks() -> Vec<RedactionTrack> {
+        vec![
+            RedactionTrack {
+                track_id: 1,
+                kind: RedactionKind::LicensePlate,
+                enabled: true,
+                whitelisted: false,
+                keyframes: vec![
+                    RedactionKeyframe {
+                        frame_index: 30,
+                        bbox: NormalizedBox {
+                            x: 0.20,
+                            y: 0.30,
+                            w: 0.20,
+                            h: 0.10,
+                        },
+                        confidence: 0.95,
+                    },
+                    RedactionKeyframe {
+                        frame_index: 60,
+                        bbox: NormalizedBox {
+                            x: 0.25,
+                            y: 0.32,
+                            w: 0.20,
+                            h: 0.10,
+                        },
+                        confidence: 0.92,
+                    },
+                ],
+            },
+            // Whitelisted creator face -> excluded
+            RedactionTrack {
+                track_id: 2,
+                kind: RedactionKind::Face,
+                enabled: true,
+                whitelisted: true,
+                keyframes: vec![RedactionKeyframe {
+                    frame_index: 10,
+                    bbox: NormalizedBox {
+                        x: 0.40,
+                        y: 0.20,
+                        w: 0.15,
+                        h: 0.20,
+                    },
+                    confidence: 0.99,
+                }],
+            },
+            // Disabled track -> excluded
+            RedactionTrack {
+                track_id: 3,
+                kind: RedactionKind::QrCode,
+                enabled: false,
+                whitelisted: false,
+                keyframes: vec![RedactionKeyframe {
+                    frame_index: 15,
+                    bbox: NormalizedBox {
+                        x: 0.10,
+                        y: 0.10,
+                        w: 0.10,
+                        h: 0.10,
+                    },
+                    confidence: 0.88,
+                }],
+            },
+            // Empty keyframes -> excluded
+            RedactionTrack {
+                track_id: 4,
+                kind: RedactionKind::ScreenPii,
+                enabled: true,
+                whitelisted: false,
+                keyframes: vec![],
+            },
+        ]
+    }
+
+    #[test]
+    fn exports_redaction_fcpxml_with_padding_and_filtering() {
+        let media = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/tmp/vlog & street.mp4".into(),
+            duration_ms: 10_000,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+        let cfg = ShieldConfig {
+            blur_style: BlurStyle::Gaussian,
+            spatial_padding_ratio: 0.10,
+            temporal_padding_frames: 3,
+            ..ShieldConfig::default()
+        };
+
+        let xml = export_redaction_fcpxml(&sample_tracks(), &media, &cfg);
+        assert!(xml.contains("<fcpxml version=\"1.10\">"));
+        assert!(xml.contains("vlog &amp; street.mp4"));
+        assert!(xml.contains("Shield Track 1 (LicensePlate)"));
+        assert!(!xml.contains("Shield Track 2"));
+        assert!(!xml.contains("Shield Track 3"));
+        assert!(!xml.contains("Shield Track 4"));
+        assert!(xml.contains("<adjust-crop mode=\"trim\">"));
+        assert!(xml.contains("<filter-video ref=\"r3\" name=\"Gaussian Blur\">"));
+
+        // Temporal padding: 30 - 3 = 27 frames @30fps = 900ms; 60 + 3 = 63 frames @30fps = 2100ms
+        assert!(xml.contains("offset=\"900/1000s\" start=\"900/1000s\" duration=\"1200/1000s\""));
+        assert!(xml.contains("<keyframe time=\"900/1000s\""));
+        assert!(xml.contains("<keyframe time=\"2100/1000s\""));
+
+        // Spatial padding (+10%): w=0.20 -> 0.22, h=0.10 -> 0.11, x=0.20 -> 0.19 (left=19.0000%)
+        assert!(xml.contains("value=\"19.0000\""));
+        assert!(xml.contains("value=\"0.2200 0.1100\""));
+
+        // Verify SolidMask style maps to Shape Mask
+        let mask_cfg = ShieldConfig {
+            blur_style: BlurStyle::SolidMask,
+            ..cfg
+        };
+        let mask_xml = export_redaction_fcpxml(&sample_tracks(), &media, &mask_cfg);
+        assert!(mask_xml.contains("name=\"Shape Mask\""));
+    }
+
+    #[test]
+    fn exports_redaction_premiere_xml_with_frame_keyframes() {
+        let media = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/tmp/demo.mp4".into(),
+            duration_ms: 10_000,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+        let cfg = ShieldConfig {
+            blur_style: BlurStyle::Pixelate,
+            spatial_padding_ratio: 0.10,
+            temporal_padding_frames: 3,
+            ..ShieldConfig::default()
+        };
+
+        let xml = export_redaction_premiere_xml(&sample_tracks(), &media, &cfg);
+        assert!(xml.contains("<xmeml version=\"5\">"));
+        assert!(xml.contains("<effect>"));
+        assert!(xml.contains("<name>Mosaic</name>"));
+        assert!(xml.contains("<clipitem id=\"shield-track-1\">"));
+        assert!(!xml.contains("shield-track-2"));
+        assert!(!xml.contains("shield-track-3"));
+        assert!(!xml.contains("shield-track-4"));
+
+        // Temporal padding: frames 27..63
+        assert!(xml.contains("<start>27</start>"));
+        assert!(xml.contains("<end>63</end>"));
+        assert!(xml.contains("<parameterid>x</parameterid>"));
+        assert!(xml.contains("<parameterid>y</parameterid>"));
+        assert!(xml.contains("<parameterid>w</parameterid>"));
+        assert!(xml.contains("<parameterid>h</parameterid>"));
+        // Spatial expansion (+10%): x=0.1900, w=0.2200, h=0.1100 at padded frame 27 and 63
+        assert!(xml.contains("<keyframe><when>27</when><value>0.1900</value></keyframe>"));
+        assert!(xml.contains("<keyframe><when>63</when><value>0.2200</value></keyframe>"));
+        assert!(xml.contains("<keyframe><when>63</when><value>0.1100</value></keyframe>"));
+    }
+
+    #[test]
+    fn renders_alpha_mask_frame_rgba_with_clamping() {
+        assert!(render_alpha_mask_frame_rgba(0, 10, &[]).is_empty());
+
+        let width = 10_u32;
+        let height = 10_u32;
+        let boxes = vec![
+            // Covers x in [2, 5), y in [3, 6)
+            NormalizedBox {
+                x: 0.2,
+                y: 0.3,
+                w: 0.3,
+                h: 0.3,
+            },
+            // Out-of-bounds box clamped to bottom-right corner x in [8, 10), y in [8, 10)
+            NormalizedBox {
+                x: 0.8,
+                y: 0.8,
+                w: 0.5,
+                h: 0.5,
+            },
+        ];
+
+        let buf = render_alpha_mask_frame_rgba(width, height, &boxes);
+        assert_eq!(buf.len(), (width * height * 4) as usize);
+
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * width + x) * 4) as usize;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+
+        // Outside all boxes -> transparent black
+        assert_eq!(pixel(0, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel(1, 3), [0, 0, 0, 0]);
+        assert_eq!(pixel(6, 5), [0, 0, 0, 0]);
+
+        // Inside first box -> opaque white
+        assert_eq!(pixel(2, 3), [255, 255, 255, 255]);
+        assert_eq!(pixel(4, 5), [255, 255, 255, 255]);
+
+        // Inside clamped second box -> opaque white
+        assert_eq!(pixel(9, 9), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn exports_cut_edl_with_contiguous_record_timecodes() {
+        let keep_ranges = vec![(0, 1_000), (2_500, 4_000), (4_000, 4_000), (6_000, 8_500)];
+        let edl = export_cut_edl(&keep_ranges, 30.0);
+
+        assert!(edl.contains("TITLE: TinyCut Auto-Cut"));
+        assert!(edl.contains("FCM: NON-DROP FRAME"));
+        // Segment 1: src 00:00:00:00 - 00:00:01:00 -> rec 00:00:00:00 - 00:00:01:00
+        assert!(edl.contains("001  AX       AA/V  C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00"));
+        // Segment 2: src 00:00:02:15 - 00:00:04:00 (1.5s) -> rec 00:00:01:00 - 00:00:02:15
+        assert!(edl.contains("002  AX       AA/V  C        00:00:02:15 00:00:04:00 00:00:01:00 00:00:02:15"));
+        // Degenerate (4000, 4000) skipped; Segment 3: src 00:00:06:00 - 00:00:08:15 (2.5s) -> rec 00:00:02:15 - 00:00:05:00
+        assert!(edl.contains("003  AX       AA/V  C        00:00:06:00 00:00:08:15 00:00:02:15 00:00:05:00"));
+        assert!(!edl.contains("004  AX"));
+    }
+
+    #[test]
+    fn exports_cut_fcpxml_with_contiguous_asset_clips() {
+        let media = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/tmp/talk & review.mp4".into(),
+            duration_ms: 10_000,
+            width: 3840,
+            height: 2160,
+            fps: 60.0,
+        };
+        let keep_ranges = vec![(0, 2_000), (3_500, 6_000), (7_000, 7_000), (8_000, 9_500)];
+        let xml = export_cut_fcpxml(&keep_ranges, &media);
+
+        assert!(xml.contains("<fcpxml version=\"1.10\">"));
+        assert!(xml.contains("talk &amp; review.mp4"));
+        // Total kept duration = 2000 + 2500 + 1500 = 6000ms
+        assert!(xml.contains("<sequence format=\"r1\" duration=\"6000/1000s\">"));
+        assert!(xml.contains("offset=\"0/1000s\" start=\"0/1000s\" duration=\"2000/1000s\""));
+        assert!(xml.contains("offset=\"2000/1000s\" start=\"3500/1000s\" duration=\"2500/1000s\""));
+        assert!(xml.contains("offset=\"4500/1000s\" start=\"8000/1000s\" duration=\"1500/1000s\""));
+        assert!(!xml.contains("#4"));
     }
 }

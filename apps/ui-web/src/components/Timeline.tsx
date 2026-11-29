@@ -1,5 +1,12 @@
 import { For, Show, createMemo, type Component } from "solid-js";
-import type { RedactionKind, RedactionTrack } from "../bindings";
+import type {
+  CutReason,
+  CutSpan,
+  RedactionKind,
+  RedactionTrack,
+  Transcript,
+} from "../bindings";
+import { commands, isTauriRuntime } from "../bridge";
 import {
   detectSpokenPii,
   formatSegTime,
@@ -9,15 +16,82 @@ import {
 } from "../domainExt";
 import { useStudio } from "../state";
 import {
+  IconClose,
   IconFace,
   IconMagnet,
   IconMonitor,
   IconPlate,
+  IconScissors,
   IconSubtitles,
   IconWave,
   IconZoomIn,
   IconZoomOut,
 } from "./Icons";
+
+function cutReasonLabel(reason: CutReason): string {
+  switch (reason) {
+    case "silence":
+      return "Silence";
+    case "repeated_take":
+      return "Repeated Take";
+    case "manual":
+      return "Manual Cut";
+  }
+}
+
+function normalizeTakeWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 0);
+}
+
+function detectRepeatedTakesFallback(transcript: Transcript): CutSpan[] {
+  const segs = transcript.segments;
+  const spans: CutSpan[] = [];
+  for (let i = 0; i + 1 < segs.length; i++) {
+    const a = segs[i];
+    const b = segs[i + 1];
+    if (a.end_ms <= a.start_ms) continue;
+    const wa = normalizeTakeWords(a.text);
+    const wb = normalizeTakeWords(b.text);
+    if (wa.length < 2 || wb.length < 2) continue;
+
+    let prefixMatch = 0;
+    const maxPrefix = Math.min(wa.length, wb.length, 4);
+    while (prefixMatch < maxPrefix && wa[prefixMatch] === wb[prefixMatch]) {
+      prefixMatch++;
+    }
+    const setB = new Set(wb);
+    const overlap = wa.filter((w) => setB.has(w)).length / wa.length;
+    if (prefixMatch >= 2 || overlap >= 0.6) {
+      spans.push({
+        start_ms: a.start_ms,
+        end_ms: a.end_ms,
+        reason: "repeated_take",
+        enabled: true,
+      });
+    }
+  }
+  return spans;
+}
+
+function mergeCutSpans(
+  existing: CutSpan[],
+  incoming: CutSpan[],
+  replaceReason: CutReason
+): CutSpan[] {
+  const kept = existing.filter((c) => c.reason !== replaceReason);
+  return [...kept, ...incoming].sort((a, b) => a.start_ms - b.start_ms);
+}
+
+function totalCutSeconds(spans: CutSpan[]): number {
+  const ms = spans
+    .filter((c) => c.enabled && c.end_ms > c.start_ms)
+    .reduce((acc, c) => acc + (c.end_ms - c.start_ms), 0);
+  return ms / 1000;
+}
 
 export const Timeline: Component = () => {
   const state = useStudio();
@@ -107,6 +181,108 @@ export const Timeline: Component = () => {
       ? Math.round(rawMs / Math.max(1, 1000 / fps())) * Math.max(1, 1000 / fps())
       : rawMs;
     state.seekMs(target);
+  }
+
+  const busy = () => state.busyJob() !== null;
+  const enabledCutCount = createMemo(
+    () => state.cutSpans().filter((c) => c.enabled).length
+  );
+  const enabledCutSec = createMemo(() => totalCutSeconds(state.cutSpans()));
+
+  function deriveSilencesFromTranscript(minMs = 400): CutSpan[] {
+    const segs = state.transcript().segments;
+    const out: CutSpan[] = [];
+    let cursor = 0;
+    for (const seg of segs) {
+      if (seg.start_ms - cursor >= minMs) {
+        out.push({
+          start_ms: cursor,
+          end_ms: seg.start_ms,
+          reason: "silence",
+          enabled: true,
+        });
+      }
+      cursor = Math.max(cursor, seg.end_ms);
+    }
+    if (durMs() - cursor >= minMs) {
+      out.push({
+        start_ms: cursor,
+        end_ms: durMs(),
+        reason: "silence",
+        enabled: true,
+      });
+    }
+    return out;
+  }
+
+  async function onDetectSilences(): Promise<void> {
+    state.setBusyJob("Detect Silences");
+    try {
+      let detected: CutSpan[];
+      if (isTauriRuntime() && !state.isDemoMedia()) {
+        detected = await commands.detectSilencesLocal(
+          state.project().media,
+          400
+        );
+      } else {
+        detected = deriveSilencesFromTranscript(400);
+      }
+      if (detected.length === 0) {
+        state.notify("info", "No silence spans >= 0.4s detected");
+        return;
+      }
+      state.pushUndo();
+      const merged = mergeCutSpans(state.cutSpans(), detected, "silence");
+      state.setCutSpans(merged);
+      const savedSec = totalCutSeconds(detected);
+      state.notify(
+        "success",
+        `Detected ${detected.length} silence span(s) (${savedSec.toFixed(1)}s saved)`
+      );
+    } catch (e) {
+      state.notify("error", `Silence detection failed: ${String(e)}`);
+    } finally {
+      state.setBusyJob(null);
+    }
+  }
+
+  async function onDetectBadTakes(): Promise<void> {
+    const tr = state.transcript();
+    if (tr.segments.length < 2) return;
+    state.setBusyJob("Detect Bad Takes");
+    try {
+      const detected = isTauriRuntime()
+        ? await commands.detectRepeatedTakesLocal(tr)
+        : detectRepeatedTakesFallback(tr);
+      if (detected.length === 0) {
+        state.notify("info", "No repeated takes detected in transcript");
+        return;
+      }
+      state.pushUndo();
+      const merged = mergeCutSpans(
+        state.cutSpans(),
+        detected,
+        "repeated_take"
+      );
+      state.setCutSpans(merged);
+      const savedSec = totalCutSeconds(detected);
+      state.notify(
+        "success",
+        `Detected ${detected.length} repeated take(s) (${savedSec.toFixed(1)}s saved)`
+      );
+    } catch (e) {
+      state.notify("error", `Bad take detection failed: ${String(e)}`);
+    } finally {
+      state.setBusyJob(null);
+    }
+  }
+
+  function onClearCuts(): void {
+    if (state.cutSpans().length === 0) return;
+    state.pushUndo();
+    state.setCutSpans([]);
+    state.setSkipCutsOnPlayback(false);
+    state.notify("info", "Cleared Smart Auto-Cut spans");
   }
 
   const plateTracks = createMemo(() =>
@@ -295,18 +471,50 @@ export const Timeline: Component = () => {
         </div>
 
         <div class="tc-tl-topbar__group">
-          <Show when={silences().length > 0}>
+          <button
+            class="tc-btn tc-btn--ghost tc-btn--sm"
+            disabled={busy()}
+            title="Detect silence spans (>= 400ms) with local Silero VAD"
+            onClick={() => void onDetectSilences()}
+          >
+            <IconScissors />
+            Detect Silences
+          </button>
+
+          <Show when={state.transcript().segments.length >= 2}>
             <button
               class="tc-btn tc-btn--ghost tc-btn--sm"
-              title="Preview Smart Auto-Cut silence spans"
+              disabled={busy()}
+              title="Detect repeated / false-start takes from transcript"
+              onClick={() => void onDetectBadTakes()}
+            >
+              Bad Takes
+            </button>
+          </Show>
+
+          <Show when={state.cutSpans().length > 0}>
+            <span class="tc-sep-v" />
+            <button
+              class={
+                state.skipCutsOnPlayback()
+                  ? "tc-btn tc-btn--sm tc-btn--active"
+                  : "tc-btn tc-btn--ghost tc-btn--sm"
+              }
+              title="Automatically jump over enabled cut regions during playback"
+              aria-pressed={state.skipCutsOnPlayback()}
               onClick={() =>
-                state.notify(
-                  "info",
-                  `Detected ${silences().length} silence span(s) ready for Smart Auto-Cut`
-                )
+                state.setSkipCutsOnPlayback(!state.skipCutsOnPlayback())
               }
             >
-              Auto-cut silences ({silences().length})
+              Skip Cuts ({enabledCutCount()} · {enabledCutSec().toFixed(1)}s)
+            </button>
+            <button
+              class="tc-btn tc-btn--ghost tc-btn--sm"
+              title="Clear all Smart Auto-Cut spans (undoable)"
+              onClick={() => onClearCuts()}
+            >
+              <IconClose />
+              Clear Cuts
             </button>
           </Show>
         </div>
@@ -437,7 +645,7 @@ export const Timeline: Component = () => {
               </For>
             </div>
 
-            {/* 3. Audio Waveform + Silence Spans + Spoken PII Pins */}
+            {/* 3. Audio Waveform + Interactive Cut Spans / Silence Hints + Spoken PII Pins */}
             <div class="tc-tl-lane tc-tl-lane--alt tc-tl-lane--wav">
               <svg
                 class="tc-tl-wav-svg"
@@ -446,18 +654,109 @@ export const Timeline: Component = () => {
               >
                 <path d={wavPath()} fill="currentColor" />
               </svg>
-              <For each={silences()}>
-                {([sStart, sEnd]) => (
-                  <div
-                    class="tc-tl-silence"
-                    style={{
-                      left: `${(sStart * pxPerMs()).toFixed(1)}px`,
-                      width: `${((sEnd - sStart) * pxPerMs()).toFixed(1)}px`,
-                    }}
-                    title="Silence span"
-                  />
-                )}
-              </For>
+              <Show
+                when={state.cutSpans().length > 0}
+                fallback={
+                  <For each={silences()}>
+                    {([sStart, sEnd]) => (
+                      <div
+                        class="tc-tl-silence"
+                        style={{
+                          left: `${(sStart * pxPerMs()).toFixed(1)}px`,
+                          width: `${((sEnd - sStart) * pxPerMs()).toFixed(1)}px`,
+                        }}
+                        title="Silence span"
+                      />
+                    )}
+                  </For>
+                }
+              >
+                <For each={state.cutSpans()}>
+                  {(cut, idx) => {
+                    const leftPx = () => cut.start_ms * pxPerMs();
+                    const widthPx = () =>
+                      Math.max(8, (cut.end_ms - cut.start_ms) * pxPerMs());
+                    const durSec = () =>
+                      Math.max(0, (cut.end_ms - cut.start_ms) / 1000).toFixed(2);
+                    const reasonText = () => cutReasonLabel(cut.reason);
+                    const cutStyle = () => {
+                      const base = {
+                        position: "absolute" as const,
+                        left: `${leftPx().toFixed(1)}px`,
+                        width: `${widthPx().toFixed(1)}px`,
+                        cursor: "pointer",
+                        display: "flex",
+                        "align-items": "flex-start",
+                        "justify-content": "center",
+                        overflow: "hidden",
+                        "box-sizing": "border-box" as const,
+                      };
+                      if (cut.enabled) {
+                        const hatch =
+                          cut.reason === "repeated_take"
+                            ? "repeating-linear-gradient(-45deg, rgba(255, 69, 58, 0.36) 0 5px, rgba(255, 159, 10, 0.18) 5px 10px)"
+                            : "repeating-linear-gradient(-45deg, rgba(255, 69, 58, 0.34) 0 5px, rgba(255, 69, 58, 0.12) 5px 10px)";
+                        return {
+                          ...base,
+                          top: "0px",
+                          bottom: "0px",
+                          "z-index": 3,
+                          background: hatch,
+                          "border-left": "1px solid var(--danger)",
+                          "border-right": "1px solid var(--danger)",
+                        };
+                      }
+                      return {
+                        ...base,
+                        top: "2px",
+                        bottom: "2px",
+                        "z-index": 2,
+                        background: "transparent",
+                        border: "1px dashed rgba(255, 69, 58, 0.55)",
+                        "border-radius": "3px",
+                        opacity: 0.72,
+                      };
+                    };
+
+                    return (
+                      <div
+                        style={cutStyle()}
+                        title={`${reasonText()} · ${durSec()}s (${cut.enabled ? "Cut active" : "Cut disabled"}) — Click to toggle cut`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const i = idx();
+                          state.pushUndo();
+                          state.setCutSpans((prev) =>
+                            prev.map((c, j) =>
+                              j === i ? { ...c, enabled: !c.enabled } : c
+                            )
+                          );
+                        }}
+                      >
+                        <Show when={widthPx() >= 34}>
+                          <span
+                            class="tc-mono"
+                            style={{
+                              "font-size": "9px",
+                              "font-weight": 600,
+                              "line-height": "14px",
+                              padding: "0 3px",
+                              color: cut.enabled
+                                ? "var(--danger)"
+                                : "var(--fg-3)",
+                              "pointer-events": "none",
+                              "white-space": "nowrap",
+                            }}
+                          >
+                            {cut.reason === "repeated_take" ? "TAKE" : "CUT"}
+                          </span>
+                        </Show>
+                      </div>
+                    );
+                  }}
+                </For>
+              </Show>
               <For each={state.transcript().segments}>
                 {(seg) => (
                   <Show when={detectSpokenPii(seg.text) !== null}>

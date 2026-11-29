@@ -39,18 +39,46 @@ export const StatusBar: Component = () => {
   const activeMasks = () =>
     state.tracks().filter((t) => t.enabled && !t.whitelisted).length;
 
+  const activeJob = () => state.jobProgress() !== null || state.busyJob() !== null;
+  const clampedPercent = () => {
+    const p = state.jobProgress();
+    if (!p) return null;
+    return Math.max(0, Math.min(100, Math.round(p.percent)));
+  };
+
   return (
     <footer class="tc-status">
       <div class="tc-status__group">
         <Show
-          when={state.busyJob()}
+          when={activeJob()}
           fallback={
             <span class={statusMsgClass(state.statusMsg()[0])}>
               {state.statusMsg()[1]}
             </span>
           }
         >
-          {(job) => <span>{job()}…</span>}
+          <div class="tc-status__progress">
+            <div class="tc-progress-bar">
+              <Show
+                when={clampedPercent() !== null}
+                fallback={
+                  <div class="tc-progress-bar__fill tc-progress-bar__fill--indeterminate" />
+                }
+              >
+                <div
+                  class="tc-progress-bar__fill"
+                  style={{ width: `${clampedPercent() ?? 0}%` }}
+                />
+              </Show>
+            </div>
+            <Show when={clampedPercent() !== null}>
+              <span class="tc-mono tc-status__pct">{clampedPercent()}%</span>
+            </Show>
+            <span class="tc-status__job-msg">
+              {state.jobProgress()?.message ||
+                (state.busyJob() ? `${state.busyJob()}…` : "Working…")}
+            </span>
+          </div>
         </Show>
       </div>
 
@@ -108,6 +136,7 @@ const SHORTCUTS: [string, string][] = [
   ["Mark Track Not PII", "N"],
   ["Timeline Zoom In / Out", "⌘+ / ⌘−"],
   ["Switch Light / Dark", "⌘⇧L"],
+  ["Save workspace to SQLite", "Ctrl/⌘+S"],
   ["Export", "⌘E"],
   ["Undo / Redo", "⌘Z / ⌘⇧Z"],
   ["Close Sheet / Popover", "Esc"],

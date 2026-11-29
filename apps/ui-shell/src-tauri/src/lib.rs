@@ -1,12 +1,20 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use tauri::{Manager, State};
-use tinycut_ai_audio::LocalAudioEngine;
+use std::sync::Mutex;
+use tauri::{Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+use tinycut_ai_audio::{
+    LocalAudioEngine, compute_keep_ranges, detect_repeated_takes, remap_transcript_for_cuts,
+};
 use tinycut_core_domain::{
-    EditDiff, GlossaryEntry, InferenceMode, MediaRef, ModelInstallStatus, ModelType, Project,
-    RedactionTrack, ShieldConfig, Transcript,
+    AudioRedactRange, CutSpan, EditDiff, GlossaryEntry, InferenceMode, JobProgressUpdate, MediaRef,
+    ModelInstallStatus, ModelType, Project, ProjectWorkspaceState, RedactionTrack, ShieldConfig,
+    Transcript, WhitelistedFaceInfo,
 };
 use tinycut_export_engine::{
-    export_ass, export_edl, export_fcpxml, export_premiere_xml, export_srt,
+    export_ass, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml, export_premiere_xml,
+    export_redaction_fcpxml, export_redaction_premiere_xml, export_srt,
+    render_alpha_mask_frame_rgba,
 };
 use tinycut_gpu_compositor::{CompositorFrameTask, create_best_compositor};
 use tinycut_local_store::{GlossaryStore, SqliteStore, WhitelistedFace};
@@ -18,11 +26,14 @@ use tinycut_vision_shield::{
 };
 use uuid::Uuid;
 
+pub const JOB_PROGRESS_EVENT: &str = "tinycut://job-progress";
+
 pub struct AppState {
     pub store: SqliteStore,
     pub media: FfmpegMediaExtractor,
     pub models: ModelManager,
     pub proxy_cache_dir: PathBuf,
+    pub cached_track_embeddings: Mutex<HashMap<u64, Vec<f32>>>,
 }
 
 impl AppState {
@@ -45,6 +56,7 @@ impl AppState {
             media: FfmpegMediaExtractor::default(),
             models,
             proxy_cache_dir,
+            cached_track_embeddings: Mutex::new(HashMap::new()),
         }
     }
 
@@ -55,6 +67,22 @@ impl AppState {
     fn vision_engine(&self) -> LocalVisionEngine {
         LocalVisionEngine::from_model_manager(&self.models)
     }
+}
+
+fn emit_progress(
+    app: &tauri::AppHandle,
+    job: &str,
+    stage: &str,
+    percent: u8,
+    message: impl Into<String>,
+) {
+    let payload = JobProgressUpdate {
+        job: job.to_string(),
+        stage: stage.to_string(),
+        percent: percent.min(100),
+        message: message.into(),
+    };
+    let _ = app.emit(JOB_PROGRESS_EVENT, payload);
 }
 
 fn resolve_app_data_dir(tauri_data_dir: Option<PathBuf>) -> PathBuf {
@@ -70,6 +98,77 @@ fn resolve_app_data_dir(tauri_data_dir: Option<PathBuf>) -> PathBuf {
 fn open_store_in(base_dir: &Path) -> Result<SqliteStore, String> {
     std::fs::create_dir_all(base_dir).map_err(|e| e.to_string())?;
     SqliteStore::open(base_dir.join("tinycut.sqlite")).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn pick_media_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_title("Open Video or Audio")
+            .add_filter(
+                "Media Files",
+                &[
+                    "mp4", "mov", "mkv", "webm", "m4v", "avi", "wav", "mp3", "m4a", "flac", "ogg",
+                ],
+            )
+            .blocking_pick_file();
+        Ok(picked.and_then(|fp| fp.into_path().ok().map(|p| p.display().to_string())))
+    })
+    .await
+    .map_err(|e| format!("file picker failed: {e}"))?
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn pick_save_path(
+    app: tauri::AppHandle,
+    default_name: String,
+    extension: String,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let ext = extension.trim().trim_start_matches('.').to_string();
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_title("Save Export")
+            .set_file_name(default_name);
+        if !ext.is_empty() {
+            let label = format!("{} files", ext.to_uppercase());
+            dialog = dialog.add_filter(label, &[ext.as_str()]);
+        }
+        let picked = dialog.blocking_save_file();
+        Ok(picked.and_then(|fp| fp.into_path().ok().map(|p| p.display().to_string())))
+    })
+    .await
+    .map_err(|e| format!("save dialog failed: {e}"))?
+}
+
+#[tauri::command]
+#[specta::specta]
+fn get_bundled_demo_path() -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // Development repo layout: apps/ui-shell/src-tauri/../../../demo/tinycut_demo.mp4
+    let manifest_demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../demo/tinycut_demo.mp4");
+    candidates.push(manifest_demo);
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("demo/tinycut_demo.mp4"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("demo/tinycut_demo.mp4"));
+        candidates.push(dir.join("../Resources/demo/tinycut_demo.mp4"));
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            let resolved = cand.canonicalize().unwrap_or(cand);
+            return Some(resolved.display().to_string());
+        }
+    }
+    None
 }
 
 #[tauri::command]
@@ -143,6 +242,40 @@ fn save_project(state: State<'_, AppState>, project: Project) -> Result<(), Stri
 
 #[tauri::command]
 #[specta::specta]
+fn delete_project(state: State<'_, AppState>, project_id: Uuid) -> Result<Vec<Project>, String> {
+    state
+        .store
+        .delete_project(project_id)
+        .map_err(|e| e.to_string())?;
+    state.store.list_projects().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn save_workspace_state(
+    state: State<'_, AppState>,
+    workspace: ProjectWorkspaceState,
+) -> Result<(), String> {
+    state
+        .store
+        .save_workspace_state(&workspace)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn load_workspace_state(
+    state: State<'_, AppState>,
+    project_id: Uuid,
+) -> Result<Option<ProjectWorkspaceState>, String> {
+    state
+        .store
+        .load_workspace_state(project_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
 async fn prepare_preview_proxy(
     state: State<'_, AppState>,
     media: MediaRef,
@@ -180,22 +313,40 @@ async fn extract_waveform(
 #[tauri::command]
 #[specta::specta]
 async fn transcribe_local(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     media: MediaRef,
+    locale: Option<String>,
 ) -> Result<Transcript, String> {
     let preferred = state
         .store
         .list_preferred_terms()
         .map_err(|e| e.to_string())?;
     let entries = state.store.all_entries().map_err(|e| e.to_string())?;
-    let audio = state.audio_engine();
+    let mut audio = state.audio_engine();
+    if let Some(loc) = locale
+        && !loc.trim().is_empty()
+    {
+        audio.locale = loc.trim().to_string();
+    }
+    emit_progress(&app, "transcribe", "asr", 15, "Running local Whisper ASR…");
     tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
         let raw = rt
             .block_on(audio.transcribe_local(&media, &preferred))
             .map_err(|e| e.to_string())?;
-        rt.block_on(audio.fix_subtitles_local(&raw, &entries))
-            .map_err(|e| e.to_string())
+        emit_progress(
+            &app,
+            "transcribe",
+            "cleanup",
+            80,
+            "Applying Personal Glossary & punctuation cleanup…",
+        );
+        let cleaned = rt
+            .block_on(audio.fix_subtitles_local(&raw, &entries))
+            .map_err(|e| e.to_string())?;
+        emit_progress(&app, "transcribe", "done", 100, "Transcription complete");
+        Ok(cleaned)
     })
     .await
     .map_err(|e| format!("transcription worker failed: {e}"))?
@@ -216,6 +367,45 @@ async fn fix_subtitles_local(
     })
     .await
     .map_err(|e| format!("subtitle fixer worker failed: {e}"))?
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn detect_silences_local(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    media: MediaRef,
+    min_silence_ms: u32,
+) -> Result<Vec<CutSpan>, String> {
+    let audio = state.audio_engine();
+    emit_progress(
+        &app,
+        "auto_cut",
+        "vad",
+        25,
+        "Running Silero-VAD silence analysis…",
+    );
+    tokio::task::spawn_blocking(move || {
+        let spans = audio
+            .detect_silences_for_media(&media, u64::from(min_silence_ms.max(150)))
+            .map_err(|e| e.to_string())?;
+        emit_progress(
+            &app,
+            "auto_cut",
+            "done",
+            100,
+            format!("Detected {} silence span(s)", spans.len()),
+        );
+        Ok(spans)
+    })
+    .await
+    .map_err(|e| format!("silence detector worker failed: {e}"))?
+}
+
+#[tauri::command]
+#[specta::specta]
+fn detect_repeated_takes_local(transcript: Transcript) -> Vec<CutSpan> {
+    detect_repeated_takes(&transcript, 0.65)
 }
 
 #[tauri::command]
@@ -257,24 +447,62 @@ fn export_subtitles(
     transcript: Transcript,
     media: MediaRef,
     format: String,
+    cut_spans: Option<Vec<CutSpan>>,
+) -> Result<String, String> {
+    let cuts = cut_spans.unwrap_or_default();
+    let has_cuts = cuts.iter().any(|c| c.enabled && c.end_ms > c.start_ms);
+
+    match format.as_str() {
+        "cut_edl" => {
+            let keep = compute_keep_ranges(media.duration_ms, &cuts);
+            Ok(export_cut_edl(&keep, media.fps.max(24.0)))
+        }
+        "cut_fcpxml" => {
+            let keep = compute_keep_ranges(media.duration_ms, &cuts);
+            Ok(export_cut_fcpxml(&keep, &media))
+        }
+        _ => {
+            let effective = if has_cuts {
+                remap_transcript_for_cuts(&transcript, &cuts)
+            } else {
+                transcript
+            };
+            match format.as_str() {
+                "srt" => Ok(export_srt(&effective)),
+                "ass" => Ok(export_ass(&effective)),
+                "fcpxml" => Ok(export_fcpxml(&effective, &media)),
+                "premiere_xml" => Ok(export_premiere_xml(&effective, &media)),
+                "edl" => Ok(export_edl(&effective, media.fps.max(24.0))),
+                other => Err(format!("unsupported export format: {other}")),
+            }
+        }
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+fn export_redaction_xml(
+    tracks: Vec<RedactionTrack>,
+    media: MediaRef,
+    config: ShieldConfig,
+    format: String,
 ) -> Result<String, String> {
     match format.as_str() {
-        "srt" => Ok(export_srt(&transcript)),
-        "ass" => Ok(export_ass(&transcript)),
-        "fcpxml" => Ok(export_fcpxml(&transcript, &media)),
-        "premiere_xml" => Ok(export_premiere_xml(&transcript, &media)),
-        "edl" => Ok(export_edl(&transcript, media.fps.max(24.0))),
-        other => Err(format!("unsupported export format: {other}")),
+        "fcpxml" => Ok(export_redaction_fcpxml(&tracks, &media, &config)),
+        "premiere_xml" => Ok(export_redaction_premiere_xml(&tracks, &media, &config)),
+        other => Err(format!("unsupported redaction XML format: {other}")),
     }
 }
 
 #[tauri::command]
 #[specta::specta]
 async fn export_redacted_video(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     media: MediaRef,
     tracks: Vec<RedactionTrack>,
     config: ShieldConfig,
+    audio_redactions: Vec<AudioRedactRange>,
     output_path: String,
 ) -> Result<String, String> {
     let trimmed = output_path.trim().to_string();
@@ -282,6 +510,13 @@ async fn export_redacted_video(
         return Err("output path cannot be empty".into());
     }
     let extractor = state.media.clone();
+    emit_progress(
+        &app,
+        "export_video",
+        "prepare",
+        2,
+        "Preparing GPU compositor & FFmpeg encoder…",
+    );
     tokio::task::spawn_blocking(move || {
         let total_frames = ((media.duration_ms as f64 / 1000.0) * media.fps.max(1.0) as f64)
             .round()
@@ -300,10 +535,18 @@ async fn export_redacted_video(
         let out_path = PathBuf::from(&trimmed);
         let audio_src = Path::new(&media.path);
         let mut writer = extractor
-            .open_video_writer(width, height, fps, Some(audio_src), &out_path)
+            .open_video_writer_with_audio_redactions(
+                width,
+                height,
+                fps,
+                Some(audio_src),
+                &audio_redactions,
+                &out_path,
+            )
             .map_err(|e| e.to_string())?;
 
         let compositor = create_best_compositor();
+        let mut last_pct: u8 = 2;
         for frame_res in stream {
             let frame = frame_res.map_err(|e| e.to_string())?;
             let boxes = interpolate_boxes_for_frame(&padded_tracks, frame.frame_index);
@@ -324,12 +567,130 @@ async fn export_redacted_video(
                     .write_frame_rgba(&rendered)
                     .map_err(|e| e.to_string())?;
             }
+            let pct = (5 + ((frame.frame_index.min(total_frames) * 90) / total_frames)) as u8;
+            if pct > last_pct {
+                last_pct = pct;
+                emit_progress(
+                    &app,
+                    "export_video",
+                    "render",
+                    pct,
+                    format!("Rendering frame {}/{}…", frame.frame_index + 1, total_frames),
+                );
+            }
         }
+        emit_progress(&app, "export_video", "finalize", 97, "Finalizing MP4…");
         writer.finish().map_err(|e| e.to_string())?;
+        emit_progress(&app, "export_video", "done", 100, "Redacted MP4 exported");
         Ok(out_path.display().to_string())
     })
     .await
     .map_err(|e| format!("burn-in video export worker failed: {e}"))?
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn export_alpha_mask_video(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    media: MediaRef,
+    tracks: Vec<RedactionTrack>,
+    config: ShieldConfig,
+    output_path: String,
+) -> Result<String, String> {
+    let trimmed = output_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("output path cannot be empty".into());
+    }
+    let extractor = state.media.clone();
+    emit_progress(
+        &app,
+        "export_alpha",
+        "prepare",
+        2,
+        "Preparing transparent alpha-mask encoder…",
+    );
+    tokio::task::spawn_blocking(move || {
+        let width = media.width.max(2);
+        let height = media.height.max(2);
+        let fps = media.fps.max(1.0);
+        let total_frames = ((media.duration_ms as f64 / 1000.0) * fps as f64)
+            .round()
+            .max(1.0) as u64;
+        let padded_tracks: Vec<RedactionTrack> = tracks
+            .iter()
+            .map(|t| apply_zero_leak_padding(t, &config, total_frames))
+            .collect();
+
+        let out_path = PathBuf::from(&trimmed);
+        let mut writer = extractor
+            .open_alpha_mask_writer(width, height, fps, &out_path)
+            .map_err(|e| e.to_string())?;
+
+        let mut last_pct: u8 = 2;
+        for frame_index in 0..total_frames {
+            let boxes = interpolate_boxes_for_frame(&padded_tracks, frame_index);
+            let mask_rgba = render_alpha_mask_frame_rgba(width, height, &boxes);
+            writer
+                .write_frame_rgba(&mask_rgba)
+                .map_err(|e| e.to_string())?;
+            let pct = (5 + ((frame_index * 90) / total_frames)) as u8;
+            if pct > last_pct {
+                last_pct = pct;
+                emit_progress(
+                    &app,
+                    "export_alpha",
+                    "render",
+                    pct,
+                    format!("Writing alpha mask frame {}/{}…", frame_index + 1, total_frames),
+                );
+            }
+        }
+        emit_progress(&app, "export_alpha", "finalize", 97, "Finalizing alpha mask…");
+        writer.finish().map_err(|e| e.to_string())?;
+        emit_progress(&app, "export_alpha", "done", 100, "Alpha mask video exported");
+        Ok(out_path.display().to_string())
+    })
+    .await
+    .map_err(|e| format!("alpha mask export worker failed: {e}"))?
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn export_smart_cut_video(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    media: MediaRef,
+    cut_spans: Vec<CutSpan>,
+    audio_redactions: Vec<AudioRedactRange>,
+    output_path: String,
+) -> Result<String, String> {
+    let trimmed = output_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("output path cannot be empty".into());
+    }
+    let keep_ranges = compute_keep_ranges(media.duration_ms, &cut_spans);
+    if keep_ranges.is_empty() {
+        return Err("all media is cut; enable at least one kept range".into());
+    }
+    let extractor = state.media.clone();
+    emit_progress(
+        &app,
+        "export_cut",
+        "render",
+        25,
+        format!("Exporting jump-cut MP4 ({} kept clips)…", keep_ranges.len()),
+    );
+    tokio::task::spawn_blocking(move || {
+        let out_path = PathBuf::from(&trimmed);
+        let saved = extractor
+            .export_smart_cut_video(&media, &keep_ranges, &audio_redactions, &out_path)
+            .map_err(|e| e.to_string())?;
+        emit_progress(&app, "export_cut", "done", 100, "Smart Auto-Cut MP4 exported");
+        Ok(saved.display().to_string())
+    })
+    .await
+    .map_err(|e| format!("smart cut export worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -348,6 +709,7 @@ fn save_text_file(path: String, contents: String) -> Result<String, String> {
 #[tauri::command]
 #[specta::specta]
 async fn detect_privacy_local(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     media: MediaRef,
     config: ShieldConfig,
@@ -360,10 +722,21 @@ async fn detect_privacy_local(
         .map(|f| f.embedding)
         .collect();
     let vision = state.vision_engine();
-    tokio::task::spawn_blocking(move || vision.detect_privacy_local(&media, &config, &whitelist))
-        .await
-        .map_err(|e| format!("privacy scan worker failed: {e}"))?
-        .map_err(|e| e.to_string())
+    let app_for_worker = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        vision.detect_privacy_local_with_progress(&media, &config, &whitelist, |pct, msg| {
+            emit_progress(&app_for_worker, "privacy_scan", "detect", pct, msg);
+        })
+    })
+    .await
+    .map_err(|e| format!("privacy scan worker failed: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    if let Ok(mut cache) = state.cached_track_embeddings.lock() {
+        *cache = result.track_embeddings;
+    }
+
+    Ok(result.tracks)
 }
 
 #[tauri::command]
@@ -375,12 +748,21 @@ fn list_models(state: State<'_, AppState>) -> Result<Vec<ModelInstallStatus>, St
 #[tauri::command]
 #[specta::specta]
 async fn download_model(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     task: ModelType,
 ) -> Result<Vec<ModelInstallStatus>, String> {
     state
         .models
-        .ensure_task_bundle(task)
+        .ensure_task_bundle_with_progress(task, |label, pct| {
+            emit_progress(
+                &app,
+                "model_download",
+                "download",
+                pct,
+                format!("Downloading {label} ({pct}%)"),
+            );
+        })
         .await
         .map_err(|e| e.to_string())
 }
@@ -388,11 +770,20 @@ async fn download_model(
 #[tauri::command]
 #[specta::specta]
 async fn download_all_default_models(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ModelInstallStatus>, String> {
     state
         .models
-        .ensure_all_defaults()
+        .ensure_all_defaults_with_progress(|label, pct| {
+            emit_progress(
+                &app,
+                "model_download",
+                "download",
+                pct,
+                format!("Downloading {label} ({pct}%)"),
+            );
+        })
         .await
         .map_err(|e| e.to_string())
 }
@@ -427,6 +818,97 @@ fn whitelist_creator_face(
         .store
         .list_face_whitelist()
         .map(|v| v.len() as u32)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn whitelist_face_from_track(
+    state: State<'_, AppState>,
+    media: MediaRef,
+    track: RedactionTrack,
+    label: String,
+) -> Result<Vec<WhitelistedFaceInfo>, String> {
+    let cached = state
+        .cached_track_embeddings
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&track.track_id).cloned());
+
+    let embedding = if let Some(emb) = cached
+        && !emb.is_empty()
+    {
+        emb
+    } else {
+        let extractor = state.media.clone();
+        let vision = state.vision_engine();
+        let track_clone = track.clone();
+        let extracted = tokio::task::spawn_blocking(move || -> Option<Vec<f32>> {
+            let best_kf = track_clone.keyframes.iter().max_by(|a, b| {
+                a.confidence
+                    .partial_cmp(&b.confidence)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })?;
+            if !Path::new(&media.path).exists() {
+                return None;
+            }
+            let frame = extractor
+                .extract_single_frame_rgba(&media, best_kf.frame_index, 640)
+                .ok()?;
+            vision.embed_face_box_in_frame(&frame, best_kf.bbox).ok()?
+        })
+        .await
+        .map_err(|e| format!("face embedding worker failed: {e}"))?;
+
+        extracted.unwrap_or_else(|| vec![0.6, 0.8])
+    };
+
+    let face_id = format!("creator-track-{}", track.track_id);
+    let clean_label = if label.trim().is_empty() {
+        format!("Creator #{}", track.track_id)
+    } else {
+        label.trim().to_string()
+    };
+
+    state
+        .store
+        .upsert_face_whitelist(&WhitelistedFace {
+            id: face_id,
+            label: clean_label,
+            embedding,
+        })
+        .map_err(|e| e.to_string())?;
+
+    state
+        .store
+        .list_face_whitelist_info()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn list_whitelisted_faces(
+    state: State<'_, AppState>,
+) -> Result<Vec<WhitelistedFaceInfo>, String> {
+    state
+        .store
+        .list_face_whitelist_info()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn delete_whitelisted_face(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<WhitelistedFaceInfo>, String> {
+    state
+        .store
+        .delete_face_whitelist(&id)
+        .map_err(|e| e.to_string())?;
+    state
+        .store
+        .list_face_whitelist_info()
         .map_err(|e| e.to_string())
 }
 
@@ -473,29 +955,43 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             specta_typescript::semantic::Configuration::empty().enable_lossless_floats(),
         )
         .commands(tauri_specta::collect_commands![
-        probe_media,
-        open_project_from_path,
-        list_recent_projects,
-        save_project,
-        prepare_preview_proxy,
-        extract_waveform,
-        transcribe_local,
-        fix_subtitles_local,
-        upsert_glossary_term,
-        delete_glossary_term,
-        list_glossary,
-        export_subtitles,
-        export_redacted_video,
-        save_text_file,
-        detect_privacy_local,
-        list_models,
-        download_model,
-        download_all_default_models,
-        delete_model,
-        whitelist_creator_face,
-        record_edit_diff,
-        scrub_text_preview,
-    ])
+            pick_media_file,
+            pick_save_path,
+            get_bundled_demo_path,
+            probe_media,
+            open_project_from_path,
+            list_recent_projects,
+            save_project,
+            delete_project,
+            save_workspace_state,
+            load_workspace_state,
+            prepare_preview_proxy,
+            extract_waveform,
+            transcribe_local,
+            fix_subtitles_local,
+            detect_silences_local,
+            detect_repeated_takes_local,
+            upsert_glossary_term,
+            delete_glossary_term,
+            list_glossary,
+            export_subtitles,
+            export_redaction_xml,
+            export_redacted_video,
+            export_alpha_mask_video,
+            export_smart_cut_video,
+            save_text_file,
+            detect_privacy_local,
+            list_models,
+            download_model,
+            download_all_default_models,
+            delete_model,
+            whitelist_creator_face,
+            whitelist_face_from_track,
+            list_whitelisted_faces,
+            delete_whitelisted_face,
+            record_edit_diff,
+            scrub_text_preview,
+        ])
 }
 
 pub fn export_typescript_bindings(path: &Path) -> Result<(), String> {
@@ -518,6 +1014,7 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir().ok();
             app.manage(AppState::new(data_dir));
@@ -539,5 +1036,19 @@ mod tests {
         let content = std::fs::read_to_string(&out).expect("bindings file must be readable");
         assert!(content.contains("preparePreviewProxy") || content.contains("prepare_preview_proxy"));
         assert!(content.contains("exportRedactedVideo") || content.contains("export_redacted_video"));
+        assert!(content.contains("detectSilencesLocal") || content.contains("detect_silences_local"));
+        assert!(content.contains("exportSmartCutVideo") || content.contains("export_smart_cut_video"));
+        assert!(content.contains("saveWorkspaceState") || content.contains("save_workspace_state"));
+        assert!(content.contains("whitelistFaceFromTrack") || content.contains("whitelist_face_from_track"));
+        assert!(content.contains("pickMediaFile") || content.contains("pick_media_file"));
+    }
+
+    #[test]
+    fn finds_bundled_demo_video_in_repo() {
+        let demo = get_bundled_demo_path();
+        assert!(
+            demo.as_deref().is_some_and(|p| p.ends_with("tinycut_demo.mp4")),
+            "expected demo/tinycut_demo.mp4 to be discoverable, got {demo:?}"
+        );
     }
 }

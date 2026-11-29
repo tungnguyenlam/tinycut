@@ -111,31 +111,97 @@ impl ModelManager {
     /// Ensures the default lightweight model for `task` is downloaded locally.
     /// Downloads atomically to a `.part` file, verifies SHA-256 when pinned, and renames into place.
     pub async fn ensure_model(&self, task: ModelType) -> DomainResult<PathBuf> {
+        self.ensure_model_with_progress(task, |_, _| {}).await
+    }
+
+    /// Same as [`ModelManager::ensure_model`], reporting `(downloaded_bytes, total_bytes)` progress.
+    pub async fn ensure_model_with_progress<F>(
+        &self,
+        task: ModelType,
+        on_progress: F,
+    ) -> DomainResult<PathBuf>
+    where
+        F: FnMut(u64, u64),
+    {
         if let Some(existing) = self.resolve_if_installed(task) {
             return Ok(existing);
         }
         let spec = default_model_spec(task).ok_or_else(|| {
             DomainError::Storage(format!("no default lightweight model registered for {task:?}"))
         })?;
-        self.download_spec(&spec).await
+        self.download_spec_with_progress(&spec, on_progress).await
     }
 
     /// Ensures all companion files for a task are installed (e.g. Qwen GGUF + its tokenizer JSON).
     pub async fn ensure_task_bundle(&self, task: ModelType) -> DomainResult<Vec<ModelInstallStatus>> {
-        let _ = self.ensure_model(task).await?;
+        self.ensure_task_bundle_with_progress(task, |_, _| {}).await
+    }
+
+    /// Same as [`ModelManager::ensure_task_bundle`], emitting `(model_display_name, percent)`.
+    pub async fn ensure_task_bundle_with_progress<F>(
+        &self,
+        task: ModelType,
+        mut on_progress: F,
+    ) -> DomainResult<Vec<ModelInstallStatus>>
+    where
+        F: FnMut(&str, u8),
+    {
+        let mut tasks = vec![task];
         if task == ModelType::TextFixer {
-            let _ = self.ensure_model(ModelType::TextFixerTokenizer).await?;
+            tasks.push(ModelType::TextFixerTokenizer);
         }
         if task == ModelType::ScreenOcrDet {
-            let _ = self.ensure_model(ModelType::ScreenOcrRec).await?;
+            tasks.push(ModelType::ScreenOcrRec);
+        }
+        let total = tasks.len().max(1);
+        for (idx, t) in tasks.into_iter().enumerate() {
+            let label = default_model_spec(t)
+                .map(|s| s.display_name)
+                .unwrap_or_else(|| format!("{t:?}"));
+            let base = (idx * 100) / total;
+            let span = 100 / total;
+            let _ = self
+                .ensure_model_with_progress(t, |done, expected| {
+                    let frac = (done.min(expected) * (span as u64))
+                        .checked_div(expected)
+                        .unwrap_or(0) as usize;
+                    on_progress(&label, (base + frac).min(100) as u8);
+                })
+                .await?;
+            on_progress(&label, (((idx + 1) * 100) / total).min(100) as u8);
         }
         Ok(self.list_statuses())
     }
 
     /// Downloads every missing default lightweight model across all tasks.
     pub async fn ensure_all_defaults(&self) -> DomainResult<Vec<ModelInstallStatus>> {
-        for task in ModelType::ALL_DOWNLOADABLE {
-            self.ensure_model(task).await?;
+        self.ensure_all_defaults_with_progress(|_, _| {}).await
+    }
+
+    /// Downloads every missing default model while emitting `(model_display_name, overall_percent)`.
+    pub async fn ensure_all_defaults_with_progress<F>(
+        &self,
+        mut on_progress: F,
+    ) -> DomainResult<Vec<ModelInstallStatus>>
+    where
+        F: FnMut(&str, u8),
+    {
+        let total = ModelType::ALL_DOWNLOADABLE.len().max(1);
+        for (idx, task) in ModelType::ALL_DOWNLOADABLE.into_iter().enumerate() {
+            let label = default_model_spec(task)
+                .map(|s| s.display_name)
+                .unwrap_or_else(|| format!("{task:?}"));
+            let base = (idx * 100) / total;
+            let span = (100 / total).max(1);
+            let _ = self
+                .ensure_model_with_progress(task, |done, expected| {
+                    let frac = (done.min(expected) * (span as u64))
+                        .checked_div(expected)
+                        .unwrap_or(0) as usize;
+                    on_progress(&label, (base + frac).min(100) as u8);
+                })
+                .await?;
+            on_progress(&label, (((idx + 1) * 100) / total).min(100) as u8);
         }
         Ok(self.list_statuses())
     }
@@ -155,7 +221,14 @@ impl ModelManager {
         Ok(())
     }
 
-    async fn download_spec(&self, spec: &DefaultModelSpec) -> DomainResult<PathBuf> {
+    async fn download_spec_with_progress<F>(
+        &self,
+        spec: &DefaultModelSpec,
+        mut on_progress: F,
+    ) -> DomainResult<PathBuf>
+    where
+        F: FnMut(u64, u64),
+    {
         tokio::fs::create_dir_all(&self.models_dir)
             .await
             .map_err(|e| {
@@ -192,6 +265,9 @@ impl ModelManager {
             )));
         }
 
+        let expected_bytes = response.content_length().unwrap_or(spec.size_bytes);
+        on_progress(0, expected_bytes);
+
         let mut file = tokio::fs::File::create(&part_path).await.map_err(|e| {
             DomainError::Storage(format!(
                 "failed to create temp file {}: {e}",
@@ -201,6 +277,7 @@ impl ModelManager {
 
         let mut hasher = Sha256::new();
         let mut total_bytes: u64 = 0;
+        let mut last_pct: u8 = 0;
         let mut stream = response.bytes_stream();
 
         while let Some(chunk) = stream.next().await {
@@ -212,11 +289,21 @@ impl ModelManager {
                 DomainError::Storage(format!("failed writing {}: {e}", part_path.display()))
             })?;
             total_bytes += bytes.len() as u64;
+            if let Some(pct_u64) =
+                (total_bytes.min(expected_bytes) * 100).checked_div(expected_bytes)
+            {
+                let pct = pct_u64 as u8;
+                if pct > last_pct {
+                    last_pct = pct;
+                    on_progress(total_bytes, expected_bytes);
+                }
+            }
         }
         file.flush()
             .await
             .map_err(|e| DomainError::Storage(format!("failed flushing model file: {e}")))?;
         drop(file);
+        on_progress(total_bytes, expected_bytes.max(total_bytes));
 
         if total_bytes < 1024 {
             let _ = tokio::fs::remove_file(&part_path).await;

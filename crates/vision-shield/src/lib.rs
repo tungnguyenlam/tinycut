@@ -22,6 +22,14 @@ pub struct FrameDetection {
     pub embedding: Option<Vec<f32>>,
 }
 
+/// Output of a full local Privacy Shield scan: zero-leak padded redaction tracks plus
+/// mean identity embeddings keyed by `track_id` (for face tracks when SFace is available).
+#[derive(Debug, Clone)]
+pub struct PrivacyScanResult {
+    pub tracks: Vec<RedactionTrack>,
+    pub track_embeddings: HashMap<u64, Vec<f32>>,
+}
+
 /// Cosine similarity between two normalized face embeddings (e.g. SFace 128-dim vectors)
 /// used for the Creator Face Whitelist.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -455,25 +463,58 @@ impl LocalVisionEngine {
         }
     }
 
-    /// Runs the full local privacy shield pipeline on `media`:
+    /// Extracts an L2-normalized 128-dim SFace identity embedding for a face bounding box
+    /// in a single decoded RGBA frame.
+    ///
+    /// Loads only the SFace ONNX session (without loading YuNet, RT-DETRv2, or OCR).
+    /// Returns `Ok(None)` cleanly if the SFace model is not installed or the `onnx` feature is disabled.
+    pub fn embed_face_box_in_frame(
+        &self,
+        frame: &DecodedFrame,
+        bbox: NormalizedBox,
+    ) -> DomainResult<Option<Vec<f32>>> {
+        #[cfg(feature = "onnx")]
+        {
+            let Some(mut bundle) = detectors::OnnxDetectorBundle::load_sface_only(self)? else {
+                return Ok(None);
+            };
+            let emb = bundle.embed_face_sface(frame, bbox)?;
+            Ok(Some(emb))
+        }
+        #[cfg(not(feature = "onnx"))]
+        {
+            let _ = (frame, bbox);
+            Ok(None)
+        }
+    }
+
+    /// Runs the full local privacy shield pipeline on `media` with progress reporting,
+    /// returning both zero-leak padded tracks and mean face track embeddings:
     /// 1. Samples keyframes via `FfmpegMediaExtractor` when `media.path` exists.
     /// 2. Loads configured ONNX sessions once (`YuNet`, `SFace`, `RT-DETRv2`, `PP-OCRv4/v3`) and
     ///    runs them plus built-in `rqrr` QR detection on every sampled frame.
     /// 3. Tracks detections across frames with `ByteTracker`.
     /// 4. Filters out whitelisted creator faces (`apply_creator_whitelist`).
     /// 5. Applies Zero-Leak spatial (+10%) & temporal (±3 frames) padding.
-    pub fn detect_privacy_local(
+    pub fn detect_privacy_local_with_progress<F>(
         &self,
         media: &MediaRef,
         cfg: &ShieldConfig,
         whitelisted_embeddings: &[Vec<f32>],
-    ) -> DomainResult<Vec<RedactionTrack>> {
+        mut on_progress: F,
+    ) -> DomainResult<PrivacyScanResult>
+    where
+        F: FnMut(u8, &str),
+    {
         let total_frames =
             ((media.duration_ms as f64 / 1000.0) * media.fps.max(1.0) as f64).round() as u64;
         let total_frames = total_frames.max(1);
 
+        on_progress(5, "Loading detectors");
+
         let mut tracker = ByteTracker::default();
         let path = PathBuf::from(&media.path);
+        let mut last_pct: u8 = 10;
 
         if path.exists() && media.width > 0 && media.height > 0 {
             let extractor = FfmpegMediaExtractor::default();
@@ -486,6 +527,12 @@ impl LocalVisionEngine {
                     let frame = frame_res?;
                     let dets = bundle.detect_frame(&frame, cfg)?;
                     tracker.update_frame(frame.frame_index, &dets);
+                    let ratio = (frame.frame_index as f64 / total_frames as f64).clamp(0.0, 1.0);
+                    let pct = ((10.0 + ratio * 80.0).round() as u8)
+                        .clamp(10, 90)
+                        .max(last_pct);
+                    last_pct = pct;
+                    on_progress(pct, "Scanning video frames");
                 }
             }
 
@@ -494,6 +541,12 @@ impl LocalVisionEngine {
                 let frame = frame_res?;
                 let dets = detectors::detect_frame_non_onnx(&frame, cfg)?;
                 tracker.update_frame(frame.frame_index, &dets);
+                let ratio = (frame.frame_index as f64 / total_frames as f64).clamp(0.0, 1.0);
+                let pct = ((10.0 + ratio * 80.0).round() as u8)
+                    .clamp(10, 90)
+                    .max(last_pct);
+                last_pct = pct;
+                on_progress(pct, "Scanning video frames");
             }
         } else {
             // Deterministic preview tracks when no video file is on disk (e.g., UI sandbox).
@@ -541,8 +594,16 @@ impl LocalVisionEngine {
                     });
                 }
                 tracker.update_frame(f, &dets);
+                let ratio = (f as f64 / total_frames as f64).clamp(0.0, 1.0);
+                let pct = ((10.0 + ratio * 80.0).round() as u8)
+                    .clamp(10, 90)
+                    .max(last_pct);
+                last_pct = pct;
+                on_progress(pct, "Scanning video frames");
             }
         }
+
+        on_progress(95, "Applying whitelist & zero-leak padding");
 
         let (mut tracks, embeddings) = tracker.finish();
         apply_creator_whitelist(
@@ -556,7 +617,29 @@ impl LocalVisionEngine {
             .iter()
             .map(|t| apply_zero_leak_padding(t, cfg, total_frames))
             .collect();
-        Ok(padded)
+
+        on_progress(100, "Done");
+
+        Ok(PrivacyScanResult {
+            tracks: padded,
+            track_embeddings: embeddings,
+        })
+    }
+
+    /// Runs the full local privacy shield pipeline on `media` and returns the padded tracks.
+    pub fn detect_privacy_local(
+        &self,
+        media: &MediaRef,
+        cfg: &ShieldConfig,
+        whitelisted_embeddings: &[Vec<f32>],
+    ) -> DomainResult<Vec<RedactionTrack>> {
+        let res = self.detect_privacy_local_with_progress(
+            media,
+            cfg,
+            whitelisted_embeddings,
+            |_, _| {},
+        )?;
+        Ok(res.tracks)
     }
 }
 
@@ -662,6 +745,87 @@ mod tests {
 
         let mid_boxes = interpolate_boxes_for_frame(&tracks, 22);
         assert_eq!(mid_boxes.len(), 2);
+    }
+
+    #[test]
+    fn detect_privacy_local_with_progress_reports_monotonic_progress_and_embeddings() {
+        let engine = LocalVisionEngine::new();
+        let media = MediaRef {
+            id: uuid::Uuid::new_v4(),
+            path: "/nonexistent/preview.mp4".into(),
+            duration_ms: 3_000,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+
+        let mut progress_events: Vec<(u8, String)> = Vec::new();
+        let scan = engine
+            .detect_privacy_local_with_progress(
+                &media,
+                &ShieldConfig::default(),
+                &[vec![0.6, 0.8]],
+                |pct, msg| progress_events.push((pct, msg.to_string())),
+            )
+            .unwrap();
+
+        assert!(progress_events.len() >= 4);
+        assert_eq!(progress_events.first().unwrap().0, 5);
+        assert_eq!(progress_events.last().unwrap().0, 100);
+        for window in progress_events.windows(2) {
+            assert!(
+                window[1].0 >= window[0].0,
+                "progress must be monotonic: {} -> {}",
+                window[0].0,
+                window[1].0
+            );
+        }
+
+        // Every face track must have a corresponding embedding in track_embeddings.
+        let face_tracks: Vec<_> = scan
+            .tracks
+            .iter()
+            .filter(|t| t.kind == RedactionKind::Face)
+            .collect();
+        assert_eq!(face_tracks.len(), 2);
+        for face in &face_tracks {
+            let emb = scan
+                .track_embeddings
+                .get(&face.track_id)
+                .expect("face track must have embedding");
+            assert_eq!(emb.len(), 2);
+        }
+
+        // Whitelist matching should disable the matching creator face while keeping the bystander enabled.
+        let whitelisted: Vec<_> = face_tracks.iter().filter(|t| t.whitelisted).collect();
+        let active: Vec<_> = face_tracks.iter().filter(|t| t.enabled).collect();
+        assert_eq!(whitelisted.len(), 1);
+        assert_eq!(active.len(), 1);
+        let creator_emb = &scan.track_embeddings[&whitelisted[0].track_id];
+        assert!(cosine_similarity(creator_emb, &[0.6, 0.8]) > 0.99);
+    }
+
+    #[test]
+    fn embed_face_box_in_frame_returns_none_when_model_unset_or_missing() {
+        let frame = DecodedFrame {
+            frame_index: 0,
+            width: 64,
+            height: 64,
+            rgba: vec![128u8; 64 * 64 * 4],
+        };
+        let bbox = NormalizedBox {
+            x: 0.25,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+        };
+
+        let mut engine = LocalVisionEngine::new();
+        engine.face_embedder_onnx = None;
+        assert_eq!(engine.embed_face_box_in_frame(&frame, bbox).unwrap(), None);
+
+        engine.face_embedder_onnx = Some(PathBuf::from("/nonexistent/sface_model.onnx"));
+        assert_eq!(engine.embed_face_box_in_frame(&frame, bbox).unwrap(), None);
     }
 
     #[test]

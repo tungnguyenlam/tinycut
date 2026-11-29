@@ -1,7 +1,44 @@
 import { convertFileSrc as tauriConvertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { commands } from "./bindings";
 
 export { commands };
+
+export interface JobProgressPayload {
+  job: string;
+  stage: string;
+  percent: number;
+  message: string;
+}
+
+export async function listenJobProgress(
+  onUpdate: (payload: JobProgressPayload) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await listen<JobProgressPayload>("tinycut://job-progress", (ev) => {
+      if (ev.payload) onUpdate(ev.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+export async function listenFileDrop(
+  onPaths: (paths: string[]) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    return await getCurrentWebview().onDragDropEvent((ev) => {
+      if (ev.payload.type === "drop" && ev.payload.paths.length > 0) {
+        onPaths(ev.payload.paths);
+      }
+    });
+  } catch {
+    return () => {};
+  }
+}
 
 declare global {
   interface Window {

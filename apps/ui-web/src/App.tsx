@@ -1,5 +1,10 @@
-import { Match, Switch, onCleanup, onMount, type Component } from "solid-js";
-import { commands, isTauriRuntime } from "./bridge";
+import { Match, Switch, createEffect, onCleanup, onMount, type Component } from "solid-js";
+import {
+  commands,
+  isTauriRuntime,
+  listenFileDrop,
+  listenJobProgress,
+} from "./bridge";
 import { ExportDrawer } from "./components/ExportDrawer";
 import { GlossaryInspector } from "./components/GlossaryInspector";
 import { MediaInspector } from "./components/MediaInspector";
@@ -15,8 +20,22 @@ import { StudioContext, createStudioState } from "./state";
 const StudioWorkspace: Component = () => {
   const state = createStudioState();
 
+  // Debounced auto-save of workspace state to SQLite whenever edits occur
+  createEffect(() => {
+    const isDirty = state.dirty();
+    const isDemo = state.isDemoMedia();
+    if (!isDirty || isDemo || !isTauriRuntime()) return;
+    const timer = window.setTimeout(() => {
+      void state.persistWorkspaceNow(true);
+    }, 1500);
+    onCleanup(() => window.clearTimeout(timer));
+  });
+
   onMount(() => {
-    // Hydrate persisted SQLite glossary, recent projects & model statuses when in Tauri
+    let unlistenProgress: (() => void) | null = null;
+    let unlistenDrop: (() => void) | null = null;
+
+    // Hydrate persisted SQLite glossary, recent projects, face whitelist & model statuses when in Tauri
     if (isTauriRuntime()) {
       void commands
         .listGlossary()
@@ -38,9 +57,40 @@ const StudioWorkspace: Component = () => {
           if (models.length > 0) state.setModels(models);
         })
         .catch(() => {});
+
+      void commands
+        .listWhitelistedFaces()
+        .then((faces) => {
+          state.setWhitelistedFaces(faces);
+        })
+        .catch(() => {});
+
+      void listenJobProgress((payload) => {
+        state.setJobProgress(payload);
+        if (payload.percent >= 100) {
+          window.setTimeout(() => {
+            if (state.jobProgress()?.job === payload.job && state.jobProgress()?.percent === 100) {
+              state.setJobProgress(null);
+            }
+          }, 1200);
+        }
+      }).then((fn) => {
+        unlistenProgress = fn;
+      });
+
+      void listenFileDrop((paths) => {
+        const first = paths[0];
+        if (first) {
+          void state.openMediaPath(first, state.project().is_nda_private).then((ok) => {
+            if (ok) state.setMode("subtitles");
+          });
+        }
+      }).then((fn) => {
+        unlistenDrop = fn;
+      });
     }
 
-    // Smooth 60fps requestAnimationFrame ticker for demo playback
+    // Smooth 60fps requestAnimationFrame ticker for demo playback & cut-skip
     let lastTs = performance.now();
     let rafId = 0;
 
@@ -48,15 +98,32 @@ const StudioWorkspace: Component = () => {
       const dtMs = Math.max(0, Math.min(100, ts - lastTs));
       lastTs = ts;
 
-      if (state.playing() && state.isDemoMedia()) {
-        const rate = state.playbackRate();
+      if (state.playing()) {
         const dur = Math.max(1, state.project().media.duration_ms);
-        const next = Math.round(state.currentMs() + dtMs * rate);
-        if (next >= dur) {
-          state.setCurrentMs(dur);
-          state.setPlaying(false);
-        } else {
-          state.setCurrentMs(next);
+        if (state.isDemoMedia()) {
+          const rate = state.playbackRate();
+          let next = Math.round(state.currentMs() + dtMs * rate);
+          if (state.skipCutsOnPlayback()) {
+            for (const c of state.cutSpans()) {
+              if (c.enabled && next >= c.start_ms && next < c.end_ms) {
+                next = c.end_ms + 1;
+              }
+            }
+          }
+          if (next >= dur) {
+            state.setCurrentMs(dur);
+            state.setPlaying(false);
+          } else {
+            state.setCurrentMs(next);
+          }
+        } else if (state.skipCutsOnPlayback()) {
+          const cur = state.currentMs();
+          for (const c of state.cutSpans()) {
+            if (c.enabled && cur >= c.start_ms && cur < c.end_ms) {
+              state.seekMs(Math.min(dur, c.end_ms + 1));
+              break;
+            }
+          }
         }
       }
 
@@ -80,11 +147,17 @@ const StudioWorkspace: Component = () => {
       const editing = state.editingText() || inInput;
 
       if (key === "Escape") {
+        state.setDrawingMaskKind(null);
         state.closeOverlays();
         return;
       }
 
       if (cmdOrCtrl) {
+        if (lower === "s") {
+          evt.preventDefault();
+          void state.persistWorkspaceNow(false);
+          return;
+        }
         if (lower === "e") {
           evt.preventDefault();
           const cur = state.showExportDrawer();
@@ -216,6 +289,8 @@ const StudioWorkspace: Component = () => {
     onCleanup(() => {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener("keydown", onKeyDown);
+      unlistenProgress?.();
+      unlistenDrop?.();
     });
   });
 

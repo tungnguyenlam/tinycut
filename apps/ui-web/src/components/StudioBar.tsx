@@ -193,13 +193,7 @@ export const StudioBar: Component = () => {
                       : "tc-popover__item"
                   }
                   onClick={() => {
-                    state.setProject(proj);
-                    state.setIsDemoMedia(
-                      proj.media.path === "/videos/saigon_street_vlog_4k.mp4"
-                    );
-                    if (proj.media.path !== "/videos/saigon_street_vlog_4k.mp4") {
-                      state.hydrateMediaAssets(proj.media);
-                    }
+                    void state.loadProjectWorkspace(proj);
                     state.setShowProjectMenu(false);
                     state.notify("info", `Opened ${proj.title}`);
                   }}

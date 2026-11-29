@@ -18,7 +18,7 @@ import {
   getExportFormatInfo,
   useStudio,
 } from "../state";
-import { IconClose, IconExport, IconShield } from "./Icons";
+import { IconClose, IconExport, IconScissors, IconShield } from "./Icons";
 
 export const ExportDrawer: Component = () => {
   const state = useStudio();
@@ -30,7 +30,15 @@ export const ExportDrawer: Component = () => {
   const [videoOutPath, setVideoOutPath] = createSignal(
     `./${state.project().title}_redacted.mp4`
   );
+  const [alphaOutPath, setAlphaOutPath] = createSignal(
+    `./${state.project().title}_mask_alpha.mov`
+  );
+  const [smartCutOutPath, setSmartCutOutPath] = createSignal(
+    `./${state.project().title}_smartcut.mp4`
+  );
   const [exportingVideo, setExportingVideo] = createSignal(false);
+  const [exportingAlpha, setExportingAlpha] = createSignal(false);
+  const [exportingSmartCut, setExportingSmartCut] = createSignal(false);
 
   createEffect(() => {
     const title = state.project().title;
@@ -41,6 +49,8 @@ export const ExportDrawer: Component = () => {
   createEffect(() => {
     const title = state.project().title;
     setVideoOutPath(`./${title}_redacted.mp4`);
+    setAlphaOutPath(`./${title}_mask_alpha.mov`);
+    setSmartCutOutPath(`./${title}_smartcut.mp4`);
   });
 
   const prepared = createMemo(() =>
@@ -62,6 +72,36 @@ export const ExportDrawer: Component = () => {
     () => state.tracks().filter((t) => t.enabled && !t.whitelisted).length
   );
 
+  const audioRedactions = createMemo(() => state.getAudioRedactionRanges());
+
+  const enabledCuts = createMemo(() =>
+    state.cutSpans().filter((c) => c.enabled && c.end_ms > c.start_ms)
+  );
+
+  const hasEnabledCuts = () => enabledCuts().length > 0;
+
+  const totalCutSeconds = createMemo(() => {
+    const ms = enabledCuts().reduce(
+      (acc, c) => acc + Math.max(0, c.end_ms - c.start_ms),
+      0
+    );
+    return (ms / 1000).toFixed(1);
+  });
+
+  async function onPickSave(
+    defaultFilename: string,
+    extension: string,
+    setter: (next: string) => void
+  ): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      const picked = await commands.pickSavePath(defaultFilename, extension);
+      if (picked) setter(picked);
+    } catch (e) {
+      state.notify("error", `Save dialog failed: ${String(e)}`);
+    }
+  }
+
   async function onCopy(): Promise<void> {
     try {
       await copyToClipboard(previewText());
@@ -76,6 +116,8 @@ export const ExportDrawer: Component = () => {
     const targetPath = savePath().trim();
     const fname = `${state.project().title}.${fmtInfo().extension}`;
     const fallbackText = previewText();
+    const cutsToApply =
+      state.exportApplyCuts() && hasEnabledCuts() ? state.cutSpans() : null;
 
     if (isTauriRuntime()) {
       try {
@@ -84,7 +126,8 @@ export const ExportDrawer: Component = () => {
           content = await commands.exportSubtitles(
             prepared(),
             state.project().media,
-            state.exportFormat()
+            state.exportFormat(),
+            cutsToApply
           );
         } catch {
           // Use local preview fallback
@@ -124,6 +167,7 @@ export const ExportDrawer: Component = () => {
         state.project().media,
         state.tracks(),
         state.shieldCfg(),
+        state.getAudioRedactionRanges(),
         outPath
       );
       state.notify("success", `Exported redacted MP4 → ${saved}`);
@@ -132,6 +176,129 @@ export const ExportDrawer: Component = () => {
     } finally {
       setExportingVideo(false);
       state.setBusyJob(null);
+    }
+  }
+
+  async function onExportRedactionXml(
+    format: "fcpxml" | "premiere_xml"
+  ): Promise<void> {
+    const ext = format === "fcpxml" ? "fcpxml" : "xml";
+    const label =
+      format === "fcpxml"
+        ? "Keyframed Blur FCPXML"
+        : "Keyframed Premiere/Resolve XML";
+    const defaultName = `${state.project().title}_redaction.${ext}`;
+
+    if (!isTauriRuntime()) {
+      state.notify(
+        "info",
+        `${label} export requires the TinyCut desktop app.`
+      );
+      return;
+    }
+
+    try {
+      const xml = await commands.exportRedactionXml(
+        state.tracks(),
+        state.project().media,
+        state.shieldCfg(),
+        format
+      );
+      const picked = await commands.pickSavePath(defaultName, ext);
+      const target = picked ?? `./${defaultName}`;
+      if (picked === null) return;
+      const saved = await commands.saveTextFile(target, xml);
+      state.notify("success", `Exported ${label} → ${saved}`);
+    } catch (e) {
+      state.notify("error", `${label} export failed: ${String(e)}`);
+    }
+  }
+
+  async function onExportAlphaMask(): Promise<void> {
+    const outPath = alphaOutPath().trim();
+    if (!outPath) {
+      state.notify("warning", "Enter an output .mov path");
+      return;
+    }
+    if (!isTauriRuntime()) {
+      state.notify(
+        "info",
+        "Transparent Alpha Mask (.mov) export requires the TinyCut desktop app."
+      );
+      return;
+    }
+    setExportingAlpha(true);
+    state.setBusyJob("Exporting Alpha Mask MOV");
+    try {
+      const saved = await commands.exportAlphaMaskVideo(
+        state.project().media,
+        state.tracks(),
+        state.shieldCfg(),
+        outPath
+      );
+      state.notify("success", `Exported Alpha Mask MOV → ${saved}`);
+    } catch (e) {
+      state.notify("error", `Alpha mask export failed: ${String(e)}`);
+    } finally {
+      setExportingAlpha(false);
+      state.setBusyJob(null);
+    }
+  }
+
+  async function onExportSmartCutVideo(): Promise<void> {
+    const outPath = smartCutOutPath().trim();
+    if (!outPath) {
+      state.notify("warning", "Enter an output Smart Auto-Cut MP4 path");
+      return;
+    }
+    if (!isTauriRuntime()) {
+      state.notify(
+        "info",
+        "Jump-Cut MP4 export requires the TinyCut desktop app (FFmpeg local pipeline)."
+      );
+      return;
+    }
+    setExportingSmartCut(true);
+    state.setBusyJob("Exporting Smart Auto-Cut MP4");
+    try {
+      const saved = await commands.exportSmartCutVideo(
+        state.project().media,
+        state.cutSpans(),
+        state.getAudioRedactionRanges(),
+        outPath
+      );
+      state.notify("success", `Exported Jump-Cut MP4 → ${saved}`);
+    } catch (e) {
+      state.notify("error", `Jump-Cut MP4 export failed: ${String(e)}`);
+    } finally {
+      setExportingSmartCut(false);
+      state.setBusyJob(null);
+    }
+  }
+
+  async function onExportCutList(format: "cut_edl" | "cut_fcpxml"): Promise<void> {
+    const ext = format === "cut_edl" ? "edl" : "fcpxml";
+    const label = format === "cut_edl" ? "Cut EDL" : "Cut FCPXML";
+    const defaultName = `${state.project().title}_cuts.${ext}`;
+
+    if (!isTauriRuntime()) {
+      state.notify("info", `${label} export requires the TinyCut desktop app.`);
+      return;
+    }
+
+    try {
+      const content = await commands.exportSubtitles(
+        prepared(),
+        state.project().media,
+        format,
+        state.cutSpans()
+      );
+      const picked = await commands.pickSavePath(defaultName, ext);
+      if (picked === null) return;
+      const saved = await commands.saveTextFile(picked, content);
+      state.notify("success", `Exported ${label} → ${saved}`);
+    } catch (e) {
+      state.notify("error", `${label} export failed: ${String(e)}`);
     }
   }
 
@@ -153,6 +320,9 @@ export const ExportDrawer: Component = () => {
             <div class="tc-sheet__sub">
               {state.project().title} · {state.transcript().segments.length}{" "}
               subtitles · {activeMasks()} active masks
+              <Show when={audioRedactions().length > 0}>
+                {` · ${audioRedactions().length} audio ${state.audioRedactMode()}`}
+              </Show>
             </div>
           </div>
           <button
@@ -226,6 +396,31 @@ export const ExportDrawer: Component = () => {
                   }
                 />
               </div>
+              <Show when={hasEnabledCuts()}>
+                <div class="tc-form-row">
+                  <div>
+                    <div class="tc-form-row__label">
+                      Apply Smart Auto-Cut timing
+                    </div>
+                    <div class="tc-form-row__sub">
+                      Shifts timestamps across {enabledCuts().length} enabled cut(s) (−
+                      {totalCutSeconds()}s)
+                    </div>
+                  </div>
+                  <button
+                    class={
+                      state.exportApplyCuts()
+                        ? "tc-switch tc-switch--on"
+                        : "tc-switch"
+                    }
+                    role="switch"
+                    aria-checked={state.exportApplyCuts()}
+                    onClick={() =>
+                      state.setExportApplyCuts(!state.exportApplyCuts())
+                    }
+                  />
+                </div>
+              </Show>
               <div class="tc-form-row">
                 <span class="tc-form-row__label">Line wrap width</span>
                 <div class="tc-stepper">
@@ -260,13 +455,27 @@ export const ExportDrawer: Component = () => {
           <Show when={isTauriRuntime()}>
             <div class="tc-group">
               <div class="tc-group__title">Subtitle Destination Path</div>
-              <input
-                class="tc-input tc-mono"
-                value={savePath()}
-                onFocus={() => state.setEditingText(true)}
-                onBlur={() => state.setEditingText(false)}
-                onInput={(e) => setSavePath(e.currentTarget.value)}
-              />
+              <div class="tc-export-path-row">
+                <input
+                  class="tc-input tc-mono tc-grow"
+                  value={savePath()}
+                  onFocus={() => state.setEditingText(true)}
+                  onBlur={() => state.setEditingText(false)}
+                  onInput={(e) => setSavePath(e.currentTarget.value)}
+                />
+                <button
+                  class="tc-btn"
+                  onClick={() =>
+                    void onPickSave(
+                      `${state.project().title}.${fmtInfo().extension}`,
+                      fmtInfo().extension,
+                      setSavePath
+                    )
+                  }
+                >
+                  Browse…
+                </button>
+              </div>
             </div>
           </Show>
 
@@ -313,24 +522,43 @@ export const ExportDrawer: Component = () => {
             <div class="tc-group__title">
               <span>Burn-In Redacted Video (MP4)</span>
               <span class="tc-group__sub tc-mono">
-                {activeMasks()} mask(s) · {state.shieldCfg().blur_style}
+                {activeMasks()} mask(s) · {audioRedactions().length} audio{" "}
+                {state.audioRedactMode()} · {state.shieldCfg().blur_style}
               </span>
             </div>
             <div class="tc-group__card">
               <div class="tc-form-row tc-form-row--stack">
-                <input
-                  class="tc-input tc-mono"
-                  value={videoOutPath()}
-                  placeholder="./output_redacted.mp4"
-                  onFocus={() => state.setEditingText(true)}
-                  onBlur={() => state.setEditingText(false)}
-                  onInput={(e) => setVideoOutPath(e.currentTarget.value)}
-                />
+                <div class="tc-export-path-row">
+                  <input
+                    class="tc-input tc-mono tc-grow"
+                    value={videoOutPath()}
+                    placeholder="./output_redacted.mp4"
+                    onFocus={() => state.setEditingText(true)}
+                    onBlur={() => state.setEditingText(false)}
+                    onInput={(e) => setVideoOutPath(e.currentTarget.value)}
+                  />
+                  <Show when={isTauriRuntime()}>
+                    <button
+                      class="tc-btn"
+                      onClick={() =>
+                        void onPickSave(
+                          `${state.project().title}_redacted.mp4`,
+                          "mp4",
+                          setVideoOutPath
+                        )
+                      }
+                    >
+                      Browse…
+                    </button>
+                  </Show>
+                </div>
               </div>
               <div class="tc-burnin-actions">
                 <span class="tc-form-row__sub">
                   Zero-Leak +{Math.round(state.shieldCfg().spatial_padding_ratio * 100)}% · ±
-                  {state.shieldCfg().temporal_padding_frames}f
+                  {state.shieldCfg().temporal_padding_frames}f ·{" "}
+                  {audioRedactions().length} Spoken PII{" "}
+                  {state.audioRedactMode() === "beep" ? "beep" : "mute"}(s)
                 </span>
                 <button
                   class="tc-btn tc-btn--primary tc-btn--sm"
@@ -343,6 +571,147 @@ export const ExportDrawer: Component = () => {
               </div>
             </div>
           </div>
+
+          {/* Non-Destructive Privacy Exports (NLE Pro Section) */}
+          <div class="tc-group">
+            <div class="tc-group__title">
+              <span>Non-Destructive Privacy Exports (NLE Pro)</span>
+              <span class="tc-group__sub tc-mono">{activeMasks()} mask(s)</span>
+            </div>
+            <div class="tc-group__card">
+              <div class="tc-form-row tc-form-row--stack">
+                <div class="tc-form-row__sub">
+                  Export keyframed blur metadata for Final Cut Pro, Premiere Pro, or DaVinci Resolve, or render a lossless transparent alpha matte (.mov).
+                </div>
+                <div class="tc-export-btn-row">
+                  <button
+                    class="tc-btn tc-btn--sm"
+                    disabled={state.busyJob() !== null}
+                    onClick={() => void onExportRedactionXml("fcpxml")}
+                  >
+                    <IconExport />
+                    Keyframed Blur FCPXML
+                  </button>
+                  <button
+                    class="tc-btn tc-btn--sm"
+                    disabled={state.busyJob() !== null}
+                    onClick={() => void onExportRedactionXml("premiere_xml")}
+                  >
+                    <IconExport />
+                    Keyframed Premiere/Resolve XML
+                  </button>
+                </div>
+              </div>
+
+              <div class="tc-form-row tc-form-row--stack">
+                <div class="tc-export-path-row">
+                  <input
+                    class="tc-input tc-mono tc-grow"
+                    value={alphaOutPath()}
+                    placeholder="./output_mask_alpha.mov"
+                    onFocus={() => state.setEditingText(true)}
+                    onBlur={() => state.setEditingText(false)}
+                    onInput={(e) => setAlphaOutPath(e.currentTarget.value)}
+                  />
+                  <Show when={isTauriRuntime()}>
+                    <button
+                      class="tc-btn"
+                      onClick={() =>
+                        void onPickSave(
+                          `${state.project().title}_mask_alpha.mov`,
+                          "mov",
+                          setAlphaOutPath
+                        )
+                      }
+                    >
+                      Browse…
+                    </button>
+                  </Show>
+                </div>
+                <div class="tc-flex-between">
+                  <span class="tc-form-row__sub">
+                    Transparent RGBA matte overlay for compositing
+                  </span>
+                  <button
+                    class="tc-btn tc-btn--sm"
+                    disabled={exportingAlpha() || state.busyJob() !== null}
+                    onClick={() => void onExportAlphaMask()}
+                  >
+                    <IconShield />
+                    {exportingAlpha()
+                      ? "Rendering Alpha…"
+                      : "Transparent Alpha Mask (.mov)"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Smart Auto-Cut Export Section */}
+          <Show when={hasEnabledCuts()}>
+            <div class="tc-group">
+              <div class="tc-group__title">
+                <span>Smart Auto-Cut Export</span>
+                <span class="tc-group__sub tc-mono">
+                  {enabledCuts().length} cut(s) · −{totalCutSeconds()}s removed
+                </span>
+              </div>
+              <div class="tc-group__card">
+                <div class="tc-form-row tc-form-row--stack">
+                  <div class="tc-export-path-row">
+                    <input
+                      class="tc-input tc-mono tc-grow"
+                      value={smartCutOutPath()}
+                      placeholder="./output_smartcut.mp4"
+                      onFocus={() => state.setEditingText(true)}
+                      onBlur={() => state.setEditingText(false)}
+                      onInput={(e) => setSmartCutOutPath(e.currentTarget.value)}
+                    />
+                    <Show when={isTauriRuntime()}>
+                      <button
+                        class="tc-btn"
+                        onClick={() =>
+                          void onPickSave(
+                            `${state.project().title}_smartcut.mp4`,
+                            "mp4",
+                            setSmartCutOutPath
+                          )
+                        }
+                      >
+                        Browse…
+                      </button>
+                    </Show>
+                  </div>
+                  <div class="tc-export-btn-row">
+                    <button
+                      class="tc-btn tc-btn--primary tc-btn--sm"
+                      disabled={exportingSmartCut() || state.busyJob() !== null}
+                      onClick={() => void onExportSmartCutVideo()}
+                    >
+                      <IconScissors />
+                      {exportingSmartCut() ? "Cutting MP4…" : "Jump-Cut MP4"}
+                    </button>
+                    <button
+                      class="tc-btn tc-btn--sm"
+                      disabled={state.busyJob() !== null}
+                      onClick={() => void onExportCutList("cut_edl")}
+                    >
+                      <IconExport />
+                      Cut EDL
+                    </button>
+                    <button
+                      class="tc-btn tc-btn--sm"
+                      disabled={state.busyJob() !== null}
+                      onClick={() => void onExportCutList("cut_fcpxml")}
+                    >
+                      <IconExport />
+                      Cut FCPXML
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </Show>
         </div>
 
         <div class="tc-sheet__foot">

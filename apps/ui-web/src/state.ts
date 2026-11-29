@@ -1,12 +1,18 @@
 import { createContext, createSignal, useContext } from "solid-js";
 import type {
+  AudioRedactMode,
+  AudioRedactRange,
+  CutSpan,
   GlossaryEntry,
   MediaRef,
   ModelInstallStatus,
   Project,
+  ProjectWorkspaceState,
+  RedactionKind,
   RedactionTrack,
   ShieldConfig,
   Transcript,
+  WhitelistedFaceInfo,
 } from "./bindings";
 import { defaultLightweightModels } from "./domainExt";
 import {
@@ -14,6 +20,7 @@ import {
   commands,
   detectInitialIsLight,
   isTauriRuntime,
+  type JobProgressPayload,
 } from "./bridge";
 
 export type StudioMode = "subtitles" | "shield" | "glossary" | "media";
@@ -63,6 +70,7 @@ export interface UndoSnapshot {
   tracks: RedactionTrack[];
   trackVerdicts: Record<number, TrackVerdict>;
   beepedSegments: string[];
+  cutSpans: CutSpan[];
 }
 
 export function newUuid(): string {
@@ -247,7 +255,7 @@ export function createStudioState() {
   const [showShortcutsModal, setShowShortcutsModal] = createSignal<boolean>(false);
   const [editingText, setEditingText] = createSignal<boolean>(false);
 
-  // Subtitles & Glossary
+  // Subtitles, Glossary & Smart Auto-Cut
   const [transcript, setTranscript] = createSignal<Transcript>(demoTranscript);
   const [showDiffs, setShowDiffs] = createSignal<boolean>(true);
   const [showSubtitlesOverlay, setShowSubtitlesOverlay] = createSignal<boolean>(true);
@@ -255,6 +263,9 @@ export function createStudioState() {
   const [subOnlyPii, setSubOnlyPii] = createSignal<boolean>(false);
   const [glossary, setGlossary] = createSignal<GlossaryEntry[]>(sampleGlossary());
   const [beepedSegments, setBeepedSegments] = createSignal<Set<string>>(new Set());
+  const [audioRedactMode, setAudioRedactMode] = createSignal<AudioRedactMode>("beep");
+  const [cutSpans, setCutSpans] = createSignal<CutSpan[]>([]);
+  const [skipCutsOnPlayback, setSkipCutsOnPlayback] = createSignal<boolean>(false);
 
   // Timeline View
   const [timelineZoom, setTimelineZoom] = createSignal<number>(76.0);
@@ -274,6 +285,8 @@ export function createStudioState() {
   const [trackVerdicts, setTrackVerdicts] = createSignal<Record<number, TrackVerdict>>({
     2: "whitelisted",
   });
+  const [whitelistedFaces, setWhitelistedFaces] = createSignal<WhitelistedFaceInfo[]>([]);
+  const [drawingMaskKind, setDrawingMaskKind] = createSignal<RedactionKind | null>(null);
   const [showMasks, setShowMasks] = createSignal<boolean>(true);
   const [showZeroLeakMargin, setShowZeroLeakMargin] = createSignal<boolean>(true);
   const [optInTelemetry, setOptInTelemetry] = createSignal<boolean>(false);
@@ -282,6 +295,7 @@ export function createStudioState() {
   const [exportFormat, setExportFormat] = createSignal<ExportFormat>("srt");
   const [exportStripFillers, setExportStripFillers] = createSignal<boolean>(true);
   const [exportIncludeSpeaker, setExportIncludeSpeaker] = createSignal<boolean>(false);
+  const [exportApplyCuts, setExportApplyCuts] = createSignal<boolean>(false);
   const [exportMaxChars, setExportMaxChars] = createSignal<number>(42);
   const [exportCopied, setExportCopied] = createSignal<boolean>(false);
 
@@ -295,8 +309,9 @@ export function createStudioState() {
     }))
   );
 
-  // Status, Jobs & Toasts
+  // Status, Jobs, Progress & Toasts
   const [busyJob, setBusyJob] = createSignal<string | null>(null);
+  const [jobProgress, setJobProgress] = createSignal<JobProgressPayload | null>(null);
   const [statusMsg, setStatusMsg] = createSignal<[ToastSeverity, string]>([
     "success",
     "Ready — 100% local & offline (Street Vlog 4K Demo)",
@@ -314,6 +329,7 @@ export function createStudioState() {
       tracks: structuredClone(tracks()),
       trackVerdicts: { ...trackVerdicts() },
       beepedSegments: Array.from(beepedSegments()),
+      cutSpans: structuredClone(cutSpans()),
     };
   }
 
@@ -337,6 +353,7 @@ export function createStudioState() {
     setTracks(prev.tracks);
     setTrackVerdicts(prev.trackVerdicts);
     setBeepedSegments(new Set(prev.beepedSegments));
+    setCutSpans(prev.cutSpans);
     notify("info", "Undid last edit");
   }
 
@@ -350,6 +367,7 @@ export function createStudioState() {
     setTracks(next.tracks);
     setTrackVerdicts(next.trackVerdicts);
     setBeepedSegments(new Set(next.beepedSegments));
+    setCutSpans(next.cutSpans);
     notify("info", "Redid edit");
   }
 
@@ -396,6 +414,144 @@ export function createStudioState() {
     setShowShortcutsModal(false);
   }
 
+  function getAudioRedactionRanges(): AudioRedactRange[] {
+    const armed = beepedSegments();
+    const redactMode = audioRedactMode();
+    if (armed.size === 0) return [];
+    return transcript()
+      .segments.filter((s) => armed.has(s.id) && s.end_ms > s.start_ms)
+      .map((s) => ({
+        start_ms: s.start_ms,
+        end_ms: s.end_ms,
+        mode: redactMode,
+      }))
+      .sort((a, b) => a.start_ms - b.start_ms);
+  }
+
+  async function persistWorkspaceNow(silent = false): Promise<void> {
+    if (!isTauriRuntime() || isDemoMedia()) {
+      setDirty(false);
+      return;
+    }
+    const proj = project();
+    const workspace: ProjectWorkspaceState = {
+      project_id: proj.id,
+      transcript: transcript(),
+      tracks: tracks(),
+      shield_config: shieldCfg(),
+      beeped_segment_ids: Array.from(beepedSegments()),
+      cut_spans: cutSpans(),
+    };
+    try {
+      await commands.saveProject(proj);
+      await commands.saveWorkspaceState(workspace);
+      setDirty(false);
+      if (!silent) {
+        notify("success", `Saved workspace for ${proj.title}`);
+      }
+    } catch (e) {
+      if (!silent) {
+        notify("error", `Save failed: ${String(e)}`);
+      }
+    }
+  }
+
+  async function loadProjectWorkspace(proj: Project): Promise<void> {
+    setProject(proj);
+    const isDemo = proj.media.path === "/videos/saigon_street_vlog_4k.mp4";
+    setIsDemoMedia(isDemo);
+    setCurrentMs(0);
+    setPlaying(false);
+    setDrawingMaskKind(null);
+    setUndoStack([]);
+    setRedoStack([]);
+
+    if (isDemo) {
+      setPreviewProxyPath(null);
+      setWaveformPeaks(null);
+      return;
+    }
+
+    hydrateMediaAssets(proj.media);
+
+    if (isTauriRuntime()) {
+      try {
+        const saved = await commands.loadWorkspaceState(proj.id);
+        if (saved && project().id === proj.id) {
+          setTranscript(saved.transcript);
+          setTracks(saved.tracks);
+          setShieldCfg(saved.shield_config);
+          setBeepedSegments(new Set(saved.beeped_segment_ids ?? []));
+          setCutSpans(saved.cut_spans ?? []);
+          const verdicts: Record<number, TrackVerdict> = {};
+          for (const t of saved.tracks) {
+            if (t.whitelisted) verdicts[t.track_id] = "whitelisted";
+          }
+          setTrackVerdicts(verdicts);
+          setSelectedSegmentId(saved.transcript.segments[0]?.id ?? null);
+          setSelectedTrackId(saved.tracks[0]?.track_id ?? null);
+          setDirty(false);
+          return;
+        }
+      } catch {
+        // Fresh workspace if none persisted yet
+      }
+    }
+
+    // Fresh empty workspace for a newly opened real media file
+    setTranscript({
+      locale: proj.locale,
+      asr_model_version: "whisper-base-q5_1",
+      llm_model_version: null,
+      segments: [],
+    });
+    setTracks([]);
+    setTrackVerdicts({});
+    setBeepedSegments(new Set<string>());
+    setCutSpans([]);
+    setSelectedSegmentId(null);
+    setSelectedTrackId(null);
+    setDirty(false);
+  }
+
+  async function openMediaPath(path: string, isNdaPrivate: boolean): Promise<boolean> {
+    const p = path.trim();
+    if (!p) {
+      notify("warning", "Enter a local video or audio path");
+      return false;
+    }
+    if (isTauriRuntime()) {
+      try {
+        const proj = await commands.openProjectFromPath(p, isNdaPrivate);
+        setRecentProjects((rec) => [proj, ...rec.filter((x) => x.id !== proj.id)]);
+        await loadProjectWorkspace(proj);
+        notify(
+          "success",
+          `Opened ${proj.title} (${proj.media.width}×${proj.media.height} · ${Math.round(proj.media.fps)}fps)`
+        );
+        return true;
+      } catch (e) {
+        notify("error", `Open failed: ${String(e)}`);
+        return false;
+      }
+    }
+    const fname = p.split(/[\\/]/).pop() ?? "project";
+    const title = fname.split(".")[0] || "project";
+    const proj: Project = {
+      id: newUuid(),
+      title,
+      media: sampleMedia(p),
+      is_nda_private: isNdaPrivate,
+      inference_mode: "local",
+      locale: "vi-VN",
+      content_domain: "creator",
+    };
+    setProject(proj);
+    setRecentProjects((rec) => [proj, ...rec]);
+    notify("info", `Loaded '${title}' (browser preview)`);
+    return true;
+  }
+
   /** Hydrates preview proxy and real waveform peaks for a real local media file in Tauri. */
   function hydrateMediaAssets(media: MediaRef): void {
     setPreviewProxyPath(null);
@@ -437,6 +593,8 @@ export function createStudioState() {
     setTracks(sampleTracks());
     setTrackVerdicts({ 2: "whitelisted" });
     setBeepedSegments(new Set<string>());
+    setCutSpans([]);
+    setDrawingMaskKind(null);
     setSelectedSegmentId(tr.segments[0]?.id ?? null);
     setSelectedTrackId(1);
     setCurrentMs(1_200);
@@ -460,6 +618,9 @@ export function createStudioState() {
     waveformPeaks,
     setWaveformPeaks,
     hydrateMediaAssets,
+    persistWorkspaceNow,
+    loadProjectWorkspace,
+    openMediaPath,
 
     // Playback & Selection
     currentMs,
@@ -491,7 +652,7 @@ export function createStudioState() {
     editingText,
     setEditingText,
 
-    // Subtitles & Glossary
+    // Subtitles, Glossary & Smart Auto-Cut
     transcript,
     setTranscript,
     showDiffs,
@@ -506,6 +667,13 @@ export function createStudioState() {
     setGlossary,
     beepedSegments,
     setBeepedSegments,
+    audioRedactMode,
+    setAudioRedactMode,
+    getAudioRedactionRanges,
+    cutSpans,
+    setCutSpans,
+    skipCutsOnPlayback,
+    setSkipCutsOnPlayback,
 
     // Timeline View
     timelineZoom,
@@ -520,6 +688,10 @@ export function createStudioState() {
     setTracks,
     trackVerdicts,
     setTrackVerdicts,
+    whitelistedFaces,
+    setWhitelistedFaces,
+    drawingMaskKind,
+    setDrawingMaskKind,
     showMasks,
     setShowMasks,
     showZeroLeakMargin,
@@ -534,6 +706,8 @@ export function createStudioState() {
     setExportStripFillers,
     exportIncludeSpeaker,
     setExportIncludeSpeaker,
+    exportApplyCuts,
+    setExportApplyCuts,
     exportMaxChars,
     setExportMaxChars,
     exportCopied,
@@ -543,9 +717,11 @@ export function createStudioState() {
     models,
     setModels,
 
-    // Status, Jobs & Toasts
+    // Status, Jobs, Progress & Toasts
     busyJob,
     setBusyJob,
+    jobProgress,
+    setJobProgress,
     statusMsg,
     setStatusMsg,
     toasts,

@@ -1,9 +1,10 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tinycut_core_domain::{
     DomainError, DomainResult, EditDiff, GlossaryEntry, InferenceMode, MediaRef, Project,
+    ProjectWorkspaceState, WhitelistedFaceInfo,
 };
 use uuid::Uuid;
 
@@ -80,6 +81,12 @@ impl SqliteStore {
                     inference_mode TEXT NOT NULL,
                     locale TEXT NOT NULL,
                     content_domain TEXT,
+                    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+                );
+
+                CREATE TABLE IF NOT EXISTS project_workspaces (
+                    project_id TEXT PRIMARY KEY,
+                    state_json TEXT NOT NULL,
                     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
                 );
 
@@ -234,6 +241,75 @@ impl SqliteStore {
         Ok(projects)
     }
 
+    /// Saves (upserts) the full editable Studio workspace state for a project.
+    pub fn save_workspace_state(&self, state: &ProjectWorkspaceState) -> DomainResult<()> {
+        let json = serde_json::to_string(state).map_err(|e| {
+            DomainError::Storage(format!("failed to serialize project workspace state: {e}"))
+        })?;
+        self.lock_conn()?
+            .execute(
+                "INSERT INTO project_workspaces (project_id, state_json, updated_at)
+                 VALUES (?1, ?2, unixepoch())
+                 ON CONFLICT(project_id) DO UPDATE SET
+                     state_json = excluded.state_json,
+                     updated_at = unixepoch()",
+                params![state.project_id.to_string(), json],
+            )
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to save project workspace state: {e}"))
+            })?;
+        Ok(())
+    }
+
+    /// Loads the persisted Studio workspace state for a project, if one exists.
+    pub fn load_workspace_state(
+        &self,
+        project_id: Uuid,
+    ) -> DomainResult<Option<ProjectWorkspaceState>> {
+        let conn = self.lock_conn()?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT state_json FROM project_workspaces WHERE project_id = ?1",
+                params![project_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to load project workspace state: {e}"))
+            })?;
+        match json {
+            Some(raw) => {
+                let state: ProjectWorkspaceState = serde_json::from_str(&raw).map_err(|e| {
+                    DomainError::Storage(format!(
+                        "failed to deserialize project workspace state: {e}"
+                    ))
+                })?;
+                Ok(Some(state))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Deletes a project and its persisted workspace state atomically.
+    pub fn delete_project(&self, project_id: Uuid) -> DomainResult<()> {
+        let id_str = project_id.to_string();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| DomainError::Storage(format!("failed to begin delete transaction: {e}")))?;
+        tx.execute(
+            "DELETE FROM project_workspaces WHERE project_id = ?1",
+            params![id_str],
+        )
+        .map_err(|e| DomainError::Storage(format!("failed to delete project workspace: {e}")))?;
+        tx.execute("DELETE FROM projects WHERE id = ?1", params![id_str])
+            .map_err(|e| DomainError::Storage(format!("failed to delete project: {e}")))?;
+        tx.commit().map_err(|e| {
+            DomainError::Storage(format!("failed to commit delete transaction: {e}"))
+        })?;
+        Ok(())
+    }
+
     pub fn upsert_face_whitelist(&self, face: &WhitelistedFace) -> DomainResult<()> {
         let json = serde_json::to_string(&face.embedding)
             .map_err(|e| DomainError::Storage(format!("failed to serialize embedding: {e}")))?;
@@ -245,6 +321,13 @@ impl SqliteStore {
                 params![face.id, face.label, json],
             )
             .map_err(|e| DomainError::Storage(format!("failed to upsert face whitelist: {e}")))?;
+        Ok(())
+    }
+
+    pub fn delete_face_whitelist(&self, id: &str) -> DomainResult<()> {
+        self.lock_conn()?
+            .execute("DELETE FROM face_whitelist WHERE id = ?1", params![id])
+            .map_err(|e| DomainError::Storage(format!("failed to delete face whitelist: {e}")))?;
         Ok(())
     }
 
@@ -277,6 +360,18 @@ impl SqliteStore {
         Ok(out)
     }
 
+    pub fn list_face_whitelist_info(&self) -> DomainResult<Vec<WhitelistedFaceInfo>> {
+        let faces = self.list_face_whitelist()?;
+        Ok(faces
+            .into_iter()
+            .map(|f| WhitelistedFaceInfo {
+                id: f.id,
+                label: f.label,
+                embedding_dim: f.embedding.len() as u32,
+            })
+            .collect())
+    }
+
     pub fn enqueue_text_diff(&self, diff: &EditDiff) -> DomainResult<()> {
         let payload = serde_json::to_string(diff)
             .map_err(|e| DomainError::Storage(format!("failed to serialize edit diff: {e}")))?;
@@ -295,6 +390,14 @@ impl SqliteStore {
             .query_row("SELECT COUNT(*) FROM telemetry_queue", [], |r| r.get(0))
             .map_err(|e| DomainError::Storage(format!("failed to count telemetry: {e}")))?;
         Ok(count.max(0) as usize)
+    }
+
+    pub fn clear_telemetry_queue(&self) -> DomainResult<usize> {
+        let deleted = self
+            .lock_conn()?
+            .execute("DELETE FROM telemetry_queue", [])
+            .map_err(|e| DomainError::Storage(format!("failed to clear telemetry queue: {e}")))?;
+        Ok(deleted)
     }
 }
 
@@ -459,5 +562,199 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.pending_telemetry_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn sqlite_store_workspace_state_roundtrip_and_project_delete_cascade() {
+        use tinycut_core_domain::{
+            CutReason, CutSpan, NormalizedBox, RedactionKeyframe, RedactionKind, RedactionTrack,
+            ShieldConfig, Transcript, TranscriptSegment,
+        };
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let project_a = Project {
+            id: Uuid::new_v4(),
+            title: "Project A".into(),
+            media: MediaRef {
+                id: Uuid::new_v4(),
+                path: "/videos/a.mp4".into(),
+                duration_ms: 12_000,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+            },
+            is_nda_private: false,
+            inference_mode: InferenceMode::Local,
+            locale: "en-US".into(),
+            content_domain: None,
+        };
+        let project_b = Project {
+            id: Uuid::new_v4(),
+            title: "Project B".into(),
+            media: MediaRef {
+                id: Uuid::new_v4(),
+                path: "/videos/b.mp4".into(),
+                duration_ms: 8_000,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+            },
+            is_nda_private: true,
+            inference_mode: InferenceMode::Local,
+            locale: "vi-VN".into(),
+            content_domain: Some("vlog".into()),
+        };
+
+        store.save_project(&project_a).unwrap();
+        store.save_project(&project_b).unwrap();
+
+        assert!(store.load_workspace_state(project_a.id).unwrap().is_none());
+
+        let seg_id = Uuid::new_v4();
+        let mut ws_a = ProjectWorkspaceState {
+            project_id: project_a.id,
+            transcript: Transcript {
+                locale: "en-US".into(),
+                asr_model_version: "whisper-base".into(),
+                llm_model_version: None,
+                segments: vec![TranscriptSegment {
+                    id: seg_id,
+                    start_ms: 0,
+                    end_ms: 2_000,
+                    raw_asr: "hello world".into(),
+                    llm_draft: None,
+                    text: "Hello, world!".into(),
+                    speaker: Some("Host".into()),
+                    words: Vec::new(),
+                }],
+            },
+            tracks: vec![RedactionTrack {
+                track_id: 1,
+                kind: RedactionKind::LicensePlate,
+                enabled: true,
+                whitelisted: false,
+                keyframes: vec![RedactionKeyframe {
+                    frame_index: 10,
+                    bbox: NormalizedBox {
+                        x: 0.2,
+                        y: 0.3,
+                        w: 0.15,
+                        h: 0.08,
+                    },
+                    confidence: 0.91,
+                }],
+            }],
+            shield_config: ShieldConfig::default(),
+            beeped_segment_ids: vec![seg_id.to_string()],
+            cut_spans: vec![CutSpan {
+                start_ms: 2_000,
+                end_ms: 3_500,
+                reason: CutReason::Silence,
+                enabled: true,
+            }],
+        };
+        let ws_b = ProjectWorkspaceState {
+            project_id: project_b.id,
+            transcript: Transcript {
+                locale: "vi-VN".into(),
+                asr_model_version: "whisper-base".into(),
+                llm_model_version: None,
+                segments: Vec::new(),
+            },
+            tracks: Vec::new(),
+            shield_config: ShieldConfig::default(),
+            beeped_segment_ids: Vec::new(),
+            cut_spans: Vec::new(),
+        };
+
+        store.save_workspace_state(&ws_a).unwrap();
+        store.save_workspace_state(&ws_b).unwrap();
+
+        let loaded = store.load_workspace_state(project_a.id).unwrap().unwrap();
+        assert_eq!(loaded.project_id, project_a.id);
+        assert_eq!(loaded.transcript.segments.len(), 1);
+        assert_eq!(loaded.transcript.segments[0].text, "Hello, world!");
+        assert_eq!(loaded.tracks.len(), 1);
+        assert_eq!(loaded.beeped_segment_ids, vec![seg_id.to_string()]);
+        assert_eq!(loaded.cut_spans.len(), 1);
+        assert_eq!(loaded.cut_spans[0].reason, CutReason::Silence);
+
+        // Upsert updates existing workspace state in place.
+        ws_a.cut_spans[0].enabled = false;
+        store.save_workspace_state(&ws_a).unwrap();
+        let reloaded = store.load_workspace_state(project_a.id).unwrap().unwrap();
+        assert!(!reloaded.cut_spans[0].enabled);
+
+        // Deleting project A cascades to its workspace while leaving project B intact.
+        store.delete_project(project_a.id).unwrap();
+        assert!(store.load_workspace_state(project_a.id).unwrap().is_none());
+        let remaining = store.list_projects().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, project_b.id);
+        assert!(store.load_workspace_state(project_b.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn sqlite_store_face_whitelist_info_delete_and_telemetry_clear() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        store
+            .upsert_face_whitelist(&WhitelistedFace {
+                id: "creator-1".into(),
+                label: "Host".into(),
+                embedding: vec![0.1; 128],
+            })
+            .unwrap();
+        store
+            .upsert_face_whitelist(&WhitelistedFace {
+                id: "guest-1".into(),
+                label: "Co-host".into(),
+                embedding: vec![0.5, 0.5, 0.5, 0.5],
+            })
+            .unwrap();
+
+        let infos = store.list_face_whitelist_info().unwrap();
+        assert_eq!(
+            infos,
+            vec![
+                WhitelistedFaceInfo {
+                    id: "creator-1".into(),
+                    label: "Host".into(),
+                    embedding_dim: 128,
+                },
+                WhitelistedFaceInfo {
+                    id: "guest-1".into(),
+                    label: "Co-host".into(),
+                    embedding_dim: 4,
+                },
+            ]
+        );
+
+        store.delete_face_whitelist("creator-1").unwrap();
+        let infos_after = store.list_face_whitelist_info().unwrap();
+        assert_eq!(infos_after.len(), 1);
+        assert_eq!(infos_after[0].id, "guest-1");
+
+        // Deleting a non-existent face ID is a clean no-op.
+        store.delete_face_whitelist("missing-id").unwrap();
+        assert_eq!(store.list_face_whitelist_info().unwrap().len(), 1);
+
+        for i in 0..3 {
+            store
+                .enqueue_text_diff(&EditDiff {
+                    raw_asr: format!("raw {i}"),
+                    llm_draft: None,
+                    user_final: format!("fixed {i}"),
+                    edit_type: EditType::WordFix,
+                    audio_clip_ref: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(store.pending_telemetry_count().unwrap(), 3);
+
+        let cleared = store.clear_telemetry_queue().unwrap();
+        assert_eq!(cleared, 3);
+        assert_eq!(store.pending_telemetry_count().unwrap(), 0);
+        assert_eq!(store.clear_telemetry_queue().unwrap(), 0);
     }
 }

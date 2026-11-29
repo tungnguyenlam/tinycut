@@ -3,11 +3,16 @@ import {
   Show,
   createEffect,
   createMemo,
+  createSignal,
   onCleanup,
   onMount,
   type Component,
 } from "solid-js";
-import type { RedactionTrack } from "../bindings";
+import type {
+  NormalizedBox,
+  RedactionKind,
+  RedactionTrack,
+} from "../bindings";
 import { commands, convertFileSrc, isTauriRuntime } from "../bridge";
 import {
   formatSmpte,
@@ -33,12 +38,50 @@ interface RenderedTrackHit {
   interp: InterpolatedBox;
 }
 
-function trackColor(track: RedactionTrack, isRejected: boolean): string {
-  if (isRejected || (!track.enabled && !track.whitelisted)) {
-    return "rgba(180, 186, 198, 0.75)";
-  }
-  if (track.whitelisted) return "#34d399";
-  switch (track.kind) {
+type ResizeCorner = "nw" | "ne" | "sw" | "se";
+
+type CanvasDragState =
+  | {
+      kind: "draw";
+      maskKind: RedactionKind;
+      pointerId: number;
+      startX: number;
+      startY: number;
+      curX: number;
+      curY: number;
+    }
+  | {
+      kind: "move";
+      pointerId: number;
+      trackId: number;
+      frameIndex: number;
+      origRaw: NormalizedBox;
+      startClientX: number;
+      startClientY: number;
+      undoPushed: boolean;
+    }
+  | {
+      kind: "resize";
+      corner: ResizeCorner;
+      pointerId: number;
+      trackId: number;
+      frameIndex: number;
+      origRaw: NormalizedBox;
+      startClientX: number;
+      startClientY: number;
+      undoPushed: boolean;
+    };
+
+const MIN_BOX_SIZE = 0.02;
+const MIN_DRAW_SIZE = 0.015;
+const HANDLE_HIT_RADIUS_PX = 10;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function kindColor(kind: RedactionKind): string {
+  switch (kind) {
     case "license_plate":
       return "#f59e0b";
     case "face":
@@ -47,6 +90,48 @@ function trackColor(track: RedactionTrack, isRejected: boolean): string {
     case "qr_code":
       return "#a855f7";
   }
+}
+
+function kindDisplayName(kind: RedactionKind): string {
+  switch (kind) {
+    case "license_plate":
+      return "Plate";
+    case "face":
+      return "Face";
+    case "screen_pii":
+      return "Screen PII";
+    case "qr_code":
+      return "QR";
+  }
+}
+
+function upsertTrackKeyframe(
+  track: RedactionTrack,
+  frameIndex: number,
+  bbox: NormalizedBox
+): RedactionTrack {
+  const existingIdx = track.keyframes.findIndex(
+    (kf) => kf.frame_index === frameIndex
+  );
+  if (existingIdx >= 0) {
+    const nextKfs = track.keyframes.map((kf, i) =>
+      i === existingIdx ? { ...kf, bbox } : kf
+    );
+    return { ...track, keyframes: nextKfs };
+  }
+  const nextKfs = [
+    ...track.keyframes,
+    { frame_index: frameIndex, bbox, confidence: 1.0 },
+  ].sort((a, b) => a.frame_index - b.frame_index);
+  return { ...track, keyframes: nextKfs };
+}
+
+function trackColor(track: RedactionTrack, isRejected: boolean): string {
+  if (isRejected || (!track.enabled && !track.whitelisted)) {
+    return "rgba(180, 186, 198, 0.75)";
+  }
+  if (track.whitelisted) return "#34d399";
+  return kindColor(track.kind);
 }
 
 function trackKindLabel(track: RedactionTrack): string {
@@ -68,9 +153,13 @@ export const Stage: Component = () => {
   let canvasEl: HTMLCanvasElement | undefined;
   let viewportEl: HTMLDivElement | undefined;
   let lastHits: RenderedTrackHit[] = [];
+  let dragState: CanvasDragState | null = null;
+  const [canvasCursor, setCanvasCursor] = createSignal<string>("pointer");
 
   const fps = () => Math.max(1, state.project().media.fps);
   const currentFrame = () => msToFrame(state.currentMs(), fps());
+  const totalFrames = () =>
+    Math.max(1, msToFrame(state.project().media.duration_ms, fps()));
 
   const videoSrc = createMemo(() => {
     if (state.isDemoMedia()) return null;
@@ -319,6 +408,43 @@ export const Stage: Component = () => {
     }
 
     lastHits = hits;
+
+    // 6. Live Dashed Manual Mask Preview while dragging in draw mode
+    if (dragState && dragState.kind === "draw") {
+      const dx1 = Math.min(dragState.startX, dragState.curX);
+      const dy1 = Math.min(dragState.startY, dragState.curY);
+      const dx2 = Math.max(dragState.startX, dragState.curX);
+      const dy2 = Math.max(dragState.startY, dragState.curY);
+      const rx = dx1 * rect.width;
+      const ry = dy1 * rect.height;
+      const rw = (dx2 - dx1) * rect.width;
+      const rh = (dy2 - dy1) * rect.height;
+      const drawColor = kindColor(dragState.maskKind);
+
+      ctx.save();
+      ctx.fillStyle = "rgba(10, 132, 255, 0.16)";
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeStyle = drawColor;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.setLineDash([]);
+
+      const previewLabel = `New ${kindDisplayName(dragState.maskKind)}`;
+      ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const tm = ctx.measureText(previewLabel);
+      const tagW = tm.width + 10;
+      const tagH = 16;
+      const tagY = ry >= tagH + 4 ? ry - tagH - 3 : ry + 3;
+      ctx.fillStyle = drawColor;
+      ctx.beginPath();
+      ctx.roundRect(rx, tagY, tagW, tagH, 4);
+      ctx.fill();
+      ctx.fillStyle = dragState.maskKind === "face" ? "#ffffff" : "#0b0d10";
+      ctx.fillText(previewLabel, rx + 5, tagY + 11.5);
+      ctx.restore();
+    }
+
     ctx.restore();
   }
 
@@ -370,13 +496,289 @@ export const Stage: Component = () => {
     return null;
   }
 
+  function hitTestSelectedCorner(
+    clientX: number,
+    clientY: number
+  ): { hit: RenderedTrackHit; corner: ResizeCorner } | null {
+    const canvas = canvasEl;
+    const selectedId = state.selectedTrackId();
+    if (!canvas || selectedId === null) return null;
+    const hit = lastHits.find((h) => h.track.track_id === selectedId);
+    if (!hit) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const p = hit.interp.padded;
+    const corners: [ResizeCorner, number, number][] = [
+      ["nw", p.x * rect.width, p.y * rect.height],
+      ["ne", (p.x + p.w) * rect.width, p.y * rect.height],
+      ["sw", p.x * rect.width, (p.y + p.h) * rect.height],
+      ["se", (p.x + p.w) * rect.width, (p.y + p.h) * rect.height],
+    ];
+    for (const [corner, cx, cy] of corners) {
+      if (Math.hypot(px - cx, py - cy) <= HANDLE_HIT_RADIUS_PX) {
+        return { hit, corner };
+      }
+    }
+    return null;
+  }
+
+  function cursorForCorner(corner: ResizeCorner): string {
+    return corner === "nw" || corner === "se" ? "nwse-resize" : "nesw-resize";
+  }
+
+  function releaseCanvasPointer(
+    el: HTMLCanvasElement,
+    pointerId: number
+  ): void {
+    try {
+      if (el.hasPointerCapture(pointerId)) {
+        el.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore if pointer capture already released
+    }
+  }
+
+  function onCanvasPointerDown(e: PointerEvent & { currentTarget: HTMLCanvasElement }): void {
+    if (e.button !== 0) return;
+    const canvas = e.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const drawKind = state.drawingMaskKind();
+    if (drawKind !== null) {
+      const nx = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+      const ny = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+      dragState = {
+        kind: "draw",
+        maskKind: drawKind,
+        pointerId: e.pointerId,
+        startX: nx,
+        startY: ny,
+        curX: nx,
+        curY: ny,
+      };
+      canvas.setPointerCapture(e.pointerId);
+      setCanvasCursor("crosshair");
+      return;
+    }
+
+    // 1. Check corner handles of currently selected visible track first
+    const cornerHit = hitTestSelectedCorner(e.clientX, e.clientY);
+    if (cornerHit) {
+      dragState = {
+        kind: "resize",
+        corner: cornerHit.corner,
+        pointerId: e.pointerId,
+        trackId: cornerHit.hit.track.track_id,
+        frameIndex: currentFrame(),
+        origRaw: { ...cornerHit.hit.interp.raw },
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        undoPushed: false,
+      };
+      canvas.setPointerCapture(e.pointerId);
+      setCanvasCursor(cursorForCorner(cornerHit.corner));
+      return;
+    }
+
+    // 2. Else check hit against any visible track -> select & start move
+    const hit = hitTestTrack(e.clientX, e.clientY);
+    if (hit) {
+      state.setSelectedTrackId(hit.track.track_id);
+      state.setMode("shield");
+      dragState = {
+        kind: "move",
+        pointerId: e.pointerId,
+        trackId: hit.track.track_id,
+        frameIndex: currentFrame(),
+        origRaw: { ...hit.interp.raw },
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        undoPushed: false,
+      };
+      canvas.setPointerCapture(e.pointerId);
+      setCanvasCursor("grabbing");
+      return;
+    }
+
+    // 3. Clicked empty background -> deselect
+    state.setSelectedTrackId(null);
+  }
+
+  function onCanvasPointerMove(e: PointerEvent & { currentTarget: HTMLCanvasElement }): void {
+    const canvas = e.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const drag = dragState;
+    if (!drag) {
+      if (state.drawingMaskKind() !== null) {
+        setCanvasCursor("crosshair");
+        return;
+      }
+      const cornerHit = hitTestSelectedCorner(e.clientX, e.clientY);
+      if (cornerHit) {
+        setCanvasCursor(cursorForCorner(cornerHit.corner));
+        return;
+      }
+      const hit = hitTestTrack(e.clientX, e.clientY);
+      setCanvasCursor(hit ? "move" : "pointer");
+      return;
+    }
+
+    if (drag.pointerId !== e.pointerId) return;
+
+    if (drag.kind === "draw") {
+      drag.curX = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+      drag.curY = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+      return;
+    }
+
+    const dxPx = e.clientX - drag.startClientX;
+    const dyPx = e.clientY - drag.startClientY;
+    if (!drag.undoPushed) {
+      if (Math.hypot(dxPx, dyPx) <= 3) return;
+      state.pushUndo();
+      drag.undoPushed = true;
+    }
+
+    const dnx = dxPx / rect.width;
+    const dny = dyPx / rect.height;
+    let nextBox: NormalizedBox;
+
+    if (drag.kind === "move") {
+      const w = clamp(drag.origRaw.w, MIN_BOX_SIZE, 1);
+      const h = clamp(drag.origRaw.h, MIN_BOX_SIZE, 1);
+      const x = clamp(drag.origRaw.x + dnx, 0, 1 - w);
+      const y = clamp(drag.origRaw.y + dny, 0, 1 - h);
+      nextBox = { x, y, w, h };
+    } else {
+      const origLeft = drag.origRaw.x;
+      const origTop = drag.origRaw.y;
+      const origRight = drag.origRaw.x + drag.origRaw.w;
+      const origBottom = drag.origRaw.y + drag.origRaw.h;
+
+      let left = origLeft;
+      let top = origTop;
+      let right = origRight;
+      let bottom = origBottom;
+
+      if (drag.corner === "nw" || drag.corner === "sw") {
+        left = clamp(origLeft + dnx, 0, origRight - MIN_BOX_SIZE);
+      } else {
+        right = clamp(origRight + dnx, origLeft + MIN_BOX_SIZE, 1);
+      }
+      if (drag.corner === "nw" || drag.corner === "ne") {
+        top = clamp(origTop + dny, 0, origBottom - MIN_BOX_SIZE);
+      } else {
+        bottom = clamp(origBottom + dny, origTop + MIN_BOX_SIZE, 1);
+      }
+
+      nextBox = {
+        x: left,
+        y: top,
+        w: Math.max(MIN_BOX_SIZE, right - left),
+        h: Math.max(MIN_BOX_SIZE, bottom - top),
+      };
+    }
+
+    const targetTrackId = drag.trackId;
+    const targetFrame = drag.frameIndex;
+    state.setTracks((prev) =>
+      prev.map((tr) =>
+        tr.track_id === targetTrackId
+          ? upsertTrackKeyframe(tr, targetFrame, nextBox)
+          : tr
+      )
+    );
+  }
+
+  function onCanvasPointerUp(e: PointerEvent & { currentTarget: HTMLCanvasElement }): void {
+    const canvas = e.currentTarget;
+    const drag = dragState;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+
+    dragState = null;
+    releaseCanvasPointer(canvas, e.pointerId);
+
+    if (drag.kind === "draw") {
+      const x = Math.min(drag.startX, drag.curX);
+      const y = Math.min(drag.startY, drag.curY);
+      const w = Math.abs(drag.curX - drag.startX);
+      const h = Math.abs(drag.curY - drag.startY);
+
+      if (w > MIN_DRAW_SIZE && h > MIN_DRAW_SIZE) {
+        const bbox: NormalizedBox = {
+          x: clamp(x, 0, 1 - MIN_BOX_SIZE),
+          y: clamp(y, 0, 1 - MIN_BOX_SIZE),
+          w: clamp(w, MIN_BOX_SIZE, 1 - x),
+          h: clamp(h, MIN_BOX_SIZE, 1 - y),
+        };
+        const startFrame = currentFrame();
+        const endFrame = Math.min(
+          totalFrames(),
+          startFrame + Math.round(fps() * 3)
+        );
+        const newTrackId =
+          state.tracks().reduce((maxId, t) => Math.max(maxId, t.track_id), 0) + 1;
+        const keyframes =
+          endFrame > startFrame
+            ? [
+                { frame_index: startFrame, bbox, confidence: 1.0 },
+                { frame_index: endFrame, bbox: { ...bbox }, confidence: 1.0 },
+              ]
+            : [{ frame_index: startFrame, bbox, confidence: 1.0 }];
+
+        const newTrack: RedactionTrack = {
+          track_id: newTrackId,
+          kind: drag.maskKind,
+          enabled: true,
+          whitelisted: false,
+          keyframes,
+        };
+
+        state.pushUndo();
+        state.setTracks((prev) => [...prev, newTrack]);
+        state.setSelectedTrackId(newTrackId);
+        state.setMode("shield");
+        state.setDrawingMaskKind(null);
+        setCanvasCursor("pointer");
+        state.notify(
+          "success",
+          `Added manual ${kindDisplayName(drag.maskKind)} mask #${newTrackId}`
+        );
+      } else {
+        setCanvasCursor("crosshair");
+      }
+      return;
+    }
+
+    setCanvasCursor("pointer");
+  }
+
+  function onCanvasPointerCancel(e: PointerEvent & { currentTarget: HTMLCanvasElement }): void {
+    const drag = dragState;
+    if (drag && drag.pointerId === e.pointerId) {
+      dragState = null;
+      releaseCanvasPointer(e.currentTarget, e.pointerId);
+      setCanvasCursor(state.drawingMaskKind() !== null ? "crosshair" : "pointer");
+    }
+  }
+
   function toggleWhitelist(trackId: number): void {
+    const targetTrack = state
+      .tracks()
+      .find((t) => t.track_id === trackId && t.kind === "face");
+    if (!targetTrack) return;
+
     state.pushUndo();
-    let becomingWl = false;
+    const becomingWl = !targetTrack.whitelisted;
     state.setTracks((prev) =>
       prev.map((t) => {
         if (t.track_id === trackId && t.kind === "face") {
-          becomingWl = !t.whitelisted;
           return { ...t, whitelisted: becomingWl, enabled: !becomingWl };
         }
         return t;
@@ -387,8 +789,18 @@ export const Stage: Component = () => {
       state.notify("success", `Face #${trackId} saved to Creator Whitelist`);
       if (isTauriRuntime()) {
         void commands
-          .whitelistCreatorFace(`creator-${trackId}`, "Host", [0.6, 0.8])
-          .catch(() => {});
+          .whitelistFaceFromTrack(state.project().media, targetTrack, "Host")
+          .then((updated) => {
+            state.setWhitelistedFaces(updated);
+          })
+          .catch((e) => {
+            if (!state.isDemoMedia()) {
+              state.notify(
+                "warning",
+                `Face #${trackId} whitelisted in project (SFace: ${String(e)})`
+              );
+            }
+          });
       }
     } else {
       state.setTrackVerdicts((v) => {
@@ -429,7 +841,7 @@ export const Stage: Component = () => {
         {/* Hover-revealed Minimal Stage HUD */}
         <div
           class={
-            state.showViewMenu()
+            state.showViewMenu() || state.drawingMaskKind() !== null
               ? "tc-stage-hud tc-stage-hud--pinned"
               : "tc-stage-hud tc-stage-hud--hoverable"
           }
@@ -443,6 +855,17 @@ export const Stage: Component = () => {
                 <IconLock />
                 NDA
               </span>
+            </Show>
+            <Show when={state.drawingMaskKind()}>
+              {(drawKind) => (
+                <button
+                  class="tc-hud-chip tc-hud-chip--btn"
+                  title="Click or press Esc to exit manual mask draw mode"
+                  onClick={() => state.setDrawingMaskKind(null)}
+                >
+                  Draw {kindDisplayName(drawKind())} · Esc to cancel
+                </button>
+              )}
             </Show>
           </div>
 
@@ -610,16 +1033,26 @@ export const Stage: Component = () => {
           <canvas
             ref={canvasEl}
             class="tc-redaction-canvas"
-            onClick={(e) => {
-              const hit = hitTestTrack(e.clientX, e.clientY);
-              if (hit) {
-                state.setSelectedTrackId(hit.track.track_id);
-                state.setMode("shield");
-              } else {
-                state.setSelectedTrackId(null);
+            style={{
+              cursor:
+                state.drawingMaskKind() !== null
+                  ? "crosshair"
+                  : canvasCursor(),
+            }}
+            onPointerDown={onCanvasPointerDown}
+            onPointerMove={onCanvasPointerMove}
+            onPointerUp={onCanvasPointerUp}
+            onPointerCancel={onCanvasPointerCancel}
+            onLostPointerCapture={(e) => {
+              if (dragState && dragState.pointerId === e.pointerId) {
+                dragState = null;
+                setCanvasCursor(
+                  state.drawingMaskKind() !== null ? "crosshair" : "pointer"
+                );
               }
             }}
             onDblClick={(e) => {
+              if (state.drawingMaskKind() !== null) return;
               const hit = hitTestTrack(e.clientX, e.clientY);
               if (hit && hit.track.kind === "face") {
                 toggleWhitelist(hit.track.track_id);
@@ -628,7 +1061,7 @@ export const Stage: Component = () => {
           />
 
           {/* Floating Quick-Action Pill for Selected Track */}
-          <Show when={selectedVisibleTrack()}>
+          <Show when={state.drawingMaskKind() === null && selectedVisibleTrack()}>
             {(sel) => {
               const p = () => sel().interp.padded;
               const t = () => sel().track;

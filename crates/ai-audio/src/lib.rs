@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 #[cfg(any(feature = "whisper", feature = "vad-onnx"))]
 use tinycut_core_domain::DomainError;
 use tinycut_core_domain::{
-    DomainResult, EditDiff, EditType, GlossaryEntry, MediaRef, ModelType, Transcript,
-    TranscriptSegment,
+    CutReason, CutSpan, DomainResult, EditDiff, EditType, GlossaryEntry, MediaRef, ModelType,
+    Transcript, TranscriptSegment, WordTiming,
 };
 use tinycut_media_engine::{FfmpegMediaExtractor, MediaExtractor};
 use tinycut_model_hub::ModelManager;
@@ -433,6 +434,64 @@ impl LocalAudioEngine {
         detect_silences_pcm16k(pcm_16k, 0.015, min_silence_ms)
     }
 
+    /// Detects silence spans directly from a `MediaRef` and maps them to enabled [`CutSpan`]s.
+    ///
+    /// When `media.path` exists on disk, extracts 16 kHz mono PCM via `FfmpegMediaExtractor`
+    /// and runs [`Self::detect_silences`]. For virtual/demo `MediaRef`s not backed by a file
+    /// on disk, returns deterministic synthetic silence spans within `media.duration_ms` when
+    /// the duration exceeds 2 seconds.
+    pub fn detect_silences_for_media(
+        &self,
+        media: &MediaRef,
+        min_silence_ms: u64,
+    ) -> DomainResult<Vec<CutSpan>> {
+        let threshold_ms = min_silence_ms.max(150);
+        if Path::new(&media.path).exists() {
+            let pcm = FfmpegMediaExtractor::default().extract_pcm_16k(media)?;
+            let silences = self.detect_silences(&pcm, threshold_ms);
+            return Ok(silences
+                .into_iter()
+                .map(|s| CutSpan {
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    reason: CutReason::Silence,
+                    enabled: true,
+                })
+                .collect());
+        }
+
+        if media.duration_ms <= 2_000 {
+            return Ok(Vec::new());
+        }
+
+        let span_len = threshold_ms.max(450);
+        let mut synthetic = Vec::new();
+
+        let s1_start = (media.duration_ms * 30) / 100;
+        let s1_end = s1_start.saturating_add(span_len);
+        if s1_end < media.duration_ms {
+            synthetic.push(CutSpan {
+                start_ms: s1_start,
+                end_ms: s1_end,
+                reason: CutReason::Silence,
+                enabled: true,
+            });
+        }
+
+        let s2_start = (media.duration_ms * 65) / 100;
+        let s2_end = s2_start.saturating_add(span_len);
+        if s2_start > s1_end && s2_end < media.duration_ms {
+            synthetic.push(CutSpan {
+                start_ms: s2_start,
+                end_ms: s2_end,
+                reason: CutReason::Silence,
+                enabled: true,
+            });
+        }
+
+        Ok(synthetic)
+    }
+
     /// Runs local transcription:
     /// 1. Extracts 16 kHz mono PCM via `FfmpegMediaExtractor` when `media.path` exists.
     /// 2. Runs `whisper-rs` (`ggml-base-q5_1.bin`) when installed.
@@ -625,6 +684,238 @@ impl LocalAudioEngine {
     }
 }
 
+fn normalize_tokens(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|token| {
+            token
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Detects consecutive repeated takes and truncated false starts in a [`Transcript`].
+///
+/// Two consecutive segments separated by at most 4000 ms trigger a [`CutReason::RepeatedTake`]
+/// cut on the earlier segment when either:
+/// - Their normalized token Jaccard similarity is `>= similarity_threshold`, or
+/// - The earlier segment has at least 2 words and at least 70% of its words match the start
+///   of the following segment.
+pub fn detect_repeated_takes(transcript: &Transcript, similarity_threshold: f32) -> Vec<CutSpan> {
+    const MAX_TAKE_GAP_MS: u64 = 4_000;
+    const FALSE_START_PREFIX_RATIO: f32 = 0.70;
+
+    let threshold = if similarity_threshold.is_finite() {
+        similarity_threshold.clamp(0.0, 1.0)
+    } else {
+        0.65
+    };
+
+    let mut cuts = Vec::new();
+    for pair in transcript.segments.windows(2) {
+        let prev = &pair[0];
+        let next = &pair[1];
+        if prev.end_ms <= prev.start_ms {
+            continue;
+        }
+        let gap_ms = next.start_ms.saturating_sub(prev.end_ms);
+        if gap_ms > MAX_TAKE_GAP_MS {
+            continue;
+        }
+
+        let prev_tokens = normalize_tokens(&prev.text);
+        let next_tokens = normalize_tokens(&next.text);
+        if prev_tokens.is_empty() || next_tokens.is_empty() {
+            continue;
+        }
+
+        let prev_set: HashSet<&str> = prev_tokens.iter().map(String::as_str).collect();
+        let next_set: HashSet<&str> = next_tokens.iter().map(String::as_str).collect();
+        let intersection = prev_set.intersection(&next_set).count();
+        let union = prev_set.union(&next_set).count();
+        let jaccard = intersection as f32 / union.max(1) as f32;
+
+        let prefix_matches = prev_tokens
+            .iter()
+            .zip(next_tokens.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+        let is_false_start = prev_tokens.len() >= 2
+            && (prefix_matches as f32 / prev_tokens.len() as f32) >= FALSE_START_PREFIX_RATIO;
+
+        if jaccard >= threshold || is_false_start {
+            cuts.push(CutSpan {
+                start_ms: prev.start_ms,
+                end_ms: prev.end_ms,
+                reason: CutReason::RepeatedTake,
+                enabled: true,
+            });
+        }
+    }
+
+    cuts
+}
+
+fn normalize_enabled_cuts(cuts: &[CutSpan], max_duration_ms: Option<u64>) -> Vec<(u64, u64)> {
+    let mut intervals: Vec<(u64, u64)> = cuts
+        .iter()
+        .filter(|c| c.enabled && c.end_ms > c.start_ms)
+        .filter_map(|c| {
+            let (start, end) = match max_duration_ms {
+                Some(limit) => (c.start_ms.min(limit), c.end_ms.min(limit)),
+                None => (c.start_ms, c.end_ms),
+            };
+            (end > start).then_some((start, end))
+        })
+        .collect();
+
+    if intervals.is_empty() {
+        return intervals;
+    }
+
+    intervals.sort_unstable_by_key(|&(start, end)| (start, end));
+
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+/// Computes sorted, non-empty `(start_ms, end_ms)` timeline keep ranges over `[0, duration_ms]`
+/// after removing all enabled [`CutSpan`]s.
+pub fn compute_keep_ranges(duration_ms: u64, cuts: &[CutSpan]) -> Vec<(u64, u64)> {
+    if duration_ms == 0 {
+        return Vec::new();
+    }
+
+    let merged_cuts = normalize_enabled_cuts(cuts, Some(duration_ms));
+    if merged_cuts.is_empty() {
+        return vec![(0, duration_ms)];
+    }
+
+    let mut keep = Vec::new();
+    let mut cursor = 0_u64;
+    for (cut_start, cut_end) in merged_cuts {
+        if cut_start > cursor {
+            keep.push((cursor, cut_start));
+        }
+        cursor = cursor.max(cut_end);
+    }
+    if duration_ms > cursor {
+        keep.push((cursor, duration_ms));
+    }
+    keep
+}
+
+fn cut_time_before(ts_ms: u64, merged_cuts: &[(u64, u64)]) -> u64 {
+    let mut removed = 0_u64;
+    for &(start, end) in merged_cuts {
+        if end <= ts_ms {
+            removed = removed.saturating_add(end - start);
+        } else if start < ts_ms {
+            removed = removed.saturating_add(ts_ms - start);
+            break;
+        } else {
+            break;
+        }
+    }
+    removed
+}
+
+fn remap_timestamp(ts_ms: u64, merged_cuts: &[(u64, u64)]) -> u64 {
+    ts_ms.saturating_sub(cut_time_before(ts_ms, merged_cuts))
+}
+
+fn cut_overlap_ms(start_ms: u64, end_ms: u64, merged_cuts: &[(u64, u64)]) -> u64 {
+    let mut overlap = 0_u64;
+    for &(cut_start, cut_end) in merged_cuts {
+        if cut_end <= start_ms {
+            continue;
+        }
+        if cut_start >= end_ms {
+            break;
+        }
+        let lo = start_ms.max(cut_start);
+        let hi = end_ms.min(cut_end);
+        overlap = overlap.saturating_add(hi.saturating_sub(lo));
+    }
+    overlap
+}
+
+/// Remaps a [`Transcript`] onto the compacted post-cut timeline defined by enabled [`CutSpan`]s.
+///
+/// Segments that are at least 80% covered by enabled cuts are dropped. Surviving segments and
+/// all of their [`WordTiming`]s are shifted by preceding removed duration while guaranteeing
+/// `end_ms > start_ms`.
+pub fn remap_transcript_for_cuts(transcript: &Transcript, cuts: &[CutSpan]) -> Transcript {
+    let merged_cuts = normalize_enabled_cuts(cuts, None);
+    if merged_cuts.is_empty() {
+        return transcript.clone();
+    }
+
+    let mut segments = Vec::with_capacity(transcript.segments.len());
+    for seg in &transcript.segments {
+        let seg_dur = seg.end_ms.saturating_sub(seg.start_ms);
+        if seg_dur > 0 {
+            let covered = cut_overlap_ms(seg.start_ms, seg.end_ms, &merged_cuts);
+            if u128::from(covered) * 100 >= u128::from(seg_dur) * 80 {
+                continue;
+            }
+        } else if merged_cuts
+            .iter()
+            .any(|&(cs, ce)| seg.start_ms >= cs && seg.start_ms < ce)
+        {
+            continue;
+        }
+
+        let new_start = remap_timestamp(seg.start_ms, &merged_cuts);
+        let new_end = remap_timestamp(seg.end_ms, &merged_cuts).max(new_start.saturating_add(1));
+
+        let words = seg
+            .words
+            .iter()
+            .map(|w| {
+                let w_start = remap_timestamp(w.start_ms, &merged_cuts);
+                let w_end = remap_timestamp(w.end_ms, &merged_cuts).max(w_start.saturating_add(1));
+                WordTiming {
+                    word: w.word.clone(),
+                    start_ms: w_start,
+                    end_ms: w_end,
+                    confidence: w.confidence,
+                }
+            })
+            .collect();
+
+        segments.push(TranscriptSegment {
+            id: seg.id,
+            start_ms: new_start,
+            end_ms: new_end,
+            raw_asr: seg.raw_asr.clone(),
+            llm_draft: seg.llm_draft.clone(),
+            text: seg.text.clone(),
+            speaker: seg.speaker.clone(),
+            words,
+        });
+    }
+
+    Transcript {
+        locale: transcript.locale.clone(),
+        asr_model_version: transcript.asr_model_version.clone(),
+        llm_model_version: transcript.llm_model_version.clone(),
+        segments,
+    }
+}
+
 fn invert_silences(silences: &[SilenceSpan], total_ms: u64) -> Vec<SilenceSpan> {
     let mut speech = Vec::new();
     let mut cursor = 0_u64;
@@ -802,5 +1093,276 @@ mod tests {
             Some("deterministic-glossary-v1")
         );
         assert!(fixed_custom.segments[0].text.starts_with("Ờ, "));
+    }
+
+    #[test]
+    fn detect_silences_for_media_virtual_handles_short_and_long_media() {
+        let engine = LocalAudioEngine::new("whisper-base-q5_1", "qwen2.5-0.5b-instruct-q4_k_m");
+        let short_media = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/nonexistent/tinycut_short_virtual.mp4".into(),
+            duration_ms: 1_500,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+        assert!(
+            engine
+                .detect_silences_for_media(&short_media, 400)
+                .unwrap()
+                .is_empty()
+        );
+
+        let long_media = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/nonexistent/tinycut_long_virtual.mp4".into(),
+            duration_ms: 10_000,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+        let cuts = engine.detect_silences_for_media(&long_media, 400).unwrap();
+        assert_eq!(cuts.len(), 2);
+        for cut in &cuts {
+            assert_eq!(cut.reason, CutReason::Silence);
+            assert!(cut.enabled);
+            assert!(cut.end_ms > cut.start_ms);
+            assert!(cut.end_ms < long_media.duration_ms);
+            assert!(cut.end_ms - cut.start_ms >= 400);
+        }
+    }
+
+    #[test]
+    fn detects_repeated_takes_and_false_starts() {
+        let make_seg = |start_ms, end_ms, text: &str| TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms,
+            end_ms,
+            raw_asr: text.into(),
+            llm_draft: None,
+            text: text.into(),
+            speaker: None,
+            words: vec![],
+        };
+
+        let transcript = Transcript {
+            locale: "vi-VN".into(),
+            asr_model_version: "whisper-base-q5_1".into(),
+            llm_model_version: None,
+            segments: vec![
+                // Truncated false start (3/3 prefix match) -> cut
+                make_seg(0, 1_200, "Hôm nay mình,"),
+                // Full take, followed by near-duplicate retake -> cut
+                make_seg(1_500, 3_500, "Hôm nay mình review chiếc MacBook Air!"),
+                // Clean retake (high Jaccard with previous) -> keep
+                make_seg(4_000, 6_500, "Hôm nay mình review chiếc MacBook Air M4."),
+                // Distinct topic -> keep (also tests gap > 4000ms below)
+                make_seg(7_000, 9_000, "Pin dùng được cả ngày rất ấn tượng."),
+                // Same text, but gap is 5000ms (> 4000ms) -> should NOT cut previous
+                make_seg(14_000, 16_000, "Pin dùng được cả ngày rất ấn tượng."),
+            ],
+        };
+
+        let cuts = detect_repeated_takes(&transcript, 0.65);
+        assert_eq!(cuts.len(), 2);
+        assert_eq!(
+            cuts[0],
+            CutSpan {
+                start_ms: 0,
+                end_ms: 1_200,
+                reason: CutReason::RepeatedTake,
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            cuts[1],
+            CutSpan {
+                start_ms: 1_500,
+                end_ms: 3_500,
+                reason: CutReason::RepeatedTake,
+                enabled: true,
+            }
+        );
+    }
+
+    #[test]
+    fn computes_keep_ranges_with_merging_clamping_and_disabled_cuts() {
+        assert_eq!(compute_keep_ranges(0, &[]), Vec::<(u64, u64)>::new());
+        assert_eq!(compute_keep_ranges(10_000, &[]), vec![(0, 10_000)]);
+
+        let cuts = vec![
+            // Unsorted overlapping cuts
+            CutSpan {
+                start_ms: 4_000,
+                end_ms: 5_500,
+                reason: CutReason::Silence,
+                enabled: true,
+            },
+            CutSpan {
+                start_ms: 3_000,
+                end_ms: 4_200,
+                reason: CutReason::RepeatedTake,
+                enabled: true,
+            },
+            // Adjacent to merged [3000, 5500]
+            CutSpan {
+                start_ms: 5_500,
+                end_ms: 6_000,
+                reason: CutReason::Manual,
+                enabled: true,
+            },
+            // Disabled cut should be ignored
+            CutSpan {
+                start_ms: 1_000,
+                end_ms: 2_000,
+                reason: CutReason::Silence,
+                enabled: false,
+            },
+            // Exceeds duration -> clamped to 10_000
+            CutSpan {
+                start_ms: 9_000,
+                end_ms: 12_000,
+                reason: CutReason::Silence,
+                enabled: true,
+            },
+            // Degenerate zero-length cut -> ignored
+            CutSpan {
+                start_ms: 2_500,
+                end_ms: 2_500,
+                reason: CutReason::Manual,
+                enabled: true,
+            },
+        ];
+
+        assert_eq!(
+            compute_keep_ranges(10_000, &cuts),
+            vec![(0, 3_000), (6_000, 9_000)]
+        );
+
+        let full_cut = vec![CutSpan {
+            start_ms: 0,
+            end_ms: 10_000,
+            reason: CutReason::Manual,
+            enabled: true,
+        }];
+        assert!(compute_keep_ranges(10_000, &full_cut).is_empty());
+    }
+
+    #[test]
+    fn remaps_transcript_and_words_for_enabled_cuts() {
+        let seg1_id = Uuid::new_v4();
+        let seg2_id = Uuid::new_v4();
+        let seg3_id = Uuid::new_v4();
+
+        let transcript = Transcript {
+            locale: "vi-VN".into(),
+            asr_model_version: "whisper-base-q5_1".into(),
+            llm_model_version: Some("deterministic-glossary-v1".into()),
+            segments: vec![
+                // Segment 1: [0, 2000], untouched by cuts
+                TranscriptSegment {
+                    id: seg1_id,
+                    start_ms: 0,
+                    end_ms: 2_000,
+                    raw_asr: "xin chao".into(),
+                    llm_draft: None,
+                    text: "Xin chào".into(),
+                    speaker: Some("Host".into()),
+                    words: vec![
+                        WordTiming {
+                            word: "Xin".into(),
+                            start_ms: 0,
+                            end_ms: 800,
+                            confidence: 0.98,
+                        },
+                        WordTiming {
+                            word: "chào".into(),
+                            start_ms: 900,
+                            end_ms: 2_000,
+                            confidence: 0.96,
+                        },
+                    ],
+                },
+                // Segment 2: [2000, 4000], 85% covered by cut [2000, 3700] -> dropped
+                TranscriptSegment {
+                    id: seg2_id,
+                    start_ms: 2_000,
+                    end_ms: 4_000,
+                    raw_asr: "bad take".into(),
+                    llm_draft: None,
+                    text: "Bad take".into(),
+                    speaker: None,
+                    words: vec![],
+                },
+                // Segment 3: [4500, 7000], 500ms overlap with cut [4500, 5000] (20% < 80%) -> kept & remapped
+                // Preceding cut time: [2000, 3700] (1700ms) + [4500, 5000] (500ms)
+                // start 4500 -> 4500 - 1700 = 2800
+                // end   7000 -> 7000 - 2200 = 4800
+                TranscriptSegment {
+                    id: seg3_id,
+                    start_ms: 4_500,
+                    end_ms: 7_000,
+                    raw_asr: "good take".into(),
+                    llm_draft: None,
+                    text: "Good take".into(),
+                    speaker: None,
+                    words: vec![
+                        WordTiming {
+                            word: "Good".into(),
+                            start_ms: 4_600,
+                            end_ms: 4_900,
+                            confidence: 0.9,
+                        },
+                        WordTiming {
+                            word: "take".into(),
+                            start_ms: 5_200,
+                            end_ms: 6_800,
+                            confidence: 0.95,
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let cuts = vec![
+            CutSpan {
+                start_ms: 2_000,
+                end_ms: 3_700,
+                reason: CutReason::RepeatedTake,
+                enabled: true,
+            },
+            CutSpan {
+                start_ms: 4_500,
+                end_ms: 5_000,
+                reason: CutReason::Silence,
+                enabled: true,
+            },
+            // Disabled cut should not affect timestamps
+            CutSpan {
+                start_ms: 0,
+                end_ms: 1_000,
+                reason: CutReason::Manual,
+                enabled: false,
+            },
+        ];
+
+        let remapped = remap_transcript_for_cuts(&transcript, &cuts);
+        assert_eq!(remapped.segments.len(), 2);
+
+        assert_eq!(remapped.segments[0].id, seg1_id);
+        assert_eq!(remapped.segments[0].start_ms, 0);
+        assert_eq!(remapped.segments[0].end_ms, 2_000);
+        assert_eq!(remapped.segments[0].words[1].start_ms, 900);
+        assert_eq!(remapped.segments[0].words[1].end_ms, 2_000);
+
+        assert_eq!(remapped.segments[1].id, seg3_id);
+        assert_eq!(remapped.segments[1].start_ms, 2_800);
+        assert_eq!(remapped.segments[1].end_ms, 4_800);
+        // Word inside cut [4500, 5000] collapses to 2800..2801 so end_ms > start_ms holds
+        assert_eq!(remapped.segments[1].words[0].start_ms, 2_800);
+        assert!(remapped.segments[1].words[0].end_ms > remapped.segments[1].words[0].start_ms);
+        // Word after cuts: 5200 - 2200 = 3000, 6800 - 2200 = 4600
+        assert_eq!(remapped.segments[1].words[1].start_ms, 3_000);
+        assert_eq!(remapped.segments[1].words[1].end_ms, 4_600);
     }
 }
