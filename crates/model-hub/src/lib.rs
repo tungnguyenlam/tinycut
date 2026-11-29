@@ -1,11 +1,56 @@
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tinycut_core_domain::{
     DefaultModelSpec, DomainError, DomainResult, ModelInstallStatus, ModelManifest, ModelType,
     default_lightweight_models, default_model_manifest, default_model_spec,
 };
 use tokio::io::AsyncWriteExt;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_part_path(dir: &Path, filename: &str) -> PathBuf {
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{filename}.{}.{seq}.part", std::process::id()))
+}
+
+fn is_safe_parsed_url(url: &reqwest::Url) -> bool {
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => {
+            url.username().is_empty()
+                && url.password().is_none()
+                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_download_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim())
+        .map(|u| is_safe_parsed_url(&u))
+        .unwrap_or(false)
+}
+
+fn sha256_file_hex(path: &Path) -> DomainResult<String> {
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        DomainError::Storage(format!("failed to open {} for sha256 check: {e}", path.display()))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            DomainError::Storage(format!("failed to read {} for sha256 check: {e}", path.display()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
 
 /// Returns the process-wide shared ONNX Runtime [`ort::environment::Environment`].
 ///
@@ -15,6 +60,13 @@ use tokio::io::AsyncWriteExt;
 #[cfg(feature = "onnx")]
 pub fn shared_ort_environment() -> DomainResult<&'static ort::environment::Environment> {
     static ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if let Some(env) = ENV.get() {
+        return Ok(env);
+    }
+    let _guard = INIT_LOCK
+        .lock()
+        .map_err(|e| DomainError::Inference(format!("ort init lock poisoned: {e}")))?;
     if let Some(env) = ENV.get() {
         return Ok(env);
     }
@@ -59,8 +111,18 @@ impl ModelManager {
     }
 
     pub fn with_dir(models_dir: impl Into<PathBuf>) -> Self {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if !is_safe_parsed_url(attempt.url()) {
+                return attempt.error("unsafe redirect target (non-HTTPS/non-loopback)");
+            }
+            attempt.follow()
+        });
         let client = reqwest::Client::builder()
             .user_agent("tinycut/0.1")
+            .redirect(redirect_policy)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -134,14 +196,11 @@ impl ModelManager {
     }
 
     /// Validates an OTA manifest's artifact URLs and SHA-256 digests before applying it.
-    /// Allows `https://` URLs and loopback `http://127.0.0.1` / `http://localhost` for local dev.
+    /// Allows `https://` URLs and loopback `http://127.0.0.1` / `http://localhost` / `http://[::1]`
+    /// (with no embedded userinfo) for local dev.
     pub fn validate_manifest(manifest: &ModelManifest) -> DomainResult<()> {
         for artifact in &manifest.models {
-            let url = artifact.download_url.trim();
-            let is_safe_url = url.starts_with("https://")
-                || url.starts_with("http://127.0.0.1")
-                || url.starts_with("http://localhost");
-            if !is_safe_url {
+            if !is_safe_download_url(&artifact.download_url) {
                 return Err(DomainError::Storage(format!(
                     "manifest artifact {:?} has unsafe download_url: {}",
                     artifact.model_type, artifact.download_url
@@ -160,9 +219,14 @@ impl ModelManager {
 
     /// Polls a remote `/v1/models/manifest` endpoint, validates it, and persists a local cache copy.
     pub async fn fetch_remote_manifest(&self, manifest_url: &str) -> DomainResult<ModelManifest> {
+        if !is_safe_download_url(manifest_url) {
+            return Err(DomainError::Storage(format!(
+                "refusing to fetch manifest from unsafe URL: {manifest_url}"
+            )));
+        }
         let resp = self
             .client
-            .get(manifest_url)
+            .get(manifest_url.trim())
             .send()
             .await
             .map_err(|e| {
@@ -199,8 +263,9 @@ impl ModelManager {
         let json = serde_json::to_vec_pretty(manifest)
             .map_err(|e| DomainError::Storage(format!("failed serializing manifest: {e}")))?;
         let final_path = self.cached_manifest_path();
-        let tmp_path = self.models_dir.join("manifest.json.part");
+        let tmp_path = unique_part_path(&self.models_dir, "manifest.json");
         std::fs::write(&tmp_path, json).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
             DomainError::Storage(format!("failed writing {}: {e}", tmp_path.display()))
         })?;
         std::fs::rename(&tmp_path, &final_path).map_err(|e| {
@@ -225,13 +290,15 @@ impl ModelManager {
             .into_iter()
             .map(|mut spec| {
                 if let Some(ov) = manifest.models.iter().find(|a| a.model_type == spec.task) {
-                    if !ov.version.trim().is_empty() {
-                        spec.id = ov.version.clone();
+                    let version = ov.version.trim();
+                    if !version.is_empty() {
+                        spec.id = version.to_string();
                     }
-                    if !ov.download_url.trim().is_empty() {
-                        spec.download_url = ov.download_url.clone();
+                    let url = ov.download_url.trim();
+                    if !url.is_empty() {
+                        spec.download_url = url.to_string();
                     }
-                    spec.sha256 = ov.sha256.clone();
+                    spec.sha256 = ov.sha256.trim().to_string();
                     if ov.size_bytes > 0 {
                         spec.size_bytes = ov.size_bytes;
                     }
@@ -243,7 +310,8 @@ impl ModelManager {
     }
 
     /// Ensures the model for `task` is installed using an OTA `manifest` (verifying its SHA-256
-    /// digest before moving into place).
+    /// digest before moving into place, and re-downloading if an already-installed file does not
+    /// match the manifest's pinned SHA-256 digest).
     pub async fn ensure_model_from_manifest_with_progress<F>(
         &self,
         task: ModelType,
@@ -254,15 +322,28 @@ impl ModelManager {
         F: FnMut(u64, u64),
     {
         Self::validate_manifest(manifest)?;
-        if let Some(existing) = self.resolve_if_installed(task) {
-            return Ok(existing);
-        }
         let spec = Self::merge_manifest_specs(manifest)
             .into_iter()
             .find(|s| s.task == task)
             .ok_or_else(|| {
                 DomainError::Storage(format!("no model spec registered for {task:?}"))
             })?;
+        if let Some(existing) = self.resolve_if_installed(task) {
+            let expected_sha = spec.sha256.trim();
+            if expected_sha.is_empty() {
+                return Ok(existing);
+            }
+            if let Ok(actual_sha) = sha256_file_hex(&existing)
+                && actual_sha.eq_ignore_ascii_case(expected_sha)
+            {
+                return Ok(existing);
+            }
+            tracing::info!(
+                model_id = %spec.id,
+                path = %existing.display(),
+                "existing model digest differs from OTA manifest; downloading update"
+            );
+        }
         self.download_spec_with_progress(&spec, on_progress).await
     }
 
@@ -387,6 +468,13 @@ impl ModelManager {
     where
         F: FnMut(u64, u64),
     {
+        if !is_safe_download_url(&spec.download_url) {
+            return Err(DomainError::Storage(format!(
+                "refusing to download {} from unsafe URL: {}",
+                spec.id, spec.download_url
+            )));
+        }
+
         tokio::fs::create_dir_all(&self.models_dir)
             .await
             .map_err(|e| {
@@ -397,7 +485,7 @@ impl ModelManager {
             })?;
 
         let final_path = self.models_dir.join(&spec.filename);
-        let part_path = self.models_dir.join(format!("{}.part", spec.filename));
+        let part_path = unique_part_path(&self.models_dir, &spec.filename);
 
         tracing::info!(
             model_id = %spec.id,
@@ -408,7 +496,7 @@ impl ModelManager {
 
         let response = self
             .client
-            .get(&spec.download_url)
+            .get(spec.download_url.trim())
             .send()
             .await
             .map_err(|e| {
@@ -439,13 +527,26 @@ impl ModelManager {
         let mut stream = response.bytes_stream();
 
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| {
-                DomainError::Storage(format!("download stream error for {}: {e}", spec.id))
-            })?;
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(DomainError::Storage(format!(
+                        "download stream error for {}: {e}",
+                        spec.id
+                    )));
+                }
+            };
             hasher.update(&bytes);
-            file.write_all(&bytes).await.map_err(|e| {
-                DomainError::Storage(format!("failed writing {}: {e}", part_path.display()))
-            })?;
+            if let Err(e) = file.write_all(&bytes).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(DomainError::Storage(format!(
+                    "failed writing {}: {e}",
+                    part_path.display()
+                )));
+            }
             total_bytes += bytes.len() as u64;
             if let Some(pct_u64) =
                 (total_bytes.min(expected_bytes) * 100).checked_div(expected_bytes)
@@ -457,9 +558,13 @@ impl ModelManager {
                 }
             }
         }
-        file.flush()
-            .await
-            .map_err(|e| DomainError::Storage(format!("failed flushing model file: {e}")))?;
+        if let Err(e) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(DomainError::Storage(format!(
+                "failed flushing model file: {e}"
+            )));
+        }
         drop(file);
         on_progress(total_bytes, expected_bytes.max(total_bytes));
 
@@ -471,26 +576,26 @@ impl ModelManager {
             )));
         }
 
-        if !spec.sha256.is_empty() {
+        let expected_sha = spec.sha256.trim();
+        if !expected_sha.is_empty() {
             let digest = format!("{:x}", hasher.finalize());
-            if !digest.eq_ignore_ascii_case(&spec.sha256) {
+            if !digest.eq_ignore_ascii_case(expected_sha) {
                 let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(DomainError::Storage(format!(
                     "SHA-256 mismatch for {}: expected {}, got {}",
-                    spec.id, spec.sha256, digest
+                    spec.id, expected_sha, digest
                 )));
             }
         }
 
-        tokio::fs::rename(&part_path, &final_path)
-            .await
-            .map_err(|e| {
-                DomainError::Storage(format!(
-                    "failed to move {} into {}: {e}",
-                    part_path.display(),
-                    final_path.display()
-                ))
-            })?;
+        if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(DomainError::Storage(format!(
+                "failed to move {} into {}: {e}",
+                part_path.display(),
+                final_path.display()
+            )));
+        }
 
         Ok(final_path)
     }
@@ -624,10 +729,54 @@ mod tests {
         assert!(installed_path.is_file());
         assert_eq!(std::fs::read(&installed_path).unwrap(), payload);
 
-        // 4. Unsafe non-HTTPS non-loopback URL is rejected by manifest validator
-        let mut unsafe_manifest = fetched;
-        unsafe_manifest.models[0].download_url = "http://evil.example.com/model.onnx".into();
-        assert!(ModelManager::validate_manifest(&unsafe_manifest).is_err());
+        // 4. Unsafe non-HTTPS / spoofed loopback URLs are rejected by manifest validator
+        for bad_url in [
+            "http://evil.example.com/model.onnx",
+            "http://localhost.evil.com/model.onnx",
+            "http://127.0.0.1.nip.io/model.onnx",
+            "http://localhost@evil.com/model.onnx",
+            "file:///etc/passwd",
+        ] {
+            let mut unsafe_manifest = fetched.clone();
+            unsafe_manifest.models[0].download_url = bad_url.into();
+            assert!(
+                ModelManager::validate_manifest(&unsafe_manifest).is_err(),
+                "expected URL {bad_url} to be rejected"
+            );
+        }
+
+        // 5. Existing stale file on disk MUST be replaced when OTA manifest SHA-256 differs
+        let stale_payload = vec![0x11_u8; 2048];
+        std::fs::write(&installed_path, &stale_payload).unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let payload2 = vec![0xCD_u8; 2048];
+        let sha2 = format!("  {:x}\n", Sha256::digest(&payload2));
+        let payload2_server = payload2.clone();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload2_server.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&payload2_server).await.unwrap();
+        });
+        let mut updated_manifest = fetched;
+        updated_manifest.models[0].download_url = format!("http://{addr2}/weights/yunet_v2.onnx");
+        updated_manifest.models[0].sha256 = sha2;
+        let updated_path = mgr
+            .ensure_model_from_manifest_with_progress(
+                ModelType::FaceDetector,
+                &updated_manifest,
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&updated_path).unwrap(), payload2);
+        server2.await.unwrap();
 
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);

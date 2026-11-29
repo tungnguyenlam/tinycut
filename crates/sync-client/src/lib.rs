@@ -58,8 +58,32 @@ pub fn scrub_pii(input: &str) -> String {
     out.join(" ")
 }
 
+fn trim_token_delimiters(token: &str) -> &str {
+    token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | '.'
+                | ';'
+                | ':'
+                | ')'
+                | '('
+                | '"'
+                | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '!'
+                | '?'
+        )
+    })
+}
+
 fn is_numeric_sequence_token(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | '('));
+    let trimmed = trim_token_delimiters(token);
     let mut digits = 0usize;
     for ch in trimmed.chars() {
         if ch.is_ascii_digit() {
@@ -71,28 +95,57 @@ fn is_numeric_sequence_token(token: &str) -> bool {
     digits > 0
 }
 
-fn scrub_token(token: &str) -> String {
-    let trimmed = token.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | '('));
-    if trimmed.contains('@') && trimmed.contains('.') {
-        return "[REDACTED_EMAIL]".into();
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return "[REDACTED_URL]".into();
-    }
+fn is_secret_value(val: &str) -> bool {
+    let trimmed = trim_token_delimiters(val);
     let lower = trimmed.to_ascii_lowercase();
-    if (lower.starts_with("sk-") && trimmed.len() >= 12)
+    (lower.starts_with("sk-") && trimmed.len() >= 12)
         || lower.starts_with("pk_live_")
         || lower.starts_with("ghp_")
         || lower.starts_with("gho_")
         || lower.starts_with("aiza")
         || lower.starts_with("akia")
         || lower.starts_with("xoxb-")
+}
+
+fn scrub_value_kind(trimmed: &str) -> Option<&'static str> {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.contains("](http://")
+        || lower.contains("](https://")
     {
-        return "[REDACTED_KEY]".into();
+        return Some("[REDACTED_URL]");
+    }
+    if trimmed.contains('@') && trimmed.contains('.') {
+        return Some("[REDACTED_EMAIL]");
+    }
+    if is_secret_value(trimmed) {
+        return Some("[REDACTED_KEY]");
     }
     let digit_count = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
     if digit_count >= 9 {
-        return "[REDACTED_NUMBER]".into();
+        return Some("[REDACTED_NUMBER]");
+    }
+    None
+}
+
+fn scrub_token(token: &str) -> String {
+    let trimmed = trim_token_delimiters(token);
+    // Check `key=value` assignments first (e.g., `token=sk-1234567890abcdef`, `url=https://...`)
+    // unless the whole token is already a URL (which can contain query `=` parameters).
+    let lower = trimmed.to_ascii_lowercase();
+    let is_url = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.contains("](http://")
+        || lower.contains("](https://");
+    if !is_url && let Some((lhs, rhs)) = trimmed.split_once('=') {
+        let rhs_trimmed = trim_token_delimiters(rhs);
+        if let Some(redacted) = scrub_value_kind(rhs_trimmed) {
+            return format!("{lhs}={redacted}");
+        }
+    }
+    if let Some(redacted) = scrub_value_kind(trimmed) {
+        return redacted.into();
     }
     token.to_string()
 }
@@ -143,6 +196,35 @@ impl ApiEndpointConfig {
             self.endpoint(trimmed)
         }
     }
+}
+
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+fn is_safe_transport_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => {
+            url.username().is_empty()
+                && url.password().is_none()
+                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "cloud-boost")]
+fn is_same_origin(base_url: &str, target_url: &str) -> bool {
+    let (Ok(base), Ok(target)) = (
+        reqwest::Url::parse(base_url.trim()),
+        reqwest::Url::parse(target_url.trim()),
+    ) else {
+        return false;
+    };
+    base.scheme() == target.scheme()
+        && base.host_str() == target.host_str()
+        && base.port_or_known_default() == target.port_or_known_default()
 }
 
 #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
@@ -311,6 +393,11 @@ impl TelemetryClient {
             .map_err(|e| DomainError::Inference(format!("invalid slot response JSON: {e}")))?;
 
         let upload_url = self.endpoint.resolve_url(&slot.upload_url);
+        if !is_safe_transport_url(&upload_url) {
+            return Err(DomainError::Inference(format!(
+                "refusing hard-negative upload to unsafe URL: {upload_url}"
+            )));
+        }
         let put_resp = self
             .client
             .put(&upload_url)
@@ -506,7 +593,12 @@ impl CloudBoostBackend {
     {
         let payload = serde_json::to_vec(raw)
             .map_err(|e| DomainError::Inference(format!("failed serializing transcript: {e}")))?;
-        let duration_ms = raw.segments.last().map(|s| s.end_ms).unwrap_or(0);
+        let duration_ms = raw
+            .segments
+            .iter()
+            .map(|s| s.end_ms)
+            .max()
+            .unwrap_or(0);
         let req = CreateCloudBoostJobRequest {
             task: CloudBoostTaskKind::FixSubtitles,
             locale: if raw.locale.trim().is_empty() {
@@ -598,6 +690,11 @@ impl CloudBoostBackend {
 
         // Step 2: Upload compact smart proxy to presigned ephemeral upload_url.
         let upload_url = self.endpoint.resolve_url(&job.upload_url);
+        if !is_safe_transport_url(&upload_url) {
+            return Err(DomainError::Inference(format!(
+                "refusing smart proxy upload to unsafe URL: {upload_url}"
+            )));
+        }
         let put_resp = self
             .client
             .put(&upload_url)
@@ -617,12 +714,23 @@ impl CloudBoostBackend {
         }
 
         // Step 3: Stream SSE progress and final JSON result from stream_path.
+        // Only attach the Bearer auth_token when stream_url shares the exact origin of endpoint.base_url.
         let stream_url = self.endpoint.resolve_url(&job.stream_path);
+        if !is_safe_transport_url(&stream_url) {
+            return Err(DomainError::Inference(format!(
+                "refusing SSE stream from unsafe URL: {stream_url}"
+            )));
+        }
+        let stream_auth = if is_same_origin(&self.endpoint.base_url, &stream_url) {
+            self.endpoint.auth_token.as_deref()
+        } else {
+            None
+        };
         let sse_resp = with_optional_auth(
             self.client
                 .get(&stream_url)
                 .header("accept", "text/event-stream"),
-            self.endpoint.auth_token.as_deref(),
+            stream_auth,
         )
         .send()
         .await
@@ -637,38 +745,53 @@ impl CloudBoostBackend {
             )));
         }
 
-        let mut buffer = String::new();
-        let mut final_result: Option<T> = None;
+        let mut raw_buf: Vec<u8> = Vec::new();
         let mut byte_stream = sse_resp.bytes_stream();
 
         while let Some(chunk) = byte_stream.next().await {
             let bytes = chunk.map_err(|e| {
                 DomainError::Inference(format!("SSE stream read error for job {}: {e}", job.job_id))
             })?;
-            let text = String::from_utf8_lossy(&bytes);
-            buffer.push_str(&text.replace("\r\n", "\n"));
+            raw_buf.extend_from_slice(&bytes);
 
-            while let Some(sep_idx) = buffer.find("\n\n") {
-                let block = buffer[..sep_idx].to_string();
-                buffer.drain(..sep_idx + 2);
-                if let Some(res) = handle_sse_block::<T, _>(&block, &mut on_progress)? {
-                    final_result = Some(res);
+            while let Some((sep_idx, sep_len)) = find_sse_block_separator(&raw_buf) {
+                let block_bytes = raw_buf[..sep_idx].to_vec();
+                raw_buf.drain(..sep_idx + sep_len);
+                let block_text = String::from_utf8_lossy(&block_bytes).replace("\r\n", "\n");
+                if let Some(res) = handle_sse_block::<T, _>(&block_text, &mut on_progress)? {
+                    return Ok(res);
                 }
             }
         }
 
-        if !buffer.trim().is_empty()
-            && let Some(res) = handle_sse_block::<T, _>(&buffer, &mut on_progress)?
-        {
-            final_result = Some(res);
+        if !raw_buf.is_empty() {
+            let tail_text = String::from_utf8_lossy(&raw_buf).replace("\r\n", "\n");
+            if !tail_text.trim().is_empty()
+                && let Some(res) = handle_sse_block::<T, _>(&tail_text, &mut on_progress)?
+            {
+                return Ok(res);
+            }
         }
 
-        final_result.ok_or_else(|| {
-            DomainError::Inference(format!(
-                "cloud boost SSE stream for job {} closed without a result payload",
-                job.job_id
-            ))
-        })
+        Err(DomainError::Inference(format!(
+            "cloud boost SSE stream for job {} closed without a result payload",
+            job.job_id
+        )))
+    }
+}
+
+#[cfg(feature = "cloud-boost")]
+fn find_sse_block_separator(buf: &[u8]) -> Option<(usize, usize)> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
+    let crlf = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -793,6 +916,17 @@ mod tests {
             scrub_pii(spaced),
             "Năm 2026 gọi [REDACTED_NUMBER] hoặc [REDACTED_NUMBER] dùng token [REDACTED_KEY]"
         );
+
+        // Quoted/punctuated phones, key=value secrets, uppercase URLs, and markdown links must be scrubbed.
+        let edge_cases = r#"Gọi "0901 234 567" hoặc 0901 234 567! Xem HTTPS://secret.vn và [doc](https://private.vn/a) với token=sk-1234567890abcdef và 'ghp_xyz987654'"#;
+        let scrubbed_edge = scrub_pii(edge_cases);
+        assert!(!scrubbed_edge.contains("0901"));
+        assert!(!scrubbed_edge.contains("234"));
+        assert!(!scrubbed_edge.contains("secret.vn"));
+        assert!(!scrubbed_edge.contains("private.vn"));
+        assert!(!scrubbed_edge.contains("sk-1234567890abcdef"));
+        assert!(!scrubbed_edge.contains("ghp_xyz987654"));
+        assert!(scrubbed_edge.contains("token=[REDACTED_KEY]"));
     }
 
     #[test]
@@ -1142,5 +1276,127 @@ mod tests {
         assert!(err.to_string().contains("256x256px"));
 
         server.await.unwrap();
+    }
+
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn sse_preserves_split_vietnamese_utf8_crlf_and_strips_cross_origin_auth() {
+        use tinycut_core_domain::TranscriptSegment;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let api_base = format!("http://{api_addr}");
+
+        // Second listener on a different port simulates a cross-origin SSE host.
+        let stream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream_addr = stream_listener.local_addr().unwrap();
+        let cross_origin_stream_url = format!("http://{stream_addr}/events/job-utf8");
+
+        let expected_text = "Xin chào Việt Nam — thử nghiệm Tiếng Việt dấu nặng ệ ộ ự!";
+        let expected_transcript = Transcript {
+            locale: "vi-VN".into(),
+            asr_model_version: "cloud-v1".into(),
+            llm_model_version: None,
+            segments: vec![TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 0,
+                end_ms: 1500,
+                raw_asr: expected_text.into(),
+                llm_draft: None,
+                text: expected_text.into(),
+                speaker: None,
+                words: Vec::new(),
+            }],
+        };
+        let result_json = serde_json::to_string(&expected_transcript).unwrap();
+
+        let job_id = Uuid::new_v4();
+        let stream_url_for_api = cross_origin_stream_url.clone();
+        let api_server = tokio::spawn(async move {
+            // 1. POST /v1/jobs/cloud-boost
+            let (mut sock, _) = api_listener.accept().await.unwrap();
+            let (_m, _p, headers, _body) = read_http_request(&mut sock).await;
+            assert!(headers.to_ascii_lowercase().contains("authorization: bearer secret-token"));
+            let resp = serde_json::to_vec(&CreateCloudBoostJobResponse {
+                job_id,
+                upload_url: "/upload/job-utf8".into(),
+                stream_path: stream_url_for_api,
+                upload_expires_in_secs: 60,
+            })
+            .unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&resp).await.unwrap();
+
+            // 2. PUT /upload/job-utf8
+            let (mut sock, _) = api_listener.accept().await.unwrap();
+            let (_m, _p, _h, _b) = read_http_request(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let stream_server = tokio::spawn(async move {
+            let (mut sock, _) = stream_listener.accept().await.unwrap();
+            let (_m, _p, headers, _b) = read_http_request(&mut sock).await;
+            // Cross-origin stream MUST NOT receive the Bearer token.
+            assert!(
+                !headers.to_ascii_lowercase().contains("authorization:"),
+                "Bearer token leaked to cross-origin stream_path: {headers}"
+            );
+
+            let sse_payload = format!(
+                "event: progress\r\ndata: {{\"job_id\":\"{job_id}\",\"stage\":\"asr\",\"percent\":50,\"message\":\"Đang xử lý\"}}\r\n\r\nevent: result\r\ndata: {result_json}\r\n\r\n"
+            );
+            let raw = sse_payload.as_bytes();
+            // Chunked HTTP response splitting right through multi-byte UTF-8 and \r\n\r\n!
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            // Send 7-byte slices to guarantee splits across multi-byte UTF-8 chars and \r\n\r\n.
+            for piece in raw.chunks(7) {
+                let hdr = format!("{:x}\r\n", piece.len());
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(piece).await.unwrap();
+                sock.write_all(b"\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            // Deliberately keep socket open without sending terminal 0-chunk to verify immediate return!
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let backend = CloudBoostBackend::new(&api_base, Some("secret-token".into()));
+        let req = CreateCloudBoostJobRequest {
+            task: CloudBoostTaskKind::FixSubtitles,
+            locale: "vi-VN".into(),
+            media_duration_ms: 1500,
+            proxy_content_type: "application/json".into(),
+            proxy_size_bytes: 2,
+            glossary_terms: Vec::new(),
+            shield_config: None,
+        };
+        let mut progress_msgs = Vec::new();
+        let res: Transcript = tokio::time::timeout(
+            Duration::from_secs(3),
+            backend.run_job_with_progress(&req, b"{}".to_vec(), |ev| {
+                progress_msgs.push(ev.message);
+            }),
+        )
+        .await
+        .expect("SSE must return immediately on event: result without hanging")
+        .unwrap();
+
+        assert_eq!(progress_msgs, vec!["Đang xử lý"]);
+        assert_eq!(res.segments[0].text, expected_text);
+
+        api_server.await.unwrap();
+        stream_server.abort();
     }
 }

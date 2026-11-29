@@ -33,6 +33,12 @@ impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> DomainResult<Self> {
         let conn = Connection::open(path)
             .map_err(|e| DomainError::Storage(format!("failed to open sqlite db: {e}")))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| DomainError::Storage(format!("failed configuring sqlite pragmas: {e}")))?;
         let store = Self {
             conn: Mutex::new(conn),
         };
@@ -43,6 +49,11 @@ impl SqliteStore {
     pub fn open_in_memory() -> DomainResult<Self> {
         let conn = Connection::open_in_memory()
             .map_err(|e| DomainError::Storage(format!("failed to open in-memory sqlite: {e}")))?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| DomainError::Storage(format!("failed configuring sqlite pragmas: {e}")))?;
         let store = Self {
             conn: Mutex::new(conn),
         };
@@ -165,6 +176,7 @@ impl SqliteStore {
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, unixepoch())
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
+                    media_id = excluded.media_id,
                     media_path = excluded.media_path,
                     duration_ms = excluded.duration_ms,
                     width = excluded.width,
@@ -209,11 +221,25 @@ impl SqliteStore {
                 let id_str: String = row.get(0)?;
                 let media_id_str: String = row.get(2)?;
                 let mode_str: String = row.get(9)?;
+                let id = Uuid::parse_str(&id_str).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                let media_id = Uuid::parse_str(&media_id_str).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
                 Ok(Project {
-                    id: Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4()),
+                    id,
                     title: row.get(1)?,
                     media: MediaRef {
-                        id: Uuid::parse_str(&media_id_str).unwrap_or_else(|_| Uuid::new_v4()),
+                        id: media_id,
                         path: row.get(3)?,
                         duration_ms: row.get::<_, i64>(4)?.max(0) as u64,
                         width: row.get::<_, i64>(5)?.max(0) as u32,
@@ -311,6 +337,16 @@ impl SqliteStore {
     }
 
     pub fn upsert_face_whitelist(&self, face: &WhitelistedFace) -> DomainResult<()> {
+        if face.id.trim().is_empty() {
+            return Err(DomainError::Storage(
+                "face whitelist id must be non-empty".into(),
+            ));
+        }
+        if face.embedding.is_empty() || !face.embedding.iter().all(|v| v.is_finite()) {
+            return Err(DomainError::Storage(
+                "face whitelist embedding must be non-empty and contain only finite floats".into(),
+            ));
+        }
         let json = serde_json::to_string(&face.embedding)
             .map_err(|e| DomainError::Storage(format!("failed to serialize embedding: {e}")))?;
         self.lock_conn()?
@@ -342,7 +378,13 @@ impl SqliteStore {
                 let id: String = row.get(0)?;
                 let label: String = row.get(1)?;
                 let json: String = row.get(2)?;
-                let embedding: Vec<f32> = serde_json::from_str(&json).unwrap_or_default();
+                let embedding: Vec<f32> = serde_json::from_str(&json).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
                 Ok(WhitelistedFace {
                     id,
                     label,
@@ -398,6 +440,60 @@ impl SqliteStore {
             .execute("DELETE FROM telemetry_queue", [])
             .map_err(|e| DomainError::Storage(format!("failed to clear telemetry queue: {e}")))?;
         Ok(deleted)
+    }
+
+    /// Reads up to `limit` queued telemetry diffs in FIFO order along with their row IDs.
+    pub fn list_pending_telemetry(&self, limit: usize) -> DomainResult<Vec<(i64, EditDiff)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT id, payload_json FROM telemetry_queue ORDER BY id ASC LIMIT ?1")
+            .map_err(|e| DomainError::Storage(format!("failed to query telemetry queue: {e}")))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                let id: i64 = row.get(0)?;
+                let json: String = row.get(1)?;
+                let diff: EditDiff = serde_json::from_str(&json).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                Ok((id, diff))
+            })
+            .map_err(|e| DomainError::Storage(format!("failed to map telemetry rows: {e}")))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(
+                row.map_err(|e| DomainError::Storage(format!("failed to read telemetry row: {e}")))?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Deletes specific telemetry rows by ID after successful flush.
+    pub fn delete_telemetry_ids(&self, ids: &[i64]) -> DomainResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| DomainError::Storage(format!("failed to begin telemetry delete tx: {e}")))?;
+        let mut total = 0usize;
+        for &id in ids {
+            total += tx
+                .execute("DELETE FROM telemetry_queue WHERE id = ?1", params![id])
+                .map_err(|e| {
+                    DomainError::Storage(format!("failed deleting telemetry row {id}: {e}"))
+                })?;
+        }
+        tx.commit()
+            .map_err(|e| DomainError::Storage(format!("failed committing telemetry delete: {e}")))?;
+        Ok(total)
     }
 }
 
@@ -460,13 +556,21 @@ pub struct InMemoryGlossaryStore {
 
 impl GlossaryStore for InMemoryGlossaryStore {
     fn upsert_term(&mut self, spoken_variant: &str, preferred_term: &str) -> DomainResult<()> {
-        let key = spoken_variant.trim().to_lowercase();
+        let spoken = spoken_variant.trim();
+        let preferred = preferred_term.trim();
+        if spoken.is_empty() || preferred.is_empty() {
+            return Err(DomainError::Storage(
+                "glossary spoken_variant and preferred_term must be non-empty".into(),
+            ));
+        }
+        let key = spoken.to_lowercase();
         let entry = self.entries.entry(key).or_insert_with(|| GlossaryEntry {
-            spoken_variant: spoken_variant.trim().to_string(),
-            preferred_term: preferred_term.trim().to_string(),
+            spoken_variant: spoken.to_string(),
+            preferred_term: preferred.to_string(),
             hit_count: 0,
         });
-        entry.preferred_term = preferred_term.trim().to_string();
+        entry.spoken_variant = spoken.to_string();
+        entry.preferred_term = preferred.to_string();
         entry.hit_count += 1;
         Ok(())
     }
@@ -483,7 +587,13 @@ impl GlossaryStore for InMemoryGlossaryStore {
     }
 
     fn all_entries(&self) -> DomainResult<Vec<GlossaryEntry>> {
-        Ok(self.entries.values().cloned().collect())
+        let mut entries: Vec<GlossaryEntry> = self.entries.values().cloned().collect();
+        entries.sort_by(|a, b| {
+            b.hit_count
+                .cmp(&a.hit_count)
+                .then_with(|| a.preferred_term.cmp(&b.preferred_term))
+        });
+        Ok(entries)
     }
 }
 
@@ -752,9 +862,71 @@ mod tests {
         }
         assert_eq!(store.pending_telemetry_count().unwrap(), 3);
 
+        let batch = store.list_pending_telemetry(2).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].1.raw_asr, "raw 0");
+        assert_eq!(batch[1].1.raw_asr, "raw 1");
+        let ids: Vec<i64> = batch.iter().map(|(id, _)| *id).collect();
+        assert_eq!(store.delete_telemetry_ids(&ids).unwrap(), 2);
+        assert_eq!(store.pending_telemetry_count().unwrap(), 1);
+
         let cleared = store.clear_telemetry_queue().unwrap();
-        assert_eq!(cleared, 3);
+        assert_eq!(cleared, 1);
         assert_eq!(store.pending_telemetry_count().unwrap(), 0);
         assert_eq!(store.clear_telemetry_queue().unwrap(), 0);
+
+        // Non-finite or empty embeddings must be rejected on upsert.
+        assert!(
+            store
+                .upsert_face_whitelist(&WhitelistedFace {
+                    id: "bad-nan".into(),
+                    label: "Bad".into(),
+                    embedding: vec![0.1, f32::NAN],
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .upsert_face_whitelist(&WhitelistedFace {
+                    id: "bad-empty".into(),
+                    label: "Empty".into(),
+                    embedding: Vec::new(),
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sqlite_store_save_project_updates_media_id_on_conflict() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let proj_id = Uuid::new_v4();
+        let media_id_1 = Uuid::new_v4();
+        let media_id_2 = Uuid::new_v4();
+        let mut proj = Project {
+            id: proj_id,
+            title: "Relink Test".into(),
+            media: MediaRef {
+                id: media_id_1,
+                path: "/tmp/a.mp4".into(),
+                duration_ms: 5000,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+            },
+            is_nda_private: false,
+            inference_mode: InferenceMode::Local,
+            locale: "vi-VN".into(),
+            content_domain: None,
+        };
+        store.save_project(&proj).unwrap();
+
+        proj.media.id = media_id_2;
+        proj.media.path = "/tmp/b.mp4".into();
+        store.save_project(&proj).unwrap();
+
+        let listed = store.list_projects().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].media.id, media_id_2);
+        assert_eq!(listed[0].media.path, "/tmp/b.mp4");
     }
 }

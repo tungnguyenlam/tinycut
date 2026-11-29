@@ -227,14 +227,32 @@ pub struct NormalizedBox {
 
 impl NormalizedBox {
     /// Expands the box around its center by `margin_ratio` (e.g. `0.10` for +10% zero-leak padding)
-    /// and clamps to `[0.0, 1.0]`.
+    /// and clamps to `[0.0, 1.0]`. Negative or non-finite `margin_ratio` values are clamped to `0.0`
+    /// so privacy boxes can never shrink or become `NaN`.
     pub fn expand(&self, margin_ratio: f32) -> Self {
-        let dw = self.w * margin_ratio;
-        let dh = self.h * margin_ratio;
-        let x1 = (self.x - dw * 0.5).clamp(0.0, 1.0);
-        let y1 = (self.y - dh * 0.5).clamp(0.0, 1.0);
-        let x2 = (self.x + self.w + dw * 0.5).clamp(0.0, 1.0);
-        let y2 = (self.y + self.h + dh * 0.5).clamp(0.0, 1.0);
+        let margin = if margin_ratio.is_finite() {
+            margin_ratio.max(0.0)
+        } else {
+            0.0
+        };
+        let x = if self.x.is_finite() { self.x } else { 0.0 };
+        let y = if self.y.is_finite() { self.y } else { 0.0 };
+        let w = if self.w.is_finite() {
+            self.w.max(0.0)
+        } else {
+            0.0
+        };
+        let h = if self.h.is_finite() {
+            self.h.max(0.0)
+        } else {
+            0.0
+        };
+        let dw = w * margin;
+        let dh = h * margin;
+        let x1 = (x - dw * 0.5).clamp(0.0, 1.0);
+        let y1 = (y - dh * 0.5).clamp(0.0, 1.0);
+        let x2 = (x + w + dw * 0.5).clamp(0.0, 1.0);
+        let y2 = (y + h + dh * 0.5).clamp(0.0, 1.0);
         Self {
             x: x1,
             y: y1,
@@ -562,6 +580,14 @@ mod tests {
         assert!(expanded.x >= 0.0);
         assert!(expanded.w > b.w);
         assert!(expanded.h > b.h);
+
+        // Negative or NaN margin must never shrink or corrupt a privacy box.
+        let neg = b.expand(-0.5);
+        assert!((neg.w - b.w).abs() < 1e-6);
+        assert!((neg.h - b.h).abs() < 1e-6);
+        let nan = b.expand(f32::NAN);
+        assert!(nan.x.is_finite() && nan.y.is_finite() && nan.w.is_finite() && nan.h.is_finite());
+        assert!((nan.w - b.w).abs() < 1e-6);
     }
 
     #[test]
