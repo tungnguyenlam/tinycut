@@ -170,16 +170,31 @@ pub fn apply_glossary_and_cleanup(
 ) -> String {
     let mut result = text.trim().to_string();
 
-    for entry in entries {
-        if entry.spoken_variant.is_empty() {
-            continue;
-        }
-        result = replace_case_insensitive(&result, &entry.spoken_variant, &entry.preferred_term);
+    // Apply longer multi-word spoken variants before shorter substrings so e.g.
+    // `"mác búc e"` -> `"MacBook Air"` wins over `"mác búc"` -> `"MacBook"`.
+    let mut ordered_entries: Vec<&GlossaryEntry> = entries
+        .iter()
+        .filter(|e| !e.spoken_variant.trim().is_empty())
+        .collect();
+    ordered_entries.sort_by(|a, b| {
+        b.spoken_variant
+            .chars()
+            .count()
+            .cmp(&a.spoken_variant.chars().count())
+    });
+
+    for entry in ordered_entries {
+        result = replace_case_insensitive_unicode(
+            &result,
+            entry.spoken_variant.trim(),
+            &entry.preferred_term,
+            true,
+        );
     }
 
     if strip_fillers {
         for filler in ["ờ, ", "à, ", "ừm, ", "kiểu như ", "uh, ", "um, "] {
-            result = replace_case_insensitive(&result, filler, "");
+            result = replace_case_insensitive_unicode(&result, filler, "", true);
         }
     }
 
@@ -197,26 +212,84 @@ pub fn apply_glossary_and_cleanup(
     }
 }
 
-fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    let lower_hay = haystack.to_lowercase();
-    let lower_needle = needle.to_lowercase();
-    if lower_needle.is_empty() || !lower_hay.contains(&lower_needle) {
+/// Unicode-safe case-insensitive replacement that preserves original byte spans even when
+/// `char::to_lowercase()` expands to a different byte or char length, and optionally enforces
+/// Unicode alphanumeric word boundaries when the needle starts or ends with an alphanumeric char.
+fn replace_case_insensitive_unicode(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+    respect_word_boundaries: bool,
+) -> String {
+    let needle_lower: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    if needle_lower.is_empty() {
         return haystack.to_string();
     }
-    if lower_hay.len() == haystack.len() {
-        let mut out = String::with_capacity(haystack.len());
-        let mut cursor = 0;
-        while let Some(pos) = lower_hay[cursor..].find(&lower_needle) {
-            let abs = cursor + pos;
-            out.push_str(&haystack[cursor..abs]);
-            out.push_str(replacement);
-            cursor = abs + lower_needle.len();
+
+    // Map each lowercased character back to the original character's byte range in `haystack`.
+    let mut folded: Vec<(char, usize, usize)> = Vec::with_capacity(haystack.len());
+    for (byte_start, ch) in haystack.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            folded.push((lc, byte_start, byte_end));
         }
-        out.push_str(&haystack[cursor..]);
-        out
-    } else {
-        haystack.replace(needle, replacement)
     }
+
+    let nlen = needle_lower.len();
+    if folded.len() < nlen {
+        return haystack.to_string();
+    }
+
+    let check_leading_boundary =
+        respect_word_boundaries && needle.chars().next().is_some_and(|c| c.is_alphanumeric());
+    let check_trailing_boundary =
+        respect_word_boundaries && needle.chars().last().is_some_and(|c| c.is_alphanumeric());
+
+    let mut out = String::with_capacity(haystack.len());
+    let mut last_byte = 0_usize;
+    let mut idx = 0_usize;
+
+    while idx + nlen <= folded.len() {
+        let matches = (0..nlen).all(|k| folded[idx + k].0 == needle_lower[k]);
+        if !matches {
+            idx += 1;
+            continue;
+        }
+
+        let match_start = folded[idx].1;
+        let match_end = folded[idx + nlen - 1].2;
+
+        // Avoid splitting a multi-char lowercase expansion in the middle of a single source char.
+        let starts_at_char_boundary = idx == 0 || folded[idx - 1].2 <= match_start;
+        let ends_at_char_boundary =
+            idx + nlen == folded.len() || folded[idx + nlen].1 >= match_end;
+
+        let leading_ok = !check_leading_boundary
+            || haystack[..match_start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+        let trailing_ok = !check_trailing_boundary
+            || haystack[match_end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+
+        if starts_at_char_boundary && ends_at_char_boundary && leading_ok && trailing_ok {
+            out.push_str(&haystack[last_byte..match_start]);
+            out.push_str(replacement);
+            last_byte = match_end;
+            idx += nlen;
+        } else {
+            idx += 1;
+        }
+    }
+
+    if last_byte == 0 {
+        return haystack.to_string();
+    }
+    out.push_str(&haystack[last_byte..]);
+    out
 }
 
 /// Builds the Qwen2.5 ChatML prompt for bilingual Vietnamese/English subtitle cleanup.
@@ -992,6 +1065,49 @@ mod tests {
             true,
         );
         assert_eq!(cleaned, "Hôm nay mình dùng Cursor trên MacBook");
+    }
+
+    #[test]
+    fn glossary_respects_word_boundaries_unicode_case_and_longest_match_first() {
+        let entries = vec![
+            GlossaryEntry {
+                spoken_variant: "ai".into(),
+                preferred_term: "AI".into(),
+                hit_count: 5,
+            },
+            GlossaryEntry {
+                spoken_variant: "mác búc".into(),
+                preferred_term: "MacBook".into(),
+                hit_count: 3,
+            },
+            GlossaryEntry {
+                spoken_variant: "mác búc e".into(),
+                preferred_term: "MacBook Air".into(),
+                hit_count: 1,
+            },
+            GlossaryEntry {
+                spoken_variant: "cơ sơ".into(),
+                preferred_term: "Cursor".into(),
+                hit_count: 2,
+            },
+        ];
+
+        // "ai" must NOT corrupt "phải" or "hai", uppercase "CƠ SƠ" must match case-insensitively,
+        // and longer "mác búc e" must win over shorter "mác búc".
+        let cleaned = apply_glossary_and_cleanup(
+            "Ờ, phải học ai trên MÁC BÚC E với CƠ SƠ, không phải hai cái.",
+            &entries,
+            true,
+        );
+        assert_eq!(
+            cleaned,
+            "Phải học AI trên MacBook Air với Cursor, không phải hai cái."
+        );
+
+        // Multi-byte Unicode case-folding (Turkish dotted capital İ -> i + combining dot)
+        // must not break case-insensitive matching elsewhere in the same string.
+        let unicode_cleaned = apply_glossary_and_cleanup("İstanbul dùng CƠ SƠ", &entries, false);
+        assert_eq!(unicode_cleaned, "İstanbul dùng Cursor");
     }
 
     #[test]

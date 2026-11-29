@@ -1,8 +1,12 @@
 struct Params {
     width: u32,
     height: u32,
-    style: u32,     // 0 = Gaussian, 1 = Pixelate, 2 = SolidMask
+    style: u32,     // 0 = Gaussian Horizontal, 1 = Pixelate, 2 = SolidMask, 3 = Gaussian Vertical
     box_count: u32,
+    radius: u32,    // Gaussian radius (styles 0/3) or mosaic block size (style 1)
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 struct RedactBox {
@@ -64,25 +68,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (params.style == 1u) {
-        // Pixelate (12x12 mosaic blocks)
-        let block = 12u;
+        // Resolution-adaptive mosaic pixelation
+        let block = max(params.radius, 4u);
         let bx = min((x / block) * block + (block / 2u), params.width - 1u);
         let by = min((y / block) * block + (block / 2u), params.height - 1u);
         dst_pixels[idx] = src_pixels[by * params.width + bx];
         return;
     }
 
-    // Gaussian-approximated box blur (radius = 4, stride = 1)
+    // True separable Gaussian blur (style 0 = horizontal pass, style 3 = vertical pass)
+    let r = i32(max(params.radius, 1u));
+    let sigma = max(1.5, f32(r) * 0.45);
+    let inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
     var acc = vec4<f32>(0.0);
-    var count = 0.0;
-    let radius = 4;
-    for (var dy = -radius; dy <= radius; dy = dy + 1) {
-        let sy = u32(clamp(i32(y) + dy, 0, i32(params.height) - 1));
-        for (var dx = -radius; dx <= radius; dx = dx + 1) {
-            let sx = u32(clamp(i32(x) + dx, 0, i32(params.width) - 1));
-            acc = acc + unpack_rgba(src_pixels[sy * params.width + sx]);
-            count = count + 1.0;
+    var wsum = 0.0;
+
+    if (params.style == 0u) {
+        let max_x = i32(params.width) - 1;
+        for (var dx = -r; dx <= r; dx = dx + 1) {
+            let sx = u32(clamp(i32(x) + dx, 0, max_x));
+            let w = exp(-f32(dx * dx) * inv_two_sigma2);
+            acc = acc + unpack_rgba(src_pixels[y * params.width + sx]) * w;
+            wsum = wsum + w;
+        }
+    } else {
+        let max_y = i32(params.height) - 1;
+        for (var dy = -r; dy <= r; dy = dy + 1) {
+            let sy = u32(clamp(i32(y) + dy, 0, max_y));
+            let w = exp(-f32(dy * dy) * inv_two_sigma2);
+            acc = acc + unpack_rgba(src_pixels[sy * params.width + x]) * w;
+            wsum = wsum + w;
         }
     }
-    dst_pixels[idx] = pack_rgba(acc / max(count, 1.0));
+
+    dst_pixels[idx] = pack_rgba(acc / max(wsum, 1e-6));
 }

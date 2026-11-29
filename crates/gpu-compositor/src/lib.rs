@@ -27,6 +27,20 @@ struct ShaderParams {
     height: u32,
     style: u32,
     box_count: u32,
+    radius: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+/// Resolution-adaptive Gaussian blur radius: scales from 4px (small/test frames) up to 24px (4K).
+pub fn adaptive_gaussian_radius(width: u32) -> u32 {
+    (width / 128).clamp(4, 24)
+}
+
+/// Resolution-adaptive mosaic block size: scales from 8px (<=960px) up to 32px (4K).
+pub fn adaptive_pixelate_block(width: u32) -> u32 {
+    (width / 120).clamp(8, 32)
 }
 
 #[repr(C)]
@@ -56,11 +70,15 @@ struct CachedFrameBuffers {
     height: u32,
     box_capacity: usize,
     params_buf: wgpu::Buffer,
+    params_v_buf: wgpu::Buffer,
     src_buf: wgpu::Buffer,
+    _mid_buf: wgpu::Buffer,
     dst_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     boxes_buf: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    bind_group_direct: wgpu::BindGroup,
+    bind_group_gauss_h: wgpu::BindGroup,
+    bind_group_gauss_v: wgpu::BindGroup,
 }
 
 /// Hardware-accelerated `wgpu` compute-shader compositor (Metal / Vulkan / DX12).
@@ -184,10 +202,22 @@ impl WgpuCompositor {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let params_v_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params-v"),
+            size: std::mem::size_of::<ShaderParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let src_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("src-pixels"),
             size: frame_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mid_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mid-pixels"),
+            size: frame_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
         let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -209,39 +239,49 @@ impl WgpuCompositor {
             mapped_at_creation: false,
         });
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("redact-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: src_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: dst_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: boxes_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let make_bg = |label, p_buf: &wgpu::Buffer, in_buf: &wgpu::Buffer, out_buf: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: p_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: in_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: boxes_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+
+        let bind_group_direct = make_bg("redact-bg-direct", &params_buf, &src_buf, &dst_buf);
+        let bind_group_gauss_h = make_bg("redact-bg-gauss-h", &params_buf, &src_buf, &mid_buf);
+        let bind_group_gauss_v = make_bg("redact-bg-gauss-v", &params_v_buf, &mid_buf, &dst_buf);
 
         CachedFrameBuffers {
             width,
             height,
             box_capacity,
             params_buf,
+            params_v_buf,
             src_buf,
+            _mid_buf: mid_buf,
             dst_buf,
             staging_buf,
             boxes_buf,
-            bind_group,
+            bind_group_direct,
+            bind_group_gauss_h,
+            bind_group_gauss_v,
         }
     }
 }
@@ -267,10 +307,10 @@ impl GpuCompositor for WgpuCompositor {
             return Ok(rgba_in.to_vec());
         }
 
-        let style_id = match task.style {
-            BlurStyle::Gaussian => 0,
-            BlurStyle::Pixelate => 1,
-            BlurStyle::SolidMask => 2,
+        let (style_id, radius) = match task.style {
+            BlurStyle::Gaussian => (0, adaptive_gaussian_radius(width)),
+            BlurStyle::Pixelate => (1, adaptive_pixelate_block(width)),
+            BlurStyle::SolidMask => (2, 0),
         };
         let pixel_boxes = to_pixel_boxes(width, height, &task.boxes);
         let params = ShaderParams {
@@ -278,6 +318,10 @@ impl GpuCompositor for WgpuCompositor {
             height,
             style: style_id,
             box_count: pixel_boxes.len() as u32,
+            radius,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
 
         let mut cache_guard = self
@@ -302,6 +346,14 @@ impl GpuCompositor for WgpuCompositor {
         let cached = cache_guard.as_ref().unwrap();
         self.queue
             .write_buffer(&cached.params_buf, 0, bytemuck::bytes_of(&params));
+        if task.style == BlurStyle::Gaussian {
+            let params_v = ShaderParams {
+                style: 3,
+                ..params
+            };
+            self.queue
+                .write_buffer(&cached.params_v_buf, 0, bytemuck::bytes_of(&params_v));
+        }
         self.queue.write_buffer(&cached.src_buf, 0, rgba_in);
         self.queue.write_buffer(
             &cached.boxes_buf,
@@ -309,19 +361,40 @@ impl GpuCompositor for WgpuCompositor {
             bytemuck::cast_slice(&pixel_boxes),
         );
 
+        let wg_x = width.div_ceil(16);
+        let wg_y = height.div_ceil(16);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("redact-encoder"),
             });
-        {
+        if task.style == BlurStyle::Gaussian {
+            {
+                let mut pass_h = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("redact-pass-gauss-h"),
+                    timestamp_writes: None,
+                });
+                pass_h.set_pipeline(&self.pipeline);
+                pass_h.set_bind_group(0, &cached.bind_group_gauss_h, &[]);
+                pass_h.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            {
+                let mut pass_v = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("redact-pass-gauss-v"),
+                    timestamp_writes: None,
+                });
+                pass_v.set_pipeline(&self.pipeline);
+                pass_v.set_bind_group(0, &cached.bind_group_gauss_v, &[]);
+                pass_v.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+        } else {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("redact-pass"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &cached.bind_group, &[]);
-            pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
+            pass.set_bind_group(0, &cached.bind_group_direct, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
         encoder.copy_buffer_to_buffer(
             &cached.dst_buf,
@@ -386,44 +459,95 @@ impl GpuCompositor for CpuCompositor {
         }
 
         let boxes = to_pixel_boxes(width, height, &task.boxes);
-        for y in 0..height {
-            for x in 0..width {
-                let inside = boxes
-                    .iter()
-                    .any(|b| x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2);
-                if !inside {
-                    continue;
-                }
-                let dst_offset = ((y * width + x) as usize) * 4;
-                match task.style {
-                    BlurStyle::SolidMask => {
+        let is_inside = |x: u32, y: u32| -> bool {
+            boxes
+                .iter()
+                .any(|b| x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2)
+        };
+
+        match task.style {
+            BlurStyle::SolidMask => {
+                for y in 0..height {
+                    for x in 0..width {
+                        if !is_inside(x, y) {
+                            continue;
+                        }
+                        let dst_offset = ((y * width + x) as usize) * 4;
                         out[dst_offset..dst_offset + 4].copy_from_slice(&[18, 18, 22, 255]);
                     }
-                    BlurStyle::Pixelate => {
-                        let block = 12;
+                }
+            }
+            BlurStyle::Pixelate => {
+                let block = adaptive_pixelate_block(width);
+                for y in 0..height {
+                    for x in 0..width {
+                        if !is_inside(x, y) {
+                            continue;
+                        }
                         let bx = ((x / block) * block + block / 2).min(width - 1);
                         let by = ((y / block) * block + block / 2).min(height - 1);
                         let src_offset = ((by * width + bx) as usize) * 4;
+                        let dst_offset = ((y * width + x) as usize) * 4;
                         out[dst_offset..dst_offset + 4]
                             .copy_from_slice(&rgba_in[src_offset..src_offset + 4]);
                     }
-                    BlurStyle::Gaussian => {
-                        let mut acc = [0.0_f32; 4];
-                        let mut count = 0.0_f32;
-                        let radius = 3_i32;
-                        for dy in -radius..=radius {
-                            let sy = (y as i32 + dy).clamp(0, height as i32 - 1) as u32;
-                            for dx in -radius..=radius {
-                                let sx = (x as i32 + dx).clamp(0, width as i32 - 1) as u32;
-                                let src_offset = ((sy * width + sx) as usize) * 4;
-                                for c in 0..4 {
-                                    acc[c] += rgba_in[src_offset + c] as f32;
-                                }
-                                count += 1.0;
-                            }
+                }
+            }
+            BlurStyle::Gaussian => {
+                let radius = adaptive_gaussian_radius(width) as i32;
+                let sigma = (radius as f32 * 0.45).max(1.5);
+                let inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
+                let weights: Vec<f32> = (-radius..=radius)
+                    .map(|d| (-((d * d) as f32) * inv_two_sigma2).exp())
+                    .collect();
+
+                // Pass 1: Horizontal Gaussian blur inside boxes (outside pixels stay identical to rgba_in).
+                let mut mid = rgba_in.to_vec();
+                let max_x = width as i32 - 1;
+                for y in 0..height {
+                    for x in 0..width {
+                        if !is_inside(x, y) {
+                            continue;
                         }
+                        let mut acc = [0.0_f32; 4];
+                        let mut wsum = 0.0_f32;
+                        for (k, dx) in (-radius..=radius).enumerate() {
+                            let sx = (x as i32 + dx).clamp(0, max_x) as u32;
+                            let w = weights[k];
+                            let src_offset = ((y * width + sx) as usize) * 4;
+                            for c in 0..4 {
+                                acc[c] += rgba_in[src_offset + c] as f32 * w;
+                            }
+                            wsum += w;
+                        }
+                        let dst_offset = ((y * width + x) as usize) * 4;
                         for c in 0..4 {
-                            out[dst_offset + c] = (acc[c] / count).round().clamp(0.0, 255.0) as u8;
+                            mid[dst_offset + c] = (acc[c] / wsum).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+
+                // Pass 2: Vertical Gaussian blur inside boxes reading from `mid`.
+                let max_y = height as i32 - 1;
+                for y in 0..height {
+                    for x in 0..width {
+                        if !is_inside(x, y) {
+                            continue;
+                        }
+                        let mut acc = [0.0_f32; 4];
+                        let mut wsum = 0.0_f32;
+                        for (k, dy) in (-radius..=radius).enumerate() {
+                            let sy = (y as i32 + dy).clamp(0, max_y) as u32;
+                            let w = weights[k];
+                            let src_offset = ((sy * width + x) as usize) * 4;
+                            for c in 0..4 {
+                                acc[c] += mid[src_offset + c] as f32 * w;
+                            }
+                            wsum += w;
+                        }
+                        let dst_offset = ((y * width + x) as usize) * 4;
+                        for c in 0..4 {
+                            out[dst_offset + c] = (acc[c] / wsum).round().clamp(0.0, 255.0) as u8;
                         }
                     }
                 }
@@ -584,5 +708,56 @@ mod tests {
             .expect("reallocation for new dimensions should succeed");
         assert_eq!(out2.len(), frame2.len());
         assert_eq!(&out2[0..4], &[18, 18, 22, 255]);
+    }
+
+    #[test]
+    fn adaptive_kernels_scale_for_4k_and_gpu_matches_cpu() {
+        assert_eq!(adaptive_gaussian_radius(320), 4);
+        assert_eq!(adaptive_gaussian_radius(1920), 15);
+        assert_eq!(adaptive_gaussian_radius(3840), 24);
+
+        assert_eq!(adaptive_pixelate_block(640), 8);
+        assert_eq!(adaptive_pixelate_block(1920), 16);
+        assert_eq!(adaptive_pixelate_block(3840), 32);
+
+        let w = 32_u32;
+        let h = 24_u32;
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) as usize) * 4;
+                frame[off] = ((x * 7 + y * 5) % 256) as u8;
+                frame[off + 1] = ((x * 3 + y * 11) % 256) as u8;
+                frame[off + 2] = ((x * 13 + y * 2) % 256) as u8;
+                frame[off + 3] = 255;
+            }
+        }
+
+        let best = create_best_compositor();
+        for style in [BlurStyle::Gaussian, BlurStyle::Pixelate, BlurStyle::SolidMask] {
+            let task = CompositorFrameTask {
+                frame_index: 0,
+                style,
+                boxes: vec![NormalizedBox {
+                    x: 0.25,
+                    y: 0.25,
+                    w: 0.5,
+                    h: 0.5,
+                }],
+            };
+            let cpu_out = CpuCompositor.render_frame_rgba8(w, h, &frame, &task).unwrap();
+            let best_out = best.render_frame_rgba8(w, h, &frame, &task).unwrap();
+            assert_eq!(cpu_out.len(), best_out.len());
+            // Outside pixels must be bit-for-bit identical to input.
+            assert_eq!(&best_out[0..4], &frame[0..4]);
+            assert_eq!(&cpu_out[0..4], &frame[0..4]);
+            // GPU and CPU outputs should agree within <= 2 LSB (f32 rounding tolerance).
+            for (c, g) in cpu_out.iter().zip(best_out.iter()) {
+                assert!(
+                    c.abs_diff(*g) <= 2,
+                    "style {style:?} diverged: cpu={c}, best={g}"
+                );
+            }
+        }
     }
 }

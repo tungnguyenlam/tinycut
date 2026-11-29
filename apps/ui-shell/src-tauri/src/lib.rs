@@ -724,7 +724,9 @@ async fn detect_privacy_local(
     let vision = state.vision_engine();
     let app_for_worker = app.clone();
     let result = tokio::task::spawn_blocking(move || {
-        vision.detect_privacy_local_with_progress(&media, &config, &whitelist, |pct, msg| {
+        // Return unpadded raw tracks so Studio's live canvas, timeline, and export pipelines
+        // apply the active ShieldConfig spatial/temporal padding dynamically (never twice).
+        vision.detect_privacy_raw_with_progress(&media, &config, &whitelist, |pct, msg| {
             emit_progress(&app_for_worker, "privacy_scan", "detect", pct, msg);
         })
     })

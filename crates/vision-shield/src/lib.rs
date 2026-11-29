@@ -489,14 +489,11 @@ impl LocalVisionEngine {
     }
 
     /// Runs the full local privacy shield pipeline on `media` with progress reporting,
-    /// returning both zero-leak padded tracks and mean face track embeddings:
-    /// 1. Samples keyframes via `FfmpegMediaExtractor` when `media.path` exists.
-    /// 2. Loads configured ONNX sessions once (`YuNet`, `SFace`, `RT-DETRv2`, `PP-OCRv4/v3`) and
-    ///    runs them plus built-in `rqrr` QR detection on every sampled frame.
-    /// 3. Tracks detections across frames with `ByteTracker`.
-    /// 4. Filters out whitelisted creator faces (`apply_creator_whitelist`).
-    /// 5. Applies Zero-Leak spatial (+10%) & temporal (±3 frames) padding.
-    pub fn detect_privacy_local_with_progress<F>(
+    /// returning raw (unpadded) tracked keyframes and mean face track embeddings.
+    ///
+    /// Use this when tracks will be stored in an interactive editor or passed to preview/export
+    /// pipelines that apply `ShieldConfig` Zero-Leak padding (`apply_zero_leak_padding`) dynamically.
+    pub fn detect_privacy_raw_with_progress<F>(
         &self,
         media: &MediaRef,
         cfg: &ShieldConfig,
@@ -604,7 +601,7 @@ impl LocalVisionEngine {
             }
         }
 
-        on_progress(95, "Applying whitelist & zero-leak padding");
+        on_progress(95, "Applying creator face whitelist");
 
         let (mut tracks, embeddings) = tracker.finish();
         apply_creator_whitelist(
@@ -614,17 +611,56 @@ impl LocalVisionEngine {
             self.whitelist_threshold.max(0.35),
         );
 
-        let padded = tracks
-            .iter()
-            .map(|t| apply_zero_leak_padding(t, cfg, total_frames))
-            .collect();
-
         on_progress(100, "Done");
 
         Ok(PrivacyScanResult {
-            tracks: padded,
+            tracks,
             track_embeddings: embeddings,
         })
+    }
+
+    /// Runs the full local privacy shield pipeline on `media` with progress reporting,
+    /// returning both zero-leak padded tracks and mean face track embeddings:
+    /// 1. Samples keyframes via `FfmpegMediaExtractor` when `media.path` exists.
+    /// 2. Loads configured ONNX sessions once (`YuNet`, `SFace`, `RT-DETRv2`, `PP-OCRv4/v3`) and
+    ///    runs them plus built-in `rqrr` QR detection on every sampled frame.
+    /// 3. Tracks detections across frames with `ByteTracker`.
+    /// 4. Filters out whitelisted creator faces (`apply_creator_whitelist`).
+    /// 5. Applies Zero-Leak spatial (+10%) & temporal (±3 frames) padding.
+    pub fn detect_privacy_local_with_progress<F>(
+        &self,
+        media: &MediaRef,
+        cfg: &ShieldConfig,
+        whitelisted_embeddings: &[Vec<f32>],
+        mut on_progress: F,
+    ) -> DomainResult<PrivacyScanResult>
+    where
+        F: FnMut(u8, &str),
+    {
+        let total_frames =
+            ((media.duration_ms as f64 / 1000.0) * media.fps.max(1.0) as f64).round() as u64;
+        let total_frames = total_frames.max(1);
+
+        let mut scan = self.detect_privacy_raw_with_progress(
+            media,
+            cfg,
+            whitelisted_embeddings,
+            |pct, msg| {
+                if pct < 100 {
+                    on_progress(pct, msg);
+                }
+            },
+        )?;
+
+        on_progress(98, "Applying zero-leak padding");
+        scan.tracks = scan
+            .tracks
+            .iter()
+            .map(|t| apply_zero_leak_padding(t, cfg, total_frames))
+            .collect();
+        on_progress(100, "Done");
+
+        Ok(scan)
     }
 
     /// Runs the full local privacy shield pipeline on `media` and returns the padded tracks.
@@ -804,6 +840,42 @@ mod tests {
         assert_eq!(active.len(), 1);
         let creator_emb = &scan.track_embeddings[&whitelisted[0].track_id];
         assert!(cosine_similarity(creator_emb, &[0.6, 0.8]) > 0.99);
+    }
+
+    #[test]
+    fn detect_privacy_raw_returns_unpadded_tracks_preventing_double_padding() {
+        let engine = LocalVisionEngine::new();
+        let media = MediaRef {
+            id: uuid::Uuid::new_v4(),
+            path: "/nonexistent/preview.mp4".into(),
+            duration_ms: 3_000,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+        let cfg = ShieldConfig {
+            spatial_padding_ratio: 0.15,
+            temporal_padding_frames: 4,
+            ..ShieldConfig::default()
+        };
+
+        let raw = engine
+            .detect_privacy_raw_with_progress(&media, &cfg, &[], |_, _| {})
+            .unwrap();
+        let plate_raw = raw
+            .tracks
+            .iter()
+            .find(|t| t.kind == RedactionKind::LicensePlate)
+            .expect("plate track");
+        assert_eq!(plate_raw.keyframes.len(), 4);
+        assert_eq!(plate_raw.keyframes.first().unwrap().frame_index, 0);
+        assert_eq!(plate_raw.keyframes.last().unwrap().frame_index, 45);
+        assert!((plate_raw.keyframes[0].bbox.w - 0.16).abs() < 1e-5);
+
+        // Applying Zero-Leak padding once matches detect_privacy_local_with_progress.
+        let padded_once = apply_zero_leak_padding(plate_raw, &cfg, 90);
+        assert_eq!(padded_once.keyframes.last().unwrap().frame_index, 49);
+        assert!((padded_once.keyframes[0].bbox.w - 0.16 * 1.15).abs() < 1e-4);
     }
 
     #[test]
