@@ -27,13 +27,48 @@ pub const API_BASE_URL_ENV: &str = "TINYCUT_API_BASE_URL";
 pub const MAX_HARD_NEGATIVE_CROP_PX: u32 = 256;
 
 /// On-device PII scrubber run BEFORE any opt-in text diff leaves the device.
-/// Redacts emails, URLs, API key prefixes (`sk-...`), and long numeric sequences (phones/bank/IDs).
+/// Redacts emails, URLs, API key/token prefixes (`sk-...`, `pk_live_`, `ghp_`, `AIza`, `AKIA`, `xoxb-`),
+/// and long numeric sequences — including spaced phone numbers (`0901 234 567`), bank/card numbers,
+/// and 12-digit IDs (CCCD).
 pub fn scrub_pii(input: &str) -> String {
-    input
-        .split_whitespace()
-        .map(scrub_token)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+
+    while i < tokens.len() {
+        // Detect multi-token spaced phone / credit card / ID numbers (e.g. "0901 234 567" or "+84 90 123 4567").
+        if is_numeric_sequence_token(tokens[i]) {
+            let mut j = i;
+            let mut total_digits = 0usize;
+            while j < tokens.len() && is_numeric_sequence_token(tokens[j]) {
+                total_digits += tokens[j].chars().filter(|c| c.is_ascii_digit()).count();
+                j += 1;
+            }
+            if total_digits >= 9 {
+                out.push("[REDACTED_NUMBER]".into());
+                i = j;
+                continue;
+            }
+        }
+
+        out.push(scrub_token(tokens[i]));
+        i += 1;
+    }
+
+    out.join(" ")
+}
+
+fn is_numeric_sequence_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | '('));
+    let mut digits = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if !matches!(ch, '-' | '.' | '+' | '(' | ')') {
+            return false;
+        }
+    }
+    digits > 0
 }
 
 fn scrub_token(token: &str) -> String {
@@ -44,7 +79,15 @@ fn scrub_token(token: &str) -> String {
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return "[REDACTED_URL]".into();
     }
-    if trimmed.starts_with("sk-") && trimmed.len() >= 12 {
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("sk-") && trimmed.len() >= 12)
+        || lower.starts_with("pk_live_")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("aiza")
+        || lower.starts_with("akia")
+        || lower.starts_with("xoxb-")
+    {
         return "[REDACTED_KEY]".into();
     }
     let digit_count = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
@@ -741,6 +784,14 @@ mod tests {
         assert_eq!(
             scrubbed,
             "Liên hệ [REDACTED_EMAIL] hoặc [REDACTED_NUMBER] xem [REDACTED_URL] key [REDACTED_KEY]"
+        );
+
+        // Spaced Vietnamese phone numbers, +84 numbers, cards, and other secret tokens must also be redacted
+        // while ordinary small numbers (years, counts) remain intact.
+        let spaced = "Năm 2026 gọi 0901 234 567 hoặc +84 90 123 4567 dùng token ghp_abcdef123456";
+        assert_eq!(
+            scrub_pii(spaced),
+            "Năm 2026 gọi [REDACTED_NUMBER] hoặc [REDACTED_NUMBER] dùng token [REDACTED_KEY]"
         );
     }
 

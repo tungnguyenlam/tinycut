@@ -451,11 +451,16 @@ fn export_subtitles(
 ) -> Result<String, String> {
     let cuts = cut_spans.unwrap_or_default();
     let has_cuts = cuts.iter().any(|c| c.enabled && c.end_ms > c.start_ms);
+    let effective_fps = if media.fps.is_finite() && media.fps > 0.0 {
+        media.fps
+    } else {
+        30.0
+    };
 
     match format.as_str() {
         "cut_edl" => {
             let keep = compute_keep_ranges(media.duration_ms, &cuts);
-            Ok(export_cut_edl(&keep, media.fps.max(24.0)))
+            Ok(export_cut_edl(&keep, effective_fps))
         }
         "cut_fcpxml" => {
             let keep = compute_keep_ranges(media.duration_ms, &cuts);
@@ -472,7 +477,7 @@ fn export_subtitles(
                 "ass" => Ok(export_ass(&effective)),
                 "fcpxml" => Ok(export_fcpxml(&effective, &media)),
                 "premiere_xml" => Ok(export_premiere_xml(&effective, &media)),
-                "edl" => Ok(export_edl(&effective, media.fps.max(24.0))),
+                "edl" => Ok(export_edl(&effective, effective_fps)),
                 other => Err(format!("unsupported export format: {other}")),
             }
         }

@@ -394,6 +394,10 @@ impl FrameVideoWriter {
             }
         }
 
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            args.extend(["-vf".into(), "pad=ceil(iw/2)*2:ceil(ih/2)*2".into()]);
+        }
+
         args.extend([
             "-c:v".into(),
             "libx264".into(),
@@ -1899,6 +1903,25 @@ mod tests {
         // Synthetic testsrc frame should not be all zeros
         assert!(frame.rgba.iter().any(|&b| b != 0));
 
+        let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    #[test]
+    fn frame_video_writer_pads_odd_dimensions_for_yuv420p() {
+        let tmp_mp4 = std::env::temp_dir().join(format!("tinycut_odd_dims_{}.mp4", Uuid::new_v4()));
+        let extractor = FfmpegMediaExtractor::default();
+        let mut writer = extractor
+            .open_video_writer(63, 45, 10.0, None, &tmp_mp4)
+            .expect("writer with odd dimensions should open");
+        let frame = vec![128_u8; 63 * 45 * 4];
+        for _ in 0..4 {
+            writer.write_frame_rgba(&frame).unwrap();
+        }
+        writer.finish().expect("writer should finish cleanly with odd dimensions");
+
+        let probed = extractor.probe_media(&tmp_mp4).unwrap();
+        assert_eq!(probed.width, 64);
+        assert_eq!(probed.height, 46);
         let _ = std::fs::remove_file(&tmp_mp4);
     }
 }

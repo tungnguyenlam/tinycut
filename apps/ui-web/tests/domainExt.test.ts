@@ -154,9 +154,16 @@ test("interpolateTrackAt applies spatial and temporal zero-leak padding", () => 
 
 test("detectSpokenPii and prepareExportTranscript handle PII and SRT rendering", () => {
   assert.equal(detectSpokenPii("nhắn qua số 0901 234 567 nha"), "Phone #");
+  assert.equal(detectSpokenPii("gọi +84 90 123 4567 nhé"), "Phone #");
   assert.equal(detectSpokenPii("gửi mail alice@tinycut.dev"), "Email");
   assert.equal(detectSpokenPii("key sk-1234567890"), "API Key");
+  assert.equal(detectSpokenPii("token ghp_secret123456"), "API Key");
   assert.equal(detectSpokenPii("Xin chào Sài Gòn"), null);
+  // Scattered non-PII numbers in normal speech must not false-positive
+  assert.equal(
+    detectSpokenPii("Năm 2026 mình test 100 clip ở 60fps với giá 50000 đồng"),
+    null
+  );
 
   const tr = prepareExportTranscript(
     {

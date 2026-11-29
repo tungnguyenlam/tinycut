@@ -422,24 +422,31 @@ export function computeThreeWayDiff(
 // ============================================================================
 
 export function detectSpokenPii(text: string): string | null {
-  if (text.includes("@") && text.includes(".")) {
+  if (/\S+@\S+\.\S+/.test(text)) {
     return "Email";
   }
-  if (text.includes("sk-") || text.includes("AIza")) {
+  if (/\b(?:sk-|pk_live_|ghp_|gho_|AIza|AKIA|xoxb-)/i.test(text)) {
     return "API Key";
   }
-  const digitsOnly = text.replace(/\D/g, "");
-  if (digitsOnly.length >= 9) {
-    if (
-      digitsOnly.startsWith("09") ||
-      digitsOnly.startsWith("08") ||
-      digitsOnly.startsWith("03") ||
-      digitsOnly.startsWith("07") ||
-      digitsOnly.startsWith("84")
-    ) {
-      return "Phone #";
+  // Match contiguous phone / CCCD / bank / card number spans (digits separated only by
+  // spaces, hyphens, dots, parentheses, or leading '+') to avoid false positives from
+  // unrelated small numbers scattered across a sentence.
+  const numericSpans = text.match(/\+?\d[\d\s.\-()]{7,}\d/g) ?? [];
+  for (const span of numericSpans) {
+    const digitsOnly = span.replace(/\D/g, "");
+    if (digitsOnly.length >= 9) {
+      if (
+        digitsOnly.startsWith("09") ||
+        digitsOnly.startsWith("08") ||
+        digitsOnly.startsWith("03") ||
+        digitsOnly.startsWith("07") ||
+        digitsOnly.startsWith("05") ||
+        digitsOnly.startsWith("84")
+      ) {
+        return "Phone #";
+      }
+      return "ID / Number";
     }
-    return "ID / Number";
   }
   return null;
 }
