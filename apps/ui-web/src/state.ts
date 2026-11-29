@@ -85,25 +85,27 @@ export function newUuid(): string {
 }
 
 // ============================================================================
-// Rich Bilingual Street-Vlog Demo Data
+// Rich Composite Demo Data (backed by demo/tinycut_demo.mp4)
 // ============================================================================
+
+export const DEMO_MEDIA_PATH = "/tinycut_demo.mp4";
 
 export function sampleMedia(path: string): MediaRef {
   return {
     id: newUuid(),
     path,
-    duration_ms: 14_000,
-    width: 3840,
-    height: 2160,
-    fps: 60.0,
+    duration_ms: 45_021,
+    width: 1280,
+    height: 720,
+    fps: 30.0,
   };
 }
 
 export function sampleProject(): Project {
   return {
     id: newUuid(),
-    title: "saigon_street_vlog_4k",
-    media: sampleMedia("/videos/saigon_street_vlog_4k.mp4"),
+    title: "tinycut_demo",
+    media: sampleMedia(DEMO_MEDIA_PATH),
     is_nda_private: true,
     inference_mode: "local",
     locale: "vi-VN",
@@ -113,9 +115,10 @@ export function sampleProject(): Project {
 
 export function sampleGlossary(): GlossaryEntry[] {
   return [
-    { spoken_variant: "cơ sơ", preferred_term: "Cursor", hit_count: 6 },
-    { spoken_variant: "mác búc", preferred_term: "MacBook Air M4", hit_count: 4 },
+    { spoken_variant: "vai cô đing", preferred_term: "Vibe Coding", hit_count: 5 },
+    { spoken_variant: "cờ lao cốt", preferred_term: "Claude Code", hit_count: 4 },
     { spoken_variant: "đà vĩnh xi", preferred_term: "DaVinci Resolve", hit_count: 2 },
+    { spoken_variant: "tai ni cắt", preferred_term: "TinyCut", hit_count: 3 },
   ];
 }
 
@@ -128,40 +131,80 @@ export function sampleTranscript(): Transcript {
       {
         id: newUuid(),
         start_ms: 400,
-        end_ms: 3_600,
-        raw_asr: "ờ, hôm nay mình review cơ sơ trên mác búc ở quận nhất",
-        llm_draft: "Hôm nay mình review Cursor trên MacBook ở Quận 1.",
-        text: "Hôm nay mình review Cursor trên MacBook Air M4 ở Quận 1.",
+        end_ms: 5_300,
+        raw_asr: "ờ, mình là quốc anh làm áp mô bai bằng ai a gần và vai cô đing",
+        llm_draft: "Mình là Quốc Anh, làm app mobile bằng AI Agent và Vibe Coding.",
+        text: "Mình là Quốc Anh — làm app mobile bằng AI Agent & Vibe Coding.",
         speaker: "Host",
         words: [],
       },
       {
         id: newUuid(),
-        start_ms: 4_100,
-        end_ms: 7_400,
-        raw_asr: "kiểu như quay vlog ngoài đường thì rất cần tự động che biển số xe",
-        llm_draft: "Quay vlog ngoài đường thì rất cần tự động che biển số xe.",
-        text: "kiểu như quay vlog ngoài đường thì rất cần tự động che biển số xe.",
-        speaker: "Host",
-        words: [],
-      },
-      {
-        id: newUuid(),
-        start_ms: 8_100,
-        end_ms: 10_900,
-        raw_asr: "à, giữ nguyên mặt mình còn người đi đường thì làm mờ bằng tai ni cắt",
-        llm_draft: "Giữ nguyên mặt mình còn người đi đường thì làm mờ bằng TinyCut.",
-        text: "Giữ nguyên mặt mình còn người đi đường thì làm mờ bằng TinyCut.",
+        start_ms: 5_700,
+        end_ms: 10_700,
+        raw_asr: "từ cờ lao cốt đến phụ đề song ngữ và từ điển riêng trên tai ni cắt",
+        llm_draft: "Từ Claude Code đến phụ đề song ngữ và từ điển riêng trên TinyCut.",
+        text: "Từ Claude Code đến phụ đề song ngữ & từ điển riêng trên TinyCut.",
         speaker: "Host",
         words: [],
       },
       {
         id: newUuid(),
         start_ms: 11_300,
-        end_ms: 13_600,
-        raw_asr: "nhắn qua số 0901 234 567 để mình gửi bản đà vĩnh xi nha",
-        llm_draft: "Nhắn qua số 0901 234 567 để mình gửi bản DaVinci Resolve nha.",
-        text: "Nhắn qua số 0901 234 567 để mình gửi bản DaVinci Resolve nha.",
+        end_ms: 16_300,
+        raw_asr: "giờ cao điểm sài gòn tự động che biển số ô tô một dòng và xe máy hai dòng",
+        llm_draft: "Giờ cao điểm Sài Gòn: tự động che biển số ô tô 1 dòng & xe máy 2 dòng.",
+        text: "Giờ cao điểm Sài Gòn: tự động che biển số ô tô 1 dòng & xe máy 2 dòng.",
+        speaker: "Host",
+        words: [],
+      },
+      {
+        id: newUuid(),
+        start_ms: 16_800,
+        end_ms: 21_700,
+        raw_asr: "bắt dính nhiều góc quay đường phố với lề an toàn mười phần trăm",
+        llm_draft: "Bắt dính nhiều góc quay đường phố với Zero-Leak +10% margin.",
+        text: "Bắt dính nhiều góc quay đường phố với Zero-Leak +10% margin.",
+        speaker: "Host",
+        words: [],
+      },
+      {
+        id: newUuid(),
+        start_ms: 22_300,
+        end_ms: 27_300,
+        raw_asr: "giữ nguyên mặt host với cơ ri ây tờ oai lít, tự làm mờ người qua đường",
+        llm_draft: "Giữ nguyên mặt Host với Creator Whitelist, tự làm mờ người qua đường.",
+        text: "Giữ nguyên mặt Host với Creator Whitelist, tự làm mờ người qua đường.",
+        speaker: "Host",
+        words: [],
+      },
+      {
+        id: newUuid(),
+        start_ms: 27_800,
+        end_ms: 32_600,
+        raw_asr: "nhắn qua số 0901 234 567 hoặc mở đà vĩnh xi để xuất bản sạch nha",
+        llm_draft: "Nhắn qua số 0901 234 567 hoặc mở DaVinci Resolve để xuất bản sạch nha.",
+        text: "Nhắn qua số 0901 234 567 hoặc mở DaVinci Resolve để xuất bản sạch nha.",
+        speaker: "Host",
+        words: [],
+      },
+      {
+        id: newUuid(),
+        start_ms: 33_400,
+        end_ms: 38_700,
+        raw_asr: "quay màn hình gmail tự động ẩn địa chỉ email và tab nhạy cảm",
+        llm_draft: "Quay màn hình Gmail: tự động ẩn địa chỉ email & tab nhạy cảm.",
+        text: "Quay màn hình Gmail: tự động ẩn địa chỉ email & tab nhạy cảm.",
+        speaker: "Host",
+        words: [],
+      },
+      {
+        id: newUuid(),
+        start_ms: 39_200,
+        end_ms: 44_600,
+        raw_asr: "che mật khẩu, địa chỉ checkout, biến môi trường chấm en vờ và api key",
+        llm_draft: "Che mật khẩu, địa chỉ checkout, MONGODB_URL trong .env & API key.",
+        text: "Che mật khẩu, địa chỉ checkout, MONGODB_URL trong .env & API key.",
         speaker: "Host",
         words: [],
       },
@@ -169,50 +212,82 @@ export function sampleTranscript(): Transcript {
   };
 }
 
-/** 60fps * 14s = 840 frames */
+/** 30fps * 45s = 1350 frames */
 export function sampleTracks(): RedactionTrack[] {
   return [
     {
       track_id: 1,
-      kind: "license_plate",
-      enabled: true,
-      whitelisted: false,
-      keyframes: [
-        { frame_index: 20, bbox: { x: 0.34, y: 0.67, w: 0.15, h: 0.09 }, confidence: 0.96 },
-        { frame_index: 320, bbox: { x: 0.44, y: 0.65, w: 0.16, h: 0.09 }, confidence: 0.94 },
-        { frame_index: 640, bbox: { x: 0.56, y: 0.68, w: 0.15, h: 0.09 }, confidence: 0.91 },
-      ],
-    },
-    {
-      track_id: 2,
       kind: "face",
       enabled: false,
       whitelisted: true,
       keyframes: [
-        { frame_index: 0, bbox: { x: 0.12, y: 0.22, w: 0.13, h: 0.22 }, confidence: 0.98 },
-        { frame_index: 420, bbox: { x: 0.15, y: 0.2, w: 0.13, h: 0.22 }, confidence: 0.97 },
-        { frame_index: 820, bbox: { x: 0.13, y: 0.22, w: 0.13, h: 0.22 }, confidence: 0.97 },
+        { frame_index: 0, bbox: { x: 0.67, y: 0.27, w: 0.16, h: 0.29 }, confidence: 0.98 },
+        { frame_index: 80, bbox: { x: 0.67, y: 0.27, w: 0.16, h: 0.29 }, confidence: 0.98 },
+        { frame_index: 164, bbox: { x: 0.67, y: 0.27, w: 0.16, h: 0.29 }, confidence: 0.97 },
+      ],
+    },
+    {
+      track_id: 2,
+      kind: "license_plate",
+      enabled: true,
+      whitelisted: false,
+      keyframes: [
+        { frame_index: 330, bbox: { x: 0.72, y: 0.57, w: 0.07, h: 0.055 }, confidence: 0.96 },
+        { frame_index: 390, bbox: { x: 0.735, y: 0.575, w: 0.065, h: 0.05 }, confidence: 0.95 },
+        { frame_index: 494, bbox: { x: 0.74, y: 0.58, w: 0.065, h: 0.05 }, confidence: 0.93 },
       ],
     },
     {
       track_id: 3,
       kind: "face",
-      enabled: true,
-      whitelisted: false,
+      enabled: false,
+      whitelisted: true,
       keyframes: [
-        { frame_index: 90, bbox: { x: 0.72, y: 0.26, w: 0.11, h: 0.18 }, confidence: 0.91 },
-        { frame_index: 480, bbox: { x: 0.64, y: 0.25, w: 0.11, h: 0.18 }, confidence: 0.88 },
-        { frame_index: 760, bbox: { x: 0.7, y: 0.27, w: 0.11, h: 0.18 }, confidence: 0.89 },
+        { frame_index: 660, bbox: { x: 0.42, y: 0.16, w: 0.16, h: 0.28 }, confidence: 0.97 },
+        { frame_index: 740, bbox: { x: 0.43, y: 0.17, w: 0.16, h: 0.28 }, confidence: 0.96 },
+        { frame_index: 824, bbox: { x: 0.42, y: 0.16, w: 0.16, h: 0.28 }, confidence: 0.96 },
       ],
     },
     {
       track_id: 4,
+      kind: "face",
+      enabled: true,
+      whitelisted: false,
+      keyframes: [
+        { frame_index: 825, bbox: { x: 0.36, y: 0.67, w: 0.07, h: 0.12 }, confidence: 0.91 },
+        { frame_index: 905, bbox: { x: 0.36, y: 0.67, w: 0.07, h: 0.12 }, confidence: 0.9 },
+        { frame_index: 989, bbox: { x: 0.36, y: 0.67, w: 0.07, h: 0.12 }, confidence: 0.89 },
+      ],
+    },
+    {
+      track_id: 5,
       kind: "screen_pii",
       enabled: true,
       whitelisted: false,
       keyframes: [
-        { frame_index: 460, bbox: { x: 0.64, y: 0.08, w: 0.29, h: 0.11 }, confidence: 0.93 },
-        { frame_index: 810, bbox: { x: 0.64, y: 0.08, w: 0.29, h: 0.11 }, confidence: 0.92 },
+        { frame_index: 990, bbox: { x: 0.33, y: 0.51, w: 0.21, h: 0.045 }, confidence: 0.97 },
+        { frame_index: 1080, bbox: { x: 0.33, y: 0.51, w: 0.21, h: 0.045 }, confidence: 0.96 },
+        { frame_index: 1169, bbox: { x: 0.33, y: 0.51, w: 0.21, h: 0.045 }, confidence: 0.96 },
+      ],
+    },
+    {
+      track_id: 6,
+      kind: "screen_pii",
+      enabled: true,
+      whitelisted: false,
+      keyframes: [
+        { frame_index: 990, bbox: { x: 0.03, y: 0.045, w: 0.135, h: 0.035 }, confidence: 0.94 },
+        { frame_index: 1169, bbox: { x: 0.03, y: 0.045, w: 0.135, h: 0.035 }, confidence: 0.94 },
+      ],
+    },
+    {
+      track_id: 7,
+      kind: "screen_pii",
+      enabled: true,
+      whitelisted: false,
+      keyframes: [
+        { frame_index: 1170, bbox: { x: 0.675, y: 0.255, w: 0.15, h: 0.04 }, confidence: 0.95 },
+        { frame_index: 1349, bbox: { x: 0.675, y: 0.255, w: 0.15, h: 0.04 }, confidence: 0.94 },
       ],
     },
   ];
@@ -234,6 +309,7 @@ export function createStudioState() {
   const [project, setProject] = createSignal<Project>(demoProject);
   const [recentProjects, setRecentProjects] = createSignal<Project[]>([demoProject]);
   const [isDemoMedia, setIsDemoMedia] = createSignal<boolean>(true);
+  const [videoReady, setVideoReady] = createSignal<boolean>(false);
   const [dirty, setDirty] = createSignal<boolean>(false);
   const [previewProxyPath, setPreviewProxyPath] = createSignal<string | null>(null);
   const [waveformPeaks, setWaveformPeaks] = createSignal<number[] | null>(null);
@@ -268,7 +344,7 @@ export function createStudioState() {
   const [skipCutsOnPlayback, setSkipCutsOnPlayback] = createSignal<boolean>(false);
 
   // Timeline View
-  const [timelineZoom, setTimelineZoom] = createSignal<number>(76.0);
+  const [timelineZoom, setTimelineZoom] = createSignal<number>(36.0);
   const [timelineSnap, setTimelineSnap] = createSignal<boolean>(true);
 
   // Privacy Shield
@@ -283,7 +359,8 @@ export function createStudioState() {
   });
   const [tracks, setTracks] = createSignal<RedactionTrack[]>(sampleTracks());
   const [trackVerdicts, setTrackVerdicts] = createSignal<Record<number, TrackVerdict>>({
-    2: "whitelisted",
+    1: "whitelisted",
+    3: "whitelisted",
   });
   const [whitelistedFaces, setWhitelistedFaces] = createSignal<WhitelistedFaceInfo[]>([]);
   const [drawingMaskKind, setDrawingMaskKind] = createSignal<RedactionKind | null>(null);
@@ -314,7 +391,7 @@ export function createStudioState() {
   const [jobProgress, setJobProgress] = createSignal<JobProgressPayload | null>(null);
   const [statusMsg, setStatusMsg] = createSignal<[ToastSeverity, string]>([
     "success",
-    "Ready — 100% local & offline (Street Vlog 4K Demo)",
+    "Ready — 100% local & offline (TinyCut Demo)",
   ]);
   const [toasts, setToasts] = createSignal<ToastItem[]>([]);
   let nextToastId = 1;
@@ -458,7 +535,7 @@ export function createStudioState() {
 
   async function loadProjectWorkspace(proj: Project): Promise<void> {
     setProject(proj);
-    const isDemo = proj.media.path === "/videos/saigon_street_vlog_4k.mp4";
+    const isDemo = proj.media.path === DEMO_MEDIA_PATH;
     setIsDemoMedia(isDemo);
     setCurrentMs(0);
     setPlaying(false);
@@ -591,7 +668,7 @@ export function createStudioState() {
     setWaveformPeaks(null);
     setTranscript(tr);
     setTracks(sampleTracks());
-    setTrackVerdicts({ 2: "whitelisted" });
+    setTrackVerdicts({ 1: "whitelisted", 3: "whitelisted" });
     setBeepedSegments(new Set<string>());
     setCutSpans([]);
     setDrawingMaskKind(null);
@@ -600,7 +677,7 @@ export function createStudioState() {
     setCurrentMs(1_200);
     setPlaying(false);
     setDirty(false);
-    notify("info", "Loaded interactive 4K Street Vlog demo project");
+    notify("info", "Loaded TinyCut composite demo project");
   }
 
   return {
@@ -611,6 +688,8 @@ export function createStudioState() {
     setRecentProjects,
     isDemoMedia,
     setIsDemoMedia,
+    videoReady,
+    setVideoReady,
     dirty,
     setDirty,
     previewProxyPath,

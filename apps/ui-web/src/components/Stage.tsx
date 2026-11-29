@@ -20,7 +20,7 @@ import {
   msToFrame,
   type InterpolatedBox,
 } from "../domainExt";
-import { useStudio } from "../state";
+import { DEMO_MEDIA_PATH, useStudio } from "../state";
 import {
   IconChevronDown,
   IconLock,
@@ -155,6 +155,7 @@ export const Stage: Component = () => {
   let lastHits: RenderedTrackHit[] = [];
   let dragState: CanvasDragState | null = null;
   const [canvasCursor, setCanvasCursor] = createSignal<string>("pointer");
+  const [videoLoadError, setVideoLoadError] = createSignal<boolean>(false);
 
   const fps = () => Math.max(1, state.project().media.fps);
   const currentFrame = () => msToFrame(state.currentMs(), fps());
@@ -162,9 +163,19 @@ export const Stage: Component = () => {
     Math.max(1, msToFrame(state.project().media.duration_ms, fps()));
 
   const videoSrc = createMemo(() => {
-    if (state.isDemoMedia()) return null;
+    if (state.isDemoMedia()) {
+      return DEMO_MEDIA_PATH;
+    }
     const rawPath = state.previewProxyPath() ?? state.project().media.path;
     return convertFileSrc(rawPath);
+  });
+
+  const activeVideoSrc = () => (videoLoadError() ? null : videoSrc());
+
+  createEffect(() => {
+    videoSrc();
+    setVideoLoadError(false);
+    state.setVideoReady(false);
   });
 
   const activeSeg = createMemo(() => {
@@ -183,7 +194,7 @@ export const Stage: Component = () => {
 
   // Bidirectional sync: StudioState -> HTML <video>
   createEffect(() => {
-    const src = videoSrc();
+    const src = activeVideoSrc();
     const playing = state.playing();
     const rate = state.playbackRate();
     if (!src || !videoEl) return;
@@ -201,7 +212,7 @@ export const Stage: Component = () => {
   });
 
   createEffect(() => {
-    const src = videoSrc();
+    const src = activeVideoSrc();
     const ms = state.currentMs();
     if (!src || !videoEl) return;
     const videoMs = videoEl.currentTime * 1000;
@@ -239,7 +250,7 @@ export const Stage: Component = () => {
     const showMasks = state.showMasks();
     const showMargin = state.showZeroLeakMargin();
     const hasLiveVideo =
-      !state.isDemoMedia() &&
+      activeVideoSrc() !== null &&
       videoEl !== undefined &&
       videoEl.readyState >= 2 &&
       videoEl.videoWidth > 0;
@@ -453,7 +464,7 @@ export const Stage: Component = () => {
     const tick = () => {
       // If real video is playing, pull its smooth timestamp into state
       if (
-        !state.isDemoMedia() &&
+        activeVideoSrc() !== null &&
         videoEl &&
         !videoEl.paused &&
         !videoEl.ended
@@ -823,7 +834,7 @@ export const Stage: Component = () => {
   });
 
   const demoSubjects = createMemo(() => {
-    if (!state.isDemoMedia()) return [];
+    if (!state.isDemoMedia() || activeVideoSrc() !== null) return [];
     const frame = currentFrame();
     const cfg = state.shieldCfg();
     return state
@@ -939,7 +950,7 @@ export const Stage: Component = () => {
         {/* 16:9 Cinema Frame */}
         <div class="tc-stage-viewport" ref={viewportEl}>
           <Show
-            when={videoSrc()}
+            when={activeVideoSrc()}
             fallback={
               <div class="tc-demo-scene">
                 <div class="tc-demo-scene__sky-glow" />
@@ -1023,6 +1034,22 @@ export const Stage: Component = () => {
                     }
                   }
                   v.currentTime = state.currentMs() / 1000;
+                }}
+                onLoadedData={() => {
+                  state.setVideoReady(true);
+                }}
+                onCanPlay={(e) => {
+                  state.setVideoReady(true);
+                  const v = e.currentTarget;
+                  if (state.playing() && v.paused) {
+                    void v.play().catch(() => {
+                      state.setPlaying(false);
+                    });
+                  }
+                }}
+                onError={() => {
+                  setVideoLoadError(true);
+                  state.setVideoReady(false);
                 }}
                 onEnded={() => state.setPlaying(false)}
               />

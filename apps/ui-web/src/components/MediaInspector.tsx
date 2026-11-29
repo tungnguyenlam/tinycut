@@ -2,10 +2,8 @@ import { For, Show, createEffect, createSignal, type Component } from "solid-js"
 import type { ModelType, Project } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import { formatSegTime } from "../domainExt";
-import { useStudio } from "../state";
+import { DEMO_MEDIA_PATH, useStudio } from "../state";
 import { IconClose, IconLock, IconUpload } from "./Icons";
-
-const DEMO_MEDIA_PATH = "/videos/saigon_street_vlog_4k.mp4";
 
 const LOCALE_OPTIONS: { code: string; label: string }[] = [
   { code: "vi-VN", label: "vi-VN · Vietnamese" },
@@ -84,7 +82,7 @@ export const MediaInspector: Component = () => {
       state.loadDemo();
       state.notify(
         "info",
-        "Bundled demo MP4 not found — loaded interactive 4K sandbox demo"
+        "Bundled demo MP4 not found on disk — loaded web demo preview"
       );
       return;
     }
@@ -215,18 +213,18 @@ export const MediaInspector: Component = () => {
           <Show when={isTauriRuntime()}>
             <button
               class="tc-btn tc-btn--ghost tc-btn--sm"
-              title="Load interactive synthetic 4K street-vlog sandbox"
+              title="Reset to built-in TinyCut demo workspace"
               onClick={() => state.loadDemo()}
             >
-              Sandbox
+              Reset Demo
             </button>
           </Show>
           <button
             class="tc-btn tc-btn--sm"
             title={
               isTauriRuntime()
-                ? "Open bundled tinycut_demo.mp4 (falls back to sandbox)"
-                : "Load interactive 4K street-vlog demo"
+                ? "Open bundled tinycut_demo.mp4 (falls back to web demo)"
+                : "Reload built-in TinyCut YouTube composite demo"
             }
             onClick={() => void onLoadDemo()}
           >

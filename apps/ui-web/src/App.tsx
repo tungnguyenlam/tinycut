@@ -100,7 +100,7 @@ const StudioWorkspace: Component = () => {
 
       if (state.playing()) {
         const dur = Math.max(1, state.project().media.duration_ms);
-        if (state.isDemoMedia()) {
+        if (!state.videoReady()) {
           const rate = state.playbackRate();
           let next = Math.round(state.currentMs() + dtMs * rate);
           if (state.skipCutsOnPlayback()) {

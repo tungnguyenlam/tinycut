@@ -237,7 +237,7 @@ export const StudioBar: Component = () => {
           >
             <span class="tc-flex-row">
               <IconPlay />
-              Reload 4K Street Vlog Demo
+              Reload TinyCut Demo
             </span>
           </button>
         </div>
