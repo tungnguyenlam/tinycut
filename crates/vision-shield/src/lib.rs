@@ -148,11 +148,33 @@ struct ActiveTrackState {
 impl ActiveTrackState {
     fn predict_bbox(&self, frame_index: u64) -> NormalizedBox {
         let dt = frame_index.saturating_sub(self.last_frame) as f32;
+        let w = if self.last_bbox.w.is_finite() {
+            self.last_bbox.w.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let h = if self.last_bbox.h.is_finite() {
+            self.last_bbox.h.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let max_x = (1.0 - w).max(0.0);
+        let max_y = (1.0 - h).max(0.0);
+        let pred_x = self.last_bbox.x + self.vx * dt;
+        let pred_y = self.last_bbox.y + self.vy * dt;
         NormalizedBox {
-            x: (self.last_bbox.x + self.vx * dt).clamp(0.0, 1.0 - self.last_bbox.w),
-            y: (self.last_bbox.y + self.vy * dt).clamp(0.0, 1.0 - self.last_bbox.h),
-            w: self.last_bbox.w,
-            h: self.last_bbox.h,
+            x: if pred_x.is_finite() {
+                pred_x.clamp(0.0, max_x)
+            } else {
+                0.0
+            },
+            y: if pred_y.is_finite() {
+                pred_y.clamp(0.0, max_y)
+            } else {
+                0.0
+            },
+            w,
+            h,
         }
     }
 
@@ -244,40 +266,48 @@ impl ByteTracker {
         let mut matched_tracks = vec![false; self.active.len()];
         let mut matched_high = vec![false; high_dets.len()];
 
-        // Pass 1: Associate high-confidence detections with active tracks.
+        // Pass 1: Associate high-confidence detections with active tracks using highest-IoU-first matching.
+        let mut high_pairs: Vec<(usize, usize, f32)> = Vec::new();
         for (d_idx, det) in high_dets.iter().enumerate() {
-            let mut best_t: Option<(usize, f32)> = None;
             for (t_idx, track) in self.active.iter().enumerate() {
-                if matched_tracks[t_idx] || track.kind != det.kind {
+                if track.kind != det.kind {
                     continue;
                 }
                 let iou = box_iou(track.predict_bbox(frame_index), det.bbox);
-                if iou >= self.iou_thresh && best_t.is_none_or(|(_, best)| iou > best) {
-                    best_t = Some((t_idx, iou));
+                if iou >= self.iou_thresh {
+                    high_pairs.push((t_idx, d_idx, iou));
                 }
             }
-            if let Some((t_idx, _)) = best_t {
-                self.active[t_idx].update(det);
+        }
+        high_pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (t_idx, d_idx, _) in high_pairs {
+            if !matched_tracks[t_idx] && !matched_high[d_idx] {
+                self.active[t_idx].update(high_dets[d_idx]);
                 matched_tracks[t_idx] = true;
                 matched_high[d_idx] = true;
             }
         }
 
-        // Pass 2: Recover unmatched tracks using low-confidence detections (ByteTrack core idea).
-        for det in &low_dets {
-            let mut best_t: Option<(usize, f32)> = None;
+        // Pass 2: Recover unmatched tracks using low-confidence detections (highest-IoU-first).
+        let mut matched_low = vec![false; low_dets.len()];
+        let mut low_pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for (d_idx, det) in low_dets.iter().enumerate() {
             for (t_idx, track) in self.active.iter().enumerate() {
                 if matched_tracks[t_idx] || track.kind != det.kind {
                     continue;
                 }
                 let iou = box_iou(track.predict_bbox(frame_index), det.bbox);
-                if iou >= self.iou_thresh && best_t.is_none_or(|(_, best)| iou > best) {
-                    best_t = Some((t_idx, iou));
+                if iou >= self.iou_thresh {
+                    low_pairs.push((t_idx, d_idx, iou));
                 }
             }
-            if let Some((t_idx, _)) = best_t {
-                self.active[t_idx].update(det);
+        }
+        low_pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (t_idx, d_idx, _) in low_pairs {
+            if !matched_tracks[t_idx] && !matched_low[d_idx] {
+                self.active[t_idx].update(low_dets[d_idx]);
                 matched_tracks[t_idx] = true;
+                matched_low[d_idx] = true;
             }
         }
 
@@ -378,13 +408,28 @@ pub fn interpolate_boxes_for_frame(
         if !track.enabled || track.whitelisted || track.keyframes.is_empty() {
             continue;
         }
-        let kfs = &track.keyframes;
+        let kfs_owned;
+        let kfs: &[RedactionKeyframe] = if track
+            .keyframes
+            .windows(2)
+            .all(|w| w[0].frame_index <= w[1].frame_index)
+        {
+            &track.keyframes
+        } else {
+            let mut sorted = track.keyframes.clone();
+            sorted.sort_by_key(|k| k.frame_index);
+            kfs_owned = sorted;
+            &kfs_owned
+        };
         if frame_index < kfs[0].frame_index || frame_index > kfs[kfs.len() - 1].frame_index {
             continue;
         }
         match kfs.binary_search_by_key(&frame_index, |k| k.frame_index) {
             Ok(idx) => boxes.push(kfs[idx].bbox),
             Err(next_idx) => {
+                if next_idx == 0 || next_idx >= kfs.len() {
+                    continue;
+                }
                 let prev = &kfs[next_idx - 1];
                 let next = &kfs[next_idx];
                 let span = (next.frame_index - prev.frame_index).max(1) as f32;
@@ -509,7 +554,19 @@ impl LocalVisionEngine {
 
         on_progress(5, "Loading detectors");
 
-        let mut tracker = ByteTracker::default();
+        let fps = if media.fps.is_finite() && media.fps > 0.0 {
+            media.fps as f64
+        } else {
+            30.0
+        };
+        let sample_fps = 6.0_f64;
+        let frame_step = (fps / sample_fps).max(1.0);
+        let mut tracker = ByteTracker {
+            // Scale lost-frame patience to ~1 second (at least 3 sampled frames) so 60/120fps videos
+            // recover across brief occlusions instead of retiring after 1–2 missed samples.
+            max_lost_frames: fps.round().max((3.0 * frame_step).ceil()).max(15.0) as u64,
+            ..ByteTracker::default()
+        };
         let path = PathBuf::from(&media.path);
         let mut last_pct: u8 = 10;
 
@@ -608,7 +665,7 @@ impl LocalVisionEngine {
             &mut tracks,
             &embeddings,
             whitelisted_embeddings,
-            self.whitelist_threshold.max(0.35),
+            self.whitelist_threshold.clamp(0.0, 1.0),
         );
 
         on_progress(100, "Done");
@@ -906,7 +963,86 @@ mod tests {
         assert!(image_ops::is_screen_pii_text("contact: alice@tinycut.dev"));
         assert!(image_ops::is_screen_pii_text("0912 345 678"));
         assert!(image_ops::is_screen_pii_text("OPENAI_API_KEY=sk-1234567890abcdef"));
+        assert!(image_ops::is_screen_pii_text("AKIAIOSFODNN7EXAMPLE"));
         assert!(!image_ops::is_screen_pii_text("Hello Saigon Vlog"));
+        // Normal hyphenated UI words and ISO timestamps must not false-positive as secrets/phones.
+        assert!(!image_ops::is_screen_pii_text("task-list"));
+        assert!(!image_ops::is_screen_pii_text("disk-0 desk-setup mask-id"));
+        assert!(!image_ops::is_screen_pii_text("2026-11-30 14:22"));
+        assert!(!image_ops::is_screen_pii_text("2026-11-30 14:22:09"));
+    }
+
+    #[test]
+    fn bytetracker_highest_iou_matching_prevents_id_swap_and_unsorted_interp_is_safe() {
+        let mut tracker = ByteTracker::default();
+        // Frame 0: Track 1 at left, Track 2 slightly overlapping to the right.
+        tracker.update_frame(
+            0,
+            &[
+                FrameDetection {
+                    frame_index: 0,
+                    kind: RedactionKind::Face,
+                    bbox: NormalizedBox { x: 0.10, y: 0.10, w: 0.20, h: 0.20 },
+                    confidence: 0.9,
+                    embedding: Some(vec![1.0, 0.0]),
+                },
+                FrameDetection {
+                    frame_index: 0,
+                    kind: RedactionKind::Face,
+                    bbox: NormalizedBox { x: 0.22, y: 0.10, w: 0.20, h: 0.20 },
+                    confidence: 0.9,
+                    embedding: Some(vec![0.0, 1.0]),
+                },
+            ],
+        );
+        // Frame 1: Put Track 2's detection FIRST, slightly overlapping Track 1, and Track 1's exact box SECOND.
+        // Highest-IoU-first matching must assign each detection to its exact overlapping track without swapping IDs.
+        tracker.update_frame(
+            1,
+            &[
+                FrameDetection {
+                    frame_index: 1,
+                    kind: RedactionKind::Face,
+                    bbox: NormalizedBox { x: 0.21, y: 0.10, w: 0.20, h: 0.20 },
+                    confidence: 0.9,
+                    embedding: Some(vec![0.0, 1.0]),
+                },
+                FrameDetection {
+                    frame_index: 1,
+                    kind: RedactionKind::Face,
+                    bbox: NormalizedBox { x: 0.10, y: 0.10, w: 0.20, h: 0.20 },
+                    confidence: 0.9,
+                    embedding: Some(vec![1.0, 0.0]),
+                },
+            ],
+        );
+        let (tracks, embs) = tracker.finish();
+        assert_eq!(tracks.len(), 2);
+        assert!(cosine_similarity(&embs[&1], &[1.0, 0.0]) > 0.99);
+        assert!(cosine_similarity(&embs[&2], &[0.0, 1.0]) > 0.99);
+
+        // Unsorted keyframes must never panic in interpolate_boxes_for_frame.
+        let unsorted = RedactionTrack {
+            track_id: 99,
+            kind: RedactionKind::Face,
+            enabled: true,
+            whitelisted: false,
+            keyframes: vec![
+                RedactionKeyframe {
+                    frame_index: 20,
+                    bbox: NormalizedBox { x: 0.4, y: 0.2, w: 0.1, h: 0.1 },
+                    confidence: 0.9,
+                },
+                RedactionKeyframe {
+                    frame_index: 10,
+                    bbox: NormalizedBox { x: 0.2, y: 0.2, w: 0.1, h: 0.1 },
+                    confidence: 0.9,
+                },
+            ],
+        };
+        let boxes = interpolate_boxes_for_frame(&[unsorted], 15);
+        assert_eq!(boxes.len(), 1);
+        assert!((boxes[0].x - 0.3).abs() < 1e-4);
     }
 
     #[test]

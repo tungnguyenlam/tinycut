@@ -11,11 +11,14 @@ pub fn resize_rgba_bilinear(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+    let required_src = (src_w as usize)
+        .saturating_mul(src_h as usize)
+        .saturating_mul(4);
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() < required_src {
         return Vec::new();
     }
-    if src_w == dst_w && src_h == dst_h && src.len() >= (src_w * src_h * 4) as usize {
-        return src[..(src_w * src_h * 4) as usize].to_vec();
+    if src_w == dst_w && src_h == dst_h {
+        return src[..required_src].to_vec();
     }
 
     let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
@@ -53,7 +56,10 @@ pub fn resize_rgba_bilinear(
 /// Crops an RGBA8 sub-region described by `bbox` (clamped to image bounds).
 /// Returns `(crop_w, crop_h, crop_rgba)`.
 pub fn crop_rgba(src: &[u8], src_w: u32, src_h: u32, bbox: NormalizedBox) -> (u32, u32, Vec<u8>) {
-    if src_w == 0 || src_h == 0 {
+    let required_src = (src_w as usize)
+        .saturating_mul(src_h as usize)
+        .saturating_mul(4);
+    if src_w == 0 || src_h == 0 || src.len() < required_src {
         return (0, 0, Vec::new());
     }
     let x1 = ((bbox.x.clamp(0.0, 1.0) * src_w as f32).floor() as u32).min(src_w - 1);
@@ -250,9 +256,11 @@ pub fn extract_text_boxes_from_prob_map(
                 h: bh / h as f32,
             };
             // DBNet shrinks ground-truth text boxes during training (Vatti unclip expands by
-            // roughly 0.5–0.7x of the line height on every side so ascenders/descenders stay intact).
-            let pad_y = (raw_box.h * 0.55).max(0.004);
-            let pad_x = (raw_box.h * 0.45).clamp(0.003, raw_box.w * 0.25 + 0.005);
+            // roughly 0.45-0.55x of the line height in PIXELS on every side so ascenders/descenders stay intact).
+            let pad_y_px = (bh * 0.55).max(2.0);
+            let pad_x_px = (bh * 0.45).clamp(2.0, bw * 0.25 + 4.0);
+            let pad_y = pad_y_px / h as f32;
+            let pad_x = pad_x_px / w as f32;
             let x1 = (raw_box.x - pad_x).clamp(0.0, 1.0);
             let y1 = (raw_box.y - pad_y).clamp(0.0, 1.0);
             let x2 = (raw_box.x + raw_box.w + pad_x).clamp(0.0, 1.0);
@@ -269,6 +277,66 @@ pub fn extract_text_boxes_from_prob_map(
     boxes
 }
 
+fn is_iso_date_or_timestamp(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    // Match YYYY-MM-DD or YYYY/MM/DD optionally followed by time HH:MM(:SS)
+    if bytes.len() >= 10
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && matches!(bytes[4], b'-' | b'/')
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[7] == bytes[4]
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+    {
+        let rest = s[10..].trim();
+        if rest.is_empty() {
+            return true;
+        }
+        let rest = rest.strip_prefix('T').or_else(|| rest.strip_prefix('t')).unwrap_or(rest);
+        // HH:MM or HH:MM:SS(.sss)?Z?
+        let rb = rest.as_bytes();
+        if rb.len() >= 5
+            && rb[0..2].iter().all(|b| b.is_ascii_digit())
+            && rb[2] == b':'
+            && rb[3..5].iter().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_secret_token(trimmed: &str) -> bool {
+    // Check case-sensitive AWS/Google prefixes at token/assignment boundaries.
+    for raw_tok in trimmed.split(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>')) {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        if (raw_tok.starts_with("AKIA") && raw_tok.len() >= 16)
+            || (raw_tok.starts_with("AIza") && raw_tok.len() >= 16)
+        {
+            return true;
+        }
+        let lower = raw_tok.to_ascii_lowercase();
+        if (lower.starts_with("sk-") && raw_tok.len() >= 12)
+            || lower.starts_with("pk_live_")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("gho_")
+            || lower.starts_with("xoxb-")
+        {
+            return true;
+        }
+    }
+    let lower_all = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower_all.find("bearer ") {
+        let before_ok = idx == 0 || !lower_all.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        let after = trimmed[idx + 7..].trim();
+        if before_ok && after.len() >= 8 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks whether OCR-recognized screen text contains sensitive PII (email, phone/CCCD/bank digits,
 /// API keys/secrets, or authenticated URLs).
 pub fn is_screen_pii_text(text: &str) -> bool {
@@ -277,16 +345,15 @@ pub fn is_screen_pii_text(text: &str) -> bool {
         return false;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    for secret_prefix in ["sk-", "pk_live_", "ghp_", "gho_", "aiza", "akia", "xoxb-", "bearer "] {
-        if lower.contains(secret_prefix) {
-            return true;
-        }
+    if has_secret_token(trimmed) {
+        return true;
     }
 
     // Email address pattern: local@domain.tld
     for token in trimmed.split_whitespace() {
-        let tok = token.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | '(' | '<' | '>'));
+        let tok = token.trim_matches(|c: char| {
+            matches!(c, ',' | '.' | ';' | ':' | ')' | '(' | '<' | '>' | '"' | '\'')
+        });
         if let Some((local, domain)) = tok.split_once('@')
             && !local.is_empty()
             && domain.contains('.')
@@ -294,6 +361,11 @@ pub fn is_screen_pii_text(text: &str) -> bool {
         {
             return true;
         }
+    }
+
+    // Ignore ISO dates / OS clocks / log timestamps (e.g. "2026-11-30 14:22").
+    if is_iso_date_or_timestamp(trimmed) {
+        return false;
     }
 
     // Long digit runs (phones, bank accounts, credit cards, Vietnamese 12-digit CCCD).

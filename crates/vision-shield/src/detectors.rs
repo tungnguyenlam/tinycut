@@ -33,7 +33,10 @@ const PPOCR_EN_DICT: &[&str] = &[
 /// Pure-Rust QR code detector using `rqrr` (built-in, zero external model weights required).
 #[cfg(feature = "qr")]
 pub fn detect_qr_codes(frame: &DecodedFrame) -> Vec<FrameDetection> {
-    if frame.width == 0 || frame.height == 0 {
+    let required = (frame.width as usize)
+        .saturating_mul(frame.height as usize)
+        .saturating_mul(4);
+    if frame.width == 0 || frame.height == 0 || frame.rgba.len() < required {
         return Vec::new();
     }
     let luma = rgba_to_luma8(&frame.rgba, frame.width, frame.height);
@@ -162,6 +165,12 @@ impl OnnxDetectorBundle {
         frame: &DecodedFrame,
         cfg: &ShieldConfig,
     ) -> DomainResult<Vec<FrameDetection>> {
+        let required = (frame.width as usize)
+            .saturating_mul(frame.height as usize)
+            .saturating_mul(4);
+        if frame.width == 0 || frame.height == 0 || frame.rgba.len() < required {
+            return Ok(Vec::new());
+        }
         let mut all = Vec::new();
 
         if cfg.detect_faces && self.yunet.is_some() {
@@ -422,13 +431,24 @@ impl OnnxDetectorBundle {
 
             extract_text_boxes_from_prob_map(prob_map, det_w as usize, det_h as usize, 0.30, 0.50)
         };
+        let mut filtered: Vec<(NormalizedBox, f32)> = candidate_boxes
+            .into_iter()
+            .filter(|(b, _)| {
+                let pw = b.w * frame.width as f32;
+                let ph = b.h * frame.height as f32;
+                pw >= 24.0 && pw >= ph * 1.1
+            })
+            .collect();
+        // Prioritize highest-confidence and widest text lines rather than raster top-to-bottom order,
+        // so dense IDE/terminal screens do not truncate PII in the lower half of the viewport.
+        filtered.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.0.w.total_cmp(&a.0.w))
+        });
+
         let mut pii_dets = Vec::new();
 
-        for (bbox, det_score) in candidate_boxes
-            .into_iter()
-            .filter(|(b, _)| b.w >= 0.03 && b.w >= b.h * 1.2)
-            .take(120)
-        {
+        for (bbox, det_score) in filtered.into_iter().take(240) {
             let text = self.recognize_text_crop_ppocr(frame, bbox)?;
             if is_screen_pii_text(&text) {
                 pii_dets.push(FrameDetection {

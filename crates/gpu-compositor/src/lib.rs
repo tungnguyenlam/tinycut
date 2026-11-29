@@ -55,12 +55,18 @@ struct PixelBox {
 fn to_pixel_boxes(width: u32, height: u32, boxes: &[NormalizedBox]) -> Vec<PixelBox> {
     boxes
         .iter()
-        .map(|b| {
+        .filter_map(|b| {
+            if !b.x.is_finite() || !b.y.is_finite() || !b.w.is_finite() || !b.h.is_finite() {
+                return None;
+            }
+            if b.w <= 0.0 || b.h <= 0.0 {
+                return None;
+            }
             let x1 = ((b.x.clamp(0.0, 1.0) * width as f32).floor() as u32).min(width);
             let y1 = ((b.y.clamp(0.0, 1.0) * height as f32).floor() as u32).min(height);
             let x2 = (((b.x + b.w).clamp(0.0, 1.0) * width as f32).ceil() as u32).min(width);
             let y2 = (((b.y + b.h).clamp(0.0, 1.0) * height as f32).ceil() as u32).min(height);
-            PixelBox { x1, y1, x2, y2 }
+            (x2 > x1 && y2 > y1).then_some(PixelBox { x1, y1, x2, y2 })
         })
         .collect()
 }
@@ -105,7 +111,8 @@ impl WgpuCompositor {
             &wgpu::DeviceDescriptor {
                 label: Some("tinycut-compositor-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -211,7 +218,9 @@ impl WgpuCompositor {
         let src_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("src-pixels"),
             size: frame_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let mid_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -223,7 +232,9 @@ impl WgpuCompositor {
         let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dst-pixels"),
             size: frame_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -307,12 +318,21 @@ impl GpuCompositor for WgpuCompositor {
             return Ok(rgba_in.to_vec());
         }
 
+        let pixel_boxes = to_pixel_boxes(width, height, &task.boxes);
+        if pixel_boxes.is_empty() {
+            return Ok(rgba_in.to_vec());
+        }
+        let max_binding = self.device.limits().max_storage_buffer_binding_size as usize;
+        if expected_bytes > max_binding {
+            return Err(DomainError::Media(format!(
+                "frame size {expected_bytes} bytes exceeds wgpu storage buffer binding limit ({max_binding} bytes)"
+            )));
+        }
         let (style_id, radius) = match task.style {
             BlurStyle::Gaussian => (0, adaptive_gaussian_radius(width)),
             BlurStyle::Pixelate => (1, adaptive_pixelate_block(width)),
             BlurStyle::SolidMask => (2, 0),
         };
-        let pixel_boxes = to_pixel_boxes(width, height, &task.boxes);
         let params = ShaderParams {
             width,
             height,
@@ -369,6 +389,15 @@ impl GpuCompositor for WgpuCompositor {
                 label: Some("redact-encoder"),
             });
         if task.style == BlurStyle::Gaussian {
+            // Seed dst_buf with original unblurred pixels so Pass 2 only overwrites pixels
+            // strictly inside redaction boxes (never leaking Pass 1's vertical halo outside).
+            encoder.copy_buffer_to_buffer(
+                &cached.src_buf,
+                0,
+                &cached.dst_buf,
+                0,
+                expected_bytes as u64,
+            );
             {
                 let mut pass_h = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("redact-pass-gauss-h"),
@@ -459,6 +488,14 @@ impl GpuCompositor for CpuCompositor {
         }
 
         let boxes = to_pixel_boxes(width, height, &task.boxes);
+        if boxes.is_empty() {
+            return Ok(out);
+        }
+        let ux1 = boxes.iter().map(|b| b.x1).min().unwrap_or(0);
+        let uy1 = boxes.iter().map(|b| b.y1).min().unwrap_or(0);
+        let ux2 = boxes.iter().map(|b| b.x2).max().unwrap_or(0);
+        let uy2 = boxes.iter().map(|b| b.y2).max().unwrap_or(0);
+
         let is_inside = |x: u32, y: u32| -> bool {
             boxes
                 .iter()
@@ -467,8 +504,8 @@ impl GpuCompositor for CpuCompositor {
 
         match task.style {
             BlurStyle::SolidMask => {
-                for y in 0..height {
-                    for x in 0..width {
+                for y in uy1..uy2 {
+                    for x in ux1..ux2 {
                         if !is_inside(x, y) {
                             continue;
                         }
@@ -479,8 +516,8 @@ impl GpuCompositor for CpuCompositor {
             }
             BlurStyle::Pixelate => {
                 let block = adaptive_pixelate_block(width);
-                for y in 0..height {
-                    for x in 0..width {
+                for y in uy1..uy2 {
+                    for x in ux1..ux2 {
                         if !is_inside(x, y) {
                             continue;
                         }
@@ -494,19 +531,31 @@ impl GpuCompositor for CpuCompositor {
                 }
             }
             BlurStyle::Gaussian => {
-                let radius = adaptive_gaussian_radius(width) as i32;
+                let radius_u = adaptive_gaussian_radius(width);
+                let radius = radius_u as i32;
                 let sigma = (radius as f32 * 0.45).max(1.5);
                 let inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
                 let weights: Vec<f32> = (-radius..=radius)
                     .map(|d| (-((d * d) as f32) * inv_two_sigma2).exp())
                     .collect();
 
-                // Pass 1: Horizontal Gaussian blur inside boxes (outside pixels stay identical to rgba_in).
+                let is_inside_pass1_halo = |x: u32, y: u32| -> bool {
+                    boxes.iter().any(|b| {
+                        let y1_h = b.y1.saturating_sub(radius_u);
+                        let y2_h = (b.y2 + radius_u).min(height);
+                        x >= b.x1 && x < b.x2 && y >= y1_h && y < y2_h
+                    })
+                };
+
+                // Pass 1: Horizontal Gaussian blur inside boxes + vertical halo [y1 - r, y2 + r),
+                // matching `redact.wgsl` so Pass 2 preserves true 2D separability near top/bottom borders.
                 let mut mid = rgba_in.to_vec();
                 let max_x = width as i32 - 1;
-                for y in 0..height {
-                    for x in 0..width {
-                        if !is_inside(x, y) {
+                let halo_uy1 = uy1.saturating_sub(radius_u);
+                let halo_uy2 = (uy2 + radius_u).min(height);
+                for y in halo_uy1..halo_uy2 {
+                    for x in ux1..ux2 {
+                        if !is_inside_pass1_halo(x, y) {
                             continue;
                         }
                         let mut acc = [0.0_f32; 4];
@@ -527,10 +576,10 @@ impl GpuCompositor for CpuCompositor {
                     }
                 }
 
-                // Pass 2: Vertical Gaussian blur inside boxes reading from `mid`.
+                // Pass 2: Vertical Gaussian blur strictly inside boxes reading from `mid`.
                 let max_y = height as i32 - 1;
-                for y in 0..height {
-                    for x in 0..width {
+                for y in uy1..uy2 {
+                    for x in ux1..ux2 {
                         if !is_inside(x, y) {
                             continue;
                         }

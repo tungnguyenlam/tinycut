@@ -47,17 +47,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let idx = y * params.width + x;
+    let r_u = max(params.radius, 1u);
     var inside = false;
     for (var i = 0u; i < params.box_count; i = i + 1u) {
         let b = boxes[i];
-        if (x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2) {
+        if (params.style == 0u) {
+            // Pass 1 (Gaussian Horizontal): also blur the vertical halo [y1 - r, y2 + r) so Pass 2
+            // (Gaussian Vertical) never mixes horizontally-blurred interior rows with sharp exterior rows.
+            let y1_h = select(0u, b.y1 - r_u, b.y1 > r_u);
+            let y2_h = min(params.height, b.y2 + r_u);
+            if (x >= b.x1 && x < b.x2 && y >= y1_h && y < y2_h) {
+                inside = true;
+                break;
+            }
+        } else if (x >= b.x1 && x < b.x2 && y >= b.y1 && y < b.y2) {
             inside = true;
             break;
         }
     }
 
     if (!inside) {
-        dst_pixels[idx] = src_pixels[idx];
+        if (params.style != 3u) {
+            dst_pixels[idx] = src_pixels[idx];
+        }
         return;
     }
 

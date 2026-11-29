@@ -57,7 +57,7 @@ pub struct SampledFrameStream {
     width: u32,
     height: u32,
     frame_bytes: usize,
-    frame_step: f32,
+    frame_step: f64,
     yielded_count: u64,
     finished: bool,
 }
@@ -83,7 +83,7 @@ impl Iterator for SampledFrameStream {
         let mut buf = vec![0u8; self.frame_bytes];
         match self.reader.read_exact(&mut buf) {
             Ok(()) => {
-                let frame_index = ((self.yielded_count as f32) * self.frame_step).round() as u64;
+                let frame_index = ((self.yielded_count as f64) * self.frame_step).round() as u64;
                 self.yielded_count += 1;
                 Some(Ok(DecodedFrame {
                     frame_index,
@@ -173,39 +173,47 @@ fn build_audio_redaction_filter_for(
 
     if beep_exprs.is_empty() {
         Some(format!(
-            "{input_pad}volume=enable='{all_expr}':volume=0{output_pad}"
+            "{input_pad}asetpts=PTS-STARTPTS,volume=enable='{all_expr}':volume=0{output_pad}"
         ))
     } else {
         let beep_expr = beep_exprs.join("+");
         Some(format!(
-            "{input_pad}volume=enable='{all_expr}':volume=0[muted];\
+            "{input_pad}asetpts=PTS-STARTPTS,volume=enable='{all_expr}':volume=0[muted];\
              aevalsrc=0.22*sin(2*PI*1000*t):s=48000:c=stereo,volume=enable='not({beep_expr})':volume=0[beep];\
              [muted][beep]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{output_pad}"
         ))
     }
 }
 
-fn probe_has_audio_stream(ffprobe_bin: &str, path: &Path) -> bool {
-    let Some(path_str) = path.to_str() else {
-        return false;
-    };
-    Command::new(ffprobe_bin)
+fn probe_audio_codec(ffprobe_bin: &str, path: &Path) -> Option<String> {
+    let path_str = path.to_str()?;
+    let out = Command::new(ffprobe_bin)
         .args([
             "-v",
             "error",
             "-select_streams",
-            "a",
+            "a:0",
             "-show_entries",
-            "stream=codec_type",
+            "stream=codec_name",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
             path_str,
         ])
         .output()
-        .ok()
-        .is_some_and(|out| {
-            out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
-        })
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let codec = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+    (!codec.is_empty()).then_some(codec)
+}
+
+fn is_mp4_copyable_audio_codec(codec: &str) -> bool {
+    matches!(codec, "aac" | "mp3" | "ac3" | "eac3" | "alac")
+}
+
+fn probe_has_audio_stream(ffprobe_bin: &str, path: &Path) -> bool {
+    probe_audio_codec(ffprobe_bin, path).is_some()
 }
 
 fn derive_ffprobe_bin(ffmpeg_bin: &str) -> String {
@@ -221,11 +229,12 @@ fn derive_ffprobe_bin(ffmpeg_bin: &str) -> String {
 }
 
 /// Streaming RGBA video writer backed by a child `ffmpeg` process.
-/// Accepts raw RGBA frames over stdin and encodes MP4 (with optional copied/redacted audio)
+/// Accepts raw RGBA frames over stdin and encodes MP4 (with optional copied/redacted/cut audio)
 /// or transparent alpha-channel overlay videos (`.mov` / `.webm`).
 pub struct FrameVideoWriter {
     child: Option<Child>,
     stdin: Option<BufWriter<ChildStdin>>,
+    stderr_thread: Option<std::thread::JoinHandle<String>>,
     expected_frame_bytes: usize,
 }
 
@@ -281,11 +290,29 @@ impl FrameVideoWriter {
             .take()
             .ok_or_else(|| DomainError::Media("failed to open ffmpeg stdin pipe".into()))?;
 
+        // Drain stderr continuously on a background thread so FFmpeg can never deadlock
+        // on a full stderr pipe buffer while Rust writes RGBA frames to stdin.
+        let stderr_thread = child.stderr.take().map(|mut err_pipe| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = err_pipe.read_to_string(&mut buf);
+                buf
+            })
+        });
+
         Ok(Self {
             child: Some(child),
             stdin: Some(BufWriter::new(stdin)),
+            stderr_thread,
             expected_frame_bytes: (width as usize) * (height as usize) * 4,
         })
+    }
+
+    fn collect_stderr(&mut self) -> String {
+        self.stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default()
     }
 
     pub fn new(
@@ -296,12 +323,13 @@ impl FrameVideoWriter {
         audio_source: Option<&Path>,
         output_path: &Path,
     ) -> DomainResult<Self> {
-        Self::new_with_audio_redactions(
+        Self::new_with_audio_redactions_and_keep_ranges(
             ffmpeg_bin,
             width,
             height,
             fps,
             audio_source,
+            &[],
             &[],
             output_path,
         )
@@ -316,11 +344,34 @@ impl FrameVideoWriter {
         audio_redactions: &[AudioRedactRange],
         output_path: &Path,
     ) -> DomainResult<Self> {
+        Self::new_with_audio_redactions_and_keep_ranges(
+            ffmpeg_bin,
+            width,
+            height,
+            fps,
+            audio_source,
+            audio_redactions,
+            &[],
+            output_path,
+        )
+    }
+
+    /// Opens a streaming MP4 writer that muxes audio from `audio_source`, optionally applying
+    /// `audio_redactions` (in source timeline coordinates) and trimming/concatenating audio to
+    /// `keep_ranges_ms` (for unified Privacy Shield + Smart Auto-Cut export).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_audio_redactions_and_keep_ranges(
+        ffmpeg_bin: &str,
+        width: u32,
+        height: u32,
+        fps: f32,
+        audio_source: Option<&Path>,
+        audio_redactions: &[AudioRedactRange],
+        keep_ranges_ms: &[(u64, u64)],
+        output_path: &Path,
+    ) -> DomainResult<Self> {
         let ffprobe_bin = derive_ffprobe_bin(ffmpeg_bin);
-        let audio_with_probe = audio_source.map(|path| {
-            let has_audio = !audio_redactions.is_empty() && probe_has_audio_stream(&ffprobe_bin, path);
-            (path, has_audio)
-        });
+        let audio_with_probe = audio_source.map(|path| (path, probe_audio_codec(&ffprobe_bin, path)));
         Self::new_with_audio_redactions_inner(
             ffmpeg_bin,
             width,
@@ -328,23 +379,26 @@ impl FrameVideoWriter {
             fps,
             audio_with_probe,
             audio_redactions,
+            keep_ranges_ms,
             output_path,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_audio_redactions_inner(
         ffmpeg_bin: &str,
         width: u32,
         height: u32,
         fps: f32,
-        audio_source: Option<(&Path, bool)>,
+        audio_source: Option<(&Path, Option<String>)>,
         audio_redactions: &[AudioRedactRange],
+        keep_ranges_ms: &[(u64, u64)],
         output_path: &Path,
     ) -> DomainResult<Self> {
         let output_str = Self::prepare_output(width, height, fps, output_path)?;
 
         let size = format!("{width}x{height}");
-        let fps_str = format!("{fps:.3}");
+        let fps_str = format!("{fps:.6}");
         let mut args: Vec<String> = vec![
             "-y".into(),
             "-v".into(),
@@ -361,13 +415,62 @@ impl FrameVideoWriter {
             "pipe:0".into(),
         ];
 
-        if let Some((audio_path, has_audio_stream)) = audio_source {
+        let valid_keep_ranges: Vec<(u64, u64)> = keep_ranges_ms
+            .iter()
+            .copied()
+            .filter(|&(s, e)| e > s)
+            .collect();
+
+        if let Some((audio_path, audio_codec)) = audio_source {
             let audio_str = audio_path
                 .to_str()
                 .ok_or_else(|| DomainError::Media("non-UTF-8 audio source path".into()))?;
             args.extend(["-i".into(), audio_str.into()]);
 
-            if has_audio_stream
+            let has_audio_stream = audio_codec.is_some();
+            if has_audio_stream && !valid_keep_ranges.is_empty() {
+                let mut filter_parts: Vec<String> = Vec::new();
+                let k = valid_keep_ranges.len();
+                let base_pad = if let Some(red_filter) =
+                    build_audio_redaction_filter_for("[1:a]", "[ared]", audio_redactions)
+                {
+                    filter_parts.push(red_filter);
+                    "[ared]"
+                } else {
+                    filter_parts.push("[1:a]asetpts=PTS-STARTPTS[anorm]".into());
+                    "[anorm]"
+                };
+                if k > 1 {
+                    let split_labels: String = (0..k).map(|i| format!("[asrc{i}]")).collect();
+                    filter_parts.push(format!("{base_pad}asplit={k}{split_labels}"));
+                }
+                for (i, &(start_ms, end_ms)) in valid_keep_ranges.iter().enumerate() {
+                    let start_s = start_ms as f64 / 1000.0;
+                    let end_s = end_ms as f64 / 1000.0;
+                    let in_pad = if k > 1 {
+                        format!("[asrc{i}]")
+                    } else {
+                        base_pad.to_string()
+                    };
+                    filter_parts.push(format!(
+                        "{in_pad}atrim=start={start_s:.6}:end={end_s:.6},asetpts=PTS-STARTPTS[a{i}]"
+                    ));
+                }
+                let concat_inputs: String = (0..k).map(|i| format!("[a{i}]")).collect();
+                filter_parts.push(format!("{concat_inputs}concat=n={k}:v=0:a=1[aout]"));
+                args.extend([
+                    "-filter_complex".into(),
+                    filter_parts.join(";"),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-map".into(),
+                    "[aout]".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "192k".into(),
+                ]);
+            } else if has_audio_stream
                 && let Some(filter) = build_audio_redaction_filter(audio_redactions)
             {
                 args.extend([
@@ -382,15 +485,15 @@ impl FrameVideoWriter {
                     "-b:a".into(),
                     "192k".into(),
                 ]);
+            } else if let Some(ref codec) = audio_codec {
+                args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a?".into()]);
+                if is_mp4_copyable_audio_codec(codec) {
+                    args.extend(["-c:a".into(), "copy".into()]);
+                } else {
+                    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+                }
             } else {
-                args.extend([
-                    "-map".into(),
-                    "0:v:0".into(),
-                    "-map".into(),
-                    "1:a?".into(),
-                    "-c:a".into(),
-                    "copy".into(),
-                ]);
+                args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
             }
         }
 
@@ -427,7 +530,7 @@ impl FrameVideoWriter {
         let output_str = Self::prepare_output(width, height, fps, output_path)?;
 
         let size = format!("{width}x{height}");
-        let fps_str = format!("{fps:.3}");
+        let fps_str = format!("{fps:.6}");
         let mut args: Vec<String> = vec![
             "-y".into(),
             "-v".into(),
@@ -475,36 +578,56 @@ impl FrameVideoWriter {
                 self.expected_frame_bytes
             )));
         }
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| DomainError::Media("video writer is already finished".into()))?;
-        stdin
-            .write_all(rgba)
-            .map_err(|e| DomainError::Media(format!("failed writing RGBA frame to ffmpeg: {e}")))
+        let write_res = {
+            let stdin = self
+                .stdin
+                .as_mut()
+                .ok_or_else(|| DomainError::Media("video writer is already finished".into()))?;
+            stdin.write_all(rgba)
+        };
+        if let Err(e) = write_res {
+            drop(self.stdin.take());
+            if let Some(mut child) = self.child.take() {
+                let _ = child.wait();
+            }
+            let stderr = self.collect_stderr();
+            let detail = stderr.trim();
+            return Err(DomainError::Media(if detail.is_empty() {
+                format!("failed writing RGBA frame to ffmpeg: {e}")
+            } else {
+                format!("failed writing RGBA frame to ffmpeg ({e}): {detail}")
+            }));
+        }
+        Ok(())
     }
 
     /// Flushes remaining frames, closes stdin, and waits for `ffmpeg` to finalize the output file.
     pub fn finish(mut self) -> DomainResult<()> {
-        if let Some(mut stdin) = self.stdin.take() {
-            stdin.flush().map_err(|e| {
-                DomainError::Media(format!("failed flushing ffmpeg stdin pipe: {e}"))
-            })?;
+        let flush_err = if let Some(mut stdin) = self.stdin.take() {
+            let res = stdin.flush();
             drop(stdin);
-        }
-        let child = self
+            res.err()
+        } else {
+            None
+        };
+        let mut child = self
             .child
             .take()
             .ok_or_else(|| DomainError::Media("video writer is already finished".into()))?;
-        let output = child
-            .wait_with_output()
+        let status = child
+            .wait()
             .map_err(|e| DomainError::Media(format!("failed waiting for ffmpeg writer: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = self.collect_stderr();
+        if !status.success() {
             return Err(DomainError::Media(format!(
                 "ffmpeg video writer exited with {}: {}",
-                output.status,
+                status,
                 stderr.trim()
+            )));
+        }
+        if let Some(e) = flush_err {
+            return Err(DomainError::Media(format!(
+                "failed flushing ffmpeg stdin pipe: {e}"
             )));
         }
         Ok(())
@@ -517,6 +640,9 @@ impl Drop for FrameVideoWriter {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -576,12 +702,52 @@ struct FfprobeOutput {
 }
 
 #[derive(Debug, Deserialize)]
+struct FfprobeDisposition {
+    attached_pic: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeSideData {
+    rotation: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStreamTags {
+    rotate: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     r_frame_rate: Option<String>,
     avg_frame_rate: Option<String>,
+    disposition: Option<FfprobeDisposition>,
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
+    tags: Option<FfprobeStreamTags>,
+}
+
+impl FfprobeStream {
+    fn is_attached_pic(&self) -> bool {
+        self.disposition
+            .as_ref()
+            .and_then(|d| d.attached_pic)
+            .unwrap_or(0)
+            != 0
+    }
+
+    fn rotation_degrees(&self) -> i32 {
+        if let Some(rot) = self.side_data_list.iter().find_map(|sd| sd.rotation) {
+            return rot;
+        }
+        self.tags
+            .as_ref()
+            .and_then(|t| t.rotate.as_deref())
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -645,12 +811,23 @@ impl FfmpegMediaExtractor {
                 "sample_fps must be positive and finite".into(),
             ));
         }
-        let target_w = media.width.min(max_width).max(2) & !1;
+        let effective_max_w = if max_width == 0 {
+            media.width
+        } else {
+            max_width
+        };
+        let target_w = media.width.min(effective_max_w).max(2) & !1;
         let target_h = (((media.height as f64) * (target_w as f64) / (media.width as f64)).round()
             as u32)
             .max(2)
             & !1;
-        let vf = format!("fps={sample_fps:.3},scale={target_w}:{target_h}");
+        // Avoid duplicating frames (and inflating frame_index) when source FPS < sample_fps.
+        let effective_sample_fps = if media.fps.is_finite() && media.fps > 0.0 {
+            sample_fps.min(media.fps)
+        } else {
+            sample_fps
+        };
+        let vf = format!("fps={effective_sample_fps:.6},scale={target_w}:{target_h}");
 
         let mut child = Command::new(&self.ffmpeg_bin)
             .args([
@@ -677,8 +854,8 @@ impl FfmpegMediaExtractor {
             .take()
             .ok_or_else(|| DomainError::Media("failed to open ffmpeg stdout pipe".into()))?;
         let frame_bytes = (target_w as usize) * (target_h as usize) * 4;
-        let frame_step = if media.fps > 0.0 {
-            (media.fps / sample_fps).max(1.0)
+        let frame_step = if media.fps.is_finite() && media.fps > 0.0 {
+            (media.fps as f64 / effective_sample_fps as f64).max(1.0)
         } else {
             1.0
         };
@@ -695,24 +872,26 @@ impl FfmpegMediaExtractor {
         })
     }
 
-    /// Streams full-resolution, full-fps RGBA video frames one frame at a time for burn-in export.
+    /// Streams full-resolution, CFR-normalized RGBA video frames one frame at a time for burn-in export.
     pub fn stream_all_frames_rgba(&self, media: &MediaRef) -> DomainResult<SampledFrameStream> {
         if media.width == 0 || media.height == 0 {
             return Err(DomainError::Media("media has no video dimensions".into()));
         }
 
+        let mut args: Vec<String> = vec!["-v".into(), "error".into(), "-i".into(), media.path.clone()];
+        if media.fps.is_finite() && media.fps > 0.0 {
+            args.extend(["-vf".into(), format!("fps={:.6}", media.fps)]);
+        }
+        args.extend([
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            "rgba".into(),
+            "pipe:1".into(),
+        ]);
+
         let mut child = Command::new(&self.ffmpeg_bin)
-            .args([
-                "-v",
-                "error",
-                "-i",
-                &media.path,
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "pipe:1",
-            ])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -798,7 +977,7 @@ impl FfmpegMediaExtractor {
                 "-i",
                 &media.path,
                 "-vf",
-                "scale='min(1280,iw)':-2",
+                "scale='trunc(min(1280,iw)/2)*2':-2",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:v",
@@ -921,10 +1100,32 @@ impl FfmpegMediaExtractor {
         audio_redactions: &[AudioRedactRange],
         output_path: &Path,
     ) -> DomainResult<FrameVideoWriter> {
-        let audio_with_probe = audio_source.map(|path| {
-            let has_audio = !audio_redactions.is_empty() && self.has_audio_stream(path);
-            (path, has_audio)
-        });
+        self.open_video_writer_with_audio_redactions_and_keep_ranges(
+            width,
+            height,
+            fps,
+            audio_source,
+            audio_redactions,
+            &[],
+            output_path,
+        )
+    }
+
+    /// Opens a streaming `FrameVideoWriter` with optional spoken PII audio redactions AND Smart
+    /// Auto-Cut `keep_ranges_ms` audio trimming/concatenation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_video_writer_with_audio_redactions_and_keep_ranges(
+        &self,
+        width: u32,
+        height: u32,
+        fps: f32,
+        audio_source: Option<&Path>,
+        audio_redactions: &[AudioRedactRange],
+        keep_ranges_ms: &[(u64, u64)],
+        output_path: &Path,
+    ) -> DomainResult<FrameVideoWriter> {
+        let audio_with_probe =
+            audio_source.map(|path| (path, probe_audio_codec(&self.ffprobe_bin, path)));
         FrameVideoWriter::new_with_audio_redactions_inner(
             &self.ffmpeg_bin,
             width,
@@ -932,6 +1133,7 @@ impl FfmpegMediaExtractor {
             fps,
             audio_with_probe,
             audio_redactions,
+            keep_ranges_ms,
             output_path,
         )
     }
@@ -956,10 +1158,20 @@ impl FfmpegMediaExtractor {
         audio_redactions: &[AudioRedactRange],
         output_path: &Path,
     ) -> DomainResult<PathBuf> {
+        if media.width == 0 || media.height == 0 {
+            return Err(DomainError::Media(
+                "export_smart_cut_video requires a video stream (non-zero width/height)".into(),
+            ));
+        }
+        let min_frame_ms = if media.fps.is_finite() && media.fps > 0.0 {
+            (1000.0 / media.fps as f64).ceil() as u64
+        } else {
+            1
+        };
         let valid_ranges: Vec<(u64, u64)> = keep_ranges_ms
             .iter()
             .copied()
-            .filter(|&(start_ms, end_ms)| end_ms > start_ms)
+            .filter(|&(start_ms, end_ms)| end_ms.saturating_sub(start_ms) >= min_frame_ms.max(1))
             .collect();
         if valid_ranges.is_empty() {
             return Err(DomainError::Media(
@@ -984,48 +1196,68 @@ impl FfmpegMediaExtractor {
         let has_audio = self.has_audio_stream(Path::new(&media.path));
         let k = valid_ranges.len();
         let mut filter_parts: Vec<String> = Vec::new();
-        let mut audio_is_redacted = false;
+        let mut audio_base = "[0:a]".to_string();
 
-        if has_audio
-            && let Some(audio_filter) =
+        if has_audio {
+            if let Some(audio_filter) =
                 build_audio_redaction_filter_for("[0:a]", "[ared]", audio_redactions)
-        {
-            filter_parts.push(audio_filter);
-            audio_is_redacted = true;
+            {
+                filter_parts.push(audio_filter);
+                audio_base = "[ared]".to_string();
+            } else {
+                filter_parts.push("[0:a]asetpts=PTS-STARTPTS[anorm]".into());
+                audio_base = "[anorm]".to_string();
+            }
             if k > 1 {
                 let split_labels: String = (0..k).map(|i| format!("[asrc{i}]")).collect();
-                filter_parts.push(format!("[ared]asplit={k}{split_labels}"));
+                filter_parts.push(format!("{audio_base}asplit={k}{split_labels}"));
             }
+        }
+
+        filter_parts.push("[0:v]setpts=PTS-STARTPTS[vnorm]".into());
+        if k > 1 {
+            let vsplit_labels: String = (0..k).map(|i| format!("[vsrc{i}]")).collect();
+            filter_parts.push(format!("[vnorm]split={k}{vsplit_labels}"));
         }
 
         for (i, &(start_ms, end_ms)) in valid_ranges.iter().enumerate() {
             let start_s = start_ms as f64 / 1000.0;
             let end_s = end_ms as f64 / 1000.0;
+            let vin = if k > 1 {
+                format!("[vsrc{i}]")
+            } else {
+                "[vnorm]".to_string()
+            };
             filter_parts.push(format!(
-                "[0:v]trim=start={start_s:.3}:end={end_s:.3},setpts=PTS-STARTPTS[v{i}]"
+                "{vin}trim=start={start_s:.6}:end={end_s:.6},setpts=PTS-STARTPTS[v{i}]"
             ));
             if has_audio {
-                let audio_in = if audio_is_redacted {
-                    if k > 1 {
-                        format!("[asrc{i}]")
-                    } else {
-                        "[ared]".to_string()
-                    }
+                let audio_in = if k > 1 {
+                    format!("[asrc{i}]")
                 } else {
-                    "[0:a]".to_string()
+                    audio_base.clone()
                 };
                 filter_parts.push(format!(
-                    "{audio_in}atrim=start={start_s:.3}:end={end_s:.3},asetpts=PTS-STARTPTS[a{i}]"
+                    "{audio_in}atrim=start={start_s:.6}:end={end_s:.6},asetpts=PTS-STARTPTS[a{i}]"
                 ));
             }
         }
 
+        let needs_even_pad = !media.width.is_multiple_of(2) || !media.height.is_multiple_of(2);
+        let v_concat_pad = if needs_even_pad { "[vcat]" } else { "[vout]" };
         if has_audio {
             let concat_inputs: String = (0..k).map(|i| format!("[v{i}][a{i}]")).collect();
-            filter_parts.push(format!("{concat_inputs}concat=n={k}:v=1:a=1[vout][aout]"));
+            filter_parts.push(format!(
+                "{concat_inputs}concat=n={k}:v=1:a=1{v_concat_pad}[aout]"
+            ));
         } else {
             let concat_inputs: String = (0..k).map(|i| format!("[v{i}]")).collect();
-            filter_parts.push(format!("{concat_inputs}concat=n={k}:v=1:a=0[vout]"));
+            filter_parts.push(format!(
+                "{concat_inputs}concat=n={k}:v=1:a=0{v_concat_pad}"
+            ));
+        }
+        if needs_even_pad {
+            filter_parts.push("[vcat]pad=ceil(iw/2)*2:ceil(ih/2)*2[vout]".into());
         }
 
         let filter_complex = filter_parts.join(";");
@@ -1097,10 +1329,10 @@ impl FfmpegMediaExtractor {
             .max(2)
             & !1;
 
-        let fps = if media.fps.is_finite() && media.fps > 1.0 {
+        let fps = if media.fps.is_finite() && media.fps > 0.0 {
             media.fps as f64
         } else {
-            1.0
+            30.0
         };
         let secs = frame_index as f64 / fps;
         let secs_str = format!("{secs:.6}");
@@ -1183,16 +1415,24 @@ impl MediaExtractor for FfmpegMediaExtractor {
         let video = parsed
             .streams
             .iter()
-            .find(|s| s.codec_type.as_deref() == Some("video"));
+            .find(|s| s.codec_type.as_deref() == Some("video") && !s.is_attached_pic());
 
         let (width, height, fps) = match video {
-            Some(v) => (
-                v.width.unwrap_or(0),
-                v.height.unwrap_or(0),
-                parse_fps(v.avg_frame_rate.as_deref())
-                    .or_else(|| parse_fps(v.r_frame_rate.as_deref()))
-                    .unwrap_or(30.0),
-            ),
+            Some(v) => {
+                let raw_w = v.width.unwrap_or(0);
+                let raw_h = v.height.unwrap_or(0);
+                let rot = v.rotation_degrees().abs() % 180;
+                // FFmpeg auto-rotates decoded video frames according to displaymatrix/rotate tags.
+                let (w, h) = if rot == 90 {
+                    (raw_h, raw_w)
+                } else {
+                    (raw_w, raw_h)
+                };
+                let avg = parse_fps(v.avg_frame_rate.as_deref());
+                let r_fps =
+                    parse_fps(v.r_frame_rate.as_deref()).filter(|&rate| rate <= 240.0);
+                (w, h, avg.or(r_fps).unwrap_or(30.0))
+            }
             None => (0, 0, 0.0),
         };
 
@@ -1256,7 +1496,10 @@ impl MediaExtractor for FfmpegMediaExtractor {
     }
 
     fn build_vision_proxy(&self, media: &MediaRef, spec: &VideoProxySpec) -> DomainResult<Vec<u8>> {
-        let vf = format!("fps={:.3},scale=-2:min(ih\\,{})", spec.target_fps, spec.max_height);
+        let vf = format!(
+            "fps={:.3},scale=-2:'trunc(min(ih\\,{})/2)*2'",
+            spec.target_fps, spec.max_height
+        );
         self.run_ffmpeg_bytes(&[
             "-v",
             "error",
@@ -1265,6 +1508,8 @@ impl MediaExtractor for FfmpegMediaExtractor {
             "-an",
             "-vf",
             &vf,
+            "-pix_fmt",
+            "yuv420p",
             "-c:v",
             "libx264",
             "-preset",
@@ -1601,7 +1846,7 @@ mod tests {
         .expect("mute-only filter should be Some");
         assert_eq!(
             mute_only,
-            "[1:a]volume=enable='between(t,1.250,2.500)+between(t,5.000,6.000)':volume=0[aout]"
+            "[1:a]asetpts=PTS-STARTPTS,volume=enable='between(t,1.250,2.500)+between(t,5.000,6.000)':volume=0[aout]"
         );
 
         // Beep-only generates 1000 Hz tone gated to beep range and mixed with muted source
@@ -1611,7 +1856,9 @@ mod tests {
             mode: AudioRedactMode::Beep,
         }])
         .expect("beep-only filter should be Some");
-        assert!(beep_only.starts_with("[1:a]volume=enable='between(t,0.500,1.250)':volume=0[muted];"));
+        assert!(beep_only.starts_with(
+            "[1:a]asetpts=PTS-STARTPTS,volume=enable='between(t,0.500,1.250)':volume=0[muted];"
+        ));
         assert!(beep_only.contains("sin(2*PI*1000*t)"));
         assert!(beep_only.contains("volume=enable='not(between(t,0.500,1.250))':volume=0[beep];"));
         assert!(
@@ -1640,7 +1887,7 @@ mod tests {
         ])
         .expect("mixed filter should be Some");
         assert!(mixed.contains(
-            "[1:a]volume=enable='between(t,1.000,1.500)+between(t,3.000,3.500)':volume=0[muted];"
+            "[1:a]asetpts=PTS-STARTPTS,volume=enable='between(t,1.000,1.500)+between(t,3.000,3.500)':volume=0[muted];"
         ));
         assert!(mixed.contains("volume=enable='not(between(t,3.000,3.500))':volume=0[beep];"));
     }
@@ -1923,5 +2170,87 @@ mod tests {
         assert_eq!(probed.width, 64);
         assert_eq!(probed.height, 46);
         let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    #[test]
+    fn ffprobe_stream_rotation_and_attached_pic_handling() {
+        let json = r#"{
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 500,
+                    "height": 500,
+                    "r_frame_rate": "90000/1",
+                    "avg_frame_rate": "0/0",
+                    "disposition": { "attached_pic": 1 }
+                },
+                {
+                    "codec_type": "video",
+                    "width": 1920,
+                    "height": 1080,
+                    "avg_frame_rate": "30/1",
+                    "r_frame_rate": "30/1",
+                    "side_data_list": [{ "rotation": -90 }]
+                }
+            ]
+        }"#;
+        let parsed: FfprobeOutput = serde_json::from_str(json).unwrap();
+        let video = parsed
+            .streams
+            .iter()
+            .find(|s| s.codec_type.as_deref() == Some("video") && !s.is_attached_pic())
+            .expect("should skip attached_pic and find real video stream");
+        assert_eq!(video.rotation_degrees().abs() % 180, 90);
+        assert_eq!(video.width, Some(1920));
+        assert_eq!(video.height, Some(1080));
+    }
+
+    #[test]
+    fn frame_video_writer_with_audio_redactions_and_keep_ranges_produces_cut_mp4() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_combined_export_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("src.mp4");
+        let out_mp4 = tmp_dir.join("combined.mp4");
+        generate_test_video(&src_mp4, 64, 48, 10, 3);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor.probe_media(&src_mp4).unwrap();
+        let keep_ranges = vec![(0, 1000), (2000, 3000)];
+        let redactions = vec![AudioRedactRange {
+            start_ms: 200,
+            end_ms: 600,
+            mode: AudioRedactMode::Beep,
+        }];
+        let mut writer = extractor
+            .open_video_writer_with_audio_redactions_and_keep_ranges(
+                media.width,
+                media.height,
+                media.fps,
+                Some(Path::new(&media.path)),
+                &redactions,
+                &keep_ranges,
+                &out_mp4,
+            )
+            .unwrap();
+        for frame_res in extractor.stream_all_frames_rgba(&media).unwrap() {
+            let frame = frame_res.unwrap();
+            let ms = ((frame.frame_index as f64) * 1000.0 / media.fps as f64).round() as u64;
+            if keep_ranges.iter().any(|&(s, e)| ms >= s && ms < e) {
+                writer.write_frame_rgba(&frame.rgba).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+
+        let out_media = extractor.probe_media(&out_mp4).unwrap();
+        assert_eq!(out_media.width, 64);
+        assert_eq!(out_media.height, 48);
+        assert!(
+            out_media.duration_ms >= 1500 && out_media.duration_ms <= 2400,
+            "expected ~2000ms combined cut duration, got {}ms",
+            out_media.duration_ms
+        );
+        assert!(extractor.has_audio_stream(&out_mp4));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
