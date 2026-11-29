@@ -12,7 +12,11 @@ import {
   downloadTextWeb,
   isTauriRuntime,
 } from "../bridge";
-import { prepareExportTranscript, renderExportLocal } from "../domainExt";
+import {
+  prepareExportTranscript,
+  remapTranscriptForCuts,
+  renderExportLocal,
+} from "../domainExt";
 import {
   EXPORT_FORMATS,
   getExportFormatInfo,
@@ -62,8 +66,24 @@ export const ExportDrawer: Component = () => {
     )
   );
 
+  const enabledCuts = createMemo(() =>
+    state.cutSpans().filter((c) => c.enabled && c.end_ms > c.start_ms)
+  );
+
+  const hasEnabledCuts = () => enabledCuts().length > 0;
+
+  const previewTranscript = createMemo(() =>
+    state.exportApplyCuts() && hasEnabledCuts()
+      ? remapTranscriptForCuts(prepared(), state.cutSpans())
+      : prepared()
+  );
+
   const previewText = createMemo(() =>
-    renderExportLocal(prepared(), state.project().media, state.exportFormat())
+    renderExportLocal(
+      previewTranscript(),
+      state.project().media,
+      state.exportFormat()
+    )
   );
 
   const lines = createMemo(() => previewText().split("\n"));
@@ -73,12 +93,6 @@ export const ExportDrawer: Component = () => {
   );
 
   const audioRedactions = createMemo(() => state.getAudioRedactionRanges());
-
-  const enabledCuts = createMemo(() =>
-    state.cutSpans().filter((c) => c.enabled && c.end_ms > c.start_ms)
-  );
-
-  const hasEnabledCuts = () => enabledCuts().length > 0;
 
   const totalCutSeconds = createMemo(() => {
     const ms = enabledCuts().reduce(
@@ -205,9 +219,8 @@ export const ExportDrawer: Component = () => {
         format
       );
       const picked = await commands.pickSavePath(defaultName, ext);
-      const target = picked ?? `./${defaultName}`;
       if (picked === null) return;
-      const saved = await commands.saveTextFile(target, xml);
+      const saved = await commands.saveTextFile(picked, xml);
       state.notify("success", `Exported ${label} → ${saved}`);
     } catch (e) {
       state.notify("error", `${label} export failed: ${String(e)}`);

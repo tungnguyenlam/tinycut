@@ -1,4 +1,5 @@
 import type {
+  CutSpan,
   DefaultModelSpec,
   MediaRef,
   NormalizedBox,
@@ -48,6 +49,162 @@ export function msToFrame(ms: number, fps: number): number {
 
 export function frameToMs(frame: number, fps: number): number {
   return Math.round((Math.max(0, frame) / Math.max(1, fps)) * 1000);
+}
+
+// ============================================================================
+// Aspect-Ratio-Aware Video Content Rect (object-fit: contain geometry)
+// ============================================================================
+
+export interface VideoContentRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Computes the rendered video frame rectangle inside an `object-fit: contain` container.
+ * Ensures redaction overlays, hit-testing, and manual drawing stay pixel-aligned on
+ * 9:16 vertical videos, 4:3, 1:1, and ultrawide 21:9 footage.
+ */
+export function computeVideoContentRect(
+  containerW: number,
+  containerH: number,
+  videoW: number,
+  videoH: number
+): VideoContentRect {
+  if (
+    containerW <= 0 ||
+    containerH <= 0 ||
+    videoW <= 0 ||
+    videoH <= 0 ||
+    !Number.isFinite(videoW) ||
+    !Number.isFinite(videoH)
+  ) {
+    return { x: 0, y: 0, w: Math.max(0, containerW), h: Math.max(0, containerH) };
+  }
+
+  const containerAspect = containerW / containerH;
+  const videoAspect = videoW / videoH;
+
+  if (Math.abs(videoAspect - containerAspect) < 1e-4) {
+    return { x: 0, y: 0, w: containerW, h: containerH };
+  }
+
+  if (videoAspect > containerAspect) {
+    // Letterboxed top/bottom (e.g. 21:9 inside 16:9)
+    const w = containerW;
+    const h = containerW / videoAspect;
+    return { x: 0, y: (containerH - h) * 0.5, w, h };
+  }
+
+  // Pillarboxed left/right (e.g. 9:16 vertical or 4:3 inside 16:9)
+  const h = containerH;
+  const w = containerH * videoAspect;
+  return { x: (containerW - w) * 0.5, y: 0, w, h };
+}
+
+// ============================================================================
+// Smart Auto-Cut Transcript Timing Remapper (mirrors tinycut-ai-audio)
+// ============================================================================
+
+function mergeEnabledCuts(cuts: CutSpan[]): [number, number][] {
+  const active: [number, number][] = [];
+  for (const c of cuts) {
+    if (c.enabled && c.end_ms > c.start_ms) {
+      active.push([c.start_ms, c.end_ms]);
+    }
+  }
+  if (active.length === 0) return [];
+  active.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+
+  const merged: [number, number][] = [];
+  for (const [start, end] of active) {
+    const last = merged[merged.length - 1];
+    if (last && start <= last[1]) {
+      last[1] = Math.max(last[1], end);
+    } else {
+      merged.push([start, end]);
+    }
+  }
+  return merged;
+}
+
+function cutTimeBefore(tsMs: number, mergedCuts: [number, number][]): number {
+  let removed = 0;
+  for (const [start, end] of mergedCuts) {
+    if (end <= tsMs) {
+      removed += end - start;
+    } else if (start < tsMs) {
+      removed += tsMs - start;
+      break;
+    } else {
+      break;
+    }
+  }
+  return removed;
+}
+
+function cutOverlapMs(
+  startMs: number,
+  endMs: number,
+  mergedCuts: [number, number][]
+): number {
+  let overlap = 0;
+  for (const [cs, ce] of mergedCuts) {
+    if (ce <= startMs) continue;
+    if (cs >= endMs) break;
+    const lo = Math.max(startMs, cs);
+    const hi = Math.min(endMs, ce);
+    if (hi > lo) overlap += hi - lo;
+  }
+  return overlap;
+}
+
+/**
+ * Remaps a `Transcript` onto the compacted post-cut timeline defined by enabled `CutSpan`s.
+ * Mirrors `tinycut_ai_audio::remap_transcript_for_cuts` so Export Drawer live preview and
+ * clipboard copy match the Rust exporter exactly.
+ */
+export function remapTranscriptForCuts(
+  transcript: Transcript,
+  cuts: CutSpan[]
+): Transcript {
+  const merged = mergeEnabledCuts(cuts);
+  if (merged.length === 0) return transcript;
+
+  const segments = [];
+  for (const seg of transcript.segments) {
+    const segDur = Math.max(0, seg.end_ms - seg.start_ms);
+    if (segDur > 0) {
+      const covered = cutOverlapMs(seg.start_ms, seg.end_ms, merged);
+      if (covered * 100 >= segDur * 80) {
+        continue;
+      }
+    } else if (merged.some(([cs, ce]) => seg.start_ms >= cs && seg.start_ms < ce)) {
+      continue;
+    }
+
+    const newStart = Math.max(0, seg.start_ms - cutTimeBefore(seg.start_ms, merged));
+    const newEnd = Math.max(
+      newStart + 1,
+      seg.end_ms - cutTimeBefore(seg.end_ms, merged)
+    );
+    const words = seg.words.map((w) => {
+      const ws = Math.max(0, w.start_ms - cutTimeBefore(w.start_ms, merged));
+      const we = Math.max(ws + 1, w.end_ms - cutTimeBefore(w.end_ms, merged));
+      return { ...w, start_ms: ws, end_ms: we };
+    });
+
+    segments.push({
+      ...seg,
+      start_ms: newStart,
+      end_ms: newEnd,
+      words,
+    });
+  }
+
+  return { ...transcript, segments };
 }
 
 // ============================================================================

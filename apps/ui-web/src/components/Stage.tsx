@@ -15,10 +15,12 @@ import type {
 } from "../bindings";
 import { commands, convertFileSrc, isTauriRuntime } from "../bridge";
 import {
+  computeVideoContentRect,
   formatSmpte,
   interpolateTrackAt,
   msToFrame,
   type InterpolatedBox,
+  type VideoContentRect,
 } from "../domainExt";
 import { DEMO_MEDIA_PATH, useStudio } from "../state";
 import {
@@ -152,10 +154,30 @@ export const Stage: Component = () => {
   let videoEl: HTMLVideoElement | undefined;
   let canvasEl: HTMLCanvasElement | undefined;
   let viewportEl: HTMLDivElement | undefined;
+  let pixelateOffscreen: HTMLCanvasElement | undefined;
   let lastHits: RenderedTrackHit[] = [];
   let dragState: CanvasDragState | null = null;
   const [canvasCursor, setCanvasCursor] = createSignal<string>("pointer");
   const [videoLoadError, setVideoLoadError] = createSignal<boolean>(false);
+  const [viewportDims, setViewportDims] = createSignal<{ w: number; h: number }>({
+    w: 16,
+    h: 9,
+  });
+
+  function getContentRect(canvasW: number, canvasH: number): VideoContentRect {
+    if (activeVideoSrc() === null) {
+      return { x: 0, y: 0, w: canvasW, h: canvasH };
+    }
+    const vw =
+      videoEl && videoEl.videoWidth > 0
+        ? videoEl.videoWidth
+        : state.project().media.width;
+    const vh =
+      videoEl && videoEl.videoHeight > 0
+        ? videoEl.videoHeight
+        : state.project().media.height;
+    return computeVideoContentRect(canvasW, canvasH, vw, vh);
+  }
 
   const fps = () => Math.max(1, state.project().media.fps);
   const currentFrame = () => msToFrame(state.currentMs(), fps());
@@ -221,6 +243,16 @@ export const Stage: Component = () => {
     }
   });
 
+  // Live preview muting during armed Spoken PII Auto-Beep / Mute segments
+  createEffect(() => {
+    const src = activeVideoSrc();
+    const muted = isActiveBeeped();
+    if (!src || !videoEl) return;
+    if (videoEl.muted !== muted) {
+      videoEl.muted = muted;
+    }
+  });
+
   // High-performance 60fps <canvas> redaction overlay loop (no whole-tree DOM churn)
   function drawRedactionCanvas(): void {
     const canvas = canvasEl;
@@ -254,6 +286,7 @@ export const Stage: Component = () => {
       videoEl !== undefined &&
       videoEl.readyState >= 2 &&
       videoEl.videoWidth > 0;
+    const vr = getContentRect(rect.width, rect.height);
 
     const hits: RenderedTrackHit[] = [];
 
@@ -265,10 +298,10 @@ export const Stage: Component = () => {
 
       const p = interp.padded;
       const r = interp.raw;
-      const x = p.x * rect.width;
-      const y = p.y * rect.height;
-      const w = p.w * rect.width;
-      const h = p.h * rect.height;
+      const x = vr.x + p.x * vr.w;
+      const y = vr.y + p.y * vr.h;
+      const w = p.w * vr.w;
+      const h = p.h * vr.h;
 
       const isRejected = verdicts[track.track_id] === "not_pii";
       const isSelected = selectedId === track.track_id;
@@ -296,13 +329,21 @@ export const Stage: Component = () => {
             const sh = Math.max(1, p.h * videoEl.videoHeight);
             const tmpW = Math.max(2, Math.round(w / cell));
             const tmpH = Math.max(2, Math.round(h / cell));
-            const off = document.createElement("canvas");
-            off.width = tmpW;
-            off.height = tmpH;
-            const octx = off.getContext("2d");
+            if (!pixelateOffscreen) {
+              pixelateOffscreen = document.createElement("canvas");
+            }
+            if (
+              pixelateOffscreen.width !== tmpW ||
+              pixelateOffscreen.height !== tmpH
+            ) {
+              pixelateOffscreen.width = tmpW;
+              pixelateOffscreen.height = tmpH;
+            }
+            const octx = pixelateOffscreen.getContext("2d");
             if (octx) {
+              octx.clearRect(0, 0, tmpW, tmpH);
               octx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, tmpW, tmpH);
-              ctx.drawImage(off, 0, 0, tmpW, tmpH, x, y, w, h);
+              ctx.drawImage(pixelateOffscreen, 0, 0, tmpW, tmpH, x, y, w, h);
             }
             ctx.imageSmoothingEnabled = true;
           } else {
@@ -360,10 +401,10 @@ export const Stage: Component = () => {
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 3]);
         ctx.strokeRect(
-          r.x * rect.width,
-          r.y * rect.height,
-          r.w * rect.width,
-          r.h * rect.height
+          vr.x + r.x * vr.w,
+          vr.y + r.y * vr.h,
+          r.w * vr.w,
+          r.h * vr.h
         );
         ctx.restore();
       }
@@ -426,10 +467,10 @@ export const Stage: Component = () => {
       const dy1 = Math.min(dragState.startY, dragState.curY);
       const dx2 = Math.max(dragState.startX, dragState.curX);
       const dy2 = Math.max(dragState.startY, dragState.curY);
-      const rx = dx1 * rect.width;
-      const ry = dy1 * rect.height;
-      const rw = (dx2 - dx1) * rect.width;
-      const rh = (dy2 - dy1) * rect.height;
+      const rx = vr.x + dx1 * vr.w;
+      const ry = vr.y + dy1 * vr.h;
+      const rw = (dx2 - dx1) * vr.w;
+      const rh = (dy2 - dy1) * vr.h;
       const drawColor = kindColor(dragState.maskKind);
 
       ctx.save();
@@ -479,7 +520,18 @@ export const Stage: Component = () => {
     };
     rafId = window.requestAnimationFrame(tick);
 
-    const ro = new ResizeObserver(() => drawRedactionCanvas());
+    const syncViewportDims = () => {
+      if (!viewportEl) return;
+      const r = viewportEl.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setViewportDims({ w: r.width, h: r.height });
+      }
+    };
+    syncViewportDims();
+    const ro = new ResizeObserver(() => {
+      syncViewportDims();
+      drawRedactionCanvas();
+    });
     if (viewportEl) ro.observe(viewportEl);
 
     onCleanup(() => {
@@ -493,8 +545,10 @@ export const Stage: Component = () => {
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const nx = (clientX - rect.left) / rect.width;
-    const ny = (clientY - rect.top) / rect.height;
+    const vr = getContentRect(rect.width, rect.height);
+    if (vr.w <= 0 || vr.h <= 0) return null;
+    const nx = (clientX - rect.left - vr.x) / vr.w;
+    const ny = (clientY - rect.top - vr.y) / vr.h;
 
     // Check in reverse paint order so topmost boxes win
     for (let i = lastHits.length - 1; i >= 0; i--) {
@@ -518,14 +572,15 @@ export const Stage: Component = () => {
     if (!hit) return null;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
+    const vr = getContentRect(rect.width, rect.height);
     const px = clientX - rect.left;
     const py = clientY - rect.top;
     const p = hit.interp.padded;
     const corners: [ResizeCorner, number, number][] = [
-      ["nw", p.x * rect.width, p.y * rect.height],
-      ["ne", (p.x + p.w) * rect.width, p.y * rect.height],
-      ["sw", p.x * rect.width, (p.y + p.h) * rect.height],
-      ["se", (p.x + p.w) * rect.width, (p.y + p.h) * rect.height],
+      ["nw", vr.x + p.x * vr.w, vr.y + p.y * vr.h],
+      ["ne", vr.x + (p.x + p.w) * vr.w, vr.y + p.y * vr.h],
+      ["sw", vr.x + p.x * vr.w, vr.y + (p.y + p.h) * vr.h],
+      ["se", vr.x + (p.x + p.w) * vr.w, vr.y + (p.y + p.h) * vr.h],
     ];
     for (const [corner, cx, cy] of corners) {
       if (Math.hypot(px - cx, py - cy) <= HANDLE_HIT_RADIUS_PX) {
@@ -558,10 +613,13 @@ export const Stage: Component = () => {
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
+    const vr = getContentRect(rect.width, rect.height);
+    if (vr.w <= 0 || vr.h <= 0) return;
+
     const drawKind = state.drawingMaskKind();
     if (drawKind !== null) {
-      const nx = clamp((e.clientX - rect.left) / rect.width, 0, 1);
-      const ny = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+      const nx = clamp((e.clientX - rect.left - vr.x) / vr.w, 0, 1);
+      const ny = clamp((e.clientY - rect.top - vr.y) / vr.h, 0, 1);
       dragState = {
         kind: "draw",
         maskKind: drawKind,
@@ -642,9 +700,12 @@ export const Stage: Component = () => {
 
     if (drag.pointerId !== e.pointerId) return;
 
+    const vr = getContentRect(rect.width, rect.height);
+    if (vr.w <= 0 || vr.h <= 0) return;
+
     if (drag.kind === "draw") {
-      drag.curX = clamp((e.clientX - rect.left) / rect.width, 0, 1);
-      drag.curY = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+      drag.curX = clamp((e.clientX - rect.left - vr.x) / vr.w, 0, 1);
+      drag.curY = clamp((e.clientY - rect.top - vr.y) / vr.h, 0, 1);
       return;
     }
 
@@ -656,8 +717,8 @@ export const Stage: Component = () => {
       drag.undoPushed = true;
     }
 
-    const dnx = dxPx / rect.width;
-    const dny = dyPx / rect.height;
+    const dnx = dxPx / vr.w;
+    const dny = dyPx / vr.h;
     let nextBox: NormalizedBox;
 
     if (drag.kind === "move") {
@@ -1093,13 +1154,20 @@ export const Stage: Component = () => {
               const p = () => sel().interp.padded;
               const t = () => sel().track;
               const confPct = () => Math.round(sel().interp.confidence * 100);
+              const pillPos = () => {
+                const dims = viewportDims();
+                const vr = getContentRect(dims.w, dims.h);
+                const cx = (vr.x + (p().x + p().w * 0.5) * vr.w) / Math.max(1, dims.w);
+                const by = (vr.y + (p().y + p().h) * vr.h) / Math.max(1, dims.h);
+                return {
+                  left: `${(clamp(cx, 0.08, 0.92) * 100).toFixed(2)}%`,
+                  top: `${(clamp(by, 0.06, 0.92) * 100).toFixed(2)}%`,
+                };
+              };
               return (
                 <div
                   class="tc-rbox-selected-bar"
-                  style={{
-                    left: `${((p().x + p().w * 0.5) * 100).toFixed(2)}%`,
-                    top: `${(Math.min(0.92, p().y + p().h) * 100).toFixed(2)}%`,
-                  }}
+                  style={pillPos()}
                   onClick={(e) => e.stopPropagation()}
                 >
                   <span class="tc-rbox__pill-conf tc-mono">{confPct()}%</span>

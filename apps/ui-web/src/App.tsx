@@ -221,23 +221,34 @@ const StudioWorkspace: Component = () => {
       } else if (lower === "w") {
         const tid = state.selectedTrackId();
         if (tid !== null) {
-          let changed = false;
-          let becomingWl = false;
-          state.pushUndo();
-          state.setTracks((prev) =>
-            prev.map((t) => {
-              if (t.track_id === tid && t.kind === "face") {
-                becomingWl = !t.whitelisted;
-                changed = true;
-                return { ...t, whitelisted: becomingWl, enabled: !becomingWl };
-              }
-              return t;
-            })
-          );
-          if (changed) {
+          const targetTrack = state
+            .tracks()
+            .find((t) => t.track_id === tid && t.kind === "face");
+          if (targetTrack) {
+            const becomingWl = !targetTrack.whitelisted;
+            state.pushUndo();
+            state.setTracks((prev) =>
+              prev.map((t) =>
+                t.track_id === tid
+                  ? { ...t, whitelisted: becomingWl, enabled: !becomingWl }
+                  : t
+              )
+            );
             if (becomingWl) {
               state.setTrackVerdicts((v) => ({ ...v, [tid]: "whitelisted" }));
               state.notify("success", `Whitelisted Creator Face #${tid}`);
+              if (isTauriRuntime()) {
+                void commands
+                  .whitelistFaceFromTrack(
+                    state.project().media,
+                    targetTrack,
+                    "Host"
+                  )
+                  .then((updated) => {
+                    state.setWhitelistedFaces(updated);
+                  })
+                  .catch(() => {});
+              }
             } else {
               state.setTrackVerdicts((v) => {
                 const next = { ...v };

@@ -239,6 +239,8 @@ const SegmentTimingEditor: Component<{
 export const SubtitlesInspector: Component = () => {
   const state = useStudio();
 
+  let undoPushedForSegId: string | null = null;
+
   const segments = () => state.transcript().segments;
   const busy = () => state.busyJob() !== null;
   const filterQ = () => state.subFilter().trim().toLowerCase();
@@ -565,48 +567,53 @@ export const SubtitlesInspector: Component = () => {
                       </div>
 
                       <div class="tc-row__actions">
-                        <Show when={piiKind()}>
-                          {(kind) => (
-                            <button
-                              class={
-                                isBeeped()
-                                  ? "tc-btn tc-btn--sm tc-btn--active"
-                                  : "tc-btn tc-btn--ghost tc-btn--sm"
-                              }
-                              title={`Toggle Spoken PII Auto-Beep (${kind()})`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                state.pushUndo();
-                                const id = seg().id;
-                                const next = new Set(state.beepedSegments());
-                                const wasPresent = next.has(id);
-                                if (wasPresent) {
-                                  next.delete(id);
-                                  state.notify(
-                                    "info",
-                                    "Removed audio beep marker"
-                                  );
-                                } else {
-                                  next.add(id);
-                                  state.notify(
-                                    "success",
-                                    `Armed Spoken PII Auto-Beep (${kind()})`
-                                  );
-                                }
-                                state.setBeepedSegments(next);
-                              }}
-                            >
-                              <IconVolumeOff />
-                              {isBeeped()
-                                ? state.audioRedactMode() === "mute"
-                                  ? "Muted"
-                                  : "Beeped"
-                                : state.audioRedactMode() === "mute"
-                                  ? "Mute"
-                                  : "Beep"}
-                            </button>
-                          )}
-                        </Show>
+                        <button
+                          class={
+                            isBeeped()
+                              ? "tc-btn tc-btn--sm tc-btn--active"
+                              : piiKind() !== null
+                                ? "tc-btn tc-btn--sm"
+                                : "tc-btn tc-btn--ghost tc-btn--sm"
+                          }
+                          title={
+                            piiKind()
+                              ? `Toggle Spoken PII Auto-Beep (${piiKind()})`
+                              : "Toggle audio Beep / Mute censorship for this segment"
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            state.pushUndo();
+                            const id = seg().id;
+                            const next = new Set(state.beepedSegments());
+                            const wasPresent = next.has(id);
+                            const kind = piiKind();
+                            if (wasPresent) {
+                              next.delete(id);
+                              state.notify(
+                                "info",
+                                "Removed audio censorship marker"
+                              );
+                            } else {
+                              next.add(id);
+                              state.notify(
+                                "success",
+                                kind
+                                  ? `Armed Spoken PII Auto-Beep (${kind})`
+                                  : `Armed audio ${state.audioRedactMode()} for segment`
+                              );
+                            }
+                            state.setBeepedSegments(next);
+                          }}
+                        >
+                          <IconVolumeOff />
+                          {isBeeped()
+                            ? state.audioRedactMode() === "mute"
+                              ? "Muted"
+                              : "Beeped"
+                            : state.audioRedactMode() === "mute"
+                              ? "Mute"
+                              : "Beep"}
+                        </button>
 
                         <button
                           class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
@@ -747,11 +754,16 @@ export const SubtitlesInspector: Component = () => {
                     <ImeSafeTextarea
                       value={seg().text}
                       onFocus={() => {
+                        undoPushedForSegId = null;
                         state.setEditingText(true);
                         state.setSelectedSegmentId(seg().id);
                       }}
                       onCommit={(nextVal) => {
                         const targetId = seg().id;
+                        if (nextVal !== seg().text && undoPushedForSegId !== targetId) {
+                          state.pushUndo();
+                          undoPushedForSegId = targetId;
+                        }
                         state.setTranscript((tr) => ({
                           ...tr,
                           segments: tr.segments.map((s) =>
@@ -761,6 +773,7 @@ export const SubtitlesInspector: Component = () => {
                         state.setDirty(true);
                       }}
                       onBlur={(finalVal) => {
+                        undoPushedForSegId = null;
                         state.setEditingText(false);
                         const cur = seg();
                         if (finalVal.trim() !== cur.raw_asr.trim() && isTauriRuntime()) {

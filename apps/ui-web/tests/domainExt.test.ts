@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  computeThreeWayDiff,
+  computeVideoContentRect,
+  detectSpokenPii,
+  interpolateTrackAt,
+  prepareExportTranscript,
+  remapTranscriptForCuts,
+  renderExportLocal,
+} from "../src/domainExt.ts";
+
+test("computeVideoContentRect maps 16:9, 9:16 vertical, 4:3, and 21:9 accurately", () => {
+  // Exact 16:9 fit fills container
+  const same = computeVideoContentRect(1600, 900, 3840, 2160);
+  assert.deepEqual(same, { x: 0, y: 0, w: 1600, h: 900 });
+
+  // 9:16 vertical TikTok/Reels inside 16:9 viewport -> pillarboxed horizontally
+  const vertical = computeVideoContentRect(1600, 900, 1080, 1920);
+  assert.equal(vertical.y, 0);
+  assert.equal(vertical.h, 900);
+  assert.ok(Math.abs(vertical.w - 506.25) < 1e-3);
+  assert.ok(Math.abs(vertical.x - (1600 - 506.25) / 2) < 1e-3);
+
+  // 21:9 ultrawide inside 16:9 viewport -> letterboxed vertically
+  const ultra = computeVideoContentRect(1600, 900, 2560, 1080);
+  assert.equal(ultra.x, 0);
+  assert.equal(ultra.w, 1600);
+  assert.ok(Math.abs(ultra.h - 675) < 1e-3);
+  assert.ok(Math.abs(ultra.y - 112.5) < 1e-3);
+
+  // Invalid video dimensions fall back safely to full container
+  const fallback = computeVideoContentRect(800, 450, 0, 0);
+  assert.deepEqual(fallback, { x: 0, y: 0, w: 800, h: 450 });
+});
+
+test("remapTranscriptForCuts mirrors Rust Smart Auto-Cut timestamp compaction", () => {
+  const transcript = {
+    locale: "vi-VN",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: [
+      {
+        id: "seg-1",
+        start_ms: 0,
+        end_ms: 2000,
+        raw_asr: "xin chao",
+        llm_draft: null,
+        text: "Xin chào",
+        speaker: "Host",
+        words: [
+          { word: "Xin", start_ms: 0, end_ms: 800, confidence: 0.98 },
+          { word: "chào", start_ms: 900, end_ms: 2000, confidence: 0.96 },
+        ],
+      },
+      {
+        id: "seg-2",
+        start_ms: 2000,
+        end_ms: 4000,
+        raw_asr: "bad take",
+        llm_draft: null,
+        text: "Bad take",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "seg-3",
+        start_ms: 4500,
+        end_ms: 7000,
+        raw_asr: "good take",
+        llm_draft: null,
+        text: "Good take",
+        speaker: null,
+        words: [
+          { word: "Good", start_ms: 4600, end_ms: 4900, confidence: 0.9 },
+          { word: "take", start_ms: 5200, end_ms: 6800, confidence: 0.95 },
+        ],
+      },
+    ],
+  };
+
+  const cuts = [
+    { start_ms: 2000, end_ms: 3700, reason: "repeated_take" as const, enabled: true },
+    { start_ms: 4500, end_ms: 5000, reason: "silence" as const, enabled: true },
+    { start_ms: 0, end_ms: 1000, reason: "manual" as const, enabled: false },
+  ];
+
+  const remapped = remapTranscriptForCuts(transcript, cuts);
+  assert.equal(remapped.segments.length, 2);
+  assert.equal(remapped.segments[0].id, "seg-1");
+  assert.equal(remapped.segments[0].start_ms, 0);
+  assert.equal(remapped.segments[0].end_ms, 2000);
+
+  assert.equal(remapped.segments[1].id, "seg-3");
+  assert.equal(remapped.segments[1].start_ms, 2800);
+  assert.equal(remapped.segments[1].end_ms, 4800);
+  assert.equal(remapped.segments[1].words[0].start_ms, 2800);
+  assert.ok(remapped.segments[1].words[0].end_ms > remapped.segments[1].words[0].start_ms);
+  assert.equal(remapped.segments[1].words[1].start_ms, 3000);
+  assert.equal(remapped.segments[1].words[1].end_ms, 4600);
+});
+
+test("computeThreeWayDiff extracts Vietnamese/English glossary candidates", () => {
+  const { tokens, candidates } = computeThreeWayDiff(
+    "ờ, hôm nay mình dùng cơ sơ trên mác búc",
+    "Hôm nay mình dùng Cursor trên MacBook.",
+    "Hôm nay mình dùng Cursor trên MacBook Air."
+  );
+  assert.ok(tokens.some((t) => t.origin === "deleted_asr" && t.is_filler));
+  assert.ok(tokens.some((t) => t.origin === "inserted_llm" && t.text === "Cursor"));
+  assert.ok(tokens.some((t) => t.origin === "inserted_user" && t.text === "Air."));
+  assert.ok(
+    candidates.some(
+      (c) => c.spoken_variant === "cơ sơ" && c.preferred_term === "Cursor"
+    )
+  );
+});
+
+test("interpolateTrackAt applies spatial and temporal zero-leak padding", () => {
+  const track = {
+    track_id: 1,
+    kind: "license_plate" as const,
+    enabled: true,
+    whitelisted: false,
+    keyframes: [
+      { frame_index: 10, bbox: { x: 0.2, y: 0.4, w: 0.2, h: 0.1 }, confidence: 0.9 },
+      { frame_index: 20, bbox: { x: 0.4, y: 0.4, w: 0.2, h: 0.1 }, confidence: 0.8 },
+    ],
+  };
+  const cfg = {
+    detect_plates: true,
+    detect_faces: true,
+    detect_screen_pii: false,
+    detect_qr: true,
+    blur_style: "gaussian" as const,
+    spatial_padding_ratio: 0.1,
+    temporal_padding_frames: 3,
+  };
+
+  assert.equal(interpolateTrackAt(track, 6, cfg), null);
+  const lead = interpolateTrackAt(track, 7, cfg);
+  assert.ok(lead !== null);
+  assert.ok(Math.abs(lead.raw.x - 0.2) < 1e-5);
+  assert.ok(Math.abs(lead.padded.w - 0.22) < 1e-5);
+
+  const mid = interpolateTrackAt(track, 15, cfg);
+  assert.ok(mid !== null);
+  assert.ok(Math.abs(mid.raw.x - 0.3) < 1e-5);
+  assert.ok(Math.abs(mid.confidence - 0.85) < 1e-5);
+
+  assert.ok(interpolateTrackAt(track, 23, cfg) !== null);
+  assert.equal(interpolateTrackAt(track, 24, cfg), null);
+});
+
+test("detectSpokenPii and prepareExportTranscript handle PII and SRT rendering", () => {
+  assert.equal(detectSpokenPii("nhắn qua số 0901 234 567 nha"), "Phone #");
+  assert.equal(detectSpokenPii("gửi mail alice@tinycut.dev"), "Email");
+  assert.equal(detectSpokenPii("key sk-1234567890"), "API Key");
+  assert.equal(detectSpokenPii("Xin chào Sài Gòn"), null);
+
+  const tr = prepareExportTranscript(
+    {
+      locale: "vi-VN",
+      asr_model_version: "whisper-base-q5_1",
+      llm_model_version: null,
+      segments: [
+        {
+          id: "1",
+          start_ms: 1000,
+          end_ms: 3500,
+          raw_asr: "ờ, xin chào mọi người",
+          llm_draft: null,
+          text: "ờ, xin chào mọi người",
+          speaker: "Host",
+          words: [],
+        },
+      ],
+    },
+    true,
+    true,
+    42
+  );
+  const srt = renderExportLocal(
+    tr,
+    { id: "m1", path: "/tmp/a.mp4", duration_ms: 5000, width: 1920, height: 1080, fps: 30 },
+    "srt"
+  );
+  assert.ok(srt.includes("00:00:01,000 --> 00:00:03,500"));
+  assert.ok(srt.includes("[Host] Xin chào mọi người"));
+});
