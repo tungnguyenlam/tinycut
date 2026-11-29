@@ -1,17 +1,30 @@
 #[cfg(feature = "cloud-boost")]
 use async_trait::async_trait;
 #[cfg(feature = "cloud-boost")]
+use futures_util::StreamExt;
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+use std::time::Duration;
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+use tinycut_core_domain::{DomainError, DomainResult};
+#[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
-    DomainError, DomainResult, InferenceBackend, MediaRef, RedactionTrack, ShieldConfig,
-    Transcript,
+    CloudBoostTaskKind, CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, InferenceBackend,
+    JobProgressEvent, MediaRef, ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript,
 };
 use tinycut_core_domain::Project;
 #[cfg(feature = "telemetry")]
-use tinycut_core_domain::{EditDiff, TextDiffTelemetryBatch};
+use tinycut_core_domain::{
+    EditDiff, TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
+};
+#[cfg(feature = "cloud-boost")]
+use tinycut_media_engine::{AudioProxySpec, FfmpegMediaExtractor, MediaExtractor, VideoProxySpec};
 
 /// Environment variable used to override the Cloud Boost / telemetry API endpoint
 /// (e.g. `http://127.0.0.1:8080` when co-developing with a local control-plane server).
 pub const API_BASE_URL_ENV: &str = "TINYCUT_API_BASE_URL";
+
+/// Maximum allowed crop dimension (pixels) for opt-in vision hard-negative feedback.
+pub const MAX_HARD_NEGATIVE_CROP_PX: u32 = 256;
 
 /// On-device PII scrubber run BEFORE any opt-in text diff leaves the device.
 /// Redacts emails, URLs, API key prefixes (`sk-...`), and long numeric sequences (phones/bank/IDs).
@@ -77,6 +90,36 @@ impl ApiEndpointConfig {
         let suffix = path.trim_start_matches('/');
         format!("{}/{}", self.base_url, suffix)
     }
+
+    /// Resolves either an absolute `http(s)://` URL or a server-relative path against `base_url`.
+    pub fn resolve_url(&self, path_or_url: &str) -> String {
+        let trimmed = path_or_url.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else {
+            self.endpoint(trimmed)
+        }
+    }
+}
+
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent("tinycut/0.1")
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+fn with_optional_auth(
+    req: reqwest::RequestBuilder,
+    auth_token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match auth_token {
+        Some(tok) if !tok.trim().is_empty() => req.bearer_auth(tok.trim()),
+        _ => req,
+    }
 }
 
 /// Scrubs and packages opt-in subtitle corrections into a wire-ready `TextDiffTelemetryBatch`.
@@ -117,12 +160,175 @@ pub fn build_scrubbed_text_diff_batch(
     })
 }
 
-/// Optional Cloud Boost HTTP client implementing `InferenceBackend` against any server
+/// Strictly opt-in HTTP client for TinyCut's open `/v1/telemetry/*` contract.
+/// Never sends anything unless the caller explicitly invokes it and passes NDA + opt-in checks.
+#[cfg(feature = "telemetry")]
+#[derive(Debug, Clone)]
+pub struct TelemetryClient {
+    pub endpoint: ApiEndpointConfig,
+    client: reqwest::Client,
+}
+
+#[cfg(feature = "telemetry")]
+impl TelemetryClient {
+    pub fn new(endpoint: ApiEndpointConfig) -> Self {
+        Self {
+            endpoint,
+            client: build_http_client(),
+        }
+    }
+
+    /// Submits a locally PII-scrubbed subtitle correction batch to `POST /v1/telemetry/text-diffs`.
+    pub async fn submit_text_diff_batch(
+        &self,
+        batch: &TextDiffTelemetryBatch,
+    ) -> DomainResult<()> {
+        if batch.corrections.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(batch)
+            .map_err(|e| DomainError::Inference(format!("failed serializing telemetry batch: {e}")))?;
+        let url = self.endpoint.endpoint("/v1/telemetry/text-diffs");
+        let resp = with_optional_auth(
+            self.client
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(body),
+            self.endpoint.auth_token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| DomainError::Inference(format!("telemetry submit request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(DomainError::Inference(format!(
+                "telemetry submit {url} returned HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Uploads a user-confirmed visual false-positive ("hard negative") crop (`<= 256x256px`)
+    /// after verifying opt-in consent and the project's NDA lock.
+    pub async fn upload_vision_hard_negative(
+        &self,
+        user_opted_in: bool,
+        project: &Project,
+        req: &VisionHardNegativeRequest,
+        crop_bytes: &[u8],
+        content_type: &str,
+    ) -> DomainResult<VisionHardNegativeUploadResponse> {
+        project.allow_cloud_or_telemetry()?;
+        if !user_opted_in {
+            return Err(DomainError::Inference(
+                "vision hard-negative telemetry requires explicit user opt-in".into(),
+            ));
+        }
+        if req.crop_width == 0
+            || req.crop_height == 0
+            || req.crop_width > MAX_HARD_NEGATIVE_CROP_PX
+            || req.crop_height > MAX_HARD_NEGATIVE_CROP_PX
+        {
+            return Err(DomainError::Inference(format!(
+                "hard-negative crop dimensions {}x{} exceed maximum {}x{}px privacy bound",
+                req.crop_width,
+                req.crop_height,
+                MAX_HARD_NEGATIVE_CROP_PX,
+                MAX_HARD_NEGATIVE_CROP_PX
+            )));
+        }
+
+        let body = serde_json::to_vec(req).map_err(|e| {
+            DomainError::Inference(format!("failed serializing hard-negative request: {e}"))
+        })?;
+        let slot_url = self.endpoint.endpoint("/v1/telemetry/vision-negatives");
+        let slot_resp = with_optional_auth(
+            self.client
+                .post(&slot_url)
+                .header("content-type", "application/json")
+                .body(body),
+            self.endpoint.auth_token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| DomainError::Inference(format!("hard-negative slot request failed: {e}")))?;
+
+        if !slot_resp.status().is_success() {
+            return Err(DomainError::Inference(format!(
+                "hard-negative slot {slot_url} returned HTTP {}",
+                slot_resp.status()
+            )));
+        }
+        let slot_bytes = slot_resp
+            .bytes()
+            .await
+            .map_err(|e| DomainError::Inference(format!("failed reading slot response: {e}")))?;
+        let slot: VisionHardNegativeUploadResponse = serde_json::from_slice(&slot_bytes)
+            .map_err(|e| DomainError::Inference(format!("invalid slot response JSON: {e}")))?;
+
+        let upload_url = self.endpoint.resolve_url(&slot.upload_url);
+        let put_resp = self
+            .client
+            .put(&upload_url)
+            .header("content-type", content_type)
+            .body(crop_bytes.to_vec())
+            .send()
+            .await
+            .map_err(|e| DomainError::Inference(format!("hard-negative crop PUT failed: {e}")))?;
+
+        if !put_resp.status().is_success() {
+            return Err(DomainError::Inference(format!(
+                "hard-negative crop upload {upload_url} returned HTTP {}",
+                put_resp.status()
+            )));
+        }
+        Ok(slot)
+    }
+
+    /// Invokes Right-to-Erasure (`DELETE /v1/telemetry/me`) for all telemetry tied to
+    /// `anonymous_client_id`.
+    pub async fn erase_my_telemetry(&self, anonymous_client_id: &str) -> DomainResult<()> {
+        let trimmed = anonymous_client_id.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::Inference(
+                "anonymous_client_id must be non-empty for erasure".into(),
+            ));
+        }
+        let url = self.endpoint.endpoint("/v1/telemetry/me");
+        let resp = with_optional_auth(
+            self.client
+                .delete(&url)
+                .header("x-tinycut-anonymous-client-id", trimmed),
+            self.endpoint.auth_token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| DomainError::Inference(format!("telemetry erasure request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(DomainError::Inference(format!(
+                "telemetry erasure {url} returned HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Optional Cloud Boost HTTP/SSE client implementing `InferenceBackend` against any server
 /// speaking TinyCut's open `v1` protocol (`core_domain::protocol`).
+///
+/// Raw 4K source files never leave the user's device: this client builds compact Smart Proxies
+/// (48 kbps Opus audio or 720p@12fps video) via `tinycut-media-engine`, uploads them to the
+/// server's ephemeral presigned URL, and streams SSE `JobProgressEvent` frames until the final
+/// `Transcript` or `Vec<RedactionTrack>` payload arrives.
 #[cfg(feature = "cloud-boost")]
 #[derive(Debug, Clone)]
 pub struct CloudBoostBackend {
     pub endpoint: ApiEndpointConfig,
+    pub locale: String,
+    client: reqwest::Client,
 }
 
 #[cfg(feature = "cloud-boost")]
@@ -130,44 +336,376 @@ impl CloudBoostBackend {
     pub fn new(api_base_url: impl Into<String>, auth_token: Option<String>) -> Self {
         Self {
             endpoint: ApiEndpointConfig::new(api_base_url, auth_token),
+            locale: "vi-VN".into(),
+            client: build_http_client(),
         }
     }
 
     pub fn from_env(auth_token: Option<String>) -> Option<Self> {
-        ApiEndpointConfig::from_env(auth_token).map(|endpoint| Self { endpoint })
+        ApiEndpointConfig::from_env(auth_token).map(|endpoint| Self {
+            endpoint,
+            locale: "vi-VN".into(),
+            client: build_http_client(),
+        })
+    }
+
+    pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
+        self.locale = locale.into();
+        self
+    }
+
+    /// Checks server liveness via `GET /health`.
+    pub async fn health_check(&self) -> DomainResult<bool> {
+        let url = self.endpoint.endpoint("/health");
+        let resp = with_optional_auth(
+            self.client.get(&url),
+            self.endpoint.auth_token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| DomainError::Inference(format!("health check {url} failed: {e}")))?;
+        Ok(resp.status().is_success())
+    }
+
+    /// Fetches the remote OTA model catalog via `GET /v1/models/manifest`.
+    pub async fn fetch_model_manifest(&self) -> DomainResult<ModelManifestResponse> {
+        let url = self.endpoint.endpoint("/v1/models/manifest");
+        let resp = with_optional_auth(
+            self.client.get(&url),
+            self.endpoint.auth_token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| DomainError::Inference(format!("manifest request {url} failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(DomainError::Inference(format!(
+                "manifest endpoint {url} returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| DomainError::Inference(format!("failed reading manifest body: {e}")))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| DomainError::Inference(format!("invalid model manifest JSON: {e}")))
+    }
+
+    /// Runs Cloud Boost transcription with live SSE `JobProgressEvent` callbacks after verifying
+    /// the project's NDA privacy lock.
+    pub async fn transcribe_for_project<F>(
+        &self,
+        project: &Project,
+        glossary: &[String],
+        on_progress: F,
+    ) -> DomainResult<Transcript>
+    where
+        F: FnMut(JobProgressEvent),
+    {
+        project.allow_cloud_or_telemetry()?;
+        self.transcribe_with_progress(&project.media, glossary, on_progress)
+            .await
+    }
+
+    /// Runs Cloud Boost visual privacy detection with live SSE `JobProgressEvent` callbacks after
+    /// verifying the project's NDA privacy lock.
+    pub async fn detect_privacy_for_project<F>(
+        &self,
+        project: &Project,
+        cfg: &ShieldConfig,
+        on_progress: F,
+    ) -> DomainResult<Vec<RedactionTrack>>
+    where
+        F: FnMut(JobProgressEvent),
+    {
+        project.allow_cloud_or_telemetry()?;
+        self.detect_privacy_with_progress(&project.media, cfg, on_progress)
+            .await
+    }
+
+    /// Builds a 48 kbps Opus smart proxy, offloads transcription over `/v1/jobs/cloud-boost`,
+    /// and streams SSE progress until the final `Transcript` arrives.
+    pub async fn transcribe_with_progress<F>(
+        &self,
+        media: &MediaRef,
+        glossary: &[String],
+        on_progress: F,
+    ) -> DomainResult<Transcript>
+    where
+        F: FnMut(JobProgressEvent),
+    {
+        let proxy_bytes = FfmpegMediaExtractor::default()
+            .build_opus_proxy(media, &AudioProxySpec::default())?;
+        let req = CreateCloudBoostJobRequest {
+            task: CloudBoostTaskKind::Transcribe,
+            locale: self.locale.clone(),
+            media_duration_ms: media.duration_ms,
+            proxy_content_type: "audio/ogg".into(),
+            proxy_size_bytes: proxy_bytes.len() as u64,
+            glossary_terms: glossary.to_vec(),
+            shield_config: None,
+        };
+        self.run_job_with_progress(&req, proxy_bytes, on_progress)
+            .await
+    }
+
+    /// Offloads bilingual subtitle cleanup (`Transcript` JSON) over `/v1/jobs/cloud-boost` and
+    /// streams SSE progress until the polished `Transcript` arrives.
+    pub async fn fix_subtitles_with_progress<F>(
+        &self,
+        raw: &Transcript,
+        glossary: &[String],
+        on_progress: F,
+    ) -> DomainResult<Transcript>
+    where
+        F: FnMut(JobProgressEvent),
+    {
+        let payload = serde_json::to_vec(raw)
+            .map_err(|e| DomainError::Inference(format!("failed serializing transcript: {e}")))?;
+        let duration_ms = raw.segments.last().map(|s| s.end_ms).unwrap_or(0);
+        let req = CreateCloudBoostJobRequest {
+            task: CloudBoostTaskKind::FixSubtitles,
+            locale: if raw.locale.trim().is_empty() {
+                self.locale.clone()
+            } else {
+                raw.locale.clone()
+            },
+            media_duration_ms: duration_ms,
+            proxy_content_type: "application/json".into(),
+            proxy_size_bytes: payload.len() as u64,
+            glossary_terms: glossary.to_vec(),
+            shield_config: None,
+        };
+        self.run_job_with_progress(&req, payload, on_progress).await
+    }
+
+    /// Builds a 720p@12fps video smart proxy, offloads Visual Privacy Shield detection over
+    /// `/v1/jobs/cloud-boost`, and streams SSE progress until `Vec<RedactionTrack>` arrives.
+    pub async fn detect_privacy_with_progress<F>(
+        &self,
+        media: &MediaRef,
+        cfg: &ShieldConfig,
+        on_progress: F,
+    ) -> DomainResult<Vec<RedactionTrack>>
+    where
+        F: FnMut(JobProgressEvent),
+    {
+        let proxy_bytes = FfmpegMediaExtractor::default()
+            .build_vision_proxy(media, &VideoProxySpec::default())?;
+        let req = CreateCloudBoostJobRequest {
+            task: CloudBoostTaskKind::DetectPrivacy,
+            locale: self.locale.clone(),
+            media_duration_ms: media.duration_ms,
+            proxy_content_type: "video/mp4".into(),
+            proxy_size_bytes: proxy_bytes.len() as u64,
+            glossary_terms: Vec::new(),
+            shield_config: Some(cfg.clone()),
+        };
+        self.run_job_with_progress(&req, proxy_bytes, on_progress)
+            .await
+    }
+
+    /// Executes the 3-step open `v1` Smart Proxy Offloading protocol:
+    /// 1. `POST /v1/jobs/cloud-boost` -> receives `job_id`, `upload_url`, `stream_path`.
+    /// 2. `PUT {upload_url}` -> uploads compressed smart proxy payload.
+    /// 3. `GET {stream_path}` -> parses SSE `progress` / `result` / `error` frames.
+    pub async fn run_job_with_progress<T, F>(
+        &self,
+        req: &CreateCloudBoostJobRequest,
+        proxy_bytes: Vec<u8>,
+        mut on_progress: F,
+    ) -> DomainResult<T>
+    where
+        T: serde::de::DeserializeOwned,
+        F: FnMut(JobProgressEvent),
+    {
+        let create_url = self.endpoint.endpoint("/v1/jobs/cloud-boost");
+        let req_body = serde_json::to_vec(req).map_err(|e| {
+            DomainError::Inference(format!("failed serializing CloudBoost job request: {e}"))
+        })?;
+
+        let create_resp = with_optional_auth(
+            self.client
+                .post(&create_url)
+                .header("content-type", "application/json")
+                .body(req_body),
+            self.endpoint.auth_token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            DomainError::Inference(format!("cloud boost create job {create_url} failed: {e}"))
+        })?;
+
+        if !create_resp.status().is_success() {
+            return Err(DomainError::Inference(format!(
+                "cloud boost create job {create_url} returned HTTP {}",
+                create_resp.status()
+            )));
+        }
+
+        let create_bytes = create_resp.bytes().await.map_err(|e| {
+            DomainError::Inference(format!("failed reading cloud boost job response: {e}"))
+        })?;
+        let job: CreateCloudBoostJobResponse =
+            serde_json::from_slice(&create_bytes).map_err(|e| {
+                DomainError::Inference(format!("invalid CreateCloudBoostJobResponse JSON: {e}"))
+            })?;
+
+        // Step 2: Upload compact smart proxy to presigned ephemeral upload_url.
+        let upload_url = self.endpoint.resolve_url(&job.upload_url);
+        let put_resp = self
+            .client
+            .put(&upload_url)
+            .header("content-type", &req.proxy_content_type)
+            .body(proxy_bytes)
+            .send()
+            .await
+            .map_err(|e| {
+                DomainError::Inference(format!("smart proxy upload {upload_url} failed: {e}"))
+            })?;
+
+        if !put_resp.status().is_success() {
+            return Err(DomainError::Inference(format!(
+                "smart proxy upload {upload_url} returned HTTP {}",
+                put_resp.status()
+            )));
+        }
+
+        // Step 3: Stream SSE progress and final JSON result from stream_path.
+        let stream_url = self.endpoint.resolve_url(&job.stream_path);
+        let sse_resp = with_optional_auth(
+            self.client
+                .get(&stream_url)
+                .header("accept", "text/event-stream"),
+            self.endpoint.auth_token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            DomainError::Inference(format!("cloud boost SSE stream {stream_url} failed: {e}"))
+        })?;
+
+        if !sse_resp.status().is_success() {
+            return Err(DomainError::Inference(format!(
+                "cloud boost SSE stream {stream_url} returned HTTP {}",
+                sse_resp.status()
+            )));
+        }
+
+        let mut buffer = String::new();
+        let mut final_result: Option<T> = None;
+        let mut byte_stream = sse_resp.bytes_stream();
+
+        while let Some(chunk) = byte_stream.next().await {
+            let bytes = chunk.map_err(|e| {
+                DomainError::Inference(format!("SSE stream read error for job {}: {e}", job.job_id))
+            })?;
+            let text = String::from_utf8_lossy(&bytes);
+            buffer.push_str(&text.replace("\r\n", "\n"));
+
+            while let Some(sep_idx) = buffer.find("\n\n") {
+                let block = buffer[..sep_idx].to_string();
+                buffer.drain(..sep_idx + 2);
+                if let Some(res) = handle_sse_block::<T, _>(&block, &mut on_progress)? {
+                    final_result = Some(res);
+                }
+            }
+        }
+
+        if !buffer.trim().is_empty()
+            && let Some(res) = handle_sse_block::<T, _>(&buffer, &mut on_progress)?
+        {
+            final_result = Some(res);
+        }
+
+        final_result.ok_or_else(|| {
+            DomainError::Inference(format!(
+                "cloud boost SSE stream for job {} closed without a result payload",
+                job.job_id
+            ))
+        })
+    }
+}
+
+#[cfg(feature = "cloud-boost")]
+fn handle_sse_block<T, F>(block: &str, on_progress: &mut F) -> DomainResult<Option<T>>
+where
+    T: serde::de::DeserializeOwned,
+    F: FnMut(JobProgressEvent),
+{
+    let mut event_name: Option<&str> = None;
+    let mut data_lines: Vec<&str> = Vec::new();
+
+    for line in block.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(ev) = trimmed.strip_prefix("event:") {
+            event_name = Some(ev.trim());
+        } else if let Some(d) = trimmed.strip_prefix("data:") {
+            data_lines.push(d.strip_prefix(' ').unwrap_or(d));
+        }
+    }
+
+    if data_lines.is_empty() {
+        return Ok(None);
+    }
+    let data = data_lines.join("\n");
+
+    match event_name {
+        Some("progress") => {
+            if let Ok(progress) = serde_json::from_str::<JobProgressEvent>(&data) {
+                on_progress(progress);
+            }
+            Ok(None)
+        }
+        Some("error") => Err(DomainError::Inference(format!(
+            "cloud boost remote error: {data}"
+        ))),
+        Some("result") | Some("done") | Some("complete") => {
+            let parsed = serde_json::from_str::<T>(&data).map_err(|e| {
+                DomainError::Inference(format!("failed parsing cloud boost result payload: {e}"))
+            })?;
+            Ok(Some(parsed))
+        }
+        _ => {
+            if let Ok(progress) = serde_json::from_str::<JobProgressEvent>(&data) {
+                on_progress(progress);
+                return Ok(None);
+            }
+            if let Ok(parsed) = serde_json::from_str::<T>(&data) {
+                return Ok(Some(parsed));
+            }
+            Ok(None)
+        }
     }
 }
 
 #[cfg(feature = "cloud-boost")]
 #[async_trait]
 impl InferenceBackend for CloudBoostBackend {
-    async fn transcribe(&self, _media: &MediaRef, _glossary: &[String]) -> DomainResult<Transcript> {
-        Err(DomainError::Inference(format!(
-            "CloudBoostBackend::transcribe targeting {} is wired in Phase 2 (v0.2)",
-            self.endpoint.endpoint("/v1/jobs/cloud-boost")
-        )))
+    async fn transcribe(&self, media: &MediaRef, glossary: &[String]) -> DomainResult<Transcript> {
+        self.transcribe_with_progress(media, glossary, |_| {}).await
     }
 
     async fn fix_subtitles(
         &self,
-        _raw: &Transcript,
-        _glossary: &[String],
+        raw: &Transcript,
+        glossary: &[String],
     ) -> DomainResult<Transcript> {
-        Err(DomainError::Inference(format!(
-            "CloudBoostBackend::fix_subtitles targeting {} is wired in Phase 2 (v0.2)",
-            self.endpoint.endpoint("/v1/jobs/cloud-boost")
-        )))
+        self.fix_subtitles_with_progress(raw, glossary, |_| {})
+            .await
     }
 
     async fn detect_privacy(
         &self,
-        _media: &MediaRef,
-        _cfg: &ShieldConfig,
+        media: &MediaRef,
+        cfg: &ShieldConfig,
     ) -> DomainResult<Vec<RedactionTrack>> {
-        Err(DomainError::Inference(format!(
-            "CloudBoostBackend::detect_privacy targeting {} is wired in Phase 2 (v0.2)",
-            self.endpoint.endpoint("/v1/jobs/cloud-boost")
-        )))
+        self.detect_privacy_with_progress(media, cfg, |_| {}).await
     }
 }
 
@@ -213,6 +751,14 @@ mod tests {
             cfg.endpoint("/v1/models/manifest"),
             "http://127.0.0.1:8080/v1/models/manifest"
         );
+        assert_eq!(
+            cfg.resolve_url("https://uploads.example.com/slot/1"),
+            "https://uploads.example.com/slot/1"
+        );
+        assert_eq!(
+            cfg.resolve_url("/v1/jobs/123/stream"),
+            "http://127.0.0.1:8080/v1/jobs/123/stream"
+        );
     }
 
     #[cfg(feature = "telemetry")]
@@ -254,5 +800,296 @@ mod tests {
         assert_eq!(batch.corrections[0].raw_asr, "cơ sơ [REDACTED_EMAIL]");
         assert_eq!(batch.corrections[0].user_final, "Cursor [REDACTED_EMAIL]");
         assert!(batch.corrections[0].audio_clip_ref.is_none());
+    }
+
+    #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+    async fn read_http_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> (String, String, String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = socket.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF while reading HTTP headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_str.lines();
+        let request_line = lines.next().unwrap_or_default();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let path = parts.next().unwrap_or_default().to_string();
+
+        let content_length: usize = lines
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+
+        while buf.len() < header_end + content_length {
+            let n = socket.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        let body = buf[header_end..header_end + content_length].to_vec();
+        (method, path, header_str, body)
+    }
+
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cloud_boost_executes_v1_post_put_sse_protocol_end_to_end() {
+        use tinycut_core_domain::{TranscriptSegment, default_model_manifest};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let job_id = Uuid::new_v4();
+
+        let expected_transcript = Transcript {
+            locale: "vi-VN".into(),
+            asr_model_version: "whisper-v3-turbo".into(),
+            llm_model_version: Some("qwen2.5-7b-cloud".into()),
+            segments: vec![TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 0,
+                end_ms: 2_000,
+                raw_asr: "review cơ sơ".into(),
+                llm_draft: Some("Review Cursor.".into()),
+                text: "Review Cursor.".into(),
+                speaker: Some("Host".into()),
+                words: vec![],
+            }],
+        };
+        let expected_for_server = expected_transcript.clone();
+
+        let server = tokio::spawn(async move {
+            // 1. GET /health
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, headers, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "GET");
+                assert_eq!(path, "/health");
+                assert!(headers.to_ascii_lowercase().contains("authorization: bearer test-token"));
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+
+            // 2. GET /v1/models/manifest
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "GET");
+                assert_eq!(path, "/v1/models/manifest");
+                let body = serde_json::to_string(&default_model_manifest(1_700_000_000)).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+
+            // 3. POST /v1/jobs/cloud-boost
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, body) = read_http_request(&mut sock).await;
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/v1/jobs/cloud-boost");
+                let req: CreateCloudBoostJobRequest = serde_json::from_slice(&body).unwrap();
+                assert_eq!(req.task, CloudBoostTaskKind::FixSubtitles);
+                assert_eq!(req.glossary_terms, vec!["Cursor"]);
+
+                let resp_dto = CreateCloudBoostJobResponse {
+                    job_id,
+                    upload_url: format!("/uploads/{job_id}"),
+                    upload_expires_in_secs: 300,
+                    stream_path: format!("/v1/jobs/{job_id}/stream"),
+                };
+                let resp_body = serde_json::to_string(&resp_dto).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+
+            // 4. PUT /uploads/{job_id}
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, body) = read_http_request(&mut sock).await;
+                assert_eq!(method, "PUT");
+                assert_eq!(path, format!("/uploads/{job_id}"));
+                let uploaded: Transcript = serde_json::from_slice(&body).unwrap();
+                assert_eq!(uploaded.segments.len(), 1);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+
+            // 5. GET /v1/jobs/{job_id}/stream (SSE)
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "GET");
+                assert_eq!(path, format!("/v1/jobs/{job_id}/stream"));
+
+                let p1 = serde_json::to_string(&JobProgressEvent {
+                    job_id,
+                    stage: "llm".into(),
+                    percent: 50,
+                    message: "Polishing bilingual subtitles".into(),
+                })
+                .unwrap();
+                let res_json = serde_json::to_string(&expected_for_server).unwrap();
+                let sse_body = format!(
+                    "event: progress\ndata: {p1}\n\nevent: result\ndata: {res_json}\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, Some("test-token".into()));
+        assert!(backend.health_check().await.unwrap());
+
+        let manifest = backend.fetch_model_manifest().await.unwrap();
+        assert!(!manifest.models.is_empty());
+
+        let raw = Transcript {
+            locale: "vi-VN".into(),
+            asr_model_version: "whisper-base-q5_1".into(),
+            llm_model_version: None,
+            segments: vec![TranscriptSegment {
+                id: expected_transcript.segments[0].id,
+                start_ms: 0,
+                end_ms: 2_000,
+                raw_asr: "review cơ sơ".into(),
+                llm_draft: None,
+                text: "review cơ sơ".into(),
+                speaker: Some("Host".into()),
+                words: vec![],
+            }],
+        };
+
+        let mut progress_events = Vec::new();
+        let fixed = backend
+            .fix_subtitles_with_progress(&raw, &["Cursor".into()], |ev| {
+                progress_events.push(ev);
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(progress_events.len(), 1);
+        assert_eq!(progress_events[0].percent, 50);
+        assert_eq!(fixed, expected_transcript);
+
+        // NDA project must be blocked locally before touching the network.
+        let nda_proj = sample_project(true);
+        let nda_err = backend
+            .transcribe_for_project(&nda_proj, &[], |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(nda_err, DomainError::NdaPrivacyBlocked));
+
+        server.await.unwrap();
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn telemetry_client_enforces_crop_bounds_and_erasure() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            // 1. POST /v1/telemetry/text-diffs
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, body) = read_http_request(&mut sock).await;
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/v1/telemetry/text-diffs");
+                let batch: TextDiffTelemetryBatch = serde_json::from_slice(&body).unwrap();
+                assert_eq!(batch.corrections[0].user_final, "Cursor [REDACTED_EMAIL]");
+                sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            // 2. DELETE /v1/telemetry/me
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, headers, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "DELETE");
+                assert_eq!(path, "/v1/telemetry/me");
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains("x-tinycut-anonymous-client-id: anon-42")
+                );
+                sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = TelemetryClient::new(ApiEndpointConfig::new(&base_url, None));
+        let open_proj = sample_project(false);
+        let diff = EditDiff {
+            raw_asr: "cơ sơ test@example.com".into(),
+            llm_draft: None,
+            user_final: "Cursor test@example.com".into(),
+            edit_type: EditType::WordFix,
+            audio_clip_ref: None,
+        };
+        let batch = build_scrubbed_text_diff_batch(
+            true,
+            &open_proj,
+            "anon-42",
+            "0.1.0",
+            "whisper-base-q5_1",
+            None,
+            &[diff],
+        )
+        .unwrap();
+
+        client.submit_text_diff_batch(&batch).await.unwrap();
+        client.erase_my_telemetry("anon-42").await.unwrap();
+
+        // Oversized hard-negative crop (> 256px) must be rejected locally.
+        let oversized = VisionHardNegativeRequest {
+            anonymous_client_id: "anon-42".into(),
+            app_version: "0.1.0".into(),
+            model_version: "rtdetrv2".into(),
+            rejected_label: "license_plate".into(),
+            crop_width: 512,
+            crop_height: 128,
+        };
+        let err = client
+            .upload_vision_hard_negative(true, &open_proj, &oversized, &[0u8; 8], "image/jpeg")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("256x256px"));
+
+        server.await.unwrap();
     }
 }

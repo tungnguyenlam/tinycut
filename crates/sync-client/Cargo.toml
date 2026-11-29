@@ -8,12 +8,26 @@ license.workspace = true
 # Open-source default enables both auditable client hooks (dormant unless explicitly
 # configured/opted in). Air-gapped FOSS builds can pass `--no-default-features`.
 default = ["cloud-boost", "telemetry"]
-cloud-boost = ["dep:async-trait", "tinycut-core-domain/native"]
-telemetry = []
+cloud-boost = [
+    "dep:async-trait",
+    "dep:futures-util",
+    "dep:reqwest",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tinycut-media-engine",
+    "tinycut-core-domain/native",
+]
+telemetry = ["dep:reqwest", "dep:serde_json"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
+futures-util = { version = "0.3", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 tinycut-core-domain = { path = "../core-domain", default-features = false }
+tinycut-media-engine = { path = "../media-engine", optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true }
 uuid = { workspace = true }

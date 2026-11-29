@@ -102,11 +102,11 @@ Only executes when compiled with the `telemetry` feature, explicitly opted in by
    - [x] Build interactive subtitle/diff editor, cached preview proxy, real waveform timeline, model manager, and 60fps `<canvas>` redaction overlay UI.
    - [x] Separate private server / cloud inference / ML pipelines into a dedicated repository.
 3. **Phase 2 — v0.2 Cloud Boost Client & OTA Manifests**
-   - [ ] Implement HTTP/SSE transport in `CloudBoostBackend` against the `v1` protocol.
-   - [ ] Add signed OTA manifest polling in `crates/model-hub`.
+   - [x] Implement HTTP/SSE transport in `CloudBoostBackend` against the `v1` protocol (plus opt-in `TelemetryClient` & Right-to-Erasure).
+   - [x] Add OTA manifest polling, local caching, URL validation, and SHA-256 verification in `crates/model-hub`.
 4. **Phase 3 — v0.3 Mobile Expansion (iOS, iPadOS, Android)**
    - [ ] Implement sequential model loading/unloading for strict mobile RAM budgets (<2.5GB).
    - [ ] Integrate native media pipelines (AVFoundation on Apple, MediaExtractor/MediaCodec on Android).
 5. **Phase 4 — v0.4 Pro Integrations**
-   - [ ] Wire Screen-Recording PII detector (`PP-OCRv4` + NER/Regex) and Spoken PII Auto-Beep in UI.
-   - [ ] Add non-destructive transparent alpha-mask / keyframed XML export for FCP, Premiere, and DaVinci Resolve.
+   - [x] Wire Screen-Recording PII detector (`PP-OCRv4` + NER/Regex) and Spoken PII Auto-Beep in UI.
+   - [x] Add non-destructive transparent alpha-mask / keyframed XML export for FCP, Premiere, and DaVinci Resolve.

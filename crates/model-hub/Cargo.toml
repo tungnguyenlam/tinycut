@@ -12,6 +12,7 @@ onnx = ["dep:ort"]
 futures-util = "0.3"
 ort = { version = "2.0.0-rc.15", features = ["download-binaries"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+serde_json = { workspace = true }
 sha2 = "0.10"
 tinycut-core-domain = { path = "../core-domain" }
 tokio = { workspace = true }
