@@ -75,7 +75,7 @@ pub fn crop_rgba(src: &[u8], src_w: u32, src_h: u32, bbox: NormalizedBox) -> (u3
     (cw, ch, out)
 }
 
-/// Converts RGBA8 `(w, h)` to NCHW float32 BGR in `[0.0, 255.0]` (expected by OpenCV Zoo YuNet).
+/// Converts RGBA8 `(w, h)` to NCHW float32 BGR in `[0.0, 255.0]` (expected by OpenCV Zoo YuNet & SFace).
 pub fn rgba_to_nchw_bgr_255(rgba: &[u8], w: u32, h: u32) -> Vec<f32> {
     let hw = (w * h) as usize;
     let mut tensor = vec![0.0_f32; 3 * hw];
@@ -101,7 +101,7 @@ pub fn rgba_to_nchw_rgb_01(rgba: &[u8], w: u32, h: u32) -> Vec<f32> {
     tensor
 }
 
-/// Converts RGBA8 `(w, h)` to NCHW float32 RGB in `[-1.0, 1.0]` (expected by SFace & PP-OCR rec).
+/// Converts RGBA8 `(w, h)` to NCHW float32 RGB in `[-1.0, 1.0]` (expected by PP-OCR rec).
 pub fn rgba_to_nchw_rgb_neg1_1(rgba: &[u8], w: u32, h: u32) -> Vec<f32> {
     let hw = (w * h) as usize;
     let mut tensor = vec![0.0_f32; 3 * hw];
@@ -249,8 +249,21 @@ pub fn extract_text_boxes_from_prob_map(
                 w: bw / w as f32,
                 h: bh / h as f32,
             };
-            // DBNet shrinks ground-truth text boxes during training; expand slightly to restore full glyphs.
-            boxes.push((raw_box.expand(0.22), mean_score));
+            // DBNet shrinks ground-truth text boxes during training (Vatti unclip expands by
+            // roughly 0.5–0.7x of the line height on every side so ascenders/descenders stay intact).
+            let pad_y = (raw_box.h * 0.55).max(0.004);
+            let pad_x = (raw_box.h * 0.45).clamp(0.003, raw_box.w * 0.25 + 0.005);
+            let x1 = (raw_box.x - pad_x).clamp(0.0, 1.0);
+            let y1 = (raw_box.y - pad_y).clamp(0.0, 1.0);
+            let x2 = (raw_box.x + raw_box.w + pad_x).clamp(0.0, 1.0);
+            let y2 = (raw_box.y + raw_box.h + pad_y).clamp(0.0, 1.0);
+            let unclipped = NormalizedBox {
+                x: x1,
+                y: y1,
+                w: (x2 - x1).max(0.0),
+                h: (y2 - y1).max(0.0),
+            };
+            boxes.push((unclipped, mean_score));
         }
     }
     boxes

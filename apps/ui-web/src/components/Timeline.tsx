@@ -14,7 +14,7 @@ import {
   msToFrame,
   trackFrameBounds,
 } from "../domainExt";
-import { useStudio } from "../state";
+import { sampleSilences, useStudio } from "../state";
 import {
   IconClose,
   IconFace,
@@ -224,6 +224,8 @@ export const Timeline: Component = () => {
           state.project().media,
           400
         );
+      } else if (state.isDemoMedia()) {
+        detected = sampleSilences();
       } else {
         detected = deriveSilencesFromTranscript(400);
       }

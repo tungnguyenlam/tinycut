@@ -82,12 +82,9 @@ pub fn detect_silences_silero_vad(
     const CONTEXT_SAMPLES: usize = 64;
     const WINDOW_MS: u64 = 32; // 512 / 16000 = 32 ms
 
-    let env = ort::init()
-        .with_name("tinycut-vad")
-        .build()
-        .map_err(|e| DomainError::Inference(format!("ort environment init failed: {e}")))?;
+    let env = tinycut_model_hub::shared_ort_environment()?;
 
-    let mut session = Session::builder(&env)
+    let mut session = Session::builder(env)
         .map_err(|e| DomainError::Inference(format!("ort session builder failed: {e}")))?
         .with_intra_threads(2)
         .map_err(|e| DomainError::Inference(format!("ort threads config failed: {e}")))?

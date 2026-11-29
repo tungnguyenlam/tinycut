@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["whisper", "vad-onnx"]
 whisper = ["dep:whisper-rs"]
-vad-onnx = ["dep:ort"]
+vad-onnx = ["dep:ort", "tinycut-model-hub/onnx"]
 local-llm = []
 
 [dependencies]

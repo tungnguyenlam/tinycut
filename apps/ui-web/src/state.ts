@@ -14,6 +14,15 @@ import type {
   Transcript,
   WhitelistedFaceInfo,
 } from "./bindings";
+import {
+  DEMO_ASR_MODEL_VERSION,
+  DEMO_GLOSSARY_SEEDS,
+  DEMO_LLM_MODEL_VERSION,
+  DEMO_SILENCE_SEEDS,
+  DEMO_TRACK_SEEDS,
+  DEMO_TRANSCRIPT_SEEDS,
+  DEMO_WAVEFORM_PEAKS,
+} from "./demoAnnotations";
 import { defaultLightweightModels } from "./domainExt";
 import {
   applyThemeToDocument,
@@ -114,183 +123,55 @@ export function sampleProject(): Project {
 }
 
 export function sampleGlossary(): GlossaryEntry[] {
-  return [
-    { spoken_variant: "vai cô đing", preferred_term: "Vibe Coding", hit_count: 5 },
-    { spoken_variant: "cờ lao cốt", preferred_term: "Claude Code", hit_count: 4 },
-    { spoken_variant: "đà vĩnh xi", preferred_term: "DaVinci Resolve", hit_count: 2 },
-    { spoken_variant: "tai ni cắt", preferred_term: "TinyCut", hit_count: 3 },
-  ];
+  return DEMO_GLOSSARY_SEEDS.map((e) => ({ ...e }));
 }
 
 export function sampleTranscript(): Transcript {
   return {
     locale: "vi-VN",
-    asr_model_version: "whisper-base-q5_1",
-    llm_model_version: "qwen2.5-0.5b-instruct-q4_k_m",
-    segments: [
-      {
-        id: newUuid(),
-        start_ms: 400,
-        end_ms: 5_300,
-        raw_asr: "ờ, mình là quốc anh làm áp mô bai bằng ai a gần và vai cô đing",
-        llm_draft: "Mình là Quốc Anh, làm app mobile bằng AI Agent và Vibe Coding.",
-        text: "Mình là Quốc Anh — làm app mobile bằng AI Agent & Vibe Coding.",
-        speaker: "Host",
-        words: [],
-      },
-      {
-        id: newUuid(),
-        start_ms: 5_700,
-        end_ms: 10_700,
-        raw_asr: "từ cờ lao cốt đến phụ đề song ngữ và từ điển riêng trên tai ni cắt",
-        llm_draft: "Từ Claude Code đến phụ đề song ngữ và từ điển riêng trên TinyCut.",
-        text: "Từ Claude Code đến phụ đề song ngữ & từ điển riêng trên TinyCut.",
-        speaker: "Host",
-        words: [],
-      },
-      {
-        id: newUuid(),
-        start_ms: 11_300,
-        end_ms: 16_300,
-        raw_asr: "giờ cao điểm sài gòn tự động che biển số ô tô một dòng và xe máy hai dòng",
-        llm_draft: "Giờ cao điểm Sài Gòn: tự động che biển số ô tô 1 dòng & xe máy 2 dòng.",
-        text: "Giờ cao điểm Sài Gòn: tự động che biển số ô tô 1 dòng & xe máy 2 dòng.",
-        speaker: "Host",
-        words: [],
-      },
-      {
-        id: newUuid(),
-        start_ms: 16_800,
-        end_ms: 21_700,
-        raw_asr: "bắt dính nhiều góc quay đường phố với lề an toàn mười phần trăm",
-        llm_draft: "Bắt dính nhiều góc quay đường phố với Zero-Leak +10% margin.",
-        text: "Bắt dính nhiều góc quay đường phố với Zero-Leak +10% margin.",
-        speaker: "Host",
-        words: [],
-      },
-      {
-        id: newUuid(),
-        start_ms: 22_300,
-        end_ms: 27_300,
-        raw_asr: "giữ nguyên mặt host với cơ ri ây tờ oai lít, tự làm mờ người qua đường",
-        llm_draft: "Giữ nguyên mặt Host với Creator Whitelist, tự làm mờ người qua đường.",
-        text: "Giữ nguyên mặt Host với Creator Whitelist, tự làm mờ người qua đường.",
-        speaker: "Host",
-        words: [],
-      },
-      {
-        id: newUuid(),
-        start_ms: 27_800,
-        end_ms: 32_600,
-        raw_asr: "nhắn qua số 0901 234 567 hoặc mở đà vĩnh xi để xuất bản sạch nha",
-        llm_draft: "Nhắn qua số 0901 234 567 hoặc mở DaVinci Resolve để xuất bản sạch nha.",
-        text: "Nhắn qua số 0901 234 567 hoặc mở DaVinci Resolve để xuất bản sạch nha.",
-        speaker: "Host",
-        words: [],
-      },
-      {
-        id: newUuid(),
-        start_ms: 33_400,
-        end_ms: 38_700,
-        raw_asr: "quay màn hình gmail tự động ẩn địa chỉ email và tab nhạy cảm",
-        llm_draft: "Quay màn hình Gmail: tự động ẩn địa chỉ email & tab nhạy cảm.",
-        text: "Quay màn hình Gmail: tự động ẩn địa chỉ email & tab nhạy cảm.",
-        speaker: "Host",
-        words: [],
-      },
-      {
-        id: newUuid(),
-        start_ms: 39_200,
-        end_ms: 44_600,
-        raw_asr: "che mật khẩu, địa chỉ checkout, biến môi trường chấm en vờ và api key",
-        llm_draft: "Che mật khẩu, địa chỉ checkout, MONGODB_URL trong .env & API key.",
-        text: "Che mật khẩu, địa chỉ checkout, MONGODB_URL trong .env & API key.",
-        speaker: "Host",
-        words: [],
-      },
-    ],
+    asr_model_version: DEMO_ASR_MODEL_VERSION,
+    llm_model_version: DEMO_LLM_MODEL_VERSION,
+    segments: DEMO_TRANSCRIPT_SEEDS.map((s) => ({
+      id: newUuid(),
+      start_ms: s.start_ms,
+      end_ms: s.end_ms,
+      raw_asr: s.raw_asr,
+      llm_draft: s.llm_draft,
+      text: s.text,
+      speaker: s.speaker,
+      words: [],
+    })),
   };
 }
 
-/** 30fps * 45s = 1350 frames */
+/** 30fps * 45.021s = 1350 frames; real YuNet + SFace + RT-DETRv2 + PP-OCR + ByteTrack output */
 export function sampleTracks(): RedactionTrack[] {
-  return [
-    {
-      track_id: 1,
-      kind: "face",
-      enabled: false,
-      whitelisted: true,
-      keyframes: [
-        { frame_index: 0, bbox: { x: 0.67, y: 0.27, w: 0.16, h: 0.29 }, confidence: 0.98 },
-        { frame_index: 80, bbox: { x: 0.67, y: 0.27, w: 0.16, h: 0.29 }, confidence: 0.98 },
-        { frame_index: 164, bbox: { x: 0.67, y: 0.27, w: 0.16, h: 0.29 }, confidence: 0.97 },
-      ],
-    },
-    {
-      track_id: 2,
-      kind: "license_plate",
-      enabled: true,
-      whitelisted: false,
-      keyframes: [
-        { frame_index: 330, bbox: { x: 0.72, y: 0.57, w: 0.07, h: 0.055 }, confidence: 0.96 },
-        { frame_index: 390, bbox: { x: 0.735, y: 0.575, w: 0.065, h: 0.05 }, confidence: 0.95 },
-        { frame_index: 494, bbox: { x: 0.74, y: 0.58, w: 0.065, h: 0.05 }, confidence: 0.93 },
-      ],
-    },
-    {
-      track_id: 3,
-      kind: "face",
-      enabled: false,
-      whitelisted: true,
-      keyframes: [
-        { frame_index: 660, bbox: { x: 0.42, y: 0.16, w: 0.16, h: 0.28 }, confidence: 0.97 },
-        { frame_index: 740, bbox: { x: 0.43, y: 0.17, w: 0.16, h: 0.28 }, confidence: 0.96 },
-        { frame_index: 824, bbox: { x: 0.42, y: 0.16, w: 0.16, h: 0.28 }, confidence: 0.96 },
-      ],
-    },
-    {
-      track_id: 4,
-      kind: "face",
-      enabled: true,
-      whitelisted: false,
-      keyframes: [
-        { frame_index: 825, bbox: { x: 0.36, y: 0.67, w: 0.07, h: 0.12 }, confidence: 0.91 },
-        { frame_index: 905, bbox: { x: 0.36, y: 0.67, w: 0.07, h: 0.12 }, confidence: 0.9 },
-        { frame_index: 989, bbox: { x: 0.36, y: 0.67, w: 0.07, h: 0.12 }, confidence: 0.89 },
-      ],
-    },
-    {
-      track_id: 5,
-      kind: "screen_pii",
-      enabled: true,
-      whitelisted: false,
-      keyframes: [
-        { frame_index: 990, bbox: { x: 0.33, y: 0.51, w: 0.21, h: 0.045 }, confidence: 0.97 },
-        { frame_index: 1080, bbox: { x: 0.33, y: 0.51, w: 0.21, h: 0.045 }, confidence: 0.96 },
-        { frame_index: 1169, bbox: { x: 0.33, y: 0.51, w: 0.21, h: 0.045 }, confidence: 0.96 },
-      ],
-    },
-    {
-      track_id: 6,
-      kind: "screen_pii",
-      enabled: true,
-      whitelisted: false,
-      keyframes: [
-        { frame_index: 990, bbox: { x: 0.03, y: 0.045, w: 0.135, h: 0.035 }, confidence: 0.94 },
-        { frame_index: 1169, bbox: { x: 0.03, y: 0.045, w: 0.135, h: 0.035 }, confidence: 0.94 },
-      ],
-    },
-    {
-      track_id: 7,
-      kind: "screen_pii",
-      enabled: true,
-      whitelisted: false,
-      keyframes: [
-        { frame_index: 1170, bbox: { x: 0.675, y: 0.255, w: 0.15, h: 0.04 }, confidence: 0.95 },
-        { frame_index: 1349, bbox: { x: 0.675, y: 0.255, w: 0.15, h: 0.04 }, confidence: 0.94 },
-      ],
-    },
-  ];
+  return DEMO_TRACK_SEEDS.map((t) => ({
+    ...t,
+    keyframes: t.keyframes.map((kf) => ({
+      frame_index: kf.frame_index,
+      bbox: { ...kf.bbox },
+      confidence: kf.confidence,
+    })),
+  }));
+}
+
+export function sampleTrackVerdicts(tracks: RedactionTrack[]): Record<number, TrackVerdict> {
+  const verdicts: Record<number, TrackVerdict> = {};
+  for (const t of tracks) {
+    if (t.whitelisted) {
+      verdicts[t.track_id] = "whitelisted";
+    }
+  }
+  return verdicts;
+}
+
+export function sampleSilences(): CutSpan[] {
+  return DEMO_SILENCE_SEEDS.map((c) => ({ ...c }));
+}
+
+export function sampleWaveformPeaks(): number[] {
+  return [...DEMO_WAVEFORM_PEAKS];
 }
 
 // ============================================================================
@@ -300,6 +181,7 @@ export function sampleTracks(): RedactionTrack[] {
 export function createStudioState() {
   const demoProject = sampleProject();
   const demoTranscript = sampleTranscript();
+  const demoTracks = sampleTracks();
   const firstSeg = demoTranscript.segments[0]?.id ?? null;
 
   const initialTheme: StudioTheme = detectInitialIsLight() ? "light" : "dark";
@@ -312,14 +194,18 @@ export function createStudioState() {
   const [videoReady, setVideoReady] = createSignal<boolean>(false);
   const [dirty, setDirty] = createSignal<boolean>(false);
   const [previewProxyPath, setPreviewProxyPath] = createSignal<string | null>(null);
-  const [waveformPeaks, setWaveformPeaks] = createSignal<number[] | null>(null);
+  const [waveformPeaks, setWaveformPeaks] = createSignal<number[] | null>(
+    sampleWaveformPeaks()
+  );
 
   // Playback & Selection
   const [currentMs, setCurrentMs] = createSignal<number>(1_200);
   const [playing, setPlaying] = createSignal<boolean>(false);
   const [playbackRate, setPlaybackRate] = createSignal<number>(1.0);
   const [selectedSegmentId, setSelectedSegmentId] = createSignal<string | null>(firstSeg);
-  const [selectedTrackId, setSelectedTrackId] = createSignal<number | null>(1);
+  const [selectedTrackId, setSelectedTrackId] = createSignal<number | null>(
+    demoTracks[0]?.track_id ?? null
+  );
 
   // Workspace Mode & UI Panels
   const [mode, setMode] = createSignal<StudioMode>("subtitles");
@@ -357,11 +243,10 @@ export function createStudioState() {
     spatial_padding_ratio: 0.1,
     temporal_padding_frames: 3,
   });
-  const [tracks, setTracks] = createSignal<RedactionTrack[]>(sampleTracks());
-  const [trackVerdicts, setTrackVerdicts] = createSignal<Record<number, TrackVerdict>>({
-    1: "whitelisted",
-    3: "whitelisted",
-  });
+  const [tracks, setTracks] = createSignal<RedactionTrack[]>(demoTracks);
+  const [trackVerdicts, setTrackVerdicts] = createSignal<Record<number, TrackVerdict>>(
+    sampleTrackVerdicts(demoTracks)
+  );
   const [whitelistedFaces, setWhitelistedFaces] = createSignal<WhitelistedFaceInfo[]>([]);
   const [drawingMaskKind, setDrawingMaskKind] = createSignal<RedactionKind | null>(null);
   const [showMasks, setShowMasks] = createSignal<boolean>(true);
@@ -545,7 +430,7 @@ export function createStudioState() {
 
     if (isDemo) {
       setPreviewProxyPath(null);
-      setWaveformPeaks(null);
+      setWaveformPeaks(sampleWaveformPeaks());
       return;
     }
 
@@ -662,18 +547,19 @@ export function createStudioState() {
   function loadDemo(): void {
     const proj = sampleProject();
     const tr = sampleTranscript();
+    const trk = sampleTracks();
     setProject(proj);
     setIsDemoMedia(true);
     setPreviewProxyPath(null);
-    setWaveformPeaks(null);
+    setWaveformPeaks(sampleWaveformPeaks());
     setTranscript(tr);
-    setTracks(sampleTracks());
-    setTrackVerdicts({ 1: "whitelisted", 3: "whitelisted" });
+    setTracks(trk);
+    setTrackVerdicts(sampleTrackVerdicts(trk));
     setBeepedSegments(new Set<string>());
     setCutSpans([]);
     setDrawingMaskKind(null);
     setSelectedSegmentId(tr.segments[0]?.id ?? null);
-    setSelectedTrackId(1);
+    setSelectedTrackId(trk[0]?.track_id ?? null);
     setCurrentMs(1_200);
     setPlaying(false);
     setDirty(false);

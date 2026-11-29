@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["onnx", "qr"]
-onnx = ["dep:ort"]
+onnx = ["dep:ort", "tinycut-model-hub/onnx"]
 qr = ["dep:rqrr"]
 
 [dependencies]

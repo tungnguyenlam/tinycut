@@ -518,7 +518,8 @@ impl LocalVisionEngine {
 
         if path.exists() && media.width > 0 && media.height > 0 {
             let extractor = FfmpegMediaExtractor::default();
-            let frame_stream = extractor.stream_sampled_frames_rgba(media, 6.0, 640)?;
+            let max_width = if cfg.detect_screen_pii { 1280 } else { 640 };
+            let frame_stream = extractor.stream_sampled_frames_rgba(media, 6.0, max_width)?;
 
             #[cfg(feature = "onnx")]
             {

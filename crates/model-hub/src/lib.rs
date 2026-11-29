@@ -7,6 +7,26 @@ use tinycut_core_domain::{
 };
 use tokio::io::AsyncWriteExt;
 
+/// Returns the process-wide shared ONNX Runtime [`ort::environment::Environment`].
+///
+/// `ort` 2.0 only allows a single `Environment` per process, so both `tinycut-ai-audio`
+/// (Silero-VAD) and `tinycut-vision-shield` (YuNet, SFace, RT-DETRv2, PP-OCR) share
+/// this lazily initialized instance.
+#[cfg(feature = "onnx")]
+pub fn shared_ort_environment() -> DomainResult<&'static ort::environment::Environment> {
+    static ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+    if let Some(env) = ENV.get() {
+        return Ok(env);
+    }
+    let created = ort::init()
+        .with_name("tinycut")
+        .build()
+        .map_err(|e| DomainError::Inference(format!("ort environment init failed: {e}")))?;
+    let _ = ENV.set(created);
+    ENV.get()
+        .ok_or_else(|| DomainError::Inference("ort environment unavailable".into()))
+}
+
 /// Local model cache and downloader for TinyCut's default lightweight models.
 ///
 /// Stores downloaded weights in `~/.tinycut/models` by default (overridable via

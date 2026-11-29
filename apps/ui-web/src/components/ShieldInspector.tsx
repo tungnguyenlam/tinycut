@@ -2,7 +2,7 @@ import { For, Show, type Component } from "solid-js";
 import type { BlurStyle, RedactionKind, RedactionTrack } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import { formatSegTime, frameToMs } from "../domainExt";
-import { sampleTracks, useStudio } from "../state";
+import { sampleTracks, sampleTrackVerdicts, useStudio } from "../state";
 import { IconClose, IconPlus } from "./Icons";
 
 const BLUR_STYLES: [BlurStyle, string][] = [
@@ -44,10 +44,12 @@ export const ShieldInspector: Component = () => {
         state.notify("success", `Detected ${detected.length} privacy track(s)`);
       } else {
         state.pushUndo();
-        state.setTracks(sampleTracks());
+        const demoTracks = sampleTracks();
+        state.setTracks(demoTracks);
+        state.setTrackVerdicts(sampleTrackVerdicts(demoTracks));
         state.notify(
           "success",
-          "Preview: ByteTrack + Zero-Leak updated 4 tracks"
+          `Preview: ByteTrack + Zero-Leak updated ${demoTracks.length} tracks`
         );
       }
     } catch (e) {

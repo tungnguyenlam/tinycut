@@ -18,7 +18,8 @@ use crate::image_ops::{
     rgba_to_nchw_rgb_neg1_1,
 };
 
-/// PaddleOCR standard 95-character English/ASCII dictionary (`en_dict.txt`, CTC index 1..=95; 0 = blank).
+/// PaddleOCR standard English/ASCII dictionary (`en_dict.txt`, CTC index 1..=96; 0 = blank).
+/// RapidOCR's `en_PP-OCRv3_rec_infer.onnx` has 97 output classes (`blank` + 95 chars + trailing space).
 #[cfg(feature = "onnx")]
 const PPOCR_EN_DICT: &[&str] = &[
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?", "@", "A", "B",
@@ -26,6 +27,7 @@ const PPOCR_EN_DICT: &[&str] = &[
     "V", "W", "X", "Y", "Z", "[", "\\", "]", "^", "_", "`", "a", "b", "c", "d", "e", "f", "g", "h",
     "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "{",
     "|", "}", "~", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/", " ",
+    " ",
 ];
 
 /// Pure-Rust QR code detector using `rqrr` (built-in, zero external model weights required).
@@ -289,8 +291,9 @@ impl OnnxDetectorBundle {
             return Err(DomainError::Inference("empty face crop".into()));
         }
         let resized = resize_rgba_bilinear(&crop, cw, ch, 112, 112);
-        let rgb = rgba_to_nchw_rgb_neg1_1(&resized, 112, 112);
-        let input = Tensor::from_array(([1_usize, 3, 112, 112], rgb))
+        // OpenCV Zoo SFace expects NCHW float32 BGR in [0, 255] (matching cv::dnn::blobFromImage).
+        let bgr = rgba_to_nchw_bgr_255(&resized, 112, 112);
+        let input = Tensor::from_array(([1_usize, 3, 112, 112], bgr))
             .map_err(|e| DomainError::Inference(format!("sface tensor error: {e}")))?;
 
         let session = self
@@ -356,6 +359,10 @@ impl OnnxDetectorBundle {
             let cy = boxes[b + 1];
             let bw = boxes[b + 2].clamp(0.0, 1.0);
             let bh = boxes[b + 3].clamp(0.0, 1.0);
+            // Reject implausible giant full-frame false positives from low-confidence queries.
+            if bw > 0.35 || bh > 0.30 || (bw * bh) > 0.08 {
+                continue;
+            }
             let x1 = (cx - bw * 0.5).clamp(0.0, 1.0);
             let y1 = (cy - bh * 0.5).clamp(0.0, 1.0);
             let x2 = (cx + bw * 0.5).clamp(0.0, 1.0);
@@ -388,8 +395,9 @@ impl OnnxDetectorBundle {
     ) -> DomainResult<Vec<FrameDetection>> {
         use ort::value::Tensor;
 
-        // Resize longest side <= 640 with dimensions rounded to multiples of 32.
-        let scale = (640.0 / frame.width.max(frame.height).max(1) as f32).min(1.0);
+        // Resize longest side <= 1280 with dimensions rounded to multiples of 32 so small UI text
+        // (emails, connection strings, API keys) remains legible for PP-OCRv3 recognition.
+        let scale = (1280.0 / frame.width.max(frame.height).max(1) as f32).min(1.0);
         let det_w = (((frame.width as f32 * scale) / 32.0).round().max(1.0) as u32) * 32;
         let det_h = (((frame.height as f32 * scale) / 32.0).round().max(1.0) as u32) * 32;
 
@@ -416,7 +424,11 @@ impl OnnxDetectorBundle {
         };
         let mut pii_dets = Vec::new();
 
-        for (bbox, det_score) in candidate_boxes.into_iter().take(40) {
+        for (bbox, det_score) in candidate_boxes
+            .into_iter()
+            .filter(|(b, _)| b.w >= 0.03 && b.w >= b.h * 1.2)
+            .take(120)
+        {
             let text = self.recognize_text_crop_ppocr(frame, bbox)?;
             if is_screen_pii_text(&text) {
                 pii_dets.push(FrameDetection {
@@ -445,7 +457,7 @@ impl OnnxDetectorBundle {
         }
 
         const REC_H: u32 = 48;
-        let rec_w = (((cw as f32 / ch as f32) * REC_H as f32).round() as u32).clamp(32, 320);
+        let rec_w = (((cw as f32 / ch as f32) * REC_H as f32).round() as u32).clamp(32, 640);
         let resized = resize_rgba_bilinear(&crop, cw, ch, rec_w, REC_H);
         let rec_in = rgba_to_nchw_rgb_neg1_1(&resized, rec_w, REC_H);
         let input = Tensor::from_array(([1_usize, 3, REC_H as usize, rec_w as usize], rec_in))
@@ -504,17 +516,7 @@ fn ctc_greedy_decode_en(probs: &[f32], steps: usize, classes: usize) -> String {
 
 #[cfg(feature = "onnx")]
 fn ort_environment() -> DomainResult<&'static ort::environment::Environment> {
-    static ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
-    if let Some(env) = ENV.get() {
-        return Ok(env);
-    }
-    let created = ort::init()
-        .with_name("tinycut-vision")
-        .build()
-        .map_err(|e| DomainError::Inference(format!("ort environment init failed: {e}")))?;
-    let _ = ENV.set(created);
-    ENV.get()
-        .ok_or_else(|| DomainError::Inference("ort environment unavailable".into()))
+    tinycut_model_hub::shared_ort_environment()
 }
 
 #[cfg(feature = "onnx")]
