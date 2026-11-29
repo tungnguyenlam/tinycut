@@ -13,7 +13,7 @@ import type {
   RedactionKind,
   RedactionTrack,
 } from "../bindings";
-import { commands, convertFileSrc, isTauriRuntime } from "../bridge";
+import { convertFileSrc } from "../bridge";
 import {
   computeVideoContentRect,
   formatSmpte,
@@ -224,7 +224,11 @@ export const Stage: Component = () => {
     videoEl.playbackRate = rate;
     if (playing) {
       if (videoEl.paused) {
-        void videoEl.play().catch(() => {
+        void videoEl.play().catch((err: unknown) => {
+          // Ignore AbortError when preview proxy finishes loading mid-playback; onCanPlay will resume.
+          if (err instanceof DOMException && err.name === "AbortError") {
+            return;
+          }
           state.setPlaying(false);
         });
       }
@@ -233,13 +237,19 @@ export const Stage: Component = () => {
     }
   });
 
+  let lastAppliedSeekNonce = state.seekNonce();
   createEffect(() => {
     const src = activeVideoSrc();
     const ms = state.currentMs();
+    const nonce = state.seekNonce();
     if (!src || !videoEl) return;
+    const isExplicitSeek = nonce !== lastAppliedSeekNonce;
+    lastAppliedSeekNonce = nonce;
     const videoMs = videoEl.currentTime * 1000;
-    if (Math.abs(videoMs - ms) > 85) {
-      videoEl.currentTime = ms / 1000;
+    if (isExplicitSeek || !state.playing() || Math.abs(videoMs - ms) > 85) {
+      if (Math.abs(videoMs - ms) > 1) {
+        videoEl.currentTime = ms / 1000;
+      }
     }
   });
 
@@ -500,22 +510,38 @@ export const Stage: Component = () => {
     ctx.restore();
   }
 
+  // Redraw redaction canvas reactively whenever state changes while paused (avoiding idle 60fps CPU burn)
+  createEffect(() => {
+    state.currentMs();
+    state.tracks();
+    state.trackVerdicts();
+    state.shieldCfg();
+    state.showMasks();
+    state.showZeroLeakMargin();
+    state.selectedTrackId();
+    state.videoReady();
+    viewportDims();
+    drawRedactionCanvas();
+  });
+
   onMount(() => {
     let rafId = 0;
     const tick = () => {
-      // If real video is playing, pull its smooth timestamp into state
-      if (
+      const isActiveVideoPlaying =
         activeVideoSrc() !== null &&
-        videoEl &&
+        videoEl !== undefined &&
         !videoEl.paused &&
-        !videoEl.ended
-      ) {
+        !videoEl.ended;
+      // If real video is playing (and not mid-seek), pull its smooth timestamp into state
+      if (isActiveVideoPlaying && videoEl && !videoEl.seeking) {
         const ms = Math.round(videoEl.currentTime * 1000);
         if (Math.abs(ms - state.currentMs()) >= 8) {
           state.setCurrentMs(ms);
         }
       }
-      drawRedactionCanvas();
+      if (state.playing() || isActiveVideoPlaying || dragState !== null) {
+        drawRedactionCanvas();
+      }
       rafId = window.requestAnimationFrame(tick);
     };
     rafId = window.requestAnimationFrame(tick);
@@ -841,47 +867,7 @@ export const Stage: Component = () => {
   }
 
   function toggleWhitelist(trackId: number): void {
-    const targetTrack = state
-      .tracks()
-      .find((t) => t.track_id === trackId && t.kind === "face");
-    if (!targetTrack) return;
-
-    state.pushUndo();
-    const becomingWl = !targetTrack.whitelisted;
-    state.setTracks((prev) =>
-      prev.map((t) => {
-        if (t.track_id === trackId && t.kind === "face") {
-          return { ...t, whitelisted: becomingWl, enabled: !becomingWl };
-        }
-        return t;
-      })
-    );
-    if (becomingWl) {
-      state.setTrackVerdicts((v) => ({ ...v, [trackId]: "whitelisted" }));
-      state.notify("success", `Face #${trackId} saved to Creator Whitelist`);
-      if (isTauriRuntime()) {
-        void commands
-          .whitelistFaceFromTrack(state.project().media, targetTrack, "Host")
-          .then((updated) => {
-            state.setWhitelistedFaces(updated);
-          })
-          .catch((e) => {
-            if (!state.isDemoMedia()) {
-              state.notify(
-                "warning",
-                `Face #${trackId} whitelisted in project (SFace: ${String(e)})`
-              );
-            }
-          });
-      }
-    } else {
-      state.setTrackVerdicts((v) => {
-        const next = { ...v };
-        delete next[trackId];
-        return next;
-      });
-      state.notify("info", `Removed Face #${trackId} from Creator Whitelist`);
-    }
+    state.toggleFaceWhitelist(trackId, "Host");
   }
 
   const selectedVisibleTrack = createMemo(() => {

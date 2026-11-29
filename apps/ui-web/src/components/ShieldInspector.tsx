@@ -32,30 +32,42 @@ export const ShieldInspector: Component = () => {
     tracks().filter((t) => t.kind === "screen_pii").length;
   const qrCount = () => tracks().filter((t) => t.kind === "qr_code").length;
 
+  function updateShieldCfg(
+    updater: (c: ReturnType<typeof state.shieldCfg>) => ReturnType<typeof state.shieldCfg>
+  ): void {
+    state.setShieldCfg(updater);
+    state.setDirty(true);
+  }
+
   async function onScan(): Promise<void> {
     const media = state.project().media;
     const scanCfg = state.shieldCfg();
     state.setBusyJob("Privacy Shield Scan");
     try {
-      if (isTauriRuntime()) {
+      if (isTauriRuntime() && !state.isDemoMedia()) {
         const detected = await commands.detectPrivacyLocal(media, scanCfg);
         state.pushUndo();
         state.setTracks(detected);
+        state.setTrackVerdicts(sampleTrackVerdicts(detected));
+        state.setSelectedTrackId(detected[0]?.track_id ?? null);
         state.notify("success", `Detected ${detected.length} privacy track(s)`);
       } else {
         state.pushUndo();
         const demoTracks = sampleTracks();
         state.setTracks(demoTracks);
         state.setTrackVerdicts(sampleTrackVerdicts(demoTracks));
+        state.setSelectedTrackId(demoTracks[0]?.track_id ?? null);
         state.notify(
           "success",
-          `Preview: ByteTrack + Zero-Leak updated ${demoTracks.length} tracks`
+          state.isDemoMedia()
+            ? `Demo preview: loaded ${demoTracks.length} tracked privacy masks`
+            : `Preview: ByteTrack + Zero-Leak updated ${demoTracks.length} tracks`
         );
       }
     } catch (e) {
       state.notify("error", `Shield scan failed: ${String(e)}`);
     } finally {
-      state.setBusyJob(null);
+      state.clearBusyJob();
     }
   }
 
@@ -126,7 +138,7 @@ export const ShieldInspector: Component = () => {
                   role="switch"
                   aria-checked={cfg().detect_plates}
                   onClick={() =>
-                    state.setShieldCfg((c) => ({
+                    updateShieldCfg((c) => ({
                       ...c,
                       detect_plates: !c.detect_plates,
                     }))
@@ -147,7 +159,7 @@ export const ShieldInspector: Component = () => {
                   role="switch"
                   aria-checked={cfg().detect_faces}
                   onClick={() =>
-                    state.setShieldCfg((c) => ({
+                    updateShieldCfg((c) => ({
                       ...c,
                       detect_faces: !c.detect_faces,
                     }))
@@ -170,7 +182,7 @@ export const ShieldInspector: Component = () => {
                   role="switch"
                   aria-checked={cfg().detect_screen_pii}
                   onClick={() =>
-                    state.setShieldCfg((c) => ({
+                    updateShieldCfg((c) => ({
                       ...c,
                       detect_screen_pii: !c.detect_screen_pii,
                     }))
@@ -191,7 +203,7 @@ export const ShieldInspector: Component = () => {
                   role="switch"
                   aria-checked={cfg().detect_qr}
                   onClick={() =>
-                    state.setShieldCfg((c) => ({
+                    updateShieldCfg((c) => ({
                       ...c,
                       detect_qr: !c.detect_qr,
                     }))
@@ -219,7 +231,7 @@ export const ShieldInspector: Component = () => {
                             : "tc-seg__btn"
                         }
                         onClick={() =>
-                          state.setShieldCfg((c) => ({
+                          updateShieldCfg((c) => ({
                             ...c,
                             blur_style: styleOpt,
                           }))
@@ -238,7 +250,7 @@ export const ShieldInspector: Component = () => {
                   <button
                     class="tc-stepper__btn"
                     onClick={() =>
-                      state.setShieldCfg((c) => ({
+                      updateShieldCfg((c) => ({
                         ...c,
                         spatial_padding_ratio: Math.max(
                           0,
@@ -255,7 +267,7 @@ export const ShieldInspector: Component = () => {
                   <button
                     class="tc-stepper__btn"
                     onClick={() =>
-                      state.setShieldCfg((c) => ({
+                      updateShieldCfg((c) => ({
                         ...c,
                         spatial_padding_ratio: Math.min(
                           0.3,
@@ -275,7 +287,7 @@ export const ShieldInspector: Component = () => {
                   <button
                     class="tc-stepper__btn"
                     onClick={() =>
-                      state.setShieldCfg((c) => ({
+                      updateShieldCfg((c) => ({
                         ...c,
                         temporal_padding_frames: Math.max(
                           0,
@@ -292,7 +304,7 @@ export const ShieldInspector: Component = () => {
                   <button
                     class="tc-stepper__btn"
                     onClick={() =>
-                      state.setShieldCfg((c) => ({
+                      updateShieldCfg((c) => ({
                         ...c,
                         temporal_padding_frames: Math.min(
                           15,
@@ -341,33 +353,7 @@ export const ShieldInspector: Component = () => {
                       <button
                         class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
                         title={`Remove ${face.label} from Creator Face Whitelist`}
-                        onClick={() => {
-                          if (isTauriRuntime()) {
-                            void commands
-                              .deleteWhitelistedFace(face.id)
-                              .then((updated) => {
-                                state.setWhitelistedFaces(updated);
-                                state.notify(
-                                  "info",
-                                  `Removed ${face.label} from Creator Whitelist`
-                                );
-                              })
-                              .catch((e) => {
-                                state.notify(
-                                  "error",
-                                  `Remove failed: ${String(e)}`
-                                );
-                              });
-                          } else {
-                            state.setWhitelistedFaces((prev) =>
-                              prev.filter((f) => f.id !== face.id)
-                            );
-                            state.notify(
-                              "info",
-                              `Removed ${face.label} from Creator Whitelist`
-                            );
-                          }
-                        }}
+                        onClick={() => state.removeWhitelistedFace(face)}
                       >
                         <IconClose />
                       </button>
@@ -533,59 +519,7 @@ export const ShieldInspector: Component = () => {
                             }
                             onClick={(e) => {
                               e.stopPropagation();
-                              state.pushUndo();
-                              const becomingWl = !track.whitelisted;
-                              state.setTracks((prev) =>
-                                prev.map((t) => {
-                                  if (t.track_id === tid) {
-                                    return {
-                                      ...t,
-                                      whitelisted: becomingWl,
-                                      enabled: !becomingWl,
-                                    };
-                                  }
-                                  return t;
-                                })
-                              );
-                              if (becomingWl) {
-                                state.setTrackVerdicts((v) => ({
-                                  ...v,
-                                  [tid]: "whitelisted",
-                                }));
-                                state.notify(
-                                  "success",
-                                  `Saved Face #${tid} to Creator Whitelist`
-                                );
-                                if (isTauriRuntime()) {
-                                  void commands
-                                    .whitelistFaceFromTrack(
-                                      state.project().media,
-                                      track,
-                                      "Host"
-                                    )
-                                    .then((list) => {
-                                      state.setWhitelistedFaces(list);
-                                    })
-                                    .catch((err) => {
-                                      if (!state.isDemoMedia()) {
-                                        state.notify(
-                                          "warning",
-                                          `Whitelisted Face #${tid} in project (SFace: ${String(err)})`
-                                        );
-                                      }
-                                    });
-                                }
-                              } else {
-                                state.setTrackVerdicts((v) => {
-                                  const next = { ...v };
-                                  delete next[tid];
-                                  return next;
-                                });
-                                state.notify(
-                                  "info",
-                                  `Un-whitelisted Face #${tid}`
-                                );
-                              }
+                              state.toggleFaceWhitelist(tid, "Host");
                             }}
                           >
                             {track.whitelisted ? "Whitelisted" : "Keep Unblurred"}

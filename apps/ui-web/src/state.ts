@@ -272,6 +272,7 @@ export function createStudioState() {
   );
 
   // Status, Jobs, Progress & Toasts
+  const [seekNonce, setSeekNonce] = createSignal<number>(0);
   const [busyJob, setBusyJob] = createSignal<string | null>(null);
   const [jobProgress, setJobProgress] = createSignal<JobProgressPayload | null>(null);
   const [statusMsg, setStatusMsg] = createSignal<[ToastSeverity, string]>([
@@ -280,6 +281,11 @@ export function createStudioState() {
   ]);
   const [toasts, setToasts] = createSignal<ToastItem[]>([]);
   let nextToastId = 1;
+
+  function clearBusyJob(): void {
+    setBusyJob(null);
+    setJobProgress(null);
+  }
 
   // Undo / Redo History
   const [undoStack, setUndoStack] = createSignal<UndoSnapshot[]>([]);
@@ -316,6 +322,7 @@ export function createStudioState() {
     setTrackVerdicts(prev.trackVerdicts);
     setBeepedSegments(new Set(prev.beepedSegments));
     setCutSpans(prev.cutSpans);
+    setDirty(true);
     notify("info", "Undid last edit");
   }
 
@@ -330,6 +337,7 @@ export function createStudioState() {
     setTrackVerdicts(next.trackVerdicts);
     setBeepedSegments(new Set(next.beepedSegments));
     setCutSpans(next.cutSpans);
+    setDirty(true);
     notify("info", "Redid edit");
   }
 
@@ -349,6 +357,7 @@ export function createStudioState() {
   function seekMs(ms: number): void {
     const dur = Math.max(1, project().media.duration_ms);
     setCurrentMs(Math.max(0, Math.min(dur, Math.round(ms))));
+    setSeekNonce((n) => n + 1);
   }
 
   function togglePlay(): void {
@@ -356,10 +365,103 @@ export function createStudioState() {
     if (!now) {
       const dur = project().media.duration_ms;
       if (currentMs() >= Math.max(0, dur - 50)) {
-        setCurrentMs(0);
+        seekMs(0);
       }
     }
     setPlaying(!now);
+  }
+
+  function toggleFaceWhitelist(trackId: number, label = "Host"): void {
+    const targetTrack = tracks().find(
+      (t) => t.track_id === trackId && t.kind === "face"
+    );
+    if (!targetTrack) return;
+    const becomingWl = !targetTrack.whitelisted;
+    pushUndo();
+    setTracks((prev) =>
+      prev.map((t) =>
+        t.track_id === trackId && t.kind === "face"
+          ? { ...t, whitelisted: becomingWl, enabled: !becomingWl }
+          : t
+      )
+    );
+    const media = project().media;
+    const enrollmentId = `creator-${media.id}-${trackId}`;
+    if (becomingWl) {
+      setTrackVerdicts((v) => ({ ...v, [trackId]: "whitelisted" }));
+      notify("success", `Whitelisted Creator Face #${trackId}`);
+      if (isTauriRuntime() && !isDemoMedia()) {
+        void commands
+          .whitelistFaceFromTrack(media, targetTrack, label)
+          .then((updated) => {
+            setWhitelistedFaces(updated);
+          })
+          .catch((e) => {
+            notify(
+              "warning",
+              `Face #${trackId} kept unblurred in this project (${String(e)})`
+            );
+          });
+      }
+    } else {
+      setTrackVerdicts((v) => {
+        const next = { ...v };
+        delete next[trackId];
+        return next;
+      });
+      notify("info", `Removed Face #${trackId} from Creator Whitelist`);
+      if (isTauriRuntime() && !isDemoMedia()) {
+        void commands
+          .deleteWhitelistedFace(enrollmentId)
+          .then((updated) => {
+            setWhitelistedFaces(updated);
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
+  function removeWhitelistedFace(face: WhitelistedFaceInfo): void {
+    const mediaPrefix = `creator-${project().media.id}-`;
+    const matchingTrackId = face.id.startsWith(mediaPrefix)
+      ? Number.parseInt(face.id.slice(mediaPrefix.length), 10)
+      : Number.NaN;
+
+    const syncLocalTrack = () => {
+      if (Number.isFinite(matchingTrackId)) {
+        setTracks((prev) =>
+          prev.map((t) =>
+            t.track_id === matchingTrackId && t.kind === "face" && t.whitelisted
+              ? { ...t, whitelisted: false, enabled: true }
+              : t
+          )
+        );
+        setTrackVerdicts((v) => {
+          if (v[matchingTrackId] !== "whitelisted") return v;
+          const next = { ...v };
+          delete next[matchingTrackId];
+          return next;
+        });
+        setDirty(true);
+      }
+    };
+
+    if (isTauriRuntime()) {
+      void commands
+        .deleteWhitelistedFace(face.id)
+        .then((updated) => {
+          setWhitelistedFaces(updated);
+          syncLocalTrack();
+          notify("info", `Removed ${face.label} from Creator Whitelist`);
+        })
+        .catch((e) => {
+          notify("error", `Remove failed: ${String(e)}`);
+        });
+    } else {
+      setWhitelistedFaces((prev) => prev.filter((f) => f.id !== face.id));
+      syncLocalTrack();
+      notify("info", `Removed ${face.label} from Creator Whitelist`);
+    }
   }
 
   function toggleTheme(): void {
@@ -419,6 +521,9 @@ export function createStudioState() {
   }
 
   async function loadProjectWorkspace(proj: Project): Promise<void> {
+    if (dirty() && !isDemoMedia() && isTauriRuntime() && project().id !== proj.id) {
+      await persistWorkspaceNow(true);
+    }
     setProject(proj);
     const isDemo = proj.media.path === DEMO_MEDIA_PATH;
     setIsDemoMedia(isDemo);
@@ -561,7 +666,10 @@ export function createStudioState() {
     setSelectedSegmentId(tr.segments[0]?.id ?? null);
     setSelectedTrackId(trk[0]?.track_id ?? null);
     setCurrentMs(1_200);
+    setSeekNonce((n) => n + 1);
     setPlaying(false);
+    setUndoStack([]);
+    setRedoStack([]);
     setDirty(false);
     notify("info", "Loaded TinyCut composite demo project");
   }
@@ -590,6 +698,7 @@ export function createStudioState() {
     // Playback & Selection
     currentMs,
     setCurrentMs,
+    seekNonce,
     playing,
     setPlaying,
     playbackRate,
@@ -685,6 +794,7 @@ export function createStudioState() {
     // Status, Jobs, Progress & Toasts
     busyJob,
     setBusyJob,
+    clearBusyJob,
     jobProgress,
     setJobProgress,
     statusMsg,
@@ -704,6 +814,8 @@ export function createStudioState() {
     seekMs,
     togglePlay,
     toggleTheme,
+    toggleFaceWhitelist,
+    removeWhitelistedFace,
     closeOverlays,
     loadDemo,
   };

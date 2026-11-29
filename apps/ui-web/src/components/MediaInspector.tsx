@@ -155,7 +155,7 @@ export const MediaInspector: Component = () => {
     } catch (e) {
       state.notify("error", `Model download failed: ${String(e)}`);
     } finally {
-      state.setBusyJob(null);
+      state.clearBusyJob();
     }
   }
 
@@ -179,7 +179,7 @@ export const MediaInspector: Component = () => {
     } catch (e) {
       state.notify("error", `Download failed: ${String(e)}`);
     } finally {
-      state.setBusyJob(null);
+      state.clearBusyJob();
     }
   }
 

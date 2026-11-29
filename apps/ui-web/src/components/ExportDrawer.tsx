@@ -24,37 +24,67 @@ import {
 } from "../state";
 import { IconClose, IconExport, IconScissors, IconShield } from "./Icons";
 
+function defaultOutputDir(mediaPath: string, isDemo: boolean): string {
+  if (isDemo) return ".";
+  const trimmed = mediaPath.trim();
+  const lastSlash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (lastSlash > 0) {
+    return trimmed.slice(0, lastSlash);
+  }
+  return ".";
+}
+
+function joinDir(dir: string, filename: string): string {
+  if (dir === ".") return `./${filename}`;
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return `${dir}${sep}${filename}`;
+}
+
 export const ExportDrawer: Component = () => {
   const state = useStudio();
 
   const fmtInfo = () => getExportFormatInfo(state.exportFormat());
+  const baseDir = () => defaultOutputDir(state.project().media.path, state.isDemoMedia());
   const [savePath, setSavePath] = createSignal(
-    `./${state.project().title}.${fmtInfo().extension}`
+    joinDir(baseDir(), `${state.project().title}.${fmtInfo().extension}`)
   );
   const [videoOutPath, setVideoOutPath] = createSignal(
-    `./${state.project().title}_redacted.mp4`
+    joinDir(baseDir(), `${state.project().title}_redacted.mp4`)
   );
   const [alphaOutPath, setAlphaOutPath] = createSignal(
-    `./${state.project().title}_mask_alpha.mov`
+    joinDir(baseDir(), `${state.project().title}_mask_alpha.mov`)
   );
   const [smartCutOutPath, setSmartCutOutPath] = createSignal(
-    `./${state.project().title}_smartcut.mp4`
+    joinDir(baseDir(), `${state.project().title}_smartcut.mp4`)
   );
   const [exportingVideo, setExportingVideo] = createSignal(false);
   const [exportingAlpha, setExportingAlpha] = createSignal(false);
   const [exportingSmartCut, setExportingSmartCut] = createSignal(false);
 
+  // Only reset subtitle path when switching projects or export formats (never clobber user-browsed paths on metadata tweaks).
+  let lastSubKey = `${state.project().id}:${fmtInfo().extension}`;
   createEffect(() => {
-    const title = state.project().title;
-    const ext = fmtInfo().extension;
-    setSavePath(`./${title}.${ext}`);
+    const key = `${state.project().id}:${fmtInfo().extension}`;
+    if (key !== lastSubKey) {
+      lastSubKey = key;
+      setSavePath(
+        joinDir(baseDir(), `${state.project().title}.${fmtInfo().extension}`)
+      );
+    }
   });
 
+  // Only reset video/alpha/smartcut output paths when switching to a different project.
+  let lastProjId = state.project().id;
   createEffect(() => {
-    const title = state.project().title;
-    setVideoOutPath(`./${title}_redacted.mp4`);
-    setAlphaOutPath(`./${title}_mask_alpha.mov`);
-    setSmartCutOutPath(`./${title}_smartcut.mp4`);
+    const pid = state.project().id;
+    if (pid !== lastProjId) {
+      lastProjId = pid;
+      const dir = baseDir();
+      const title = state.project().title;
+      setVideoOutPath(joinDir(dir, `${title}_redacted.mp4`));
+      setAlphaOutPath(joinDir(dir, `${title}_mask_alpha.mov`));
+      setSmartCutOutPath(joinDir(dir, `${title}_smartcut.mp4`));
+    }
   });
 
   const prepared = createMemo(() =>
@@ -117,8 +147,23 @@ export const ExportDrawer: Component = () => {
   }
 
   async function onCopy(): Promise<void> {
+    const cutsToApply =
+      state.exportApplyCuts() && hasEnabledCuts() ? state.cutSpans() : null;
     try {
-      await copyToClipboard(previewText());
+      let content = previewText();
+      if (isTauriRuntime()) {
+        try {
+          content = await commands.exportSubtitles(
+            prepared(),
+            state.project().media,
+            state.exportFormat(),
+            cutsToApply
+          );
+        } catch {
+          // Use local preview fallback
+        }
+      }
+      await copyToClipboard(content);
       state.setExportCopied(true);
       state.notify("success", `Copied ${fmtInfo().label} to clipboard`);
     } catch (e) {
@@ -174,22 +219,44 @@ export const ExportDrawer: Component = () => {
       );
       return;
     }
+    if (state.isDemoMedia()) {
+      state.notify(
+        "warning",
+        "Open a local video file (or click 'Demo Video' in Media) before exporting MP4."
+      );
+      return;
+    }
+    const media = state.project().media;
+    if (media.width === 0 || media.height === 0) {
+      state.notify("warning", "Video export requires a file with a video stream.");
+      return;
+    }
+    const cutsToApply =
+      state.exportApplyCuts() && hasEnabledCuts() ? state.cutSpans() : null;
     setExportingVideo(true);
-    state.setBusyJob("Exporting Redacted MP4");
+    state.setBusyJob(
+      cutsToApply ? "Exporting Redacted Jump-Cut MP4" : "Exporting Redacted MP4"
+    );
     try {
       const saved = await commands.exportRedactedVideo(
-        state.project().media,
+        media,
         state.tracks(),
         state.shieldCfg(),
         state.getAudioRedactionRanges(),
+        cutsToApply,
         outPath
       );
-      state.notify("success", `Exported redacted MP4 → ${saved}`);
+      state.notify(
+        "success",
+        cutsToApply
+          ? `Exported redacted Jump-Cut MP4 → ${saved}`
+          : `Exported redacted MP4 → ${saved}`
+      );
     } catch (e) {
       state.notify("error", `Video export failed: ${String(e)}`);
     } finally {
       setExportingVideo(false);
-      state.setBusyJob(null);
+      state.clearBusyJob();
     }
   }
 
@@ -240,11 +307,23 @@ export const ExportDrawer: Component = () => {
       );
       return;
     }
+    if (state.isDemoMedia()) {
+      state.notify(
+        "warning",
+        "Open a local video file (or click 'Demo Video' in Media) before exporting Alpha Mask."
+      );
+      return;
+    }
+    const media = state.project().media;
+    if (media.width === 0 || media.height === 0) {
+      state.notify("warning", "Alpha Mask export requires a file with a video stream.");
+      return;
+    }
     setExportingAlpha(true);
     state.setBusyJob("Exporting Alpha Mask MOV");
     try {
       const saved = await commands.exportAlphaMaskVideo(
-        state.project().media,
+        media,
         state.tracks(),
         state.shieldCfg(),
         outPath
@@ -254,7 +333,7 @@ export const ExportDrawer: Component = () => {
       state.notify("error", `Alpha mask export failed: ${String(e)}`);
     } finally {
       setExportingAlpha(false);
-      state.setBusyJob(null);
+      state.clearBusyJob();
     }
   }
 
@@ -271,21 +350,52 @@ export const ExportDrawer: Component = () => {
       );
       return;
     }
-    setExportingSmartCut(true);
-    state.setBusyJob("Exporting Smart Auto-Cut MP4");
-    try {
-      const saved = await commands.exportSmartCutVideo(
-        state.project().media,
-        state.cutSpans(),
-        state.getAudioRedactionRanges(),
-        outPath
+    if (state.isDemoMedia()) {
+      state.notify(
+        "warning",
+        "Open a local video file (or click 'Demo Video' in Media) before exporting Jump-Cut MP4."
       );
-      state.notify("success", `Exported Jump-Cut MP4 → ${saved}`);
+      return;
+    }
+    const media = state.project().media;
+    if (media.width === 0 || media.height === 0) {
+      state.notify("warning", "Jump-Cut MP4 export requires a file with a video stream.");
+      return;
+    }
+    const hasMasks = activeMasks() > 0;
+    setExportingSmartCut(true);
+    state.setBusyJob(
+      hasMasks ? "Exporting Jump-Cut + Privacy MP4" : "Exporting Smart Auto-Cut MP4"
+    );
+    try {
+      // Never leak active visual privacy masks when exporting a Smart Auto-Cut Jump-Cut MP4:
+      // route through the unified GPU burn-in + cut pipeline whenever active masks exist.
+      const saved = hasMasks
+        ? await commands.exportRedactedVideo(
+            media,
+            state.tracks(),
+            state.shieldCfg(),
+            state.getAudioRedactionRanges(),
+            state.cutSpans(),
+            outPath
+          )
+        : await commands.exportSmartCutVideo(
+            media,
+            state.cutSpans(),
+            state.getAudioRedactionRanges(),
+            outPath
+          );
+      state.notify(
+        "success",
+        hasMasks
+          ? `Exported Jump-Cut + Privacy Blur MP4 → ${saved}`
+          : `Exported Jump-Cut MP4 → ${saved}`
+      );
     } catch (e) {
       state.notify("error", `Jump-Cut MP4 export failed: ${String(e)}`);
     } finally {
       setExportingSmartCut(false);
-      state.setBusyJob(null);
+      state.clearBusyJob();
     }
   }
 
@@ -702,7 +812,11 @@ export const ExportDrawer: Component = () => {
                       onClick={() => void onExportSmartCutVideo()}
                     >
                       <IconScissors />
-                      {exportingSmartCut() ? "Cutting MP4…" : "Jump-Cut MP4"}
+                      {exportingSmartCut()
+                        ? "Rendering MP4…"
+                        : activeMasks() > 0
+                          ? `Jump-Cut + ${activeMasks()} Mask(s) MP4`
+                          : "Jump-Cut MP4"}
                     </button>
                     <button
                       class="tc-btn tc-btn--sm"

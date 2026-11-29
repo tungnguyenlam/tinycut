@@ -244,7 +244,7 @@ export const Timeline: Component = () => {
     } catch (e) {
       state.notify("error", `Silence detection failed: ${String(e)}`);
     } finally {
-      state.setBusyJob(null);
+      state.clearBusyJob();
     }
   }
 
@@ -275,7 +275,7 @@ export const Timeline: Component = () => {
     } catch (e) {
       state.notify("error", `Bad take detection failed: ${String(e)}`);
     } finally {
-      state.setBusyJob(null);
+      state.clearBusyJob();
     }
   }
 
@@ -569,6 +569,7 @@ export const Timeline: Component = () => {
             class="tc-tl-canvas"
             style={{ width: `${Math.round(contentWidthPx())}px` }}
             onPointerDown={(e) => {
+              if (e.button !== 0) return;
               dragging = true;
               e.currentTarget.setPointerCapture(e.pointerId);
               scrubAtClientX(e.clientX);
@@ -585,6 +586,12 @@ export const Timeline: Component = () => {
                   e.currentTarget.releasePointerCapture(e.pointerId);
                 }
               }
+            }}
+            onPointerCancel={() => {
+              dragging = false;
+            }}
+            onLostPointerCapture={() => {
+              dragging = false;
             }}
           >
             {/* 1. Zoom-Adaptive Ruler */}
@@ -651,6 +658,7 @@ export const Timeline: Component = () => {
             <div class="tc-tl-lane tc-tl-lane--alt tc-tl-lane--wav">
               <svg
                 class="tc-tl-wav-svg"
+                style={{ width: `${(durMs() * pxPerMs()).toFixed(1)}px` }}
                 viewBox="0 0 1000 100"
                 preserveAspectRatio="none"
               >

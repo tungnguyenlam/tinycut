@@ -43,8 +43,10 @@ export const StudioBar: Component = () => {
 
   function persistProject(updated: Project): void {
     state.setProject(updated);
-    state.setDirty(false);
-    if (isTauriRuntime()) {
+    state.setRecentProjects((rec) =>
+      rec.map((p) => (p.id === updated.id ? updated : p))
+    );
+    if (isTauriRuntime() && !state.isDemoMedia()) {
       void commands.saveProject(updated).catch(() => {});
     }
   }

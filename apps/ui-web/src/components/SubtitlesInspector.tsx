@@ -4,6 +4,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  onMount,
   type Component,
 } from "solid-js";
 import type { EditDiff, TranscriptSegment } from "../bindings";
@@ -34,11 +35,18 @@ import {
 const ImeSafeTextarea: Component<{
   value: string;
   onFocus: () => void;
-  onBlur: (finalValue: string) => void;
+  onBlur: (finalValue: string, changedSinceFocus: boolean) => void;
   onCommit: (nextValue: string) => void;
 }> = (props) => {
   let el: HTMLTextAreaElement | undefined;
   let composing = false;
+  let valueAtFocus = "";
+
+  onMount(() => {
+    if (el) {
+      el.value = props.value;
+    }
+  });
 
   createEffect(() => {
     const v = props.value;
@@ -52,9 +60,11 @@ const ImeSafeTextarea: Component<{
       ref={el}
       class="tc-textarea"
       rows={2}
-      value={props.value}
       onClick={(e) => e.stopPropagation()}
-      onFocus={() => props.onFocus()}
+      onFocus={(e) => {
+        valueAtFocus = e.currentTarget.value;
+        props.onFocus();
+      }}
       onCompositionStart={() => {
         composing = true;
       }}
@@ -69,7 +79,8 @@ const ImeSafeTextarea: Component<{
       }}
       onBlur={(e) => {
         composing = false;
-        props.onBlur(e.currentTarget.value);
+        const finalVal = e.currentTarget.value;
+        props.onBlur(finalVal, finalVal.trim() !== valueAtFocus.trim());
       }}
     />
   );
@@ -265,26 +276,30 @@ export const SubtitlesInspector: Component = () => {
     const media = state.project().media;
     state.setBusyJob("Transcribe + Clean");
     try {
-      if (isTauriRuntime()) {
+      if (isTauriRuntime() && !state.isDemoMedia()) {
         const t = await commands.transcribeLocal(media, state.project().locale);
         state.pushUndo();
         state.setTranscript(t);
+        state.setBeepedSegments(new Set<string>());
         state.setSelectedSegmentId(t.segments[0]?.id ?? null);
         state.notify("success", "Local Whisper + Glossary cleanup complete");
       } else {
         state.pushUndo();
         const t = sampleTranscript();
         state.setTranscript(t);
+        state.setBeepedSegments(new Set<string>());
         state.setSelectedSegmentId(t.segments[0]?.id ?? null);
         state.notify(
           "success",
-          "Preview: ran bilingual Whisper + Glossary cleanup"
+          state.isDemoMedia()
+            ? "Demo preview: loaded pre-computed bilingual Whisper + Glossary transcript"
+            : "Preview: ran bilingual Whisper + Glossary cleanup"
         );
       }
     } catch (e) {
       state.notify("error", `Transcription failed: ${String(e)}`);
     } finally {
-      state.setBusyJob(null);
+      state.clearBusyJob();
     }
   }
 
@@ -347,7 +362,7 @@ export const SubtitlesInspector: Component = () => {
     } catch (e) {
       state.notify("error", `Subtitle fix failed: ${String(e)}`);
     } finally {
-      state.setBusyJob(null);
+      state.clearBusyJob();
     }
   }
 
@@ -365,16 +380,28 @@ export const SubtitlesInspector: Component = () => {
     state.notify("success", `Cleaned ${count} filler word(s)`);
   }
 
-  const visibleSegments = createMemo(() => {
+  // Key <For> strictly by primitive segment IDs so reactive text edits NEVER unmount
+  // <textarea> or timing inputs (preserving cursor focus, IME composition, and Tab order).
+  const segmentLookup = createMemo(() => {
+    const map = new Map<string, { seg: TranscriptSegment; idx: number }>();
+    const list = segments();
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (s) map.set(s.id, { seg: s, idx: i });
+    }
+    return map;
+  });
+
+  const visibleSegmentIds = createMemo(() => {
     const q = filterQ();
     const onlyPii = state.subOnlyPii();
     return segments()
-      .map((seg, idx) => ({ seg, idx }))
-      .filter(({ seg }) => {
+      .filter((seg) => {
         if (q && !seg.text.toLowerCase().includes(q)) return false;
         if (onlyPii && detectSpokenPii(seg.text) === null) return false;
         return true;
-      });
+      })
+      .map((seg) => seg.id);
   });
 
   return (
@@ -491,13 +518,24 @@ export const SubtitlesInspector: Component = () => {
       </div>
 
       <div class="tc-insp-body tc-insp-body--list">
-        <For each={visibleSegments()}>
-          {(entry) => {
-            const seg = () => entry.seg;
-            const idx = () => entry.idx;
-            const isExpanded = () => expandedId() === seg().id;
+        <For each={visibleSegmentIds()}>
+          {(segId) => {
+            const entry = createMemo(() => segmentLookup().get(segId));
+            const fallbackSeg: TranscriptSegment = {
+              id: segId,
+              start_ms: 0,
+              end_ms: 1,
+              raw_asr: "",
+              llm_draft: null,
+              text: "",
+              speaker: null,
+              words: [],
+            };
+            const seg = () => entry()?.seg ?? fallbackSeg;
+            const idx = () => entry()?.idx ?? 0;
+            const isExpanded = () => expandedId() === segId;
             const piiKind = () => detectSpokenPii(seg().text);
-            const isBeeped = () => state.beepedSegments().has(seg().id);
+            const isBeeped = () => state.beepedSegments().has(segId);
             const hasLlmChange = () =>
               seg().raw_asr.trim() !== seg().text.trim();
             const canMerge = () => idx() + 1 < segments().length;
@@ -627,18 +665,30 @@ export const SubtitlesInspector: Component = () => {
                             const mid = Math.floor(words.length / 2);
                             const leftTxt = words.slice(0, mid).join(" ");
                             const rightTxt = words.slice(mid).join(" ");
+                            const rawWords = cur.raw_asr.trim().split(/\s+/).filter(Boolean);
+                            const rawMid = Math.floor(rawWords.length / 2);
+                            const leftRaw =
+                              rawWords.length >= 2
+                                ? rawWords.slice(0, rawMid).join(" ")
+                                : cur.raw_asr;
+                            const rightRaw =
+                              rawWords.length >= 2
+                                ? rawWords.slice(rawMid).join(" ")
+                                : "";
                             const midMs =
                               cur.start_ms +
                               Math.floor(Math.max(0, cur.end_ms - cur.start_ms) / 2);
+                            const leftWords = cur.words.filter((w) => w.start_ms < midMs);
+                            const rightWords = cur.words.filter((w) => w.start_ms >= midMs);
                             const nextSeg: TranscriptSegment = {
                               id: newUuid(),
                               start_ms: midMs,
                               end_ms: cur.end_ms,
-                              raw_asr: cur.raw_asr,
+                              raw_asr: rightRaw,
                               llm_draft: null,
                               text: rightTxt,
                               speaker: cur.speaker,
-                              words: [],
+                              words: rightWords,
                             };
                             const targetIdx = idx();
                             state.setTranscript((tr) => {
@@ -646,7 +696,9 @@ export const SubtitlesInspector: Component = () => {
                               nextList[targetIdx] = {
                                 ...cur,
                                 end_ms: midMs,
+                                raw_asr: leftRaw,
                                 text: leftTxt,
+                                words: leftWords,
                               };
                               nextList.splice(targetIdx + 1, 0, nextSeg);
                               return { ...tr, segments: nextList };
@@ -666,16 +718,29 @@ export const SubtitlesInspector: Component = () => {
                               const targetIdx = idx();
                               if (targetIdx + 1 >= segments().length) return;
                               state.pushUndo();
+                              const nxtSeg = segments()[targetIdx + 1];
+                              if (nxtSeg && state.beepedSegments().has(nxtSeg.id)) {
+                                const nextBeep = new Set(state.beepedSegments());
+                                nextBeep.delete(nxtSeg.id);
+                                nextBeep.add(seg().id);
+                                state.setBeepedSegments(nextBeep);
+                              }
                               state.setTranscript((tr) => {
                                 const nextList = [...tr.segments];
                                 const cur = nextList[targetIdx];
                                 const nxt = nextList[targetIdx + 1];
                                 if (!cur || !nxt) return tr;
+                                const mergedDraft =
+                                  cur.llm_draft || nxt.llm_draft
+                                    ? `${(cur.llm_draft ?? cur.text).trim()} ${(nxt.llm_draft ?? nxt.text).trim()}`.trim()
+                                    : null;
                                 nextList.splice(targetIdx, 2, {
                                   ...cur,
                                   end_ms: nxt.end_ms,
-                                  text: `${cur.text.trim()} ${nxt.text.trim()}`,
-                                  raw_asr: `${cur.raw_asr.trim()} ${nxt.raw_asr.trim()}`,
+                                  text: `${cur.text.trim()} ${nxt.text.trim()}`.trim(),
+                                  raw_asr: `${cur.raw_asr.trim()} ${nxt.raw_asr.trim()}`.trim(),
+                                  llm_draft: mergedDraft,
+                                  words: [...cur.words, ...nxt.words],
                                 });
                                 return { ...tr, segments: nextList };
                               });
@@ -692,11 +757,25 @@ export const SubtitlesInspector: Component = () => {
                           onClick={(e) => {
                             e.stopPropagation();
                             const targetIdx = idx();
+                            const deletedId = seg().id;
+                            const currentList = segments();
+                            const nextSelected =
+                              currentList[targetIdx + 1]?.id ??
+                              currentList[targetIdx - 1]?.id ??
+                              null;
                             state.pushUndo();
+                            if (state.beepedSegments().has(deletedId)) {
+                              const nextBeep = new Set(state.beepedSegments());
+                              nextBeep.delete(deletedId);
+                              state.setBeepedSegments(nextBeep);
+                            }
                             state.setTranscript((tr) => ({
                               ...tr,
-                              segments: tr.segments.filter((_, i) => i !== targetIdx),
+                              segments: tr.segments.filter((s) => s.id !== deletedId),
                             }));
+                            if (state.selectedSegmentId() === deletedId) {
+                              state.setSelectedSegmentId(nextSelected);
+                            }
                             state.notify(
                               "warning",
                               "Deleted segment — Ctrl/⌘+Z to undo"
@@ -772,11 +851,16 @@ export const SubtitlesInspector: Component = () => {
                         }));
                         state.setDirty(true);
                       }}
-                      onBlur={(finalVal) => {
+                      onBlur={(finalVal, changedSinceFocus) => {
                         undoPushedForSegId = null;
                         state.setEditingText(false);
                         const cur = seg();
-                        if (finalVal.trim() !== cur.raw_asr.trim() && isTauriRuntime()) {
+                        if (
+                          changedSinceFocus &&
+                          finalVal.trim() !== cur.raw_asr.trim() &&
+                          isTauriRuntime() &&
+                          !state.isDemoMedia()
+                        ) {
                           const diff: EditDiff = {
                             raw_asr: cur.raw_asr,
                             llm_draft: cur.llm_draft,

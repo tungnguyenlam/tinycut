@@ -33,7 +33,7 @@ pub struct AppState {
     pub media: FfmpegMediaExtractor,
     pub models: ModelManager,
     pub proxy_cache_dir: PathBuf,
-    pub cached_track_embeddings: Mutex<HashMap<u64, Vec<f32>>>,
+    pub cached_track_embeddings: Mutex<HashMap<(Uuid, u64), Vec<f32>>>,
 }
 
 impl AppState {
@@ -192,18 +192,41 @@ fn open_project_from_path(
         return Err("media path cannot be empty".into());
     }
     let path_obj = Path::new(trimmed);
-    let media = state
+    if !path_obj.is_file() {
+        return Err(format!("media file not found: {trimmed}"));
+    }
+    let canonical = path_obj
+        .canonicalize()
+        .unwrap_or_else(|_| path_obj.to_path_buf());
+    let canonical_str = canonical.display().to_string();
+
+    let mut media = state
         .media
-        .probe_media(path_obj)
-        .unwrap_or_else(|_| MediaRef {
-            id: Uuid::new_v4(),
-            path: trimmed.to_string(),
-            duration_ms: 12_000,
-            width: 1920,
-            height: 1080,
-            fps: 30.0,
-        });
-    let title = path_obj
+        .probe_media(&canonical)
+        .map_err(|e| format!("failed to probe media file {canonical_str}: {e}"))?;
+    media.path = canonical_str.clone();
+
+    // Reuse existing project entry (and its saved workspace) if this exact file is already in SQLite.
+    if let Ok(existing_projects) = state.store.list_projects()
+        && let Some(mut existing) = existing_projects.into_iter().find(|p| {
+            p.media.path == canonical_str
+                || Path::new(&p.media.path)
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|c| c == canonical)
+        })
+    {
+        media.id = existing.media.id;
+        existing.media = media;
+        existing.is_nda_private = is_nda_private;
+        state
+            .store
+            .save_project(&existing)
+            .map_err(|e| e.to_string())?;
+        return Ok(existing);
+    }
+
+    let title = canonical
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
@@ -501,6 +524,7 @@ fn export_redaction_xml(
 
 #[tauri::command]
 #[specta::specta]
+#[allow(clippy::too_many_arguments)]
 async fn export_redacted_video(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -508,11 +532,15 @@ async fn export_redacted_video(
     tracks: Vec<RedactionTrack>,
     config: ShieldConfig,
     audio_redactions: Vec<AudioRedactRange>,
+    cut_spans: Option<Vec<CutSpan>>,
     output_path: String,
 ) -> Result<String, String> {
     let trimmed = output_path.trim().to_string();
     if trimmed.is_empty() {
         return Err("output path cannot be empty".into());
+    }
+    if media.width == 0 || media.height == 0 {
+        return Err("video export requires a media file with a video stream".into());
     }
     let extractor = state.media.clone();
     emit_progress(
@@ -523,7 +551,12 @@ async fn export_redacted_video(
         "Preparing GPU compositor & FFmpeg encoder…",
     );
     tokio::task::spawn_blocking(move || {
-        let total_frames = ((media.duration_ms as f64 / 1000.0) * media.fps.max(1.0) as f64)
+        let fps = if media.fps.is_finite() && media.fps > 0.0 {
+            media.fps
+        } else {
+            30.0
+        };
+        let total_frames = ((media.duration_ms as f64 / 1000.0) * fps as f64)
             .round()
             .max(1.0) as u64;
         let padded_tracks: Vec<RedactionTrack> = tracks
@@ -531,29 +564,53 @@ async fn export_redacted_video(
             .map(|t| apply_zero_leak_padding(t, &config, total_frames))
             .collect();
 
+        let cuts = cut_spans.unwrap_or_default();
+        let has_enabled_cuts = cuts.iter().any(|c| c.enabled && c.end_ms > c.start_ms);
+        let keep_ranges: Vec<(u64, u64)> = if has_enabled_cuts {
+            let ranges = compute_keep_ranges(media.duration_ms, &cuts);
+            if ranges.is_empty() {
+                return Err("All timeline ranges are cut; disable at least one cut to export".into());
+            }
+            ranges
+        } else {
+            Vec::new()
+        };
+
         let stream = extractor
             .stream_all_frames_rgba(&media)
             .map_err(|e| e.to_string())?;
         let width = stream.width();
         let height = stream.height();
-        let fps = media.fps.max(1.0);
         let out_path = PathBuf::from(&trimmed);
         let audio_src = Path::new(&media.path);
         let mut writer = extractor
-            .open_video_writer_with_audio_redactions(
+            .open_video_writer_with_audio_redactions_and_keep_ranges(
                 width,
                 height,
                 fps,
                 Some(audio_src),
                 &audio_redactions,
+                &keep_ranges,
                 &out_path,
             )
             .map_err(|e| e.to_string())?;
 
         let compositor = create_best_compositor();
         let mut last_pct: u8 = 2;
+        let mut written_frames: u64 = 0;
         for frame_res in stream {
             let frame = frame_res.map_err(|e| e.to_string())?;
+            if has_enabled_cuts {
+                let frame_ms =
+                    ((frame.frame_index as f64) * 1000.0 / fps as f64).round() as u64;
+                let kept = keep_ranges
+                    .iter()
+                    .any(|&(start_ms, end_ms)| frame_ms >= start_ms && frame_ms < end_ms);
+                if !kept {
+                    continue;
+                }
+            }
+
             let boxes = interpolate_boxes_for_frame(&padded_tracks, frame.frame_index);
             if boxes.is_empty() {
                 writer
@@ -572,6 +629,7 @@ async fn export_redacted_video(
                     .write_frame_rgba(&rendered)
                     .map_err(|e| e.to_string())?;
             }
+            written_frames += 1;
             let pct = (5 + ((frame.frame_index.min(total_frames) * 90) / total_frames)) as u8;
             if pct > last_pct {
                 last_pct = pct;
@@ -584,9 +642,17 @@ async fn export_redacted_video(
                 );
             }
         }
+        if written_frames == 0 {
+            return Err("No frames remained after applying Smart Auto-Cut spans".into());
+        }
         emit_progress(&app, "export_video", "finalize", 97, "Finalizing MP4…");
         writer.finish().map_err(|e| e.to_string())?;
-        emit_progress(&app, "export_video", "done", 100, "Redacted MP4 exported");
+        let done_msg = if has_enabled_cuts {
+            "Redacted Jump-Cut MP4 exported"
+        } else {
+            "Redacted MP4 exported"
+        };
+        emit_progress(&app, "export_video", "done", 100, done_msg);
         Ok(out_path.display().to_string())
     })
     .await
@@ -606,6 +672,9 @@ async fn export_alpha_mask_video(
     let trimmed = output_path.trim().to_string();
     if trimmed.is_empty() {
         return Err("output path cannot be empty".into());
+    }
+    if media.width == 0 || media.height == 0 {
+        return Err("alpha-mask export requires a media file with a video stream".into());
     }
     let extractor = state.media.clone();
     emit_progress(
@@ -726,6 +795,7 @@ async fn detect_privacy_local(
         .into_iter()
         .map(|f| f.embedding)
         .collect();
+    let media_id = media.id;
     let vision = state.vision_engine();
     let app_for_worker = app.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -740,7 +810,10 @@ async fn detect_privacy_local(
     .map_err(|e| e.to_string())?;
 
     if let Ok(mut cache) = state.cached_track_embeddings.lock() {
-        *cache = result.track_embeddings;
+        cache.retain(|&(mid, _), _| mid != media_id);
+        for (tid, emb) in result.track_embeddings {
+            cache.insert((media_id, tid), emb);
+        }
     }
 
     Ok(result.tracks)
@@ -759,6 +832,40 @@ async fn download_model(
     state: State<'_, AppState>,
     task: ModelType,
 ) -> Result<Vec<ModelInstallStatus>, String> {
+    if let Some(manifest) = state.models.load_cached_manifest() {
+        let mut tasks = vec![task];
+        if task == ModelType::TextFixer {
+            tasks.push(ModelType::TextFixerTokenizer);
+        }
+        if task == ModelType::ScreenOcrDet {
+            tasks.push(ModelType::ScreenOcrRec);
+        }
+        let total = tasks.len().max(1);
+        for (idx, t) in tasks.into_iter().enumerate() {
+            let base = (idx * 100) / total;
+            let span = 100 / total;
+            let _ = state
+                .models
+                .ensure_model_from_manifest_with_progress(t, &manifest, |done, expected| {
+                    let frac = (done.min(expected) * (span as u64))
+                        .checked_div(expected)
+                        .unwrap_or(0) as usize;
+                    let pct = (base + frac).min(100) as u8;
+                    emit_progress(
+                        &app,
+                        "model_download",
+                        "download",
+                        pct,
+                        format!("Downloading {t:?} ({pct}%)"),
+                    );
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        emit_progress(&app, "model_download", "done", 100, "Model ready");
+        return Ok(state.models.list_statuses());
+    }
+
     state
         .models
         .ensure_task_bundle_with_progress(task, |label, pct| {
@@ -836,11 +943,12 @@ async fn whitelist_face_from_track(
     track: RedactionTrack,
     label: String,
 ) -> Result<Vec<WhitelistedFaceInfo>, String> {
+    let media_id = media.id;
     let cached = state
         .cached_track_embeddings
         .lock()
         .ok()
-        .and_then(|cache| cache.get(&track.track_id).cloned());
+        .and_then(|cache| cache.get(&(media_id, track.track_id)).cloned());
 
     let embedding = if let Some(emb) = cached
         && !emb.is_empty()
@@ -850,27 +958,39 @@ async fn whitelist_face_from_track(
         let extractor = state.media.clone();
         let vision = state.vision_engine();
         let track_clone = track.clone();
-        let extracted = tokio::task::spawn_blocking(move || -> Option<Vec<f32>> {
-            let best_kf = track_clone.keyframes.iter().max_by(|a, b| {
-                a.confidence
-                    .partial_cmp(&b.confidence)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })?;
-            if !Path::new(&media.path).exists() {
-                return None;
+        let media_clone = media.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<f32>, String> {
+            let best_kf = track_clone
+                .keyframes
+                .iter()
+                .max_by(|a, b| {
+                    a.confidence
+                        .partial_cmp(&b.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .ok_or_else(|| "face track has no keyframes".to_string())?;
+            if !Path::new(&media_clone.path).is_file() {
+                return Err(format!(
+                    "source media file not found on disk: {}",
+                    media_clone.path
+                ));
             }
             let frame = extractor
-                .extract_single_frame_rgba(&media, best_kf.frame_index, 640)
-                .ok()?;
-            vision.embed_face_box_in_frame(&frame, best_kf.bbox).ok()?
+                .extract_single_frame_rgba(&media_clone, best_kf.frame_index, 640)
+                .map_err(|e| format!("failed to extract face frame: {e}"))?;
+            vision
+                .embed_face_box_in_frame(&frame, best_kf.bbox)
+                .map_err(|e| format!("SFace embedding failed: {e}"))?
+                .ok_or_else(|| {
+                    "SFace Face Embedder model is not installed (download it in Media -> Models)"
+                        .to_string()
+                })
         })
         .await
-        .map_err(|e| format!("face embedding worker failed: {e}"))?;
-
-        extracted.unwrap_or_else(|| vec![0.6, 0.8])
+        .map_err(|e| format!("face embedding worker failed: {e}"))??
     };
 
-    let face_id = format!("creator-track-{}", track.track_id);
+    let face_id = format!("creator-{}-{}", media_id, track.track_id);
     let clean_label = if label.trim().is_empty() {
         format!("Creator #{}", track.track_id)
     } else {
@@ -950,6 +1070,26 @@ fn record_edit_diff(
 
 #[tauri::command]
 #[specta::specta]
+fn pending_telemetry_count(state: State<'_, AppState>) -> Result<u32, String> {
+    state
+        .store
+        .pending_telemetry_count()
+        .map(|n| n as u32)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn clear_telemetry_queue(state: State<'_, AppState>) -> Result<u32, String> {
+    state
+        .store
+        .clear_telemetry_queue()
+        .map(|n| n as u32)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
 fn scrub_text_preview(text: String) -> String {
     scrub_pii(&text)
 }
@@ -997,6 +1137,8 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             list_whitelisted_faces,
             delete_whitelisted_face,
             record_edit_diff,
+            pending_telemetry_count,
+            clear_telemetry_queue,
             scrub_text_preview,
         ])
 }

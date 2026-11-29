@@ -40,7 +40,7 @@ const StudioWorkspace: Component = () => {
       void commands
         .listGlossary()
         .then((entries) => {
-          if (entries.length > 0) state.setGlossary(entries);
+          state.setGlossary(entries);
         })
         .catch(() => {});
 
@@ -90,9 +90,34 @@ const StudioWorkspace: Component = () => {
       });
     }
 
-    // Smooth 60fps requestAnimationFrame ticker for demo playback & cut-skip
+    // Smooth 60fps requestAnimationFrame ticker for demo playback & merged cut-skip
     let lastTs = performance.now();
     let rafId = 0;
+    let lastCutSkipTarget = -1;
+
+    const findCutSkipEnd = (posMs: number): number | null => {
+      const enabled = state
+        .cutSpans()
+        .filter((c) => c.enabled && c.end_ms > c.start_ms)
+        .sort((a, b) => a.start_ms - b.start_ms);
+      if (enabled.length === 0) return null;
+      // Merge overlapping/adjacent cut spans so back-to-back cuts jump cleanly in one seek.
+      const merged: Array<[number, number]> = [];
+      for (const c of enabled) {
+        const prev = merged[merged.length - 1];
+        if (prev && c.start_ms <= prev[1] + 20) {
+          prev[1] = Math.max(prev[1], c.end_ms);
+        } else {
+          merged.push([c.start_ms, c.end_ms]);
+        }
+      }
+      for (const [s, e] of merged) {
+        if (posMs >= s && posMs < e) {
+          return e + 1;
+        }
+      }
+      return null;
+    };
 
     const tick = (ts: number) => {
       const dtMs = Math.max(0, Math.min(100, ts - lastTs));
@@ -104,11 +129,8 @@ const StudioWorkspace: Component = () => {
           const rate = state.playbackRate();
           let next = Math.round(state.currentMs() + dtMs * rate);
           if (state.skipCutsOnPlayback()) {
-            for (const c of state.cutSpans()) {
-              if (c.enabled && next >= c.start_ms && next < c.end_ms) {
-                next = c.end_ms + 1;
-              }
-            }
+            const skipTo = findCutSkipEnd(next);
+            if (skipTo !== null) next = skipTo;
           }
           if (next >= dur) {
             state.setCurrentMs(dur);
@@ -118,33 +140,46 @@ const StudioWorkspace: Component = () => {
           }
         } else if (state.skipCutsOnPlayback()) {
           const cur = state.currentMs();
-          for (const c of state.cutSpans()) {
-            if (c.enabled && cur >= c.start_ms && cur < c.end_ms) {
-              state.seekMs(Math.min(dur, c.end_ms + 1));
-              break;
+          const skipTo = findCutSkipEnd(cur);
+          if (skipTo !== null) {
+            const clamped = Math.min(dur, skipTo);
+            if (lastCutSkipTarget !== clamped) {
+              lastCutSkipTarget = clamped;
+              state.seekMs(clamped);
             }
+          } else {
+            lastCutSkipTarget = -1;
           }
         }
+      } else {
+        lastCutSkipTarget = -1;
       }
 
       rafId = window.requestAnimationFrame(tick);
     };
     rafId = window.requestAnimationFrame(tick);
 
-    // Global NLE Keyboard Shortcuts (respecting text editing & IME composition)
+    const isTextEditableElement = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        el.isContentEditable
+      );
+    };
+
+    // Global NLE Keyboard Shortcuts (respecting live DOM focus & IME composition)
     const onKeyDown = (evt: KeyboardEvent) => {
       if (evt.isComposing || evt.keyCode === 229) return;
 
       const key = evt.key;
       const lower = key.toLowerCase();
       const cmdOrCtrl = evt.ctrlKey || evt.metaKey;
-      const target = evt.target as HTMLElement | null;
-      const inInput =
-        target !== null &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable);
-      const editing = state.editingText() || inInput;
+      const editing =
+        isTextEditableElement(evt.target) ||
+        isTextEditableElement(document.activeElement);
 
       if (key === "Escape") {
         state.setDrawingMaskKind(null);
@@ -221,43 +256,7 @@ const StudioWorkspace: Component = () => {
       } else if (lower === "w") {
         const tid = state.selectedTrackId();
         if (tid !== null) {
-          const targetTrack = state
-            .tracks()
-            .find((t) => t.track_id === tid && t.kind === "face");
-          if (targetTrack) {
-            const becomingWl = !targetTrack.whitelisted;
-            state.pushUndo();
-            state.setTracks((prev) =>
-              prev.map((t) =>
-                t.track_id === tid
-                  ? { ...t, whitelisted: becomingWl, enabled: !becomingWl }
-                  : t
-              )
-            );
-            if (becomingWl) {
-              state.setTrackVerdicts((v) => ({ ...v, [tid]: "whitelisted" }));
-              state.notify("success", `Whitelisted Creator Face #${tid}`);
-              if (isTauriRuntime()) {
-                void commands
-                  .whitelistFaceFromTrack(
-                    state.project().media,
-                    targetTrack,
-                    "Host"
-                  )
-                  .then((updated) => {
-                    state.setWhitelistedFaces(updated);
-                  })
-                  .catch(() => {});
-              }
-            } else {
-              state.setTrackVerdicts((v) => {
-                const next = { ...v };
-                delete next[tid];
-                return next;
-              });
-              state.notify("info", `Un-whitelisted Face #${tid}`);
-            }
-          }
+          state.toggleFaceWhitelist(tid, "Host");
         }
       } else if (lower === "n") {
         const tid = state.selectedTrackId();

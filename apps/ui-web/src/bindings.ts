@@ -26,7 +26,7 @@ export const commands = {
 	listGlossary: (options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("list_glossary", undefined, options),
 	exportSubtitles: (transcript: Transcript, media: MediaRef, format: string, cutSpans: CutSpan[] | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_subtitles", { transcript, media, format, cutSpans }, options),
 	exportRedactionXml: (tracks: RedactionTrack[], media: MediaRef, config: ShieldConfig, format: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redaction_xml", { tracks, media, config, format }, options),
-	exportRedactedVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, audioRedactions: AudioRedactRange[], outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redacted_video", { media, tracks, config, audioRedactions, outputPath }, options),
+	exportRedactedVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, audioRedactions: AudioRedactRange[], cutSpans: CutSpan[] | null, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redacted_video", { media, tracks, config, audioRedactions, cutSpans, outputPath }, options),
 	exportAlphaMaskVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_alpha_mask_video", { media, tracks, config, outputPath }, options),
 	exportSmartCutVideo: (media: MediaRef, cutSpans: CutSpan[], audioRedactions: AudioRedactRange[], outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_smart_cut_video", { media, cutSpans, audioRedactions, outputPath }, options),
 	saveTextFile: (path: string, contents: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("save_text_file", { path, contents }, options),
@@ -40,6 +40,8 @@ export const commands = {
 	listWhitelistedFaces: (options?: InvokeOptions) => __TAURI_INVOKE<WhitelistedFaceInfo[]>("list_whitelisted_faces", undefined, options),
 	deleteWhitelistedFace: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<WhitelistedFaceInfo[]>("delete_whitelisted_face", { id }, options),
 	recordEditDiff: (project: Project, diff: EditDiff, optInTelemetry: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("record_edit_diff", { project, diff, optInTelemetry }, options),
+	pendingTelemetryCount: (options?: InvokeOptions) => __TAURI_INVOKE<number>("pending_telemetry_count", undefined, options),
+	clearTelemetryQueue: (options?: InvokeOptions) => __TAURI_INVOKE<number>("clear_telemetry_queue", undefined, options),
 	scrubTextPreview: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("scrub_text_preview", { text }, options),
 };
 
