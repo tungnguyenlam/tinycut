@@ -35,9 +35,52 @@ fn format_smpte_frames(total_frames: u64, fps_int: u64) -> String {
 }
 
 fn format_smpte_timecode(ms: u64, fps: f32) -> String {
-    let fps_int = fps.round().max(1.0) as u64;
+    let fps_f = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
+    let fps_int = fps_f.round().max(1.0) as u64;
     let total_frames = ((ms as f64 / 1000.0) * fps_int as f64).round() as u64;
     format_smpte_frames(total_frames, fps_int)
+}
+
+fn is_ntsc_fps(fps: f32) -> bool {
+    const NTSC_RATES: [f32; 3] = [23.976, 29.97, 59.94];
+    NTSC_RATES.iter().any(|&r| (fps - r).abs() < 0.05)
+}
+
+fn fcpxml_frame_duration(fps_f: f32, fps_int: u64) -> String {
+    if is_ntsc_fps(fps_f) {
+        format!("1001/{}s", fps_int.saturating_mul(1000))
+    } else {
+        format!("1/{fps_int}s")
+    }
+}
+
+fn path_to_file_uri(raw_path: &str) -> String {
+    let trimmed = raw_path.trim();
+    if trimmed.starts_with("file://") {
+        return trimmed.to_string();
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let prefixed = if normalized.starts_with('/') {
+        normalized
+    } else {
+        format!("/{normalized}")
+    };
+    let mut encoded = String::with_capacity(prefixed.len() + 16);
+    encoded.push_str("file://");
+    for &b in prefixed.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b':');
+        if unreserved {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    encoded
 }
 
 fn media_dims_and_fps(media: &MediaRef) -> (u32, u32, f32, u64) {
@@ -53,11 +96,25 @@ fn media_dims_and_fps(media: &MediaRef) -> (u32, u32, f32, u64) {
 }
 
 fn frame_to_ms(frame: u64, fps: f32) -> u64 {
-    ((frame as f64 / fps.max(1.0) as f64) * 1000.0).round() as u64
+    let safe_fps = if fps.is_finite() && fps > 0.0 {
+        fps as f64
+    } else {
+        30.0
+    };
+    ((frame as f64 / safe_fps) * 1000.0).round() as u64
 }
 
 fn ms_to_frames(ms: u64, fps_int: u64) -> u64 {
     ((ms as f64 / 1000.0) * fps_int.max(1) as f64).round() as u64
+}
+
+fn ms_to_frames_f(ms: u64, fps: f32) -> u64 {
+    let safe_fps = if fps.is_finite() && fps > 0.0 {
+        fps as f64
+    } else {
+        30.0
+    };
+    ((ms as f64 / 1000.0) * safe_fps).round() as u64
 }
 
 fn media_display_name(media: &MediaRef) -> String {
@@ -144,13 +201,24 @@ fn escape_xml(input: &str) -> String {
 /// Exports a `Transcript` to standard SubRip (`.srt`) format.
 pub fn export_srt(transcript: &Transcript) -> String {
     let mut out = String::new();
-    for (idx, seg) in transcript.segments.iter().enumerate() {
+    let mut cue_idx = 0usize;
+    for seg in &transcript.segments {
+        let normalized = seg.text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<&str> = normalized
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        cue_idx += 1;
         out.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
-            idx + 1,
+            cue_idx,
             format_srt_timestamp(seg.start_ms),
             format_srt_timestamp(seg.end_ms),
-            seg.text.trim()
+            lines.join("\n")
         ));
     }
     out
@@ -172,8 +240,22 @@ pub fn export_ass(transcript: &Transcript) -> String {
     );
 
     for seg in &transcript.segments {
-        let text = seg.text.trim().replace('\n', "\\N");
-        let speaker = seg.speaker.as_deref().unwrap_or("");
+        let normalized = seg.text.trim().replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.is_empty() {
+            continue;
+        }
+        // Escape ASS override braces `{`/`}` so literal braces in tech subtitles are preserved.
+        let text = normalized
+            .replace('{', "\\{")
+            .replace('}', "\\}")
+            .replace('\n', "\\N");
+        let speaker: String = seg
+            .speaker
+            .as_deref()
+            .unwrap_or("")
+            .replace([',', '\r', '\n'], " ")
+            .trim()
+            .to_string();
         out.push_str(&format!(
             "Dialogue: 0,{},{},Default,{},0,0,0,,{}\n",
             format_ass_timestamp(seg.start_ms),
@@ -187,23 +269,18 @@ pub fn export_ass(transcript: &Transcript) -> String {
 
 /// Exports a `Transcript` to Final Cut Pro XML (`.fcpxml` v1.10) with rational millisecond timebases.
 pub fn export_fcpxml(transcript: &Transcript, media: &MediaRef) -> String {
-    let width = if media.width > 0 { media.width } else { 1920 };
-    let height = if media.height > 0 { media.height } else { 1080 };
-    let fps = if media.fps > 0.0 {
-        media.fps.round().max(1.0) as u64
-    } else {
-        30
-    };
+    let (width, height, fps_f, fps_int) = media_dims_and_fps(media);
+    let frame_duration = fcpxml_frame_duration(fps_f, fps_int);
     let total_ms = media
         .duration_ms
-        .max(transcript.segments.last().map(|s| s.end_ms).unwrap_or(0));
+        .max(transcript.segments.iter().map(|s| s.end_ms).max().unwrap_or(0));
 
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE fcpxml>\n\
          <fcpxml version=\"1.10\">\n\
            <resources>\n\
-             <format id=\"r1\" name=\"FFVideoFormat{}p{}\" frameDuration=\"1/{}s\" width=\"{}\" height=\"{}\"/>\n\
+             <format id=\"r1\" name=\"FFVideoFormat{}p{}\" frameDuration=\"{}\" width=\"{}\" height=\"{}\"/>\n\
              <effect id=\"r2\" name=\"Basic Title\" uid=\".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti\"/>\n\
            </resources>\n\
            <library>\n\
@@ -212,7 +289,7 @@ pub fn export_fcpxml(transcript: &Transcript, media: &MediaRef) -> String {
                  <sequence format=\"r1\" duration=\"{}/1000s\">\n\
                    <spine>\n\
                      <gap name=\"Subtitle Track\" offset=\"0/1000s\" duration=\"{}/1000s\">\n",
-        height, fps, fps, width, height, total_ms, total_ms
+        height, fps_int, frame_duration, width, height, total_ms, total_ms
     );
 
     for (idx, seg) in transcript.segments.iter().enumerate() {
@@ -247,15 +324,12 @@ pub fn export_fcpxml(transcript: &Transcript, media: &MediaRef) -> String {
 
 /// Exports a `Transcript` to Premiere Pro / DaVinci Resolve XMEML v5 (`.xml`) marker track.
 pub fn export_premiere_xml(transcript: &Transcript, media: &MediaRef) -> String {
-    let timebase = if media.fps > 0.0 {
-        media.fps.round().max(1.0) as u64
-    } else {
-        30
-    };
+    let (_width, _height, fps_f, timebase) = media_dims_and_fps(media);
+    let ntsc_flag = if is_ntsc_fps(fps_f) { "TRUE" } else { "FALSE" };
     let total_ms = media
         .duration_ms
-        .max(transcript.segments.last().map(|s| s.end_ms).unwrap_or(0));
-    let total_frames = ((total_ms as f64 / 1000.0) * timebase as f64).round() as u64;
+        .max(transcript.segments.iter().map(|s| s.end_ms).max().unwrap_or(0));
+    let total_frames = ms_to_frames_f(total_ms, fps_f);
 
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -263,12 +337,12 @@ pub fn export_premiere_xml(transcript: &Transcript, media: &MediaRef) -> String 
            <sequence>\n\
              <name>TinyCut Subtitles</name>\n\
              <duration>{total_frames}</duration>\n\
-             <rate><timebase>{timebase}</timebase><ntsc>FALSE</ntsc></rate>\n"
+             <rate><timebase>{timebase}</timebase><ntsc>{ntsc_flag}</ntsc></rate>\n"
     );
 
     for (idx, seg) in transcript.segments.iter().enumerate() {
-        let in_frame = ((seg.start_ms as f64 / 1000.0) * timebase as f64).round() as u64;
-        let out_frame = ((seg.end_ms as f64 / 1000.0) * timebase as f64).round() as u64;
+        let in_frame = ms_to_frames_f(seg.start_ms, fps_f);
+        let out_frame = ms_to_frames_f(seg.end_ms, fps_f);
         let escaped = escape_xml(seg.text.trim());
         out.push_str(&format!(
             "             <marker>\n\
@@ -294,6 +368,11 @@ pub fn export_edl(transcript: &Transcript, fps: f32) -> String {
     for (idx, seg) in transcript.segments.iter().enumerate() {
         let start_tc = format_smpte_timecode(seg.start_ms, fps);
         let end_tc = format_smpte_timecode(seg.end_ms, fps);
+        let clip_comment: String = seg
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         out.push_str(&format!(
             "{:03}  AX       V     C        {} {} {} {}\n* FROM CLIP NAME: {}\n\n",
             idx + 1,
@@ -301,7 +380,7 @@ pub fn export_edl(transcript: &Transcript, fps: f32) -> String {
             end_tc,
             start_tc,
             end_tc,
-            seg.text.trim()
+            clip_comment
         ));
     }
     out
@@ -319,7 +398,8 @@ pub fn export_redaction_fcpxml(
     cfg: &ShieldConfig,
 ) -> String {
     let (width, height, fps_f, fps_int) = media_dims_and_fps(media);
-    let max_frame_opt = (media.duration_ms > 0).then(|| ms_to_frames(media.duration_ms, fps_int));
+    let frame_duration = fcpxml_frame_duration(fps_f, fps_int);
+    let max_frame_opt = (media.duration_ms > 0).then(|| ms_to_frames_f(media.duration_ms, fps_f));
 
     let active_tracks: Vec<(&RedactionTrack, Vec<RedactionKeyframe>)> = tracks
         .iter()
@@ -354,15 +434,17 @@ pub fn export_redaction_fcpxml(
     };
 
     let clip_name = escape_xml(&media_display_name(media));
-    let escaped_path = escape_xml(&media.path);
+    let asset_src = escape_xml(&path_to_file_uri(&media.path));
 
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE fcpxml>\n\
          <fcpxml version=\"1.10\">\n\
            <resources>\n\
-             <format id=\"r1\" name=\"FFVideoFormat{height}p{fps_int}\" frameDuration=\"1/{fps_int}s\" width=\"{width}\" height=\"{height}\"/>\n\
-             <asset id=\"r2\" name=\"{clip_name}\" src=\"file://{escaped_path}\" start=\"0/1000s\" duration=\"{total_ms}/1000s\" hasVideo=\"1\" format=\"r1\"/>\n\
+             <format id=\"r1\" name=\"FFVideoFormat{height}p{fps_int}\" frameDuration=\"{frame_duration}\" width=\"{width}\" height=\"{height}\"/>\n\
+             <asset id=\"r2\" name=\"{clip_name}\" start=\"0/1000s\" duration=\"{total_ms}/1000s\" hasVideo=\"1\" format=\"r1\">\n\
+               <media-rep kind=\"original-media\" src=\"{asset_src}\"/>\n\
+             </asset>\n\
              <effect id=\"r3\" name=\"{effect_name}\" uid=\"{effect_uid}\"/>\n\
            </resources>\n\
            <library>\n\
@@ -377,7 +459,8 @@ pub fn export_redaction_fcpxml(
         let first = kfs[0];
         let last = kfs[kfs.len() - 1];
         let start_ms = frame_to_ms(first.frame_index, fps_f);
-        let end_frame = last.frame_index.max(first.frame_index.saturating_add(1));
+        // Exclusive end frame covers `last.frame_index` completely so the final PII frame is never leaked.
+        let end_frame = last.frame_index.saturating_add(1);
         let end_ms = frame_to_ms(end_frame, fps_f);
         let dur_ms = end_ms.saturating_sub(start_ms).max(1);
         let lane = idx + 1;
@@ -391,7 +474,7 @@ pub fn export_redaction_fcpxml(
         out.push_str(&format!(
             "                       <asset-clip ref=\"r2\" lane=\"{lane}\" name=\"Shield Track {} ({kind_label})\" offset=\"{start_ms}/1000s\" start=\"{start_ms}/1000s\" duration=\"{dur_ms}/1000s\">\n\
                                      <adjust-crop mode=\"trim\">\n\
-                                       <trim-rect left=\"{left0:.4}\" right=\"{right0:.4}\" top=\"{top0:.4}\" bottom=\"{bottom0:.4}\"/>\n",
+                                       <trim-rect left=\"{left0:.4}\" right=\"{right0:.4}\" top=\"{top0:.4}\" bottom=\"{bottom0:.4}\">\n",
             track.track_id
         ));
 
@@ -402,24 +485,25 @@ pub fn export_redaction_fcpxml(
             ("bottom", |b: NormalizedBox| (1.0 - (b.y + b.h)).max(0.0) * 100.0),
         ] {
             out.push_str(&format!(
-                "                                       <param name=\"{param_name}\">\n\
-                                                         <keyframeAnimation>\n"
+                "                                         <param name=\"{param_name}\">\n\
+                                                           <keyframeAnimation>\n"
             ));
             for kf in kfs {
                 let t_ms = frame_to_ms(kf.frame_index, fps_f);
                 let val = extractor(kf.bbox);
                 out.push_str(&format!(
-                    "                                           <keyframe time=\"{t_ms}/1000s\" value=\"{val:.4}\"/>\n"
+                    "                                             <keyframe time=\"{t_ms}/1000s\" value=\"{val:.4}\"/>\n"
                 ));
             }
             out.push_str(
-                "                                         </keyframeAnimation>\n\
-                                       </param>\n",
+                "                                           </keyframeAnimation>\n\
+                                         </param>\n",
             );
         }
 
         out.push_str(&format!(
-            "                                     </adjust-crop>\n\
+            "                                       </trim-rect>\n\
+                                     </adjust-crop>\n\
                                      <filter-video ref=\"r3\" name=\"{effect_name}\">\n\
                                        <param name=\"Amount\" value=\"{effect_amount}\"/>\n\
                                        <param name=\"Mask Center\">\n\
@@ -478,8 +562,9 @@ pub fn export_redaction_premiere_xml(
     media: &MediaRef,
     cfg: &ShieldConfig,
 ) -> String {
-    let (width, height, _fps_f, timebase) = media_dims_and_fps(media);
-    let max_frame_opt = (media.duration_ms > 0).then(|| ms_to_frames(media.duration_ms, timebase));
+    let (width, height, fps_f, timebase) = media_dims_and_fps(media);
+    let ntsc_flag = if is_ntsc_fps(fps_f) { "TRUE" } else { "FALSE" };
+    let max_frame_opt = (media.duration_ms > 0).then(|| ms_to_frames_f(media.duration_ms, fps_f));
 
     let active_tracks: Vec<(&RedactionTrack, Vec<RedactionKeyframe>)> = tracks
         .iter()
@@ -493,7 +578,7 @@ pub fn export_redaction_premiere_xml(
         .map(|kf| kf.frame_index.saturating_add(1))
         .max()
         .unwrap_or(0);
-    let total_frames = ms_to_frames(media.duration_ms, timebase)
+    let total_frames = ms_to_frames_f(media.duration_ms, fps_f)
         .max(max_track_frames)
         .max(1);
 
@@ -509,7 +594,7 @@ pub fn export_redaction_premiere_xml(
            <sequence>\n\
              <name>TinyCut Privacy Shield</name>\n\
              <duration>{total_frames}</duration>\n\
-             <rate><timebase>{timebase}</timebase><ntsc>FALSE</ntsc></rate>\n\
+             <rate><timebase>{timebase}</timebase><ntsc>{ntsc_flag}</ntsc></rate>\n\
              <media>\n\
                <video>\n\
                  <format>\n\
@@ -522,9 +607,8 @@ pub fn export_redaction_premiere_xml(
 
     for (track, kfs) in &active_tracks {
         let in_frame = kfs[0].frame_index;
-        let out_frame = kfs[kfs.len() - 1]
-            .frame_index
-            .max(in_frame.saturating_add(1));
+        // Exclusive out frame covers `kfs.last().frame_index` so the final PII frame is never leaked.
+        let out_frame = kfs[kfs.len() - 1].frame_index.saturating_add(1);
         let kind_label = redaction_kind_label(track.kind);
 
         out.push_str(&format!(
@@ -532,7 +616,7 @@ pub fn export_redaction_premiere_xml(
                                <clipitem id=\"shield-track-{}\">\n\
                                  <name>Shield Track {} ({kind_label})</name>\n\
                                  <duration>{total_frames}</duration>\n\
-                                 <rate><timebase>{timebase}</timebase><ntsc>FALSE</ntsc></rate>\n\
+                                 <rate><timebase>{timebase}</timebase><ntsc>{ntsc_flag}</ntsc></rate>\n\
                                  <start>{in_frame}</start>\n\
                                  <end>{out_frame}</end>\n\
                                  <in>{in_frame}</in>\n\
@@ -682,7 +766,8 @@ pub fn export_cut_edl(keep_ranges_ms: &[(u64, u64)], fps: f32) -> String {
 /// Exports Smart Auto-Cut keep ranges `(start_ms, end_ms)` as Final Cut Pro XML (`.fcpxml` v1.10)
 /// with contiguous `<asset-clip>` entries inside `<spine>` using millisecond rational timebases.
 pub fn export_cut_fcpxml(keep_ranges_ms: &[(u64, u64)], media: &MediaRef) -> String {
-    let (width, height, _fps_f, fps_int) = media_dims_and_fps(media);
+    let (width, height, fps_f, fps_int) = media_dims_and_fps(media);
+    let frame_duration = fcpxml_frame_duration(fps_f, fps_int);
     let valid_ranges: Vec<(u64, u64)> = keep_ranges_ms
         .iter()
         .copied()
@@ -694,15 +779,17 @@ pub fn export_cut_fcpxml(keep_ranges_ms: &[(u64, u64)], media: &MediaRef) -> Str
     let asset_duration_ms = media.duration_ms.max(max_range_end);
 
     let clip_name = escape_xml(&media_display_name(media));
-    let escaped_path = escape_xml(&media.path);
+    let asset_src = escape_xml(&path_to_file_uri(&media.path));
 
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE fcpxml>\n\
          <fcpxml version=\"1.10\">\n\
            <resources>\n\
-             <format id=\"r1\" name=\"FFVideoFormat{height}p{fps_int}\" frameDuration=\"1/{fps_int}s\" width=\"{width}\" height=\"{height}\"/>\n\
-             <asset id=\"r2\" name=\"{clip_name}\" src=\"file://{escaped_path}\" start=\"0/1000s\" duration=\"{asset_duration_ms}/1000s\" hasVideo=\"1\" hasAudio=\"1\" format=\"r1\"/>\n\
+             <format id=\"r1\" name=\"FFVideoFormat{height}p{fps_int}\" frameDuration=\"{frame_duration}\" width=\"{width}\" height=\"{height}\"/>\n\
+             <asset id=\"r2\" name=\"{clip_name}\" start=\"0/1000s\" duration=\"{asset_duration_ms}/1000s\" hasVideo=\"1\" hasAudio=\"1\" format=\"r1\">\n\
+               <media-rep kind=\"original-media\" src=\"{asset_src}\"/>\n\
+             </asset>\n\
            </resources>\n\
            <library>\n\
              <event name=\"TinyCut Auto-Cut\">\n\
@@ -904,10 +991,13 @@ mod tests {
         assert!(xml.contains("<adjust-crop mode=\"trim\">"));
         assert!(xml.contains("<filter-video ref=\"r3\" name=\"Gaussian Blur\">"));
 
-        // Temporal padding: 30 - 3 = 27 frames @30fps = 900ms; 60 + 3 = 63 frames @30fps = 2100ms
-        assert!(xml.contains("offset=\"900/1000s\" start=\"900/1000s\" duration=\"1200/1000s\""));
+        // Temporal padding: inclusive frames 27..=63 -> exclusive [27, 64) @30fps = 900ms..2133ms (dur=1233ms)
+        assert!(xml.contains("offset=\"900/1000s\" start=\"900/1000s\" duration=\"1233/1000s\""));
         assert!(xml.contains("<keyframe time=\"900/1000s\""));
         assert!(xml.contains("<keyframe time=\"2100/1000s\""));
+        // FCPXML v1.10 DTD: <media-rep> nested under <asset> with percent-encoded URI, <param> under <trim-rect>
+        assert!(xml.contains("<media-rep kind=\"original-media\" src=\"file:///tmp/vlog%20%26%20street.mp4\"/>"));
+        assert!(xml.contains("</trim-rect>"));
 
         // Spatial padding (+10%): w=0.20 -> 0.22, h=0.10 -> 0.11, x=0.20 -> 0.19 (left=19.0000%)
         assert!(xml.contains("value=\"19.0000\""));
@@ -948,9 +1038,9 @@ mod tests {
         assert!(!xml.contains("shield-track-3"));
         assert!(!xml.contains("shield-track-4"));
 
-        // Temporal padding: frames 27..63
+        // Temporal padding: inclusive frames 27..=63 -> exclusive [27, 64) so frame 63 is never leaked
         assert!(xml.contains("<start>27</start>"));
-        assert!(xml.contains("<end>63</end>"));
+        assert!(xml.contains("<end>64</end>"));
         assert!(xml.contains("<parameterid>x</parameterid>"));
         assert!(xml.contains("<parameterid>y</parameterid>"));
         assert!(xml.contains("<parameterid>w</parameterid>"));
@@ -1042,5 +1132,60 @@ mod tests {
         assert!(xml.contains("offset=\"2000/1000s\" start=\"3500/1000s\" duration=\"2500/1000s\""));
         assert!(xml.contains("offset=\"4500/1000s\" start=\"8000/1000s\" duration=\"1500/1000s\""));
         assert!(!xml.contains("#4"));
+    }
+
+    #[test]
+    fn sanitizes_srt_ass_edl_and_handles_ntsc_timebase() {
+        let tr = Transcript {
+            locale: "vi-VN".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![
+                TranscriptSegment {
+                    id: Uuid::new_v4(),
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    raw_asr: "   ".into(),
+                    llm_draft: None,
+                    text: "   \n\n  ".into(),
+                    speaker: None,
+                    words: Vec::new(),
+                },
+                TranscriptSegment {
+                    id: Uuid::new_v4(),
+                    start_ms: 1_000,
+                    end_ms: 2_500,
+                    raw_asr: "line1\n\nline2 {tag}".into(),
+                    llm_draft: None,
+                    text: "line1\r\n\r\nline2 {tag}".into(),
+                    speaker: Some("Host, Co-host\nX".into()),
+                    words: Vec::new(),
+                },
+            ],
+        };
+
+        let srt = export_srt(&tr);
+        assert!(srt.starts_with("1\n00:00:01,000 --> 00:00:02,500\nline1\nline2 {tag}\n\n"));
+
+        let ass = export_ass(&tr);
+        assert!(ass.contains("Default,Host  Co-host X,0,0,0,,line1\\N\\Nline2 \\{tag\\}\n"));
+
+        let edl = export_edl(&tr, 29.97);
+        assert!(edl.contains("* FROM CLIP NAME: line1 line2 {tag}\n"));
+
+        let ntsc_media = MediaRef {
+            id: Uuid::new_v4(),
+            path: r"C:\Users\Creator\My Video.mp4".into(),
+            duration_ms: 5_000,
+            width: 1920,
+            height: 1080,
+            fps: 29.97,
+        };
+        let fcp = export_fcpxml(&tr, &ntsc_media);
+        assert!(fcp.contains("frameDuration=\"1001/30000s\""));
+        let prem = export_premiere_xml(&tr, &ntsc_media);
+        assert!(prem.contains("<ntsc>TRUE</ntsc>"));
+        let cut_fcp = export_cut_fcpxml(&[(0, 2_000)], &ntsc_media);
+        assert!(cut_fcp.contains("src=\"file:///C:/Users/Creator/My%20Video.mp4\""));
     }
 }

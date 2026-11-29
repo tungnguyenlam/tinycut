@@ -161,6 +161,21 @@ pub fn detect_silences_silero_vad(
     Ok(spans)
 }
 
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || is_combining_mark(c)
+}
+
 /// Applies Personal Glossary substitutions (`spoken_variant -> preferred_term`) and basic
 /// Vietnamese/English punctuation & filler cleanup.
 pub fn apply_glossary_and_cleanup(
@@ -168,29 +183,28 @@ pub fn apply_glossary_and_cleanup(
     entries: &[GlossaryEntry],
     strip_fillers: bool,
 ) -> String {
-    let mut result = text.trim().to_string();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
 
-    // Apply longer multi-word spoken variants before shorter substrings so e.g.
-    // `"mác búc e"` -> `"MacBook Air"` wins over `"mác búc"` -> `"MacBook"`.
+    // Apply longer multi-word spoken variants before shorter substrings in a SINGLE span-locked
+    // pass so e.g. `"mác búc e"` -> `"MacBook Air"` wins over `"mác búc"` -> `"MacBook"`, and
+    // later entries can never rewrite words inside earlier substituted `preferred_term`s.
     let mut ordered_entries: Vec<&GlossaryEntry> = entries
         .iter()
         .filter(|e| !e.spoken_variant.trim().is_empty())
         .collect();
     ordered_entries.sort_by(|a, b| {
         b.spoken_variant
+            .trim()
             .chars()
             .count()
-            .cmp(&a.spoken_variant.chars().count())
+            .cmp(&a.spoken_variant.trim().chars().count())
     });
 
-    for entry in ordered_entries {
-        result = replace_case_insensitive_unicode(
-            &result,
-            entry.spoken_variant.trim(),
-            &entry.preferred_term,
-            true,
-        );
-    }
+    let (mut result, starts_with_glossary_term) =
+        apply_glossary_single_pass(trimmed, &ordered_entries);
 
     if strip_fillers {
         for filler in ["ờ, ", "à, ", "ừm, ", "kiểu như ", "uh, ", "um, "] {
@@ -198,13 +212,17 @@ pub fn apply_glossary_and_cleanup(
         }
     }
 
-    // Normalize whitespace, tighten stray spaces before punctuation, and capitalize the first character.
+    // Normalize whitespace, tighten stray spaces before punctuation, and capitalize the first
+    // character unless the sentence starts with a case-sensitive glossary term (e.g., "iPhone", "macOS").
     let collapsed = result.split_whitespace().collect::<Vec<_>>().join(" ");
     let punctuated = collapsed
         .replace(" ,", ",")
         .replace(" .", ".")
         .replace(" !", "!")
         .replace(" ?", "?");
+    if starts_with_glossary_term {
+        return punctuated;
+    }
     let mut chars = punctuated.chars();
     match chars.next() {
         None => String::new(),
@@ -212,9 +230,105 @@ pub fn apply_glossary_and_cleanup(
     }
 }
 
+fn apply_glossary_single_pass(
+    haystack: &str,
+    ordered_entries: &[&GlossaryEntry],
+) -> (String, bool) {
+    if ordered_entries.is_empty() {
+        return (haystack.to_string(), false);
+    }
+
+    let prepared: Vec<(Vec<char>, &str, bool, bool)> = ordered_entries
+        .iter()
+        .filter_map(|e| {
+            let needle = e.spoken_variant.trim();
+            let needle_lower: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+            if needle_lower.is_empty() {
+                return None;
+            }
+            let check_leading = needle.chars().next().is_some_and(is_word_char);
+            let check_trailing = needle.chars().last().is_some_and(is_word_char);
+            Some((
+                needle_lower,
+                e.preferred_term.as_str(),
+                check_leading,
+                check_trailing,
+            ))
+        })
+        .collect();
+
+    if prepared.is_empty() {
+        return (haystack.to_string(), false);
+    }
+
+    let mut folded: Vec<(char, usize, usize)> = Vec::with_capacity(haystack.len());
+    for (byte_start, ch) in haystack.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            folded.push((lc, byte_start, byte_end));
+        }
+    }
+
+    let mut out = String::with_capacity(haystack.len());
+    let mut last_byte = 0_usize;
+    let mut idx = 0_usize;
+    let mut starts_with_glossary = false;
+
+    while idx < folded.len() {
+        let mut matched: Option<(usize, usize, usize, &str)> = None;
+        for (needle_lower, replacement, check_leading, check_trailing) in &prepared {
+            let nlen = needle_lower.len();
+            if idx + nlen > folded.len() {
+                continue;
+            }
+            if !(0..nlen).all(|k| folded[idx + k].0 == needle_lower[k]) {
+                continue;
+            }
+            let match_start = folded[idx].1;
+            let match_end = folded[idx + nlen - 1].2;
+            let starts_at_char_boundary = idx == 0 || folded[idx - 1].2 <= match_start;
+            let ends_at_char_boundary =
+                idx + nlen == folded.len() || folded[idx + nlen].1 >= match_end;
+            let leading_ok = !check_leading
+                || haystack[..match_start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !is_word_char(c));
+            let trailing_ok = !check_trailing
+                || haystack[match_end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_word_char(c));
+
+            if starts_at_char_boundary && ends_at_char_boundary && leading_ok && trailing_ok {
+                matched = Some((nlen, match_start, match_end, *replacement));
+                break;
+            }
+        }
+
+        if let Some((nlen, match_start, match_end, replacement)) = matched {
+            if match_start == 0 {
+                starts_with_glossary = true;
+            }
+            out.push_str(&haystack[last_byte..match_start]);
+            out.push_str(replacement);
+            last_byte = match_end;
+            idx += nlen;
+        } else {
+            idx += 1;
+        }
+    }
+
+    if last_byte == 0 {
+        return (haystack.to_string(), false);
+    }
+    out.push_str(&haystack[last_byte..]);
+    (out, starts_with_glossary)
+}
+
 /// Unicode-safe case-insensitive replacement that preserves original byte spans even when
 /// `char::to_lowercase()` expands to a different byte or char length, and optionally enforces
-/// Unicode alphanumeric word boundaries when the needle starts or ends with an alphanumeric char.
+/// Unicode word boundaries (including NFD combining marks) when the needle starts or ends with a word char.
 fn replace_case_insensitive_unicode(
     haystack: &str,
     needle: &str,
@@ -241,9 +355,9 @@ fn replace_case_insensitive_unicode(
     }
 
     let check_leading_boundary =
-        respect_word_boundaries && needle.chars().next().is_some_and(|c| c.is_alphanumeric());
+        respect_word_boundaries && needle.chars().next().is_some_and(is_word_char);
     let check_trailing_boundary =
-        respect_word_boundaries && needle.chars().last().is_some_and(|c| c.is_alphanumeric());
+        respect_word_boundaries && needle.chars().last().is_some_and(is_word_char);
 
     let mut out = String::with_capacity(haystack.len());
     let mut last_byte = 0_usize;
@@ -268,12 +382,12 @@ fn replace_case_insensitive_unicode(
             || haystack[..match_start]
                 .chars()
                 .next_back()
-                .is_none_or(|c| !c.is_alphanumeric());
+                .is_none_or(|c| !is_word_char(c));
         let trailing_ok = !check_trailing_boundary
             || haystack[match_end..]
                 .chars()
                 .next()
-                .is_none_or(|c| !c.is_alphanumeric());
+                .is_none_or(|c| !is_word_char(c));
 
         if starts_at_char_boundary && ends_at_char_boundary && leading_ok && trailing_ok {
             out.push_str(&haystack[last_byte..match_start]);
@@ -572,6 +686,15 @@ impl LocalAudioEngine {
         media: &MediaRef,
         glossary: &[String],
     ) -> DomainResult<Transcript> {
+        self.transcribe_local_blocking(media, glossary)
+    }
+
+    /// Synchronous local transcription entry point (suitable for `spawn_blocking` or FFI callers).
+    pub fn transcribe_local_blocking(
+        &self,
+        media: &MediaRef,
+        glossary: &[String],
+    ) -> DomainResult<Transcript> {
         let prompt = build_glossary_prompt(glossary);
         let path = PathBuf::from(&media.path);
 
@@ -687,7 +810,14 @@ impl LocalAudioEngine {
             .map_err(|e| DomainError::Inference(format!("failed to create whisper state: {e}")))?;
 
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(Some(self.locale.split('-').next().unwrap_or("vi")));
+        let lang = self
+            .locale
+            .trim()
+            .split(['-', '_'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        params.set_language(Some(lang.as_deref().unwrap_or("vi")));
         if !prompt.is_empty() {
             params.set_initial_prompt(prompt);
         }
@@ -791,6 +921,14 @@ pub fn detect_repeated_takes(transcript: &Transcript, similarity_threshold: f32)
         if prev.end_ms <= prev.start_ms {
             continue;
         }
+        // Never treat consecutive lines from two different speakers as a repeated self-take.
+        if let (Some(s1), Some(s2)) = (&prev.speaker, &next.speaker)
+            && !s1.trim().is_empty()
+            && !s2.trim().is_empty()
+            && s1.trim() != s2.trim()
+        {
+            continue;
+        }
         let gap_ms = next.start_ms.saturating_sub(prev.end_ms);
         if gap_ms > MAX_TAKE_GAP_MS {
             continue;
@@ -811,7 +949,7 @@ pub fn detect_repeated_takes(transcript: &Transcript, similarity_threshold: f32)
         let prefix_matches = prev_tokens
             .iter()
             .zip(next_tokens.iter())
-            .filter(|(a, b)| a == b)
+            .take_while(|(a, b)| a == b)
             .count();
         let is_false_start = prev_tokens.len() >= 2
             && (prefix_matches as f32 / prev_tokens.len() as f32) >= FALSE_START_PREFIX_RATIO;
@@ -954,15 +1092,30 @@ pub fn remap_transcript_for_cuts(transcript: &Transcript, cuts: &[CutSpan]) -> T
         let words = seg
             .words
             .iter()
-            .map(|w| {
-                let w_start = remap_timestamp(w.start_ms, &merged_cuts);
-                let w_end = remap_timestamp(w.end_ms, &merged_cuts).max(w_start.saturating_add(1));
-                WordTiming {
+            .filter_map(|w| {
+                let w_dur = w.end_ms.saturating_sub(w.start_ms);
+                if w_dur > 0 {
+                    let w_cov = cut_overlap_ms(w.start_ms, w.end_ms, &merged_cuts);
+                    if u128::from(w_cov) * 100 >= u128::from(w_dur) * 80 {
+                        return None;
+                    }
+                } else if merged_cuts
+                    .iter()
+                    .any(|&(cs, ce)| w.start_ms >= cs && w.start_ms < ce)
+                {
+                    return None;
+                }
+                let w_start = remap_timestamp(w.start_ms, &merged_cuts).clamp(new_start, new_end);
+                let w_end = remap_timestamp(w.end_ms, &merged_cuts)
+                    .max(w_start.saturating_add(1))
+                    .min(new_end);
+                let w_start = w_start.min(w_end);
+                Some(WordTiming {
                     word: w.word.clone(),
                     start_ms: w_start,
                     end_ms: w_end,
                     confidence: w.confidence,
-                }
+                })
             })
             .collect();
 
@@ -1471,11 +1624,83 @@ mod tests {
         assert_eq!(remapped.segments[1].id, seg3_id);
         assert_eq!(remapped.segments[1].start_ms, 2_800);
         assert_eq!(remapped.segments[1].end_ms, 4_800);
-        // Word inside cut [4500, 5000] collapses to 2800..2801 so end_ms > start_ms holds
-        assert_eq!(remapped.segments[1].words[0].start_ms, 2_800);
-        assert!(remapped.segments[1].words[0].end_ms > remapped.segments[1].words[0].start_ms);
-        // Word after cuts: 5200 - 2200 = 3000, 6800 - 2200 = 4600
-        assert_eq!(remapped.segments[1].words[1].start_ms, 3_000);
-        assert_eq!(remapped.segments[1].words[1].end_ms, 4_600);
+        // Word completely covered by cut [4500, 5000] is dropped; surviving word is remapped inside [2800, 4800].
+        assert_eq!(remapped.segments[1].words.len(), 1);
+        assert_eq!(remapped.segments[1].words[0].word, "take");
+        assert_eq!(remapped.segments[1].words[0].start_ms, 3_000);
+        assert_eq!(remapped.segments[1].words[0].end_ms, 4_600);
+        assert!(remapped.segments[1].words[0].end_ms <= remapped.segments[1].end_ms);
+    }
+
+    #[test]
+    fn glossary_handles_nfd_combining_marks_prevents_chaining_and_preserves_brand_case() {
+        let entries = vec![
+            GlossaryEntry {
+                spoken_variant: "ba".into(),
+                preferred_term: "BA".into(),
+                hit_count: 1,
+            },
+            GlossaryEntry {
+                spoken_variant: "mác búc".into(),
+                preferred_term: "MacBook Air".into(),
+                hit_count: 2,
+            },
+            GlossaryEntry {
+                spoken_variant: "air".into(),
+                preferred_term: "Khí".into(),
+                hit_count: 1,
+            },
+            GlossaryEntry {
+                spoken_variant: "ai phôn".into(),
+                preferred_term: "iPhone".into(),
+                hit_count: 3,
+            },
+        ];
+
+        // NFD Vietnamese "ba\u{0301}i" ("bái") must NOT match glossary term "ba".
+        let nfd_word = "ba\u{0301}i thi";
+        let out_nfd = apply_glossary_and_cleanup(nfd_word, &entries, false);
+        assert!(!out_nfd.starts_with("BA"));
+
+        // Single-pass span locking prevents "air" -> "Khí" from rewriting "MacBook Air".
+        let out_chain = apply_glossary_and_cleanup("trên tay mác búc mới", &entries, false);
+        assert!(out_chain.contains("MacBook Air"));
+        assert!(!out_chain.contains("Khí"));
+
+        // Leading case-sensitive brand term "iPhone" stays "iPhone" (not "IPhone").
+        let out_brand = apply_glossary_and_cleanup("ai phôn 16 pro", &entries, false);
+        assert!(out_brand.starts_with("iPhone 16 pro"));
+    }
+
+    #[test]
+    fn detect_repeated_takes_ignores_different_speakers() {
+        let t = Transcript {
+            locale: "vi-VN".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![
+                TranscriptSegment {
+                    id: Uuid::new_v4(),
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    raw_asr: "xin chào các bạn".into(),
+                    llm_draft: None,
+                    text: "Xin chào các bạn".into(),
+                    speaker: Some("Host".into()),
+                    words: Vec::new(),
+                },
+                TranscriptSegment {
+                    id: Uuid::new_v4(),
+                    start_ms: 1_200,
+                    end_ms: 2_200,
+                    raw_asr: "xin chào các bạn".into(),
+                    llm_draft: None,
+                    text: "Xin chào các bạn".into(),
+                    speaker: Some("Guest".into()),
+                    words: Vec::new(),
+                },
+            ],
+        };
+        assert!(detect_repeated_takes(&t, 0.65).is_empty());
     }
 }
