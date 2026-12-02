@@ -443,33 +443,54 @@ impl SqliteStore {
     }
 
     /// Reads up to `limit` queued telemetry diffs in FIFO order along with their row IDs.
+    ///
+    /// Rows whose payload can no longer be decoded (e.g. written by an older `EditDiff` schema)
+    /// can never be sent, so they are purged instead of failing the read; otherwise a single
+    /// corrupt row would block the opt-in queue from ever flushing.
     pub fn list_pending_telemetry(&self, limit: usize) -> DomainResult<Vec<(i64, EditDiff)>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare("SELECT id, payload_json FROM telemetry_queue ORDER BY id ASC LIMIT ?1")
+            .prepare(
+                "SELECT id, payload_json FROM telemetry_queue ORDER BY id ASC LIMIT ?1 OFFSET ?2",
+            )
             .map_err(|e| DomainError::Storage(format!("failed to query telemetry queue: {e}")))?;
-        let rows = stmt
-            .query_map(params![limit as i64], |row| {
-                let id: i64 = row.get(0)?;
-                let json: String = row.get(1)?;
-                let diff: EditDiff = serde_json::from_str(&json).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                Ok((id, diff))
-            })
-            .map_err(|e| DomainError::Storage(format!("failed to map telemetry rows: {e}")))?;
+
         let mut out = Vec::new();
-        for row in rows {
-            out.push(
-                row.map_err(|e| DomainError::Storage(format!("failed to read telemetry row: {e}")))?,
-            );
+        let mut offset = 0_i64;
+        loop {
+            let remaining = limit - out.len();
+            let rows: Vec<(i64, String)> = stmt
+                .query_map(params![remaining as i64, offset], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| DomainError::Storage(format!("failed to map telemetry rows: {e}")))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| DomainError::Storage(format!("failed to read telemetry row: {e}")))?;
+            if rows.is_empty() {
+                break;
+            }
+            offset += rows.len() as i64;
+
+            let mut corrupt_ids = Vec::new();
+            for (id, json) in rows {
+                match serde_json::from_str::<EditDiff>(&json) {
+                    Ok(diff) => out.push((id, diff)),
+                    Err(_) => corrupt_ids.push(id),
+                }
+            }
+            for id in &corrupt_ids {
+                conn.execute("DELETE FROM telemetry_queue WHERE id = ?1", params![id])
+                    .map_err(|e| {
+                        DomainError::Storage(format!("failed purging corrupt telemetry row {id}: {e}"))
+                    })?;
+            }
+            offset -= corrupt_ids.len() as i64;
+            if corrupt_ids.is_empty() || out.len() >= limit {
+                break;
+            }
         }
         Ok(out)
     }
@@ -928,5 +949,38 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].media.id, media_id_2);
         assert_eq!(listed[0].media.path, "/tmp/b.mp4");
+    }
+
+    #[test]
+    fn corrupt_telemetry_rows_are_purged_instead_of_blocking_the_queue() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let diff = |i: usize| EditDiff {
+            raw_asr: format!("raw {i}"),
+            llm_draft: None,
+            user_final: format!("fixed {i}"),
+            edit_type: EditType::WordFix,
+            audio_clip_ref: None,
+        };
+        store.enqueue_text_diff(&diff(0)).unwrap();
+        for _ in 0..3 {
+            store
+                .lock_conn()
+                .unwrap()
+                .execute(
+                    "INSERT INTO telemetry_queue (payload_json) VALUES ('{\"legacy\":true}')",
+                    [],
+                )
+                .unwrap();
+        }
+        store.enqueue_text_diff(&diff(1)).unwrap();
+        store.enqueue_text_diff(&diff(2)).unwrap();
+
+        let batch = store.list_pending_telemetry(2).unwrap();
+        let raws: Vec<&str> = batch.iter().map(|(_, d)| d.raw_asr.as_str()).collect();
+        assert_eq!(raws, vec!["raw 0", "raw 1"]);
+        assert_eq!(store.pending_telemetry_count().unwrap(), 3);
+
+        let all = store.list_pending_telemetry(10).unwrap();
+        assert_eq!(all.len(), 3);
     }
 }

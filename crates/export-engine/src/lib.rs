@@ -41,7 +41,9 @@ fn format_smpte_timecode(ms: u64, fps: f32) -> String {
         30.0
     };
     let fps_int = fps_f.round().max(1.0) as u64;
-    let total_frames = ((ms as f64 / 1000.0) * fps_int as f64).round() as u64;
+    // Count real frames at the true rate (e.g. 29.97) and label them with the nominal NDF base
+    // (30) so NTSC timecodes don't drift ~3.6 s/hour ahead of the actual media.
+    let total_frames = ms_to_frames_f(ms, fps_f);
     format_smpte_frames(total_frames, fps_int)
 }
 
@@ -102,10 +104,6 @@ fn frame_to_ms(frame: u64, fps: f32) -> u64 {
         30.0
     };
     ((frame as f64 / safe_fps) * 1000.0).round() as u64
-}
-
-fn ms_to_frames(ms: u64, fps_int: u64) -> u64 {
-    ((ms as f64 / 1000.0) * fps_int.max(1) as f64).round() as u64
 }
 
 fn ms_to_frames_f(ms: u64, fps: f32) -> u64 {
@@ -725,11 +723,12 @@ pub fn render_alpha_mask_frame_rgba(
 /// Exports Smart Auto-Cut keep ranges `(start_ms, end_ms)` as a CMX 3600 EDL with source IN/OUT
 /// timecodes and contiguous record IN/OUT timecodes for DaVinci Resolve and Premiere Pro.
 pub fn export_cut_edl(keep_ranges_ms: &[(u64, u64)], fps: f32) -> String {
-    let fps_int = if fps.is_finite() && fps > 0.0 {
-        fps.round().max(1.0) as u64
+    let fps_f = if fps.is_finite() && fps > 0.0 {
+        fps
     } else {
-        30
+        30.0
     };
+    let fps_int = fps_f.round().max(1.0) as u64;
 
     let mut out = String::from("TITLE: TinyCut Auto-Cut\nFCM: NON-DROP FRAME\n\n");
     let mut record_cursor_frames = 0_u64;
@@ -741,8 +740,8 @@ pub fn export_cut_edl(keep_ranges_ms: &[(u64, u64)], fps: f32) -> String {
         }
         event_idx += 1;
 
-        let src_in_frames = ms_to_frames(start_ms, fps_int);
-        let src_out_frames = ms_to_frames(end_ms, fps_int).max(src_in_frames.saturating_add(1));
+        let src_in_frames = ms_to_frames_f(start_ms, fps_f);
+        let src_out_frames = ms_to_frames_f(end_ms, fps_f).max(src_in_frames.saturating_add(1));
         let dur_frames = src_out_frames - src_in_frames;
 
         let rec_in_frames = record_cursor_frames;
@@ -1109,6 +1108,19 @@ mod tests {
         // Degenerate (4000, 4000) skipped; Segment 3: src 00:00:06:00 - 00:00:08:15 (2.5s) -> rec 00:00:02:15 - 00:00:05:00
         assert!(edl.contains("003  AX       AA/V  C        00:00:06:00 00:00:08:15 00:00:02:15 00:00:05:00"));
         assert!(!edl.contains("004  AX"));
+    }
+
+    #[test]
+    fn ntsc_edl_timecodes_do_not_drift() {
+        // One hour of real time at 29.97 fps is 107_892 frames, i.e. NDF 00:59:56:12.
+        let mut tr = sample_transcript();
+        tr.segments[0].start_ms = 3_600_000;
+        tr.segments[0].end_ms = 3_601_000;
+        let edl = export_edl(&tr, 29.97);
+        assert!(edl.contains("00:59:56:12"), "{edl}");
+
+        let cut = export_cut_edl(&[(3_600_000, 3_601_000)], 29.97);
+        assert!(cut.contains("00:59:56:12"), "{cut}");
     }
 
     #[test]
