@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.tinycut.app",
   "build": {
-    "beforeDevCommand": "pnpm --dir ../../ui-web dev",
+    "beforeDevCommand": "pnpm --dir ../ui-web dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm --dir ../../ui-web build",
+    "beforeBuildCommand": "pnpm --dir ../ui-web build",
     "frontendDist": "../../ui-web/dist"
   },
   "app": {
