@@ -22,3 +22,7 @@ whisper-rs = { version = "0.16", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+
+[[example]]
+name = "transcribe"
+required-features = ["whisper"]

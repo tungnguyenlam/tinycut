@@ -788,6 +788,22 @@ impl LocalAudioEngine {
         })
     }
 
+    /// Transcribes already-extracted 16 kHz mono PCM with the local Whisper model, producing
+    /// subtitle-sized lines with word timings snapped to detected speech.
+    #[cfg(feature = "whisper")]
+    pub fn transcribe_pcm_blocking(
+        &self,
+        pcm_16k: &[f32],
+        glossary: &[String],
+    ) -> DomainResult<Transcript> {
+        let model_path = self
+            .whisper_model_path
+            .as_ref()
+            .filter(|p| p.exists())
+            .ok_or_else(|| DomainError::Inference("Whisper model is not installed".into()))?;
+        self.transcribe_with_whisper_rs(pcm_16k, model_path, &build_glossary_prompt(glossary))
+    }
+
     #[cfg(feature = "whisper")]
     fn transcribe_with_whisper_rs(
         &self,
@@ -809,7 +825,6 @@ impl LocalAudioEngine {
             .create_state()
             .map_err(|e| DomainError::Inference(format!("failed to create whisper state: {e}")))?;
 
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         let lang = self
             .locale
             .trim()
@@ -817,40 +832,114 @@ impl LocalAudioEngine {
             .next()
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
-        params.set_language(Some(lang.as_deref().unwrap_or("vi")));
-        if !prompt.is_empty() {
-            params.set_initial_prompt(prompt);
-        }
+        let lang = lang.as_deref().unwrap_or("vi");
+        let make_params = || {
+            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+            params.set_language(Some(lang));
+            // Per-token timestamps drive word timings and subtitle-sized line splitting.
+            params.set_token_timestamps(true);
+            params.set_print_progress(false);
+            params.set_print_realtime(false);
+            if !prompt.is_empty() {
+                params.set_initial_prompt(prompt);
+            }
+            params
+        };
 
-        state
-            .full(params, pcm_16k)
-            .map_err(|e| DomainError::Inference(format!("whisper inference failed: {e}")))?;
+        let audio_end_ms = (pcm_16k.len() as u64 * 1000) / 16_000;
+        let silences = self.detect_silences(pcm_16k, 250);
+        // Decode each VAD speech chunk on its own: Whisper's timestamps drift badly across
+        // non-speech (music, traffic), so offsetting per chunk keeps lines on the real speech.
+        let chunks = speech_chunks_for_asr(&silences, audio_end_ms);
+        let token_eot = ctx.token_eot();
+        let mut words: Vec<WordTiming> = Vec::new();
+        let mut fallback_segments: Vec<TranscriptSegment> = Vec::new();
 
-        let num_segments = state.full_n_segments();
-        let mut segments = Vec::with_capacity(num_segments.max(0) as usize);
-        for i in 0..num_segments {
-            let Some(seg) = state.get_segment(i) else {
+        for (chunk_start, chunk_end) in chunks {
+            let lo = ((chunk_start * 16) as usize).min(pcm_16k.len());
+            let hi = ((chunk_end * 16) as usize).clamp(lo, pcm_16k.len());
+            if hi <= lo {
                 continue;
-            };
-            let text = seg
-                .to_str_lossy()
-                .map_err(|e| DomainError::Inference(format!("segment text error: {e}")))?;
-            let start_ms = (seg.start_timestamp().max(0) as u64) * 10;
-            let end_ms = (seg.end_timestamp().max(0) as u64) * 10;
-            let trimmed = text.trim().to_string();
-            if !trimmed.is_empty() {
-                segments.push(TranscriptSegment {
-                    id: Uuid::new_v4(),
-                    start_ms,
-                    end_ms,
-                    raw_asr: trimmed.clone(),
-                    llm_draft: None,
-                    text: trimmed,
-                    speaker: None,
-                    words: vec![],
-                });
+            }
+            // whisper.cpp refuses inputs shorter than 1 s; pad short chunks with trailing silence.
+            let mut audio = pcm_16k[lo..hi].to_vec();
+            if audio.len() < 17_600 {
+                audio.resize(17_600, 0.0);
+            }
+            state
+                .full(make_params(), &audio)
+                .map_err(|e| DomainError::Inference(format!("whisper inference failed: {e}")))?;
+
+            let mut prev_text = String::new();
+            for i in 0..state.full_n_segments() {
+                let Some(seg) = state.get_segment(i) else {
+                    continue;
+                };
+                // Greedy decoding can loop on the same line; drop verbatim repeats in a chunk.
+                let seg_text = seg
+                    .to_str_lossy()
+                    .map(|t| t.trim().to_lowercase())
+                    .unwrap_or_default();
+                if !seg_text.is_empty() && seg_text == prev_text {
+                    continue;
+                }
+                prev_text = seg_text;
+                // Whisper timestamps are in 10 ms units, relative to the chunk start.
+                let seg_start =
+                    (chunk_start + (seg.start_timestamp().max(0) as u64) * 10).min(chunk_end);
+                let seg_end = (chunk_start + (seg.end_timestamp().max(0) as u64) * 10)
+                    .clamp(seg_start, chunk_end);
+
+                let mut tokens = Vec::with_capacity(seg.n_tokens().max(0) as usize);
+                for j in 0..seg.n_tokens() {
+                    let Some(tok) = seg.get_token(j) else {
+                        continue;
+                    };
+                    if tok.token_id() >= token_eot {
+                        continue; // [_BEG_], timestamps and other special tokens
+                    }
+                    let Ok(bytes) = tok.to_bytes() else {
+                        continue;
+                    };
+                    let data = tok.token_data();
+                    let t0 = (chunk_start + (data.t0.max(0) as u64) * 10).clamp(seg_start, seg_end);
+                    let t1 = (chunk_start + (data.t1.max(0) as u64) * 10).clamp(t0, seg_end);
+                    tokens.push(AsrToken {
+                        bytes: bytes.to_vec(),
+                        start_ms: t0,
+                        end_ms: t1,
+                        probability: tok.token_probability(),
+                    });
+                }
+
+                let seg_words = words_from_asr_tokens(&tokens);
+                if seg_words.is_empty() {
+                    let text = seg
+                        .to_str_lossy()
+                        .map_err(|e| DomainError::Inference(format!("segment text error: {e}")))?
+                        .trim()
+                        .to_string();
+                    if !text.is_empty() {
+                        fallback_segments.push(TranscriptSegment {
+                            id: Uuid::new_v4(),
+                            start_ms: seg_start,
+                            end_ms: seg_end.max(seg_start + 1),
+                            raw_asr: text.clone(),
+                            llm_draft: None,
+                            text,
+                            speaker: None,
+                            words: vec![],
+                        });
+                    }
+                }
+                words.extend(seg_words);
             }
         }
+
+        snap_words_to_speech(&mut words, &silences);
+        let mut segments = segment_words_into_lines(&words, None);
+        segments.extend(fallback_segments);
+        segments.sort_by_key(|s| s.start_ms);
 
         Ok(Transcript {
             locale: self.locale.clone(),
@@ -882,6 +971,224 @@ impl LocalAudioEngine {
         let fixer = DeterministicGlossaryFixer::new(format!("{}:glossary", self.llm_model_version));
         self.fix_subtitles_with(raw, glossary_entries, &fixer)
     }
+}
+
+/// One decoded ASR sub-word token with its raw UTF-8 bytes and timing (milliseconds).
+///
+/// Raw bytes are kept (instead of a lossy string per token) because multi-byte characters such
+/// as Vietnamese diacritics are frequently split across two BPE tokens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AsrToken {
+    pub bytes: Vec<u8>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub probability: f32,
+}
+
+/// Maximum characters per generated subtitle line before a new line is started.
+pub const SUBTITLE_MAX_LINE_CHARS: usize = 42;
+/// Maximum on-screen duration of a generated subtitle line.
+pub const SUBTITLE_MAX_LINE_MS: u64 = 6_000;
+/// A pause at least this long between two words always starts a new subtitle line.
+pub const SUBTITLE_SPLIT_GAP_MS: u64 = 600;
+
+/// Groups BPE tokens into [`WordTiming`]s. A token whose text starts with whitespace begins a new
+/// word; punctuation and continuation tokens are glued onto the current word.
+pub fn words_from_asr_tokens(tokens: &[AsrToken]) -> Vec<WordTiming> {
+    struct Acc {
+        bytes: Vec<u8>,
+        start_ms: u64,
+        end_ms: u64,
+        prob_sum: f32,
+        n: u32,
+    }
+    fn flush(acc: Option<Acc>, out: &mut Vec<WordTiming>) {
+        let Some(acc) = acc else { return };
+        let word = String::from_utf8_lossy(&acc.bytes).trim().to_string();
+        if word.is_empty() {
+            return;
+        }
+        out.push(WordTiming {
+            word,
+            start_ms: acc.start_ms,
+            end_ms: acc.end_ms.max(acc.start_ms.saturating_add(1)),
+            confidence: acc.prob_sum / acc.n.max(1) as f32,
+        });
+    }
+
+    let mut out = Vec::new();
+    let mut cur: Option<Acc> = None;
+    for tok in tokens {
+        if tok.bytes.is_empty() {
+            continue;
+        }
+        let starts_word = tok.bytes[0].is_ascii_whitespace();
+        let only_ws = tok.bytes.iter().all(u8::is_ascii_whitespace);
+        if starts_word || cur.is_none() {
+            flush(cur.take(), &mut out);
+            if only_ws {
+                continue;
+            }
+            cur = Some(Acc {
+                bytes: tok.bytes.clone(),
+                start_ms: tok.start_ms,
+                end_ms: tok.end_ms.max(tok.start_ms),
+                prob_sum: tok.probability,
+                n: 1,
+            });
+        } else if let Some(acc) = cur.as_mut() {
+            acc.bytes.extend_from_slice(&tok.bytes);
+            acc.end_ms = acc.end_ms.max(tok.end_ms);
+            acc.prob_sum += tok.probability;
+            acc.n += 1;
+        }
+    }
+    flush(cur, &mut out);
+    out
+}
+
+/// Tightens word boundaries that bleed into detected silence so subtitles start when speech
+/// actually starts. A word that lies entirely inside a silence span is left untouched (that is a
+/// VAD miss, not a timing error).
+pub fn snap_words_to_speech(words: &mut [WordTiming], silences: &[SilenceSpan]) {
+    for w in words.iter_mut() {
+        for s in silences {
+            if s.end_ms <= w.start_ms || s.start_ms >= w.end_ms {
+                continue;
+            }
+            let covers_start = s.start_ms <= w.start_ms;
+            let covers_end = s.end_ms >= w.end_ms;
+            if covers_start && covers_end {
+                continue;
+            }
+            if covers_start {
+                w.start_ms = s.end_ms;
+            } else if covers_end {
+                w.end_ms = s.start_ms;
+            }
+        }
+        if w.end_ms <= w.start_ms {
+            w.end_ms = w.start_ms.saturating_add(1);
+        }
+    }
+}
+
+/// Builds `(start_ms, end_ms)` ASR decode windows from VAD silences: speech runs separated by
+/// short pauses are merged (up to ~25 s, below Whisper's 30 s window) and padded slightly so
+/// word onsets are not clipped.
+pub fn speech_chunks_for_asr(silences: &[SilenceSpan], audio_end_ms: u64) -> Vec<(u64, u64)> {
+    const MERGE_GAP_MS: u64 = 700;
+    const MAX_CHUNK_MS: u64 = 25_000;
+    const PAD_MS: u64 = 150;
+
+    if audio_end_ms == 0 {
+        return Vec::new();
+    }
+    let mut sorted = silences.to_vec();
+    sorted.sort_by_key(|s| s.start_ms);
+    let speech = invert_silences(&sorted, audio_end_ms);
+
+    let mut chunks: Vec<(u64, u64)> = Vec::new();
+    for sp in speech {
+        if sp.end_ms <= sp.start_ms {
+            continue;
+        }
+        if let Some(last) = chunks.last_mut()
+            && sp.start_ms.saturating_sub(last.1) < MERGE_GAP_MS
+            && sp.end_ms.saturating_sub(last.0) <= MAX_CHUNK_MS
+        {
+            last.1 = sp.end_ms;
+            continue;
+        }
+        chunks.push((sp.start_ms, sp.end_ms));
+    }
+
+    // Split any single speech run that is still longer than Whisper's window.
+    let mut out = Vec::with_capacity(chunks.len());
+    for (s, e) in chunks {
+        let mut cur = s;
+        while e - cur > MAX_CHUNK_MS {
+            out.push((cur, cur + MAX_CHUNK_MS));
+            cur += MAX_CHUNK_MS;
+        }
+        out.push((cur, e));
+    }
+    for c in &mut out {
+        c.0 = c.0.saturating_sub(PAD_MS);
+        c.1 = (c.1 + PAD_MS).min(audio_end_ms);
+    }
+    out
+}
+
+fn ends_sentence(word: &str) -> bool {
+    word.trim_end_matches(['"', '\'', ')', '”', '’'])
+        .ends_with(['.', '?', '!', '…', '。', '？', '！'])
+}
+
+/// Splits a run of timed words into subtitle-sized lines: at sentence ends, at pauses of at least
+/// [`SUBTITLE_SPLIT_GAP_MS`], and whenever a line would exceed [`SUBTITLE_MAX_LINE_CHARS`] or
+/// [`SUBTITLE_MAX_LINE_MS`]. Each line spans exactly its first word start to last word end.
+pub fn segment_words_into_lines(words: &[WordTiming], speaker: Option<&str>) -> Vec<TranscriptSegment> {
+    let mut lines: Vec<Vec<WordTiming>> = Vec::new();
+    let mut cur: Vec<WordTiming> = Vec::new();
+    let mut cur_chars = 0usize;
+
+    for w in words {
+        if let Some(prev) = cur.last() {
+            let gap = w.start_ms.saturating_sub(prev.end_ms);
+            let next_chars = cur_chars + 1 + w.word.chars().count();
+            let next_dur = w.end_ms.saturating_sub(cur[0].start_ms);
+            if ends_sentence(&prev.word) || gap >= SUBTITLE_SPLIT_GAP_MS {
+                lines.push(std::mem::take(&mut cur));
+                cur_chars = 0;
+            } else if next_chars > SUBTITLE_MAX_LINE_CHARS || next_dur > SUBTITLE_MAX_LINE_MS {
+                // Prefer breaking after the last clause comma rather than mid-phrase.
+                let comma_at = cur
+                    .iter()
+                    .rposition(|w| w.word.ends_with([',', ';', ':', '，']))
+                    .filter(|&k| k + 1 < cur.len() && k >= 1);
+                let carry = match comma_at {
+                    Some(k) => cur.split_off(k + 1),
+                    None => Vec::new(),
+                };
+                lines.push(std::mem::replace(&mut cur, carry));
+                cur_chars = cur
+                    .iter()
+                    .map(|w| w.word.chars().count())
+                    .sum::<usize>()
+                    + cur.len().saturating_sub(1);
+            }
+        }
+        cur_chars += if cur.is_empty() { 0 } else { 1 } + w.word.chars().count();
+        cur.push(w.clone());
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+
+    lines
+        .into_iter()
+        .map(|ws| {
+            let text = ws.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ");
+            let start_ms = ws[0].start_ms;
+            let end_ms = ws
+                .iter()
+                .map(|w| w.end_ms)
+                .max()
+                .unwrap_or(start_ms)
+                .max(start_ms.saturating_add(1));
+            TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms,
+                end_ms,
+                raw_asr: text.clone(),
+                llm_draft: None,
+                text,
+                speaker: speaker.map(str::to_string),
+                words: ws,
+            }
+        })
+        .collect()
 }
 
 fn normalize_tokens(text: &str) -> Vec<String> {
@@ -1702,5 +2009,105 @@ mod tests {
             ],
         };
         assert!(detect_repeated_takes(&t, 0.65).is_empty());
+    }
+
+    fn tok(text: &[u8], start_ms: u64, end_ms: u64) -> AsrToken {
+        AsrToken {
+            bytes: text.to_vec(),
+            start_ms,
+            end_ms,
+            probability: 0.5,
+        }
+    }
+
+    fn wt(word: &str, start_ms: u64, end_ms: u64) -> WordTiming {
+        WordTiming {
+            word: word.into(),
+            start_ms,
+            end_ms,
+            confidence: 1.0,
+        }
+    }
+
+    #[test]
+    fn groups_asr_tokens_into_words_across_split_utf8_bytes() {
+        let nam = "năm".as_bytes(); // 'ă' is two bytes; split it across tokens
+        let tokens = vec![
+            tok(b" M", 300, 350),
+            tok("ình".as_bytes(), 350, 500),
+            tok(b" n", 2_800, 2_850),
+            tok(&nam[1..3], 2_850, 2_900),
+            tok(&nam[3..], 2_900, 2_960),
+            tok(b".", 2_960, 2_970),
+            tok(b" ", 2_970, 2_970),
+        ];
+        let words = words_from_asr_tokens(&tokens);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].word, "Mình");
+        assert_eq!((words[0].start_ms, words[0].end_ms), (300, 500));
+        assert_eq!(words[1].word, "năm.");
+        assert_eq!((words[1].start_ms, words[1].end_ms), (2_800, 2_970));
+    }
+
+    #[test]
+    fn snaps_word_edges_out_of_silence_but_keeps_fully_covered_words() {
+        let mut words = vec![wt("early", 0, 600), wt("late", 900, 1_800), wt("inside", 2_100, 2_200)];
+        let silences = [
+            SilenceSpan { start_ms: 0, end_ms: 320 },
+            SilenceSpan { start_ms: 1_500, end_ms: 2_500 },
+        ];
+        snap_words_to_speech(&mut words, &silences);
+        assert_eq!((words[0].start_ms, words[0].end_ms), (320, 600));
+        assert_eq!((words[1].start_ms, words[1].end_ms), (900, 1_500));
+        assert_eq!((words[2].start_ms, words[2].end_ms), (2_100, 2_200));
+    }
+
+    #[test]
+    fn splits_lines_on_sentences_pauses_and_length_preferring_commas() {
+        let words = vec![
+            wt("Hello", 0, 300),
+            wt("there.", 300, 600),
+            wt("Next", 700, 900),
+            wt("after", 2_000, 2_200), // 1.1 s pause
+            wt("aaaaaaaaaa,", 2_200, 2_400),
+            wt("bbbbbbbbbb", 2_400, 2_600),
+            wt("cccccccccc", 2_600, 2_800),
+            wt("dddddddddd", 2_800, 3_000),
+        ];
+        let lines = segment_words_into_lines(&words, Some("Host"));
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Hello there.",
+                "Next",
+                "after aaaaaaaaaa,",
+                "bbbbbbbbbb cccccccccc dddddddddd"
+            ]
+        );
+        assert_eq!((lines[0].start_ms, lines[0].end_ms), (0, 600));
+        assert_eq!((lines[2].start_ms, lines[2].end_ms), (2_000, 2_400));
+        assert_eq!((lines[3].start_ms, lines[3].end_ms), (2_400, 3_000));
+        assert_eq!(lines[3].words.len(), 3);
+        assert!(lines.iter().all(|l| l.speaker.as_deref() == Some("Host")));
+        for l in &lines {
+            assert!(l.text.chars().count() <= SUBTITLE_MAX_LINE_CHARS);
+        }
+    }
+
+    #[test]
+    fn builds_padded_asr_chunks_from_vad_silences() {
+        let silences = [
+            SilenceSpan { start_ms: 0, end_ms: 320 },
+            SilenceSpan { start_ms: 992, end_ms: 1_280 }, // short pause: merged
+            SilenceSpan { start_ms: 11_104, end_ms: 22_144 },
+        ];
+        let chunks = speech_chunks_for_asr(&silences, 60_000);
+        assert_eq!(chunks[0], (170, 11_254));
+        // 22_144..60_000 is ~38 s of speech: split below Whisper's 30 s window.
+        assert_eq!(chunks[1], (21_994, 47_294));
+        assert_eq!(chunks[2], (46_994, 60_000));
+        assert!(speech_chunks_for_asr(&[], 0).is_empty());
+        assert_eq!(speech_chunks_for_asr(&[], 5_000), vec![(0, 5_000)]);
     }
 }

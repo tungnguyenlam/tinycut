@@ -4,6 +4,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  on,
   onMount,
   type Component,
 } from "solid-js";
@@ -271,6 +272,17 @@ export const SubtitlesInspector: Component = () => {
       segments().find((s) => ms >= s.start_ms && ms <= s.end_ms)?.id ?? null
     );
   });
+
+  // Keep the line being spoken visible while playback advances through the transcript.
+  createEffect(
+    on(expandedId, (id) => {
+      if (!id || !state.playing()) return;
+      const row = document.querySelector<HTMLElement>(
+        `.tc-row[data-seg-id="${CSS.escape(id)}"]`
+      );
+      row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    })
+  );
 
   async function onTranscribe(): Promise<void> {
     const media = state.project().media;
@@ -552,6 +564,7 @@ export const SubtitlesInspector: Component = () => {
             return (
               <div
                 class={isExpanded() ? "tc-row tc-row--active" : "tc-row"}
+                data-seg-id={segId}
                 onClick={() => {
                   state.setSelectedSegmentId(seg().id);
                   state.seekMs(seg().start_ms);

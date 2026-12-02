@@ -54,33 +54,51 @@ export const DEMO_GLOSSARY_SEEDS: readonly GlossaryEntry[] = [
   }
 ];
 
+// Line timings are snapped to Silero-VAD speech onsets/offsets of demo/tinycut_demo.mp4 so
+// subtitles appear when the words are actually spoken.
 export const DEMO_TRANSCRIPT_SEEDS: readonly DemoSegmentSeed[] = [
   {
-    "start_ms": 0,
-    "end_ms": 5440,
-    "raw_asr": "Mình là Quoc Anh, đã làm mobile app với hơn 10 năm. Trong video này mình cho các bạn xem",
-    "llm_draft": "Mình là Quốc Anh, đã làm mobile app với hơn 10 năm. Trong video này mình cho các bạn xem",
-    "text": "Mình là Quốc Anh, đã làm mobile app với hơn 10 năm. Trong video này mình cho các bạn xem",
+    "start_ms": 320,
+    "end_ms": 2960,
+    "raw_asr": "Mình là Cô Con, đã làm mobile app với hơn 10 năm.",
+    "llm_draft": "Mình là Quốc Anh, đã làm mobile app với hơn 10 năm.",
+    "text": "Mình là Quốc Anh, đã làm mobile app với hơn 10 năm.",
     "speaker": "Quốc Anh"
   },
   {
-    "start_ms": 5440,
-    "end_ms": 11100,
-    "raw_asr": "LawCode, một trợ lý AI từ đọc dự án, từ viết code và từ trại thử.",
-    "llm_draft": "Claude Code, một trợ lý AI tự đọc dự án, tự viết code và tự chạy thử.",
-    "text": "Claude Code, một trợ lý AI tự đọc dự án, tự viết code và tự chạy thử.",
+    "start_ms": 3090,
+    "end_ms": 5490,
+    "raw_asr": "Trong video này, mình cho các bạn xem",
+    "llm_draft": "Trong video này, mình cho các bạn xem",
+    "text": "Trong video này, mình cho các bạn xem",
     "speaker": "Quốc Anh"
   },
   {
-    "start_ms": 22144,
-    "end_ms": 25304,
+    "start_ms": 5490,
+    "end_ms": 9040,
+    "raw_asr": "LawCode, một trợ lý AI từ đọc dự án,",
+    "llm_draft": "Claude Code, một trợ lý AI tự đọc dự án,",
+    "text": "Claude Code, một trợ lý AI tự đọc dự án,",
+    "speaker": "Quốc Anh"
+  },
+  {
+    "start_ms": 9050,
+    "end_ms": 10700,
+    "raw_asr": "từ viết code và từ trại thử.",
+    "llm_draft": "tự viết code và tự chạy thử.",
+    "text": "tự viết code và tự chạy thử.",
+    "speaker": "Quốc Anh"
+  },
+  {
+    "start_ms": 22120,
+    "end_ms": 25090,
     "raw_asr": "my channel we are here again at the",
-    "llm_draft": "My channel we are here again at the",
-    "text": "My channel we are here again at the",
+    "llm_draft": "My channel, we are here again at the",
+    "text": "My channel, we are here again at the",
     "speaker": null
   },
   {
-    "start_ms": 26528,
+    "start_ms": 26576,
     "end_ms": 28000,
     "raw_asr": "so-called flat-in.",
     "llm_draft": "So-called flat-in.",
@@ -88,8 +106,8 @@ export const DEMO_TRANSCRIPT_SEEDS: readonly DemoSegmentSeed[] = [
     "speaker": null
   },
   {
-    "start_ms": 30080,
-    "end_ms": 30560,
+    "start_ms": 30088,
+    "end_ms": 30438,
     "raw_asr": "Uh...",
     "llm_draft": "Uh...",
     "text": "Uh...",
@@ -97,34 +115,42 @@ export const DEMO_TRANSCRIPT_SEEDS: readonly DemoSegmentSeed[] = [
   },
   {
     "start_ms": 31936,
-    "end_ms": 33256,
+    "end_ms": 33374,
     "raw_asr": "So that is the beginning of...",
     "llm_draft": "So that is the beginning of...",
     "text": "So that is the beginning of...",
     "speaker": null
   },
   {
-    "start_ms": 33256,
-    "end_ms": 37056,
+    "start_ms": 33604,
+    "end_ms": 36974,
     "raw_asr": "...accounts and import after them, click on the channel, that's a chance.",
     "llm_draft": "...accounts and import after them, click on the channel, that's a chance.",
     "text": "...accounts and import after them, click on the channel, that's a chance.",
     "speaker": null
   },
   {
-    "start_ms": 37536,
-    "end_ms": 40256,
+    "start_ms": 37544,
+    "end_ms": 40264,
     "raw_asr": "to change patch or progressive enhancement",
     "llm_draft": "To change patch or progressive enhancement",
     "text": "To change patch or progressive enhancement",
     "speaker": null
   },
   {
-    "start_ms": 40960,
-    "end_ms": 44920,
-    "raw_asr": "These enhancements make forms easier and quicker for users to complete,",
-    "llm_draft": "These enhancements make forms easier and quicker for users to complete,",
-    "text": "These enhancements make forms easier and quicker for users to complete,",
+    "start_ms": 40978,
+    "end_ms": 43198,
+    "raw_asr": "These enhancements make forms easier and",
+    "llm_draft": "These enhancements make forms easier and",
+    "text": "These enhancements make forms easier and",
+    "speaker": null
+  },
+  {
+    "start_ms": 43248,
+    "end_ms": 44878,
+    "raw_asr": "quicker for users to complete,",
+    "llm_draft": "quicker for users to complete.",
+    "text": "quicker for users to complete.",
     "speaker": null
   }
 ];

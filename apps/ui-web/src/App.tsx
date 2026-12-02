@@ -1,4 +1,13 @@
-import { Match, Switch, createEffect, onCleanup, onMount, type Component } from "solid-js";
+import {
+  Match,
+  Switch,
+  createEffect,
+  createMemo,
+  on,
+  onCleanup,
+  onMount,
+  type Component,
+} from "solid-js";
 import {
   commands,
   isTauriRuntime,
@@ -19,6 +28,30 @@ import { StudioContext, createStudioState } from "./state";
 
 const StudioWorkspace: Component = () => {
   const state = createStudioState();
+
+  // During playback the selected subtitle follows the line under the playhead, so the subtitle
+  // list and timeline lane track the audio instead of staying pinned to a stale selection.
+  // Never steal the selection while the user is typing in a field (IME / subtitle edits).
+  const playheadSegmentId = createMemo(() => {
+    const ms = state.currentMs();
+    return (
+      state.transcript().segments.find((s) => ms >= s.start_ms && ms < s.end_ms)?.id ??
+      null
+    );
+  });
+  createEffect(
+    on(playheadSegmentId, (segId) => {
+      if (!segId || !state.playing() || segId === state.selectedSegmentId()) return;
+      const el = document.activeElement;
+      if (
+        el instanceof HTMLElement &&
+        (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)
+      ) {
+        return;
+      }
+      state.setSelectedSegmentId(segId);
+    })
+  );
 
   // Debounced auto-save of workspace state to SQLite whenever edits occur
   createEffect(() => {
