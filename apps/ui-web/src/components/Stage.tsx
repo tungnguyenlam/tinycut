@@ -17,6 +17,7 @@ import { convertFileSrc } from "../bridge";
 import {
   computeVideoContentRect,
   formatSmpte,
+  frameToMs,
   interpolateTrackAt,
   msToFrame,
   type InterpolatedBox,
@@ -840,10 +841,25 @@ export const Stage: Component = () => {
 
         state.pushUndo();
         state.setTracks((prev) => [...prev, newTrack]);
+        state.setManualTrackIds((prev) => {
+          const next = new Set(prev);
+          next.add(newTrackId);
+          return next;
+        });
         state.setSelectedTrackId(newTrackId);
         state.setMode("shield");
         state.setDrawingMaskKind(null);
         setCanvasCursor("pointer");
+        state.recordLabelCorrection({
+          feature: "vision_shield",
+          correction: "missing_label",
+          machine_label: null,
+          user_label: drag.maskKind,
+          user_bbox: bbox,
+          user_start_ms: frameToMs(startFrame, fps()),
+          user_end_ms: frameToMs(endFrame, fps()),
+          model_version: state.visionModelVersionForKind(drag.maskKind),
+        });
         state.notify(
           "success",
           `Added manual ${kindDisplayName(drag.maskKind)} mask #${newTrackId}`
@@ -852,6 +868,34 @@ export const Stage: Component = () => {
         setCanvasCursor("crosshair");
       }
       return;
+    }
+
+    if ((drag.kind === "move" || drag.kind === "resize") && drag.undoPushed) {
+      const updatedTrack = state
+        .tracks()
+        .find((t) => t.track_id === drag.trackId);
+      if (updatedTrack) {
+        const kf = updatedTrack.keyframes.find(
+          (k) => k.frame_index === drag.frameIndex
+        );
+        if (kf) {
+          const tsMs = frameToMs(drag.frameIndex, fps());
+          state.recordLabelCorrection({
+            feature: "vision_shield",
+            correction: "adjusted_bounds",
+            machine_label: updatedTrack.kind,
+            user_label: updatedTrack.kind,
+            machine_bbox: drag.origRaw,
+            user_bbox: kf.bbox,
+            machine_start_ms: tsMs,
+            machine_end_ms: tsMs,
+            user_start_ms: tsMs,
+            user_end_ms: tsMs,
+            model_version: state.visionModelVersionForKind(updatedTrack.kind),
+            machine_confidence: updatedTrack.keyframes[0]?.confidence ?? null,
+          });
+        }
+      }
     }
 
     setCanvasCursor("pointer");
@@ -1167,19 +1211,7 @@ export const Stage: Component = () => {
                   </Show>
                   <button
                     class="tc-rbox__pill-btn tc-rbox__pill-btn--rej"
-                    onClick={() => {
-                      const tid = t().track_id;
-                      state.pushUndo();
-                      state.setTracks((prev) =>
-                        prev.map((tr) =>
-                          tr.track_id === tid
-                            ? { ...tr, enabled: false, whitelisted: false }
-                            : tr
-                        )
-                      );
-                      state.setTrackVerdicts((v) => ({ ...v, [tid]: "not_pii" }));
-                      state.notify("info", `Track #${tid} marked Not PII`);
-                    }}
+                    onClick={() => state.markTrackNotPii(t().track_id)}
                   >
                     Not PII
                   </button>

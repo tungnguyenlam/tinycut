@@ -340,16 +340,43 @@ export const StudioBar: Component = () => {
                   inference_mode: nextNda ? "local" : cur.inference_mode,
                 };
                 if (nextNda) {
-                  state.setOptInTelemetry(false);
                   state.notify(
                     "warning",
-                    "NDA Lock ON — Cloud Boost & telemetry blocked"
+                    "NDA Lock ON — Cloud Boost & telemetry blocked for this project"
                   );
                 } else {
                   state.notify("info", "NDA Lock disabled");
                 }
                 persistProject(updated);
               }}
+            />
+          </div>
+
+          <div class="tc-popover__sep" />
+
+          <div class="tc-form-row">
+            <div>
+              <div class="tc-form-row__label">Model improvement feedback</div>
+              <div class="tc-form-row__sub">
+                {state.project().is_nda_private
+                  ? "Blocked while NDA Privacy Lock is ON."
+                  : state.optInTelemetry()
+                    ? `Opted in · ${state.pendingFeedbackCount()} anonymized fix(es) queued`
+                    : "Opted out · manual edits are never collected"}
+              </div>
+            </div>
+            <button
+              class={
+                state.canCollectFeedback()
+                  ? "tc-switch tc-switch--on"
+                  : "tc-switch"
+              }
+              disabled={state.project().is_nda_private}
+              role="switch"
+              aria-checked={state.canCollectFeedback()}
+              onClick={() =>
+                void state.setTelemetryOptIn(!state.optInTelemetry())
+              }
             />
           </div>
         </div>

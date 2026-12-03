@@ -98,6 +98,8 @@ const StudioWorkspace: Component = () => {
         })
         .catch(() => {});
 
+      void state.refreshTelemetryStatus();
+
       void listenJobProgress((payload) => {
         state.setJobProgress(payload);
         if (payload.percent >= 100) {
@@ -294,16 +296,7 @@ const StudioWorkspace: Component = () => {
       } else if (lower === "n") {
         const tid = state.selectedTrackId();
         if (tid !== null) {
-          state.pushUndo();
-          state.setTracks((prev) =>
-            prev.map((t) =>
-              t.track_id === tid
-                ? { ...t, enabled: false, whitelisted: false }
-                : t
-            )
-          );
-          state.setTrackVerdicts((v) => ({ ...v, [tid]: "not_pii" }));
-          state.notify("info", `Marked Track #${tid} as Not PII`);
+          state.markTrackNotPii(tid);
         }
       } else if (key === "ArrowUp" || key === "ArrowDown") {
         const segs = state.transcript().segments;

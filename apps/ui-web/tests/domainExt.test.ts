@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  adjustTrackFrameRange,
   computeThreeWayDiff,
   computeVideoContentRect,
   detectSpokenPii,
@@ -8,6 +9,8 @@ import {
   prepareExportTranscript,
   remapTranscriptForCuts,
   renderExportLocal,
+  resolveSpokenPii,
+  scrubPiiLocal,
 } from "../src/domainExt.ts";
 
 test("computeVideoContentRect maps 16:9, 9:16 vertical, 4:3, and 21:9 accurately", () => {
@@ -194,4 +197,72 @@ test("detectSpokenPii and prepareExportTranscript handle PII and SRT rendering",
   );
   assert.ok(srt.includes("00:00:01,000 --> 00:00:03,500"));
   assert.ok(srt.includes("[Host] Xin chào mọi người"));
+});
+
+test("resolveSpokenPii supports dismissing false positives and adding missed PII labels", () => {
+  const piiText = "Call me at 0901 234 567";
+  const cleanText = "Meet me at 742 Evergreen Terrace";
+
+  // Machine detection without override
+  assert.deepEqual(resolveSpokenPii("seg-1", piiText, {}), {
+    kind: "Phone #",
+    machineKind: "Phone #",
+    source: "machine",
+  });
+
+  // Dismiss false positive via explicit null override
+  assert.deepEqual(resolveSpokenPii("seg-1", piiText, { "seg-1": null }), {
+    kind: null,
+    machineKind: "Phone #",
+    source: "manual_dismissed",
+  });
+
+  // Flag missed spoken PII manually
+  assert.deepEqual(
+    resolveSpokenPii("seg-2", cleanText, { "seg-2": "Address / Name" }),
+    {
+      kind: "Address / Name",
+      machineKind: null,
+      source: "manual_added",
+    }
+  );
+});
+
+test("scrubPiiLocal redacts emails, URLs, API keys, and spaced phone numbers", () => {
+  assert.equal(
+    scrubPiiLocal("Email alice@tinycut.dev or call 0901 234 567 with token=sk-1234567890abcd"),
+    "Email [REDACTED_EMAIL] or call [REDACTED_NUMBER] with token=[REDACTED_KEY]"
+  );
+  assert.equal(
+    scrubPiiLocal("Visit https://internal.example.com/secret"),
+    "Visit [REDACTED_URL]"
+  );
+});
+
+test("adjustTrackFrameRange trims and extends RedactionTrack keyframes accurately", () => {
+  const track = {
+    track_id: 7,
+    kind: "face" as const,
+    enabled: true,
+    whitelisted: false,
+    keyframes: [
+      { frame_index: 10, bbox: { x: 0.1, y: 0.2, w: 0.2, h: 0.2 }, confidence: 0.9 },
+      { frame_index: 30, bbox: { x: 0.3, y: 0.2, w: 0.2, h: 0.2 }, confidence: 0.7 },
+    ],
+  };
+
+  // Trim both ends inward -> interpolates boundary boxes cleanly
+  const trimmed = adjustTrackFrameRange(track, 15, 25);
+  assert.equal(trimmed.keyframes[0].frame_index, 15);
+  assert.equal(trimmed.keyframes[trimmed.keyframes.length - 1].frame_index, 25);
+  assert.ok(Math.abs(trimmed.keyframes[0].bbox.x - 0.15) < 1e-5);
+  assert.ok(Math.abs(trimmed.keyframes[1].bbox.x - 0.25) < 1e-5);
+
+  // Extend both ends outward -> preserves interior keyframes and clamps boundary boxes
+  const extended = adjustTrackFrameRange(track, 5, 40);
+  assert.equal(extended.keyframes.length, 4);
+  assert.equal(extended.keyframes[0].frame_index, 5);
+  assert.equal(extended.keyframes[3].frame_index, 40);
+  assert.ok(Math.abs(extended.keyframes[0].bbox.x - 0.1) < 1e-5);
+  assert.ok(Math.abs(extended.keyframes[3].bbox.x - 0.3) < 1e-5);
 });

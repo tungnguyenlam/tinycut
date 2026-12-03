@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{EditDiff, ModelManifest, ShieldConfig};
+use crate::{EditDiff, LabelCorrectionFeedback, ModelManifest, ShieldConfig};
 
 /// Version tag for TinyCut's open client-server HTTP/JSON wire contract.
 ///
@@ -22,6 +22,19 @@ pub struct TextDiffTelemetryBatch {
     pub locale: String,
     pub content_domain: Option<String>,
     pub corrections: Vec<EditDiff>,
+}
+
+/// Batch of locally PII-scrubbed, strictly opt-in manual label corrections
+/// (missing labels, false positives, reclassifications, and bound adjustments)
+/// sent to `POST /v1/telemetry/label-corrections`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct LabelCorrectionTelemetryBatch {
+    pub anonymous_client_id: String,
+    pub app_version: String,
+    pub locale: String,
+    pub content_domain: Option<String>,
+    pub corrections: Vec<LabelCorrectionFeedback>,
 }
 
 /// Request to upload a user-confirmed visual false-positive ("hard negative") crop

@@ -95,6 +95,7 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | `POST /v1/jobs/cloud-boost` | `CreateCloudBoostJobRequest` → `CreateCloudBoostJobResponse` | Request ephemeral proxy upload slot + `job_id` |
 | `GET /v1/jobs/{job_id}/stream` | SSE `JobProgressEvent` + final JSON | Stream progress and final `Transcript` / `Vec<RedactionTrack>` |
 | `POST /v1/telemetry/text-diffs` | `TextDiffTelemetryBatch` | Strictly opt-in, locally PII-scrubbed subtitle diffs |
+| `POST /v1/telemetry/label-corrections` | `LabelCorrectionTelemetryBatch` | Strictly opt-in, locally PII-scrubbed manual label corrections across all features (missing labels, false positives, reclassifications, bound adjustments) |
 | `POST /v1/telemetry/vision-negatives` | `VisionHardNegativeRequest` → `VisionHardNegativeUploadResponse` | Strictly opt-in false-positive crops (`<= 256x256px`) |
 | `DELETE /v1/telemetry/me` | `204 No Content` | One-click erasure of all data tied to `anonymous_client_id` |
 

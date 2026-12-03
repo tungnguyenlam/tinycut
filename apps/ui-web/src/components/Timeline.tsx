@@ -1,4 +1,4 @@
-import { For, Show, createMemo, type Component } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, type Component } from "solid-js";
 import type {
   CutReason,
   CutSpan,
@@ -8,25 +8,28 @@ import type {
 } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import {
-  detectSpokenPii,
   formatSegTime,
   frameToMs,
   msToFrame,
+  resolveSpokenPii,
   trackFrameBounds,
 } from "../domainExt";
 import { sampleSilences, useStudio } from "../state";
 import {
   IconClose,
+  IconEdit,
   IconFace,
   IconMagnet,
   IconMonitor,
   IconPlate,
+  IconPlus,
   IconScissors,
   IconSubtitles,
   IconWave,
   IconZoomIn,
   IconZoomOut,
 } from "./Icons";
+import { FeedbackConsentPill } from "./ManualEditBanner";
 
 function cutReasonLabel(reason: CutReason): string {
   switch (reason) {
@@ -97,6 +100,154 @@ export const Timeline: Component = () => {
   const state = useStudio();
   let canvasEl: HTMLDivElement | undefined;
   let dragging = false;
+
+  const [newCutReason, setNewCutReason] = createSignal<CutReason>("silence");
+  const [cutDrawDraft, setCutDrawDraft] = createSignal<{
+    pointerId: number;
+    anchorMs: number;
+    curMs: number;
+  } | null>(null);
+  let cutResizeDrag: {
+    pointerId: number;
+    index: number;
+    edge: "start" | "end";
+    origStart: number;
+    origEnd: number;
+    undoPushed: boolean;
+  } | null = null;
+
+  const selectedCut = createMemo(() => {
+    const idx = state.selectedCutIndex();
+    if (idx === null) return null;
+    const cut = state.cutSpans()[idx];
+    return cut ? { cut, idx } : null;
+  });
+
+  const [cutStartDraft, setCutStartDraft] = createSignal("");
+  const [cutEndDraft, setCutEndDraft] = createSignal("");
+  let editingCutStart = false;
+  let editingCutEnd = false;
+
+  createEffect(() => {
+    const sel = selectedCut();
+    if (!sel) return;
+    if (!editingCutStart) setCutStartDraft((sel.cut.start_ms / 1000).toFixed(2));
+    if (!editingCutEnd) setCutEndDraft((sel.cut.end_ms / 1000).toFixed(2));
+  });
+
+  function cutModelVersionForReason(reason: CutReason): string {
+    switch (reason) {
+      case "silence":
+        return "silero-vad-v5";
+      case "repeated_take":
+        return "repeated-take-v1";
+      case "manual":
+        return "manual";
+    }
+  }
+
+  function clientXToTimelineMs(clientX: number): number {
+    if (!canvasEl) return 0;
+    const rect = canvasEl.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+    const rawMs = Math.round(x / pxPerMs());
+    const clamped = Math.max(0, Math.min(durMs(), rawMs));
+    return state.timelineSnap()
+      ? Math.round(clamped / Math.max(1, 1000 / fps())) * Math.max(1, 1000 / fps())
+      : clamped;
+  }
+
+  function addManualCutRange(startMs: number, endMs: number, reason: CutReason): void {
+    const dur = durMs();
+    const s = Math.max(0, Math.min(dur, Math.round(Math.min(startMs, endMs))));
+    const e = Math.max(s + 150, Math.min(dur, Math.round(Math.max(startMs, endMs))));
+    if (e <= s) return;
+    const added: CutSpan = { start_ms: s, end_ms: e, reason, enabled: true };
+    state.pushUndo();
+    let newIndex = 0;
+    state.setCutSpans((prev) => {
+      const next = [...prev, added].sort((a, b) => a.start_ms - b.start_ms);
+      newIndex = next.findIndex(
+        (c) => c.start_ms === added.start_ms && c.end_ms === added.end_ms && c.reason === added.reason
+      );
+      return next;
+    });
+    state.setSelectedCutIndex(newIndex >= 0 ? newIndex : null);
+    state.recordLabelCorrection({
+      feature: "auto_cut",
+      correction: "missing_label",
+      machine_label: null,
+      user_label: reason,
+      user_start_ms: s,
+      user_end_ms: e,
+      model_version: cutModelVersionForReason(reason),
+    });
+    state.notify(
+      "success",
+      `Added missed ${cutReasonLabel(reason)} cut (${formatSegTime(s)} – ${formatSegTime(e)})`
+    );
+  }
+
+  function commitSelectedCutTimes(): void {
+    const sel = selectedCut();
+    if (!sel) return;
+    const sSec = Number.parseFloat(cutStartDraft().trim());
+    const eSec = Number.parseFloat(cutEndDraft().trim());
+    if (!Number.isFinite(sSec) || !Number.isFinite(eSec) || sSec < 0 || eSec <= sSec) {
+      setCutStartDraft((sel.cut.start_ms / 1000).toFixed(2));
+      setCutEndDraft((sel.cut.end_ms / 1000).toFixed(2));
+      return;
+    }
+    const nextStart = Math.max(0, Math.min(durMs(), Math.round(sSec * 1000)));
+    const nextEnd = Math.max(nextStart + 100, Math.min(durMs(), Math.round(eSec * 1000)));
+    if (nextStart === sel.cut.start_ms && nextEnd === sel.cut.end_ms) return;
+    const orig = sel.cut;
+    state.pushUndo();
+    state.setCutSpans((prev) =>
+      prev
+        .map((c, j) =>
+          j === sel.idx ? { ...c, start_ms: nextStart, end_ms: nextEnd } : c
+        )
+        .sort((a, b) => a.start_ms - b.start_ms)
+    );
+    state.recordLabelCorrection({
+      feature: "auto_cut",
+      correction: "adjusted_bounds",
+      machine_label: orig.reason,
+      user_label: orig.reason,
+      machine_start_ms: orig.start_ms,
+      machine_end_ms: orig.end_ms,
+      user_start_ms: nextStart,
+      user_end_ms: nextEnd,
+      model_version: cutModelVersionForReason(orig.reason),
+    });
+  }
+
+  function removeCutSpan(idx: number, markFalse: boolean): void {
+    const target = state.cutSpans()[idx];
+    if (!target) return;
+    state.pushUndo();
+    state.setCutSpans((prev) => prev.filter((_, j) => j !== idx));
+    state.setSelectedCutIndex(null);
+    if (markFalse && target.reason !== "manual") {
+      state.recordLabelCorrection({
+        feature: "auto_cut",
+        correction: "false_label",
+        machine_label: target.reason,
+        user_label: null,
+        machine_start_ms: target.start_ms,
+        machine_end_ms: target.end_ms,
+        model_version: cutModelVersionForReason(target.reason),
+      });
+    }
+    state.notify(
+      "info",
+      markFalse && target.reason !== "manual"
+        ? `Removed false ${cutReasonLabel(target.reason)} cut`
+        : "Removed cut span"
+    );
+  }
 
   const durMs = () => Math.max(1, state.project().media.duration_ms);
   const fps = () => Math.max(1, state.project().media.fps);
@@ -283,6 +434,7 @@ export const Timeline: Component = () => {
     if (state.cutSpans().length === 0) return;
     state.pushUndo();
     state.setCutSpans([]);
+    state.setSelectedCutIndex(null);
     state.setSkipCutsOnPlayback(false);
     state.notify("info", "Cleared Smart Auto-Cut spans");
   }
@@ -474,6 +626,27 @@ export const Timeline: Component = () => {
 
         <div class="tc-tl-topbar__group">
           <button
+            class={
+              state.autoCutManualEdit()
+                ? "tc-btn tc-btn--sm tc-btn--active"
+                : "tc-btn tc-btn--ghost tc-btn--sm"
+            }
+            aria-pressed={state.autoCutManualEdit()}
+            title="Toggle Manual Edit Mode for Smart Auto-Cut: add missed silence/take cuts, resize bounds, or dismiss false cuts"
+            onClick={() => {
+              const next = !state.autoCutManualEdit();
+              state.setAutoCutManualEdit(next);
+              if (!next) {
+                state.setSelectedCutIndex(null);
+                setCutDrawDraft(null);
+              }
+            }}
+          >
+            <IconEdit />
+            Manual Cuts
+          </button>
+
+          <button
             class="tc-btn tc-btn--ghost tc-btn--sm"
             disabled={busy()}
             title="Detect silence spans (>= 400ms) with local Silero VAD"
@@ -521,6 +694,173 @@ export const Timeline: Component = () => {
           </Show>
         </div>
       </div>
+
+      {/* Smart Auto-Cut Manual Edit Mode Strip */}
+      <Show when={state.autoCutManualEdit()}>
+        <div class="tc-cut-bar">
+          <div class="tc-cut-bar__group">
+            <span class="tc-manual-bar__label">
+              <IconEdit />
+              <span>Auto-Cut Manual</span>
+            </span>
+            <select
+              class="tc-select"
+              aria-label="New Cut Reason"
+              value={newCutReason()}
+              onFocus={() => state.setEditingText(true)}
+              onBlur={() => state.setEditingText(false)}
+              onChange={(e) =>
+                setNewCutReason(e.currentTarget.value as CutReason)
+              }
+            >
+              <option value="silence">Missed Silence</option>
+              <option value="repeated_take">Missed Bad Take</option>
+              <option value="manual">Manual Cut</option>
+            </select>
+            <button
+              class="tc-btn tc-btn--sm"
+              title="Add a 1.0s cut span starting at the playhead (or drag directly on the Audio lane)"
+              onClick={() => {
+                const start = Math.round(state.currentMs());
+                addManualCutRange(start, start + 1_000, newCutReason());
+              }}
+            >
+              <IconPlus />
+              Add Cut
+            </button>
+            <Show
+              when={selectedCut()}
+              fallback={
+                <span class="tc-muted tc-cut-bar__hint">
+                  Drag on Audio lane to paint a missed cut · click a cut to edit or dismiss
+                </span>
+              }
+            >
+              {(sel) => (
+                <>
+                  <span class="tc-sep-v" />
+                  <label class="tc-cut-bar__field">
+                    <span>In</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      class="tc-input tc-timing-input tc-mono"
+                      value={cutStartDraft()}
+                      onFocus={() => {
+                        editingCutStart = true;
+                        state.setEditingText(true);
+                      }}
+                      onInput={(e) => setCutStartDraft(e.currentTarget.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.isComposing)
+                          e.currentTarget.blur();
+                      }}
+                      onBlur={() => {
+                        editingCutStart = false;
+                        commitSelectedCutTimes();
+                        state.setEditingText(false);
+                      }}
+                    />
+                  </label>
+                  <label class="tc-cut-bar__field">
+                    <span>Out</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      class="tc-input tc-timing-input tc-mono"
+                      value={cutEndDraft()}
+                      onFocus={() => {
+                        editingCutEnd = true;
+                        state.setEditingText(true);
+                      }}
+                      onInput={(e) => setCutEndDraft(e.currentTarget.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.isComposing)
+                          e.currentTarget.blur();
+                      }}
+                      onBlur={() => {
+                        editingCutEnd = false;
+                        commitSelectedCutTimes();
+                        state.setEditingText(false);
+                      }}
+                    />
+                  </label>
+                  <select
+                    class="tc-select"
+                    aria-label="Selected Cut Label"
+                    value={sel().cut.reason}
+                    onFocus={() => state.setEditingText(true)}
+                    onBlur={() => state.setEditingText(false)}
+                    onChange={(e) => {
+                      const nextReason = e.currentTarget.value as CutReason;
+                      const prevCut = sel().cut;
+                      if (nextReason === prevCut.reason) return;
+                      state.pushUndo();
+                      state.setCutSpans((prev) =>
+                        prev.map((c, j) =>
+                          j === sel().idx ? { ...c, reason: nextReason } : c
+                        )
+                      );
+                      state.recordLabelCorrection({
+                        feature: "auto_cut",
+                        correction: "reclassified_label",
+                        machine_label: prevCut.reason,
+                        user_label: nextReason,
+                        machine_start_ms: prevCut.start_ms,
+                        machine_end_ms: prevCut.end_ms,
+                        user_start_ms: prevCut.start_ms,
+                        user_end_ms: prevCut.end_ms,
+                        model_version: cutModelVersionForReason(prevCut.reason),
+                      });
+                    }}
+                  >
+                    <option value="silence">Silence</option>
+                    <option value="repeated_take">Repeated Take</option>
+                    <option value="manual">Manual</option>
+                  </select>
+                  <button
+                    class="tc-btn tc-btn--ghost tc-btn--sm"
+                    onClick={() => {
+                      const prevCut = sel().cut;
+                      const nextEnabled = !prevCut.enabled;
+                      state.pushUndo();
+                      state.setCutSpans((prev) =>
+                        prev.map((c, j) =>
+                          j === sel().idx ? { ...c, enabled: nextEnabled } : c
+                        )
+                      );
+                      if (!nextEnabled && prevCut.reason !== "manual") {
+                        state.recordLabelCorrection({
+                          feature: "auto_cut",
+                          correction: "false_label",
+                          machine_label: prevCut.reason,
+                          user_label: null,
+                          machine_start_ms: prevCut.start_ms,
+                          machine_end_ms: prevCut.end_ms,
+                          model_version: cutModelVersionForReason(prevCut.reason),
+                        });
+                      }
+                    }}
+                  >
+                    {sel().cut.enabled ? "Disable" : "Enable"}
+                  </button>
+                  <button
+                    class="tc-btn tc-btn--danger tc-btn--sm"
+                    title="Mark as false cut and remove"
+                    onClick={() => removeCutSpan(sel().idx, true)}
+                  >
+                    False Cut
+                  </button>
+                </>
+              )}
+            </Show>
+          </div>
+
+          <FeedbackConsentPill />
+        </div>
+      </Show>
 
       <div class="tc-tl-body">
         {/* Fixed 156px Track Headers */}
@@ -655,7 +995,103 @@ export const Timeline: Component = () => {
             </div>
 
             {/* 3. Audio Waveform + Interactive Cut Spans / Silence Hints + Spoken PII Pins */}
-            <div class="tc-tl-lane tc-tl-lane--alt tc-tl-lane--wav">
+            <div
+              class={
+                state.autoCutManualEdit()
+                  ? "tc-tl-lane tc-tl-lane--alt tc-tl-lane--wav tc-tl-lane--cut-draw"
+                  : "tc-tl-lane tc-tl-lane--alt tc-tl-lane--wav"
+              }
+              onPointerDown={(e) => {
+                if (!state.autoCutManualEdit() || e.button !== 0) return;
+                e.stopPropagation();
+                const ms = clientXToTimelineMs(e.clientX);
+                setCutDrawDraft({
+                  pointerId: e.pointerId,
+                  anchorMs: ms,
+                  curMs: ms,
+                });
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                const draft = cutDrawDraft();
+                if (draft && draft.pointerId === e.pointerId) {
+                  e.stopPropagation();
+                  setCutDrawDraft({
+                    ...draft,
+                    curMs: clientXToTimelineMs(e.clientX),
+                  });
+                }
+                if (cutResizeDrag && cutResizeDrag.pointerId === e.pointerId) {
+                  e.stopPropagation();
+                  const drag = cutResizeDrag;
+                  const ms = clientXToTimelineMs(e.clientX);
+                  if (!drag.undoPushed) {
+                    state.pushUndo();
+                    drag.undoPushed = true;
+                  }
+                  state.setCutSpans((prev) =>
+                    prev.map((c, j) => {
+                      if (j !== drag.index) return c;
+                      if (drag.edge === "start") {
+                        return {
+                          ...c,
+                          start_ms: Math.max(0, Math.min(c.end_ms - 150, ms)),
+                        };
+                      }
+                      return {
+                        ...c,
+                        end_ms: Math.min(durMs(), Math.max(c.start_ms + 150, ms)),
+                      };
+                    })
+                  );
+                }
+              }}
+              onPointerUp={(e) => {
+                const draft = cutDrawDraft();
+                if (draft && draft.pointerId === e.pointerId) {
+                  e.stopPropagation();
+                  setCutDrawDraft(null);
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                  const spanMs = Math.abs(draft.curMs - draft.anchorMs);
+                  if (spanMs >= 150) {
+                    addManualCutRange(draft.anchorMs, draft.curMs, newCutReason());
+                  } else {
+                    state.setSelectedCutIndex(null);
+                    state.seekMs(draft.anchorMs);
+                  }
+                }
+                if (cutResizeDrag && cutResizeDrag.pointerId === e.pointerId) {
+                  e.stopPropagation();
+                  const drag = cutResizeDrag;
+                  cutResizeDrag = null;
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                  if (drag.undoPushed) {
+                    const updated = state.cutSpans()[drag.index];
+                    if (updated) {
+                      state.recordLabelCorrection({
+                        feature: "auto_cut",
+                        correction: "adjusted_bounds",
+                        machine_label: updated.reason,
+                        user_label: updated.reason,
+                        machine_start_ms: drag.origStart,
+                        machine_end_ms: drag.origEnd,
+                        user_start_ms: updated.start_ms,
+                        user_end_ms: updated.end_ms,
+                        model_version: cutModelVersionForReason(updated.reason),
+                      });
+                    }
+                  }
+                }
+              }}
+              onPointerCancel={() => {
+                setCutDrawDraft(null);
+                cutResizeDrag = null;
+              }}
+            >
               <svg
                 class="tc-tl-wav-svg"
                 style={{ width: `${(durMs() * pxPerMs()).toFixed(1)}px` }}
@@ -728,22 +1164,94 @@ export const Timeline: Component = () => {
                       };
                     };
 
+                    const isSelectedCut = () =>
+                      state.autoCutManualEdit() && state.selectedCutIndex() === idx();
+
                     return (
                       <div
-                        style={cutStyle()}
-                        title={`${reasonText()} · ${durSec()}s (${cut.enabled ? "Cut active" : "Cut disabled"}) — Click to toggle cut`}
+                        style={{
+                          ...cutStyle(),
+                          outline: isSelectedCut()
+                            ? "1.5px solid var(--accent)"
+                            : undefined,
+                          "outline-offset": isSelectedCut() ? "-1px" : undefined,
+                        }}
+                        title={
+                          state.autoCutManualEdit()
+                            ? `${reasonText()} · ${durSec()}s — Click to select & edit bounds or dismiss`
+                            : `${reasonText()} · ${durSec()}s (${cut.enabled ? "Cut active" : "Cut disabled"}) — Click to toggle cut`
+                        }
                         onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
                           e.stopPropagation();
                           const i = idx();
+                          if (state.autoCutManualEdit()) {
+                            state.setSelectedCutIndex(i);
+                            state.seekMs(cut.start_ms);
+                            return;
+                          }
+                          const nextEnabled = !cut.enabled;
                           state.pushUndo();
                           state.setCutSpans((prev) =>
                             prev.map((c, j) =>
-                              j === i ? { ...c, enabled: !c.enabled } : c
+                              j === i ? { ...c, enabled: nextEnabled } : c
                             )
                           );
+                          if (!nextEnabled && cut.reason !== "manual") {
+                            state.recordLabelCorrection({
+                              feature: "auto_cut",
+                              correction: "false_label",
+                              machine_label: cut.reason,
+                              user_label: null,
+                              machine_start_ms: cut.start_ms,
+                              machine_end_ms: cut.end_ms,
+                              model_version: cutModelVersionForReason(cut.reason),
+                            });
+                          }
                         }}
                       >
+                        <Show when={state.autoCutManualEdit()}>
+                          <div
+                            class="tc-tl-cut-handle tc-tl-cut-handle--left"
+                            title="Drag to adjust cut start"
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              const i = idx();
+                              state.setSelectedCutIndex(i);
+                              cutResizeDrag = {
+                                pointerId: e.pointerId,
+                                index: i,
+                                edge: "start",
+                                origStart: cut.start_ms,
+                                origEnd: cut.end_ms,
+                                undoPushed: false,
+                              };
+                              (e.currentTarget.closest(".tc-tl-lane--wav") as HTMLElement | null)?.setPointerCapture(
+                                e.pointerId
+                              );
+                            }}
+                          />
+                          <div
+                            class="tc-tl-cut-handle tc-tl-cut-handle--right"
+                            title="Drag to adjust cut end"
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              const i = idx();
+                              state.setSelectedCutIndex(i);
+                              cutResizeDrag = {
+                                pointerId: e.pointerId,
+                                index: i,
+                                edge: "end",
+                                origStart: cut.start_ms,
+                                origEnd: cut.end_ms,
+                                undoPushed: false,
+                              };
+                              (e.currentTarget.closest(".tc-tl-lane--wav") as HTMLElement | null)?.setPointerCapture(
+                                e.pointerId
+                              );
+                            }}
+                          />
+                        </Show>
                         <Show when={widthPx() >= 34}>
                           <span
                             class="tc-mono"
@@ -767,23 +1275,48 @@ export const Timeline: Component = () => {
                   }}
                 </For>
               </Show>
-              <For each={state.transcript().segments}>
-                {(seg) => (
-                  <Show when={detectSpokenPii(seg.text) !== null}>
+              <Show when={cutDrawDraft()}>
+                {(draft) => {
+                  const s = () => Math.min(draft().anchorMs, draft().curMs);
+                  const e = () => Math.max(draft().anchorMs, draft().curMs);
+                  return (
                     <div
-                      class="tc-tl-pii-pin"
+                      class="tc-tl-cut-preview"
                       style={{
-                        left: `${(seg.start_ms * pxPerMs()).toFixed(1)}px`,
-                        width: `${Math.max(8, (seg.end_ms - seg.start_ms) * pxPerMs()).toFixed(1)}px`,
+                        left: `${(s() * pxPerMs()).toFixed(1)}px`,
+                        width: `${Math.max(4, (e() - s()) * pxPerMs()).toFixed(1)}px`,
                       }}
-                      title={
-                        state.beepedSegments().has(seg.id)
-                          ? "Spoken PII Auto-Beep armed"
-                          : "Spoken PII detected"
-                      }
                     />
-                  </Show>
-                )}
+                  );
+                }}
+              </Show>
+              <For each={state.transcript().segments}>
+                {(seg) => {
+                  const resolved = () =>
+                    resolveSpokenPii(
+                      seg.id,
+                      seg.text,
+                      state.spokenPiiOverrides()
+                    );
+                  return (
+                    <Show when={resolved().kind !== null}>
+                      <div
+                        class="tc-tl-pii-pin"
+                        style={{
+                          left: `${(seg.start_ms * pxPerMs()).toFixed(1)}px`,
+                          width: `${Math.max(8, (seg.end_ms - seg.start_ms) * pxPerMs()).toFixed(1)}px`,
+                        }}
+                        title={
+                          state.beepedSegments().has(seg.id)
+                            ? `Spoken PII Auto-Beep armed (${resolved().kind})`
+                            : resolved().source === "manual_added"
+                              ? `Manual Spoken PII (${resolved().kind})`
+                              : `Spoken PII detected (${resolved().kind})`
+                        }
+                      />
+                    </Show>
+                  );
+                }}
               </For>
             </div>
 

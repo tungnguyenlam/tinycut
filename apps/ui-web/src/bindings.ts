@@ -39,6 +39,10 @@ export const commands = {
 	whitelistFaceFromTrack: (media: MediaRef, track: RedactionTrack, label: string, options?: InvokeOptions) => __TAURI_INVOKE<WhitelistedFaceInfo[]>("whitelist_face_from_track", { media, track, label }, options),
 	listWhitelistedFaces: (options?: InvokeOptions) => __TAURI_INVOKE<WhitelistedFaceInfo[]>("list_whitelisted_faces", undefined, options),
 	deleteWhitelistedFace: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<WhitelistedFaceInfo[]>("delete_whitelisted_face", { id }, options),
+	getTelemetryStatus: (options?: InvokeOptions) => __TAURI_INVOKE<TelemetryStatus>("get_telemetry_status", undefined, options),
+	setTelemetryOptIn: (enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<TelemetryStatus>("set_telemetry_opt_in", { enabled }, options),
+	recordLabelCorrection: (project: Project, feedback: LabelCorrectionFeedback, optInTelemetry: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("record_label_correction", { project, feedback, optInTelemetry }, options),
+	listPendingLabelCorrections: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<LabelCorrectionFeedback[]>("list_pending_label_corrections", { limit }, options),
 	recordEditDiff: (project: Project, diff: EditDiff, optInTelemetry: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("record_edit_diff", { project, diff, optInTelemetry }, options),
 	pendingTelemetryCount: (options?: InvokeOptions) => __TAURI_INVOKE<number>("pending_telemetry_count", undefined, options),
 	clearTelemetryQueue: (options?: InvokeOptions) => __TAURI_INVOKE<number>("clear_telemetry_queue", undefined, options),
@@ -57,6 +61,19 @@ export type AudioRedactRange = {
 };
 
 export type BlurStyle = "gaussian" | "pixelate" | "solid_mask";
+
+/**  Type of manual correction applied by the user to machine labels. */
+export type CorrectionKind = 
+/**  Machine missed a label/span/object (false negative); user added it manually. */
+"missing_label" | 
+/**  Machine created a spurious/false label (false positive); user dismissed or removed it. */
+"false_label" | 
+/**  Machine detected a span/object with the wrong category; user changed its label. */
+"reclassified_label" | 
+/**  Machine box or start/end timing was inaccurate; user adjusted bounds. */
+"adjusted_bounds" | 
+/**  User corrected subtitle text, speaker, or glossary mapping. */
+"text_fix";
 
 /**  Why a timeline span was marked for Smart Auto-Cut removal. */
 export type CutReason = "silence" | "repeated_take" | "manual";
@@ -95,6 +112,9 @@ export type EditDiff = {
 
 export type EditType = "word_fix" | "punctuation" | "line_split" | "rewrite";
 
+/**  Feature area where a user manually corrected a machine-generated or missed label. */
+export type FeatureArea = "subtitles" | "spoken_pii" | "vision_shield" | "auto_cut" | "glossary";
+
 export type GlossaryEntry = {
 	spoken_variant: string,
 	preferred_term: string,
@@ -102,6 +122,31 @@ export type GlossaryEntry = {
 };
 
 export type InferenceMode = "local" | "cloud_boost";
+
+/**
+ *  Opt-in, PII-scrubbed manual label correction record used to improve future models.
+ *  Never collected when the user opts out or when the project is locked in NDA/private mode.
+ */
+export type LabelCorrectionFeedback = {
+	id: string,
+	feature: FeatureArea,
+	correction: CorrectionKind,
+	machine_label: string | null,
+	user_label: string | null,
+	machine_text: string | null,
+	user_text: string | null,
+	machine_bbox: NormalizedBox | null,
+	user_bbox: NormalizedBox | null,
+	machine_start_ms: number | null,
+	machine_end_ms: number | null,
+	user_start_ms: number | null,
+	user_end_ms: number | null,
+	model_version: string | null,
+	machine_confidence: number | null,
+	locale: string,
+	content_domain: string | null,
+	created_at_unix: number,
+};
 
 export type MediaRef = {
 	id: string,
@@ -167,6 +212,8 @@ export type ProjectWorkspaceState = {
 	shield_config: ShieldConfig,
 	beeped_segment_ids?: string[],
 	cut_spans?: CutSpan[],
+	spoken_pii_overrides?: SpokenPiiOverride[],
+	manual_track_ids?: number[],
 };
 
 export type RedactionKeyframe = {
@@ -193,6 +240,21 @@ export type ShieldConfig = {
 	blur_style: BlurStyle,
 	spatial_padding_ratio: number,
 	temporal_padding_frames: number,
+};
+
+/**  User manual override for machine Spoken PII detection on a transcript segment. */
+export type SpokenPiiOverride = {
+	segment_id: string,
+	/**  `Some(category)` marks a missed spoken PII; `None` dismisses a false machine PII flag. */
+	pii_kind: string | null,
+};
+
+/**  Local summary of opt-in model-improvement telemetry preference and queued items. */
+export type TelemetryStatus = {
+	opt_in: boolean,
+	pending_text_diffs: number,
+	pending_label_corrections: number,
+	total_pending: number,
 };
 
 export type Transcript = {

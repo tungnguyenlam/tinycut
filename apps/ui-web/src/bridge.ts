@@ -71,6 +71,25 @@ export function convertFileSrc(path: string): string | null {
 // ============================================================================
 
 const THEME_STORAGE_KEY = "tinycut-theme";
+const TELEMETRY_OPT_IN_KEY = "tinycut-telemetry-opt-in";
+
+export function loadWebTelemetryOptIn(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(TELEMETRY_OPT_IN_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function saveWebTelemetryOptIn(enabled: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(TELEMETRY_OPT_IN_KEY, enabled ? "true" : "false");
+  } catch {
+    // Ignore storage errors in restricted webviews
+  }
+}
 
 export function detectInitialIsLight(): boolean {
   if (typeof window === "undefined") {

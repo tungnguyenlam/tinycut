@@ -11,10 +11,11 @@ use tinycut_core_domain::{
     CloudBoostTaskKind, CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, InferenceBackend,
     JobProgressEvent, MediaRef, ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript,
 };
-use tinycut_core_domain::Project;
+use tinycut_core_domain::{LabelCorrectionFeedback, Project};
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
-    EditDiff, TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
+    EditDiff, LabelCorrectionTelemetryBatch, TextDiffTelemetryBatch, VisionHardNegativeRequest,
+    VisionHardNegativeUploadResponse,
 };
 #[cfg(feature = "cloud-boost")]
 use tinycut_media_engine::{AudioProxySpec, FfmpegMediaExtractor, MediaExtractor, VideoProxySpec};
@@ -156,6 +157,31 @@ pub fn can_send_telemetry(user_opted_in: bool, project: &Project) -> bool {
     user_opted_in && project.allow_cloud_or_telemetry().is_ok()
 }
 
+/// On-device PII scrubber for manual label corrections across all features.
+/// Always compiled in so every build enforces PII redaction before storage or upload.
+pub fn scrub_label_correction(feedback: &LabelCorrectionFeedback) -> LabelCorrectionFeedback {
+    LabelCorrectionFeedback {
+        id: feedback.id,
+        feature: feedback.feature,
+        correction: feedback.correction,
+        machine_label: feedback.machine_label.as_deref().map(scrub_pii),
+        user_label: feedback.user_label.as_deref().map(scrub_pii),
+        machine_text: feedback.machine_text.as_deref().map(scrub_pii),
+        user_text: feedback.user_text.as_deref().map(scrub_pii),
+        machine_bbox: feedback.machine_bbox,
+        user_bbox: feedback.user_bbox,
+        machine_start_ms: feedback.machine_start_ms,
+        machine_end_ms: feedback.machine_end_ms,
+        user_start_ms: feedback.user_start_ms,
+        user_end_ms: feedback.user_end_ms,
+        model_version: feedback.model_version.clone(),
+        machine_confidence: feedback.machine_confidence,
+        locale: feedback.locale.clone(),
+        content_domain: feedback.content_domain.clone(),
+        created_at_unix: feedback.created_at_unix,
+    }
+}
+
 /// Endpoint configuration for connecting the open-source client to a compatible
 /// `/v1/*` TinyCut API server (hosted or self-hosted).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,6 +311,31 @@ pub fn build_scrubbed_text_diff_batch(
     })
 }
 
+/// Scrubs and packages opt-in manual label corrections into a wire-ready
+/// `LabelCorrectionTelemetryBatch`.
+/// Returns `None` if the user has opted out, the project is NDA-locked, or `corrections` is empty.
+#[cfg(feature = "telemetry")]
+pub fn build_scrubbed_label_correction_batch(
+    user_opted_in: bool,
+    project: &Project,
+    anonymous_client_id: impl Into<String>,
+    app_version: impl Into<String>,
+    corrections: &[LabelCorrectionFeedback],
+) -> Option<LabelCorrectionTelemetryBatch> {
+    if !can_send_telemetry(user_opted_in, project) || corrections.is_empty() {
+        return None;
+    }
+
+    let scrubbed = corrections.iter().map(scrub_label_correction).collect();
+    Some(LabelCorrectionTelemetryBatch {
+        anonymous_client_id: anonymous_client_id.into(),
+        app_version: app_version.into(),
+        locale: project.locale.clone(),
+        content_domain: project.content_domain.clone(),
+        corrections: scrubbed,
+    })
+}
+
 /// Strictly opt-in HTTP client for TinyCut's open `/v1/telemetry/*` contract.
 /// Never sends anything unless the caller explicitly invokes it and passes NDA + opt-in checks.
 #[cfg(feature = "telemetry")]
@@ -328,6 +379,41 @@ impl TelemetryClient {
         if !resp.status().is_success() {
             return Err(DomainError::Inference(format!(
                 "telemetry submit {url} returned HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Submits a locally PII-scrubbed manual label-correction batch to
+    /// `POST /v1/telemetry/label-corrections`.
+    pub async fn submit_label_correction_batch(
+        &self,
+        batch: &LabelCorrectionTelemetryBatch,
+    ) -> DomainResult<()> {
+        if batch.corrections.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(batch).map_err(|e| {
+            DomainError::Inference(format!("failed serializing label correction batch: {e}"))
+        })?;
+        let url = self.endpoint.endpoint("/v1/telemetry/label-corrections");
+        let resp = with_optional_auth(
+            self.client
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(body),
+            self.endpoint.auth_token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            DomainError::Inference(format!("label correction telemetry submit failed: {e}"))
+        })?;
+
+        if !resp.status().is_success() {
+            return Err(DomainError::Inference(format!(
+                "label correction submit {url} returned HTTP {}",
                 resp.status()
             )));
         }
@@ -1398,5 +1484,131 @@ mod tests {
 
         api_server.await.unwrap();
         stream_server.abort();
+    }
+
+    #[test]
+    fn scrub_label_correction_redacts_pii_in_text_fields() {
+        use tinycut_core_domain::{CorrectionKind, FeatureArea};
+
+        let raw = LabelCorrectionFeedback {
+            id: Uuid::new_v4(),
+            feature: FeatureArea::SpokenPii,
+            correction: CorrectionKind::MissingLabel,
+            machine_label: None,
+            user_label: Some("Phone #".into()),
+            machine_text: Some("Call 0901 234 567 or minh@tinycut.dev".into()),
+            user_text: Some("Key is sk-1234567890abcdef".into()),
+            machine_bbox: None,
+            user_bbox: None,
+            machine_start_ms: Some(1_000),
+            machine_end_ms: Some(3_000),
+            user_start_ms: Some(1_000),
+            user_end_ms: Some(3_000),
+            model_version: Some("regex-spoken-pii-v1".into()),
+            machine_confidence: None,
+            locale: "en-US".into(),
+            content_domain: Some("vlog".into()),
+            created_at_unix: 1_700_000_000,
+        };
+        let scrubbed = scrub_label_correction(&raw);
+        assert_eq!(scrubbed.user_label.as_deref(), Some("Phone #"));
+        assert_eq!(
+            scrubbed.machine_text.as_deref(),
+            Some("Call [REDACTED_NUMBER] or [REDACTED_EMAIL]")
+        );
+        assert_eq!(
+            scrubbed.user_text.as_deref(),
+            Some("Key is [REDACTED_KEY]")
+        );
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn label_correction_batch_respects_opt_out_nda_and_submits_scrubbed() {
+        use tinycut_core_domain::{CorrectionKind, FeatureArea};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let fb = LabelCorrectionFeedback {
+            id: Uuid::new_v4(),
+            feature: FeatureArea::Subtitles,
+            correction: CorrectionKind::FalseLabel,
+            machine_label: Some("asr_segment".into()),
+            user_label: None,
+            machine_text: Some("reach alice@example.com".into()),
+            user_text: None,
+            machine_bbox: None,
+            user_bbox: None,
+            machine_start_ms: Some(200),
+            machine_end_ms: Some(900),
+            user_start_ms: None,
+            user_end_ms: None,
+            model_version: Some("whisper-base-q5_1".into()),
+            machine_confidence: None,
+            locale: "en-US".into(),
+            content_domain: None,
+            created_at_unix: 1_700_000_000,
+        };
+
+        let nda_proj = sample_project(true);
+        let open_proj = sample_project(false);
+
+        // Opt-out blocks batch creation even on non-NDA projects.
+        assert!(
+            build_scrubbed_label_correction_batch(
+                false,
+                &open_proj,
+                "anon-1",
+                "0.1.0",
+                std::slice::from_ref(&fb),
+            )
+            .is_none()
+        );
+        // NDA lock blocks batch creation even when opted in.
+        assert!(
+            build_scrubbed_label_correction_batch(
+                true,
+                &nda_proj,
+                "anon-1",
+                "0.1.0",
+                std::slice::from_ref(&fb),
+            )
+            .is_none()
+        );
+
+        let batch = build_scrubbed_label_correction_batch(
+            true,
+            &open_proj,
+            "anon-1",
+            "0.1.0",
+            &[fb],
+        )
+        .unwrap();
+        assert_eq!(
+            batch.corrections[0].machine_text.as_deref(),
+            Some("reach [REDACTED_EMAIL]")
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/v1/telemetry/label-corrections");
+            let parsed: LabelCorrectionTelemetryBatch = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed.corrections.len(), 1);
+            assert_eq!(
+                parsed.corrections[0].machine_text.as_deref(),
+                Some("reach [REDACTED_EMAIL]")
+            );
+            sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
+        client.submit_label_correction_batch(&batch).await.unwrap();
+        server.await.unwrap();
     }
 }

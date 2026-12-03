@@ -451,6 +451,203 @@ export function detectSpokenPii(text: string): string | null {
   return null;
 }
 
+export const SPOKEN_PII_CATEGORIES: string[] = [
+  "Phone #",
+  "Email",
+  "API Key",
+  "ID / Number",
+  "Address / Name",
+  "Sensitive",
+];
+
+export type SpokenPiiSource =
+  | "machine"
+  | "manual_added"
+  | "manual_dismissed"
+  | "none";
+
+export interface ResolvedSpokenPii {
+  kind: string | null;
+  machineKind: string | null;
+  source: SpokenPiiSource;
+}
+
+/**
+ * Resolves the effective Spoken PII label for a segment, applying any user manual override
+ * (dismissing a false positive with `null` or adding/reclassifying a missed PII label).
+ */
+export function resolveSpokenPii(
+  segmentId: string,
+  text: string,
+  overrides: Record<string, string | null>
+): ResolvedSpokenPii {
+  const machineKind = detectSpokenPii(text);
+  if (Object.prototype.hasOwnProperty.call(overrides, segmentId)) {
+    const manual = overrides[segmentId];
+    if (manual === null) {
+      return { kind: null, machineKind, source: "manual_dismissed" };
+    }
+    return { kind: manual, machineKind, source: "manual_added" };
+  }
+  if (machineKind !== null) {
+    return { kind: machineKind, machineKind, source: "machine" };
+  }
+  return { kind: null, machineKind: null, source: "none" };
+}
+
+/**
+ * Client-side mirror of `tinycut_sync_client::scrub_pii` used for browser preview mode
+ * and UI transparency previews. Rust backend always runs `scrub_pii` independently.
+ */
+export function scrubPiiLocal(input: string): string {
+  const trimDelims = (tok: string) =>
+    tok.replace(/^[,.;:)("'`<>[\]{}!?]+|[,.;:)("'`<>[\]{}!?]+$/g, "");
+  const isNumericSeq = (tok: string) => {
+    const t = trimDelims(tok);
+    if (!t || !/^[0-9.\-+()]+$/.test(t)) return false;
+    return /\d/.test(t);
+  };
+  const scrubVal = (trimmed: string): string | null => {
+    const lower = trimmed.toLowerCase();
+    if (
+      lower.startsWith("http://") ||
+      lower.startsWith("https://") ||
+      lower.includes("](http://") ||
+      lower.includes("](https://")
+    ) {
+      return "[REDACTED_URL]";
+    }
+    if (trimmed.includes("@") && trimmed.includes(".")) {
+      return "[REDACTED_EMAIL]";
+    }
+    if (
+      (lower.startsWith("sk-") && trimmed.length >= 12) ||
+      lower.startsWith("pk_live_") ||
+      lower.startsWith("ghp_") ||
+      lower.startsWith("gho_") ||
+      lower.startsWith("aiza") ||
+      lower.startsWith("akia") ||
+      lower.startsWith("xoxb-")
+    ) {
+      return "[REDACTED_KEY]";
+    }
+    const digits = (trimmed.match(/\d/g) ?? []).length;
+    if (digits >= 9) {
+      return "[REDACTED_NUMBER]";
+    }
+    return null;
+  };
+
+  const tokens = input.trim().length > 0 ? input.trim().split(/\s+/) : [];
+  const out: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    if (isNumericSeq(tokens[i])) {
+      let j = i;
+      let totalDigits = 0;
+      while (j < tokens.length && isNumericSeq(tokens[j])) {
+        totalDigits += (tokens[j].match(/\d/g) ?? []).length;
+        j++;
+      }
+      if (totalDigits >= 9) {
+        out.push("[REDACTED_NUMBER]");
+        i = j;
+        continue;
+      }
+    }
+    const tok = tokens[i];
+    const trimmed = trimDelims(tok);
+    const lower = trimmed.toLowerCase();
+    const isUrl =
+      lower.startsWith("http://") ||
+      lower.startsWith("https://") ||
+      lower.includes("](http://") ||
+      lower.includes("](https://");
+    const eqIdx = !isUrl ? trimmed.indexOf("=") : -1;
+    if (eqIdx > 0) {
+      const lhs = trimmed.slice(0, eqIdx);
+      const rhs = trimDelims(trimmed.slice(eqIdx + 1));
+      const redacted = scrubVal(rhs);
+      if (redacted) {
+        out.push(`${lhs}=${redacted}`);
+        i++;
+        continue;
+      }
+    }
+    const redacted = scrubVal(trimmed);
+    out.push(redacted ?? tok);
+    i++;
+  }
+  return out.join(" ");
+}
+
+/**
+ * Adjusts a `RedactionTrack`'s active keyframe span to `[nextStartFrame, nextEndFrame]`,
+ * preserving interior keyframes and interpolating or clamping boundary boxes cleanly.
+ */
+export function adjustTrackFrameRange(
+  track: RedactionTrack,
+  nextStartFrame: number,
+  nextEndFrame: number
+): RedactionTrack {
+  const kfs = [...track.keyframes].sort((a, b) => a.frame_index - b.frame_index);
+  if (kfs.length === 0) return track;
+
+  const start = Math.max(0, Math.round(nextStartFrame));
+  const end = Math.max(start, Math.round(nextEndFrame));
+
+  const sampleAt = (frame: number): { bbox: NormalizedBox; confidence: number } => {
+    if (frame <= kfs[0].frame_index) {
+      return { bbox: { ...kfs[0].bbox }, confidence: kfs[0].confidence };
+    }
+    const last = kfs[kfs.length - 1];
+    if (frame >= last.frame_index) {
+      return { bbox: { ...last.bbox }, confidence: last.confidence };
+    }
+    for (let idx = 1; idx < kfs.length; idx++) {
+      const prev = kfs[idx - 1];
+      const next = kfs[idx];
+      if (frame <= next.frame_index) {
+        if (frame === next.frame_index) {
+          return { bbox: { ...next.bbox }, confidence: next.confidence };
+        }
+        const span = Math.max(1, next.frame_index - prev.frame_index);
+        const t = (frame - prev.frame_index) / span;
+        return {
+          bbox: {
+            x: prev.bbox.x + (next.bbox.x - prev.bbox.x) * t,
+            y: prev.bbox.y + (next.bbox.y - prev.bbox.y) * t,
+            w: prev.bbox.w + (next.bbox.w - prev.bbox.w) * t,
+            h: prev.bbox.h + (next.bbox.h - prev.bbox.h) * t,
+          },
+          confidence: prev.confidence + (next.confidence - prev.confidence) * t,
+        };
+      }
+    }
+    return { bbox: { ...last.bbox }, confidence: last.confidence };
+  };
+
+  if (start === end) {
+    const s = sampleAt(start);
+    return {
+      ...track,
+      keyframes: [{ frame_index: start, bbox: s.bbox, confidence: s.confidence }],
+    };
+  }
+
+  const startSample = sampleAt(start);
+  const endSample = sampleAt(end);
+  const interior = kfs.filter((kf) => kf.frame_index > start && kf.frame_index < end);
+  return {
+    ...track,
+    keyframes: [
+      { frame_index: start, bbox: startSample.bbox, confidence: startSample.confidence },
+      ...interior,
+      { frame_index: end, bbox: endSample.bbox, confidence: endSample.confidence },
+    ],
+  };
+}
+
 // ============================================================================
 // Redaction Track Interpolation + Zero-Leak Padding
 // ============================================================================

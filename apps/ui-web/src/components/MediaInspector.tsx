@@ -34,6 +34,7 @@ export const MediaInspector: Component = () => {
   const [openAsNda, setOpenAsNda] = createSignal(
     state.project().is_nda_private
   );
+  const [showFeedbackAudit, setShowFeedbackAudit] = createSignal(false);
 
   createEffect(() => {
     setPathInput(state.project().media.path);
@@ -441,34 +442,79 @@ export const MediaInspector: Component = () => {
             <div class="tc-group__card">
               <div class="tc-form-row">
                 <div>
-                  <div class="tc-form-row__label">Anonymized diffs</div>
+                  <div class="tc-form-row__label">
+                    Model improvement feedback (opt-in)
+                  </div>
                   <div class="tc-form-row__sub">
-                    PII scrubbed on-device; never sends faces/plates
+                    {state.project().is_nda_private
+                      ? "Blocked while NDA Lock is active."
+                      : state.optInTelemetry()
+                        ? "Opted in — PII-scrubbed manual corrections are queued locally."
+                        : "Opted out — manual edits stay 100% local and are never collected."}
                   </div>
                 </div>
                 <button
                   class={
-                    state.optInTelemetry() && !state.project().is_nda_private
+                    state.canCollectFeedback()
                       ? "tc-switch tc-switch--on"
                       : "tc-switch"
                   }
                   disabled={state.project().is_nda_private}
                   role="switch"
-                  aria-checked={
-                    state.optInTelemetry() && !state.project().is_nda_private
+                  aria-checked={state.canCollectFeedback()}
+                  onClick={() =>
+                    void state.setTelemetryOptIn(!state.optInTelemetry())
                   }
-                  onClick={() => {
-                    const next = !state.optInTelemetry();
-                    state.setOptInTelemetry(next);
-                    state.notify(
-                      "info",
-                      next
-                        ? "Opt-in anonymized text diffs enabled"
-                        : "Telemetry disabled — 100% offline"
-                    );
-                  }}
                 />
               </div>
+
+              <div class="tc-form-row">
+                <div>
+                  <div class="tc-form-row__label">Local feedback queue</div>
+                  <div class="tc-form-row__sub tc-mono">
+                    {state.pendingFeedbackCount()} anonymized correction(s) · zero raw media
+                  </div>
+                </div>
+                <div class="tc-flex-row tc-gap-1">
+                  <Show when={state.recentFeedback().length > 0}>
+                    <button
+                      class="tc-btn tc-btn--ghost tc-btn--sm"
+                      onClick={() =>
+                        setShowFeedbackAudit(!showFeedbackAudit())
+                      }
+                    >
+                      {showFeedbackAudit() ? "Hide" : "Inspect"}
+                    </button>
+                  </Show>
+                  <button
+                    class="tc-btn tc-btn--ghost tc-btn--sm"
+                    disabled={state.pendingFeedbackCount() === 0}
+                    title="Erase all locally queued opt-in feedback"
+                    onClick={() => void state.clearCollectedFeedback()}
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <Show
+                when={showFeedbackAudit() && state.recentFeedback().length > 0}
+              >
+                <div class="tc-feedback-audit">
+                  <For each={state.recentFeedback().slice(0, 8)}>
+                    {(item) => (
+                      <div class="tc-feedback-audit__row tc-mono">
+                        <span class="tc-feedback-audit__tag">
+                          {item.feature} · {item.correction}
+                        </span>
+                        <span class="tc-muted">
+                          {item.machine_label ?? "∅"} → {item.user_label ?? "∅"}
+                        </span>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </Show>
             </div>
           </div>
 

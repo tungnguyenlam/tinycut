@@ -8,18 +8,20 @@ import {
   onMount,
   type Component,
 } from "solid-js";
-import type { EditDiff, TranscriptSegment } from "../bindings";
+import type { TranscriptSegment } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import {
+  SPOKEN_PII_CATEGORIES,
   computeThreeWayDiff,
   countFillersInText,
-  detectSpokenPii,
   formatSegTime,
+  resolveSpokenPii,
   stripFillersText,
 } from "../domainExt";
 import { newUuid, sampleTranscript, useStudio } from "../state";
 import {
   IconClose,
+  IconEdit,
   IconMerge,
   IconPlus,
   IconScissors,
@@ -27,6 +29,7 @@ import {
   IconSparkle,
   IconVolumeOff,
 } from "./Icons";
+import { ManualEditBanner } from "./ManualEditBanner";
 
 /**
  * Vietnamese-IME-safe textarea (Telex/VNI/IBus/macOS IME).
@@ -261,7 +264,15 @@ export const SubtitlesInspector: Component = () => {
     segments().reduce((acc, s) => acc + countFillersInText(s.text), 0)
   );
   const piiCount = createMemo(
-    () => segments().filter((s) => detectSpokenPii(s.text) !== null).length
+    () =>
+      segments().filter(
+        (s) =>
+          resolveSpokenPii(s.id, s.text, state.spokenPiiOverrides()).kind !==
+          null
+      ).length
+  );
+  const [newPiiCategory, setNewPiiCategory] = createSignal<string>(
+    SPOKEN_PII_CATEGORIES[0]
   );
 
   const expandedId = createMemo(() => {
@@ -293,6 +304,7 @@ export const SubtitlesInspector: Component = () => {
         state.pushUndo();
         state.setTranscript(t);
         state.setBeepedSegments(new Set<string>());
+        state.setSpokenPiiOverrides({});
         state.setSelectedSegmentId(t.segments[0]?.id ?? null);
         state.notify("success", "Local Whisper + Glossary cleanup complete");
       } else {
@@ -300,6 +312,7 @@ export const SubtitlesInspector: Component = () => {
         const t = sampleTranscript();
         state.setTranscript(t);
         state.setBeepedSegments(new Set<string>());
+        state.setSpokenPiiOverrides({});
         state.setSelectedSegmentId(t.segments[0]?.id ?? null);
         state.notify(
           "success",
@@ -315,7 +328,7 @@ export const SubtitlesInspector: Component = () => {
     }
   }
 
-  function onAddSegment(): void {
+  function onAddSegment(recordAsMissing = false): void {
     const dur = Math.max(500, state.project().media.duration_ms);
     const startMs = Math.max(
       0,
@@ -339,6 +352,18 @@ export const SubtitlesInspector: Component = () => {
     }));
     state.setSelectedSegmentId(newSeg.id);
     state.seekMs(startMs);
+    if (recordAsMissing || state.subtitlesManualEdit()) {
+      state.recordLabelCorrection({
+        feature: "subtitles",
+        correction: "missing_label",
+        machine_label: null,
+        user_label: "subtitle_segment",
+        user_text: newSeg.text,
+        user_start_ms: startMs,
+        user_end_ms: endMs,
+        model_version: state.transcript().asr_model_version,
+      });
+    }
     state.notify("info", `Added subtitle at ${formatSegTime(startMs)}`);
   }
 
@@ -407,10 +432,12 @@ export const SubtitlesInspector: Component = () => {
   const visibleSegmentIds = createMemo(() => {
     const q = filterQ();
     const onlyPii = state.subOnlyPii();
+    const overrides = state.spokenPiiOverrides();
     return segments()
       .filter((seg) => {
         if (q && !seg.text.toLowerCase().includes(q)) return false;
-        if (onlyPii && detectSpokenPii(seg.text) === null) return false;
+        if (onlyPii && resolveSpokenPii(seg.id, seg.text, overrides).kind === null)
+          return false;
         return true;
       })
       .map((seg) => seg.id);
@@ -425,10 +452,25 @@ export const SubtitlesInspector: Component = () => {
         </div>
         <div class="tc-flex-row tc-gap-1">
           <button
+            class={
+              state.subtitlesManualEdit()
+                ? "tc-btn tc-btn--sm tc-btn--active"
+                : "tc-btn tc-btn--ghost tc-btn--sm"
+            }
+            aria-pressed={state.subtitlesManualEdit()}
+            title="Toggle Manual Edit Mode to add missing subtitles/PII or dismiss false machine labels"
+            onClick={() =>
+              state.setSubtitlesManualEdit(!state.subtitlesManualEdit())
+            }
+          >
+            <IconEdit />
+            Manual
+          </button>
+          <button
             class="tc-btn tc-btn--ghost tc-btn--sm"
             disabled={busy()}
             title="Insert new subtitle segment at current playhead"
-            onClick={onAddSegment}
+            onClick={() => onAddSegment(false)}
           >
             <IconPlus />
             Add
@@ -451,6 +493,22 @@ export const SubtitlesInspector: Component = () => {
           </button>
         </div>
       </div>
+
+      <Show when={state.subtitlesManualEdit()}>
+        <ManualEditBanner
+          hint="Add missed lines, dismiss false machine subtitles, or flag/clear Spoken PII labels."
+          actions={
+            <button
+              class="tc-btn tc-btn--sm"
+              disabled={busy()}
+              onClick={() => onAddSegment(true)}
+            >
+              <IconPlus />
+              Add Missing Line at Playhead
+            </button>
+          }
+        />
+      </Show>
 
       <div class="tc-insp-toolbar">
         <div class="tc-search-wrap">
@@ -546,8 +604,11 @@ export const SubtitlesInspector: Component = () => {
             const seg = () => entry()?.seg ?? fallbackSeg;
             const idx = () => entry()?.idx ?? 0;
             const isExpanded = () => expandedId() === segId;
-            const piiKind = () => detectSpokenPii(seg().text);
+            const piiInfo = () =>
+              resolveSpokenPii(segId, seg().text, state.spokenPiiOverrides());
+            const piiKind = () => piiInfo().kind;
             const isBeeped = () => state.beepedSegments().has(segId);
+            const isManualSeg = () => seg().raw_asr.trim().length === 0;
             const hasLlmChange = () =>
               seg().raw_asr.trim() !== seg().text.trim();
             const canMerge = () => idx() + 1 < segments().length;
@@ -765,12 +826,21 @@ export const SubtitlesInspector: Component = () => {
                         </Show>
 
                         <button
-                          class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
-                          title="Delete segment"
+                          class={
+                            state.subtitlesManualEdit() && !isManualSeg()
+                              ? "tc-btn tc-btn--danger tc-btn--sm"
+                              : "tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                          }
+                          title={
+                            state.subtitlesManualEdit() && !isManualSeg()
+                              ? "Mark false machine subtitle & remove"
+                              : "Delete segment"
+                          }
                           onClick={(e) => {
                             e.stopPropagation();
                             const targetIdx = idx();
-                            const deletedId = seg().id;
+                            const cur = seg();
+                            const deletedId = cur.id;
                             const currentList = segments();
                             const nextSelected =
                               currentList[targetIdx + 1]?.id ??
@@ -782,6 +852,14 @@ export const SubtitlesInspector: Component = () => {
                               nextBeep.delete(deletedId);
                               state.setBeepedSegments(nextBeep);
                             }
+                            state.setSpokenPiiOverrides((prev) => {
+                              if (!Object.prototype.hasOwnProperty.call(prev, deletedId)) {
+                                return prev;
+                              }
+                              const next = { ...prev };
+                              delete next[deletedId];
+                              return next;
+                            });
                             state.setTranscript((tr) => ({
                               ...tr,
                               segments: tr.segments.filter((s) => s.id !== deletedId),
@@ -789,13 +867,30 @@ export const SubtitlesInspector: Component = () => {
                             if (state.selectedSegmentId() === deletedId) {
                               state.setSelectedSegmentId(nextSelected);
                             }
+                            if (cur.raw_asr.trim().length > 0) {
+                              state.recordLabelCorrection({
+                                feature: "subtitles",
+                                correction: "false_label",
+                                machine_label: "asr_segment",
+                                user_label: null,
+                                machine_text: cur.raw_asr,
+                                machine_start_ms: cur.start_ms,
+                                machine_end_ms: cur.end_ms,
+                                model_version: state.transcript().asr_model_version,
+                              });
+                            }
                             state.notify(
                               "warning",
-                              "Deleted segment — Ctrl/⌘+Z to undo"
+                              state.subtitlesManualEdit() && cur.raw_asr.trim().length > 0
+                                ? "Marked false subtitle & removed — Ctrl/⌘+Z to undo"
+                                : "Deleted segment — Ctrl/⌘+Z to undo"
                             );
                           }}
                         >
                           <IconClose />
+                          <Show when={state.subtitlesManualEdit() && !isManualSeg()}>
+                            <span>False</span>
+                          </Show>
                         </button>
                       </div>
                     </div>
@@ -816,7 +911,8 @@ export const SubtitlesInspector: Component = () => {
                           );
                           return;
                         }
-                        const targetId = seg().id;
+                        const cur = seg();
+                        const targetId = cur.id;
                         state.pushUndo();
                         state.setTranscript((tr) => ({
                           ...tr,
@@ -828,9 +924,21 @@ export const SubtitlesInspector: Component = () => {
                             )
                             .sort((a, b) => a.start_ms - b.start_ms),
                         }));
+                        state.recordLabelCorrection({
+                          feature: "subtitles",
+                          correction: "adjusted_bounds",
+                          machine_label: "asr_segment",
+                          user_label: "subtitle_segment",
+                          machine_start_ms: cur.start_ms,
+                          machine_end_ms: cur.end_ms,
+                          user_start_ms: nextStart,
+                          user_end_ms: nextEnd,
+                          model_version: state.transcript().asr_model_version,
+                        });
                       }}
                       onCommitSpeaker={(nextSpeaker) => {
-                        const targetId = seg().id;
+                        const cur = seg();
+                        const targetId = cur.id;
                         state.pushUndo();
                         state.setTranscript((tr) => ({
                           ...tr,
@@ -840,8 +948,188 @@ export const SubtitlesInspector: Component = () => {
                               : s
                           ),
                         }));
+                        state.recordLabelCorrection({
+                          feature: "subtitles",
+                          correction: "text_fix",
+                          machine_label: cur.speaker,
+                          user_label: nextSpeaker,
+                          machine_start_ms: cur.start_ms,
+                          machine_end_ms: cur.end_ms,
+                          model_version: state.transcript().asr_model_version,
+                        });
                       }}
                     />
+
+                    {/* Spoken PII Manual Label Correction Controls */}
+                    <Show
+                      when={
+                        state.subtitlesManualEdit() || piiInfo().source !== "none"
+                      }
+                    >
+                      <div
+                        class="tc-pii-editor"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div class="tc-flex-between">
+                          <span class="tc-pii-editor__status">
+                            <Show
+                              when={piiInfo().source === "machine"}
+                              fallback={
+                                <Show
+                                  when={piiInfo().source === "manual_added"}
+                                  fallback={
+                                    <Show
+                                      when={
+                                        piiInfo().source === "manual_dismissed"
+                                      }
+                                      fallback={
+                                        <span>Spoken PII: None detected</span>
+                                      }
+                                    >
+                                      <span>
+                                        Dismissed false PII (AI:{" "}
+                                        {piiInfo().machineKind})
+                                      </span>
+                                    </Show>
+                                  }
+                                >
+                                  <span>
+                                    Manual PII: <strong>{piiInfo().kind}</strong>
+                                  </span>
+                                </Show>
+                              }
+                            >
+                              <span>
+                                AI Spoken PII:{" "}
+                                <strong>{piiInfo().machineKind}</strong>
+                              </span>
+                            </Show>
+                          </span>
+
+                          <div class="tc-flex-row tc-gap-1">
+                            <Show when={piiInfo().source === "machine"}>
+                              <button
+                                class="tc-btn tc-btn--danger tc-btn--sm"
+                                title="Dismiss false machine Spoken PII detection"
+                                onClick={() => {
+                                  const cur = seg();
+                                  const machineKind = piiInfo().machineKind;
+                                  state.pushUndo();
+                                  state.setSpokenPiiOverrides((prev) => ({
+                                    ...prev,
+                                    [cur.id]: null,
+                                  }));
+                                  state.recordLabelCorrection({
+                                    feature: "spoken_pii",
+                                    correction: "false_label",
+                                    machine_label: machineKind,
+                                    user_label: null,
+                                    machine_text: cur.text,
+                                    machine_start_ms: cur.start_ms,
+                                    machine_end_ms: cur.end_ms,
+                                    model_version: "spoken-pii-detector-v1",
+                                  });
+                                  state.notify(
+                                    "info",
+                                    `Marked Spoken PII (${machineKind}) as false positive`
+                                  );
+                                }}
+                              >
+                                Not PII (False)
+                              </button>
+                            </Show>
+
+                            <Show
+                              when={
+                                piiInfo().source === "manual_dismissed" ||
+                                piiInfo().source === "manual_added"
+                              }
+                            >
+                              <button
+                                class="tc-btn tc-btn--ghost tc-btn--sm"
+                                title="Clear manual Spoken PII override"
+                                onClick={() => {
+                                  const cur = seg();
+                                  state.pushUndo();
+                                  state.setSpokenPiiOverrides((prev) => {
+                                    const next = { ...prev };
+                                    delete next[cur.id];
+                                    return next;
+                                  });
+                                  state.notify(
+                                    "info",
+                                    "Restored automatic Spoken PII label"
+                                  );
+                                }}
+                              >
+                                {piiInfo().source === "manual_dismissed"
+                                  ? "Restore"
+                                  : "Clear"}
+                              </button>
+                            </Show>
+                          </div>
+                        </div>
+
+                        <Show when={state.subtitlesManualEdit()}>
+                          <div class="tc-flex-row tc-gap-1 tc-pii-editor__form">
+                            <select
+                              class="tc-select tc-grow"
+                              aria-label="Spoken PII Category"
+                              value={newPiiCategory()}
+                              onFocus={() => state.setEditingText(true)}
+                              onBlur={() => state.setEditingText(false)}
+                              onChange={(e) =>
+                                setNewPiiCategory(e.currentTarget.value)
+                              }
+                            >
+                              <For each={SPOKEN_PII_CATEGORIES}>
+                                {(cat) => <option value={cat}>{cat}</option>}
+                              </For>
+                            </select>
+                            <button
+                              class="tc-btn tc-btn--sm"
+                              title="Flag missed Spoken PII or correct its category"
+                              onClick={() => {
+                                const cur = seg();
+                                const cat = newPiiCategory();
+                                const prevKind = piiInfo().kind;
+                                const machineKind = piiInfo().machineKind;
+                                state.pushUndo();
+                                state.setSpokenPiiOverrides((prev) => ({
+                                  ...prev,
+                                  [cur.id]: cat,
+                                }));
+                                state.recordLabelCorrection({
+                                  feature: "spoken_pii",
+                                  correction:
+                                    machineKind !== null
+                                      ? "reclassified_label"
+                                      : "missing_label",
+                                  machine_label: machineKind ?? prevKind,
+                                  user_label: cat,
+                                  machine_text: cur.text,
+                                  machine_start_ms: cur.start_ms,
+                                  machine_end_ms: cur.end_ms,
+                                  user_start_ms: cur.start_ms,
+                                  user_end_ms: cur.end_ms,
+                                  model_version: "spoken-pii-detector-v1",
+                                });
+                                state.notify(
+                                  "success",
+                                  machineKind !== null
+                                    ? `Relabeled Spoken PII to ${cat}`
+                                    : `Flagged missed Spoken PII (${cat})`
+                                );
+                              }}
+                            >
+                              {piiInfo().kind !== null
+                                ? "Relabel PII"
+                                : "Flag Missed PII"}
+                            </button>
+                          </div>
+                        </Show>
+                      </div>
+                    </Show>
 
                     <ImeSafeTextarea
                       value={seg().text}
@@ -870,24 +1158,29 @@ export const SubtitlesInspector: Component = () => {
                         const cur = seg();
                         if (
                           changedSinceFocus &&
-                          finalVal.trim() !== cur.raw_asr.trim() &&
-                          isTauriRuntime() &&
-                          !state.isDemoMedia()
+                          finalVal.trim() !== cur.raw_asr.trim()
                         ) {
-                          const diff: EditDiff = {
-                            raw_asr: cur.raw_asr,
-                            llm_draft: cur.llm_draft,
-                            user_final: finalVal,
-                            edit_type: "word_fix",
-                            audio_clip_ref: null,
-                          };
-                          void commands
-                            .recordEditDiff(
-                              state.project(),
-                              diff,
-                              state.optInTelemetry()
-                            )
-                            .catch(() => {});
+                          state.recordLabelCorrection({
+                            feature: "subtitles",
+                            correction:
+                              cur.raw_asr.trim().length === 0
+                                ? "missing_label"
+                                : "text_fix",
+                            machine_label:
+                              cur.raw_asr.trim().length > 0
+                                ? "asr_segment"
+                                : null,
+                            user_label: "subtitle_segment",
+                            machine_text: cur.llm_draft ?? cur.raw_asr,
+                            user_text: finalVal,
+                            machine_start_ms: cur.start_ms,
+                            machine_end_ms: cur.end_ms,
+                            user_start_ms: cur.start_ms,
+                            user_end_ms: cur.end_ms,
+                            model_version:
+                              state.transcript().llm_model_version ??
+                              state.transcript().asr_model_version,
+                          });
                         }
                       }}
                     />

@@ -7,9 +7,10 @@ use tinycut_ai_audio::{
     LocalAudioEngine, compute_keep_ranges, detect_repeated_takes, remap_transcript_for_cuts,
 };
 use tinycut_core_domain::{
-    AudioRedactRange, CutSpan, EditDiff, GlossaryEntry, InferenceMode, JobProgressUpdate, MediaRef,
-    ModelInstallStatus, ModelType, Project, ProjectWorkspaceState, RedactionTrack, ShieldConfig,
-    Transcript, WhitelistedFaceInfo,
+    AudioRedactRange, CutSpan, EditDiff, GlossaryEntry, InferenceMode, JobProgressUpdate,
+    LabelCorrectionFeedback, MediaRef, ModelInstallStatus, ModelType, Project,
+    ProjectWorkspaceState, RedactionTrack, ShieldConfig, TelemetryStatus, Transcript,
+    WhitelistedFaceInfo,
 };
 use tinycut_export_engine::{
     export_ass, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml, export_premiere_xml,
@@ -20,7 +21,7 @@ use tinycut_gpu_compositor::{CompositorFrameTask, create_best_compositor};
 use tinycut_local_store::{GlossaryStore, SqliteStore, WhitelistedFace};
 use tinycut_media_engine::{FfmpegMediaExtractor, MediaExtractor};
 use tinycut_model_hub::ModelManager;
-use tinycut_sync_client::scrub_pii;
+use tinycut_sync_client::{scrub_label_correction, scrub_pii};
 use tinycut_vision_shield::{
     LocalVisionEngine, apply_zero_leak_padding, interpolate_boxes_for_frame,
 };
@@ -1039,6 +1040,86 @@ fn delete_whitelisted_face(
         .map_err(|e| e.to_string())
 }
 
+fn build_telemetry_status(store: &SqliteStore) -> Result<TelemetryStatus, String> {
+    let opt_in = store.get_telemetry_opt_in().map_err(|e| e.to_string())?;
+    let pending_text_diffs = store
+        .pending_telemetry_count()
+        .map_err(|e| e.to_string())? as u32;
+    let pending_label_corrections = store
+        .pending_label_correction_count()
+        .map_err(|e| e.to_string())? as u32;
+    Ok(TelemetryStatus {
+        opt_in,
+        pending_text_diffs,
+        pending_label_corrections,
+        total_pending: pending_text_diffs.saturating_add(pending_label_corrections),
+    })
+}
+
+fn record_label_correction_impl(
+    store: &SqliteStore,
+    project: &Project,
+    feedback: &LabelCorrectionFeedback,
+    opt_in_telemetry: bool,
+) -> Result<bool, String> {
+    let persisted_opt_in = store.get_telemetry_opt_in().map_err(|e| e.to_string())?;
+    if !opt_in_telemetry || !persisted_opt_in {
+        return Ok(false);
+    }
+    project
+        .allow_cloud_or_telemetry()
+        .map_err(|e| e.to_string())?;
+    let scrubbed = scrub_label_correction(feedback);
+    store
+        .enqueue_label_correction(&scrubbed)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn get_telemetry_status(state: State<'_, AppState>) -> Result<TelemetryStatus, String> {
+    build_telemetry_status(&state.store)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn set_telemetry_opt_in(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<TelemetryStatus, String> {
+    state
+        .store
+        .set_telemetry_opt_in(enabled)
+        .map_err(|e| e.to_string())?;
+    build_telemetry_status(&state.store)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn record_label_correction(
+    state: State<'_, AppState>,
+    project: Project,
+    feedback: LabelCorrectionFeedback,
+    opt_in_telemetry: bool,
+) -> Result<bool, String> {
+    record_label_correction_impl(&state.store, &project, &feedback, opt_in_telemetry)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn list_pending_label_corrections(
+    state: State<'_, AppState>,
+    limit: u32,
+) -> Result<Vec<LabelCorrectionFeedback>, String> {
+    let clamped = (limit as usize).clamp(1, 200);
+    state
+        .store
+        .list_pending_label_corrections(clamped)
+        .map(|rows| rows.into_iter().map(|(_, item)| item).collect())
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 #[specta::specta]
 fn record_edit_diff(
@@ -1047,7 +1128,11 @@ fn record_edit_diff(
     diff: EditDiff,
     opt_in_telemetry: bool,
 ) -> Result<bool, String> {
-    if !opt_in_telemetry {
+    let persisted_opt_in = state
+        .store
+        .get_telemetry_opt_in()
+        .map_err(|e| e.to_string())?;
+    if !opt_in_telemetry || !persisted_opt_in {
         return Ok(false);
     }
     // Enforce NDA lock server-side in Rust so NDA projects can never enqueue telemetry.
@@ -1071,21 +1156,21 @@ fn record_edit_diff(
 #[tauri::command]
 #[specta::specta]
 fn pending_telemetry_count(state: State<'_, AppState>) -> Result<u32, String> {
-    state
-        .store
-        .pending_telemetry_count()
-        .map(|n| n as u32)
-        .map_err(|e| e.to_string())
+    build_telemetry_status(&state.store).map(|s| s.total_pending)
 }
 
 #[tauri::command]
 #[specta::specta]
 fn clear_telemetry_queue(state: State<'_, AppState>) -> Result<u32, String> {
-    state
+    let text_cleared = state
         .store
         .clear_telemetry_queue()
-        .map(|n| n as u32)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())? as u32;
+    let label_cleared = state
+        .store
+        .clear_label_correction_queue()
+        .map_err(|e| e.to_string())? as u32;
+    Ok(text_cleared.saturating_add(label_cleared))
 }
 
 #[tauri::command]
@@ -1136,6 +1221,10 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             whitelist_face_from_track,
             list_whitelisted_faces,
             delete_whitelisted_face,
+            get_telemetry_status,
+            set_telemetry_opt_in,
+            record_label_correction,
+            list_pending_label_corrections,
             record_edit_diff,
             pending_telemetry_count,
             clear_telemetry_queue,
@@ -1190,6 +1279,80 @@ mod tests {
         assert!(content.contains("saveWorkspaceState") || content.contains("save_workspace_state"));
         assert!(content.contains("whitelistFaceFromTrack") || content.contains("whitelist_face_from_track"));
         assert!(content.contains("pickMediaFile") || content.contains("pick_media_file"));
+        assert!(content.contains("recordLabelCorrection") || content.contains("record_label_correction"));
+        assert!(content.contains("setTelemetryOptIn") || content.contains("set_telemetry_opt_in"));
+    }
+
+    #[test]
+    fn label_correction_respects_opt_out_nda_and_scrubs_pii() {
+        use tinycut_core_domain::{CorrectionKind, FeatureArea};
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let make_project = |nda: bool| Project {
+            id: Uuid::new_v4(),
+            title: "Test".into(),
+            media: MediaRef {
+                id: Uuid::new_v4(),
+                path: "/tmp/test.mp4".into(),
+                duration_ms: 10_000,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+            },
+            is_nda_private: nda,
+            inference_mode: InferenceMode::Local,
+            locale: "en-US".into(),
+            content_domain: Some("vlog".into()),
+        };
+        let fb = LabelCorrectionFeedback {
+            id: Uuid::new_v4(),
+            feature: FeatureArea::SpokenPii,
+            correction: CorrectionKind::MissingLabel,
+            machine_label: None,
+            user_label: Some("Phone #".into()),
+            machine_text: Some("My number is 0901 234 567".into()),
+            user_text: None,
+            machine_bbox: None,
+            user_bbox: None,
+            machine_start_ms: Some(1_000),
+            machine_end_ms: Some(2_500),
+            user_start_ms: Some(1_000),
+            user_end_ms: Some(2_500),
+            model_version: Some("regex-v1".into()),
+            machine_confidence: None,
+            locale: "en-US".into(),
+            content_domain: Some("vlog".into()),
+            created_at_unix: 1_700_000_000,
+        };
+
+        let open_proj = make_project(false);
+        let nda_proj = make_project(true);
+
+        // Default is opted out: even if caller passes true, persisted opt_in=false blocks collection.
+        assert!(!record_label_correction_impl(&store, &open_proj, &fb, true).unwrap());
+        assert_eq!(build_telemetry_status(&store).unwrap().total_pending, 0);
+
+        // Opt in: NDA project still blocked.
+        store.set_telemetry_opt_in(true).unwrap();
+        assert!(record_label_correction_impl(&store, &nda_proj, &fb, true).is_err());
+        assert_eq!(build_telemetry_status(&store).unwrap().total_pending, 0);
+
+        // Opt in + non-NDA: recorded and PII-scrubbed.
+        assert!(record_label_correction_impl(&store, &open_proj, &fb, true).unwrap());
+        let status = build_telemetry_status(&store).unwrap();
+        assert!(status.opt_in);
+        assert_eq!(status.pending_label_corrections, 1);
+        assert_eq!(status.total_pending, 1);
+        let queued = store.list_pending_label_corrections(10).unwrap();
+        assert_eq!(
+            queued[0].1.machine_text.as_deref(),
+            Some("My number is [REDACTED_NUMBER]")
+        );
+
+        // Opt out again: stops collecting immediately.
+        store.set_telemetry_opt_in(false).unwrap();
+        assert!(!record_label_correction_impl(&store, &open_proj, &fb, true).unwrap());
+        assert_eq!(build_telemetry_status(&store).unwrap().total_pending, 1);
     }
 
     #[test]

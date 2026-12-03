@@ -2505,3 +2505,231 @@ textarea:focus-visible {
   align-items: center;
   gap: 6px;
 }
+
+/* ==========================================================================
+   Per-Feature Manual Edit Mode & Opt-In Feedback Consent Controls
+   ========================================================================== */
+.tc-manual-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--accent-tint);
+  border-bottom: 1px solid var(--sep);
+}
+
+.tc-manual-bar__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  flex-wrap: wrap;
+}
+
+.tc-manual-bar__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--t-xs);
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.tc-manual-bar__hint {
+  font-size: var(--t-xs);
+  color: var(--fg-2);
+  line-height: 1.35;
+}
+
+.tc-manual-bar__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tc-feedback-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--r-full);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--fg-2);
+  background: var(--bg-raised);
+  border: 1px solid var(--stroke);
+  white-space: nowrap;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.tc-feedback-pill:hover {
+  border-color: var(--stroke-strong);
+  color: var(--fg-1);
+}
+
+.tc-feedback-pill--on {
+  color: var(--success);
+  background: var(--success-tint);
+  border-color: rgba(48, 209, 88, 0.35);
+}
+
+.tc-feedback-pill--nda {
+  color: var(--warning);
+  background: var(--warning-tint);
+  border-color: rgba(255, 159, 10, 0.35);
+}
+
+.tc-manual-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--r-xs);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--fg-2);
+  background: var(--bg-sunken);
+  border: 1px solid var(--sep);
+}
+
+.tc-pii-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--bg-sunken);
+  border: 1px solid var(--sep);
+}
+
+.tc-pii-editor__status {
+  font-size: var(--t-xs);
+  color: var(--fg-2);
+}
+
+.tc-pii-editor__form {
+  width: 100%;
+}
+
+.tc-track-manual-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--sep);
+}
+
+.tc-track-manual-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tc-track-manual-box .tc-timing-row {
+  grid-template-columns: 1fr 1fr;
+}
+
+/* Smart Auto-Cut Manual Edit Bar (Timeline) */
+.tc-cut-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: 4px 10px;
+  background: var(--accent-tint);
+  border-bottom: 1px solid var(--sep);
+  min-height: 30px;
+  overflow-x: auto;
+}
+
+.tc-cut-bar__group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.tc-cut-bar__hint {
+  font-size: var(--t-xs);
+  white-space: nowrap;
+}
+
+.tc-cut-bar__field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--fg-2);
+}
+
+.tc-cut-bar__field .tc-timing-input {
+  width: 60px;
+}
+
+.tc-tl-lane--cut-draw {
+  cursor: crosshair;
+}
+
+.tc-tl-cut-preview {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 5;
+  background: rgba(10, 132, 255, 0.22);
+  border: 1.5px dashed var(--accent);
+  pointer-events: none;
+}
+
+.tc-tl-cut-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: ew-resize;
+  z-index: 6;
+  background: rgba(10, 132, 255, 0.28);
+}
+
+.tc-tl-cut-handle:hover {
+  background: var(--accent);
+}
+
+.tc-tl-cut-handle--left {
+  left: 0;
+}
+
+.tc-tl-cut-handle--right {
+  right: 0;
+}
+
+/* Local Feedback Audit Preview (Privacy Firewall) */
+.tc-feedback-audit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--sep);
+  background: var(--bg-sunken);
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.tc-feedback-audit__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--fg-2);
+}
+
+.tc-feedback-audit__tag {
+  color: var(--fg-1);
+  font-weight: 500;
+}

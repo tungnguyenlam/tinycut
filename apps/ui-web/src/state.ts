@@ -2,15 +2,20 @@ import { createContext, createSignal, useContext } from "solid-js";
 import type {
   AudioRedactMode,
   AudioRedactRange,
+  CorrectionKind,
   CutSpan,
+  FeatureArea,
   GlossaryEntry,
+  LabelCorrectionFeedback,
   MediaRef,
   ModelInstallStatus,
+  NormalizedBox,
   Project,
   ProjectWorkspaceState,
   RedactionKind,
   RedactionTrack,
   ShieldConfig,
+  SpokenPiiOverride,
   Transcript,
   WhitelistedFaceInfo,
 } from "./bindings";
@@ -23,12 +28,18 @@ import {
   DEMO_TRANSCRIPT_SEEDS,
   DEMO_WAVEFORM_PEAKS,
 } from "./demoAnnotations";
-import { defaultLightweightModels } from "./domainExt";
+import {
+  defaultLightweightModels,
+  frameToMs,
+  scrubPiiLocal,
+} from "./domainExt";
 import {
   applyThemeToDocument,
   commands,
   detectInitialIsLight,
   isTauriRuntime,
+  loadWebTelemetryOptIn,
+  saveWebTelemetryOptIn,
   type JobProgressPayload,
 } from "./bridge";
 
@@ -80,6 +91,25 @@ export interface UndoSnapshot {
   trackVerdicts: Record<number, TrackVerdict>;
   beepedSegments: string[];
   cutSpans: CutSpan[];
+  spokenPiiOverrides: Record<string, string | null>;
+  manualTrackIds: number[];
+}
+
+export interface LabelCorrectionInput {
+  feature: FeatureArea;
+  correction: CorrectionKind;
+  machine_label?: string | null;
+  user_label?: string | null;
+  machine_text?: string | null;
+  user_text?: string | null;
+  machine_bbox?: NormalizedBox | null;
+  user_bbox?: NormalizedBox | null;
+  machine_start_ms?: number | null;
+  machine_end_ms?: number | null;
+  user_start_ms?: number | null;
+  user_end_ms?: number | null;
+  model_version?: string | null;
+  machine_confidence?: number | null;
 }
 
 export function newUuid(): string {
@@ -225,9 +255,19 @@ export function createStudioState() {
   const [subOnlyPii, setSubOnlyPii] = createSignal<boolean>(false);
   const [glossary, setGlossary] = createSignal<GlossaryEntry[]>(sampleGlossary());
   const [beepedSegments, setBeepedSegments] = createSignal<Set<string>>(new Set());
+  const [spokenPiiOverrides, setSpokenPiiOverrides] = createSignal<
+    Record<string, string | null>
+  >({});
   const [audioRedactMode, setAudioRedactMode] = createSignal<AudioRedactMode>("beep");
   const [cutSpans, setCutSpans] = createSignal<CutSpan[]>([]);
+  const [selectedCutIndex, setSelectedCutIndex] = createSignal<number | null>(null);
   const [skipCutsOnPlayback, setSkipCutsOnPlayback] = createSignal<boolean>(false);
+
+  // Per-Feature Manual Edit Modes (for correcting missing or false machine labels)
+  const [subtitlesManualEdit, setSubtitlesManualEdit] = createSignal<boolean>(false);
+  const [shieldManualEdit, setShieldManualEdit] = createSignal<boolean>(false);
+  const [autoCutManualEdit, setAutoCutManualEdit] = createSignal<boolean>(false);
+  const [glossaryManualEdit, setGlossaryManualEdit] = createSignal<boolean>(false);
 
   // Timeline View
   const [timelineZoom, setTimelineZoom] = createSignal<number>(36.0);
@@ -248,10 +288,15 @@ export function createStudioState() {
     sampleTrackVerdicts(demoTracks)
   );
   const [whitelistedFaces, setWhitelistedFaces] = createSignal<WhitelistedFaceInfo[]>([]);
+  const [manualTrackIds, setManualTrackIds] = createSignal<Set<number>>(new Set());
   const [drawingMaskKind, setDrawingMaskKind] = createSignal<RedactionKind | null>(null);
   const [showMasks, setShowMasks] = createSignal<boolean>(true);
   const [showZeroLeakMargin, setShowZeroLeakMargin] = createSignal<boolean>(true);
-  const [optInTelemetry, setOptInTelemetry] = createSignal<boolean>(false);
+  const [optInTelemetry, setOptInTelemetry] = createSignal<boolean>(
+    isTauriRuntime() ? false : loadWebTelemetryOptIn()
+  );
+  const [pendingFeedbackCount, setPendingFeedbackCount] = createSignal<number>(0);
+  const [recentFeedback, setRecentFeedback] = createSignal<LabelCorrectionFeedback[]>([]);
 
   // Export Drawer
   const [exportFormat, setExportFormat] = createSignal<ExportFormat>("srt");
@@ -298,6 +343,8 @@ export function createStudioState() {
       trackVerdicts: { ...trackVerdicts() },
       beepedSegments: Array.from(beepedSegments()),
       cutSpans: structuredClone(cutSpans()),
+      spokenPiiOverrides: { ...spokenPiiOverrides() },
+      manualTrackIds: Array.from(manualTrackIds()),
     };
   }
 
@@ -322,6 +369,9 @@ export function createStudioState() {
     setTrackVerdicts(prev.trackVerdicts);
     setBeepedSegments(new Set(prev.beepedSegments));
     setCutSpans(prev.cutSpans);
+    setSpokenPiiOverrides(prev.spokenPiiOverrides);
+    setManualTrackIds(new Set(prev.manualTrackIds));
+    setSelectedCutIndex(null);
     setDirty(true);
     notify("info", "Undid last edit");
   }
@@ -337,6 +387,9 @@ export function createStudioState() {
     setTrackVerdicts(next.trackVerdicts);
     setBeepedSegments(new Set(next.beepedSegments));
     setCutSpans(next.cutSpans);
+    setSpokenPiiOverrides(next.spokenPiiOverrides);
+    setManualTrackIds(new Set(next.manualTrackIds));
+    setSelectedCutIndex(null);
     setDirty(true);
     notify("info", "Redid edit");
   }
@@ -369,6 +422,194 @@ export function createStudioState() {
       }
     }
     setPlaying(!now);
+  }
+
+  function canCollectFeedback(): boolean {
+    return optInTelemetry() && !project().is_nda_private;
+  }
+
+  async function refreshTelemetryStatus(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      const [status, list] = await Promise.all([
+        commands.getTelemetryStatus(),
+        commands.listPendingLabelCorrections(25),
+      ]);
+      setOptInTelemetry(status.opt_in);
+      setPendingFeedbackCount(status.total_pending);
+      setRecentFeedback(list);
+    } catch {
+      // Keep safe defaults
+    }
+  }
+
+  async function setTelemetryOptIn(enabled: boolean): Promise<void> {
+    if (enabled && project().is_nda_private) {
+      notify("warning", "NDA Privacy Lock is enabled — telemetry stays disabled");
+      return;
+    }
+    setOptInTelemetry(enabled);
+    if (isTauriRuntime()) {
+      try {
+        const status = await commands.setTelemetryOptIn(enabled);
+        setOptInTelemetry(status.opt_in);
+        setPendingFeedbackCount(status.total_pending);
+      } catch (e) {
+        notify("error", `Failed updating telemetry preference: ${String(e)}`);
+        return;
+      }
+    } else {
+      saveWebTelemetryOptIn(enabled);
+    }
+
+    if (enabled) {
+      notify(
+        "info",
+        "Opted in — PII-scrubbed manual label corrections will be queued locally to improve future models"
+      );
+    } else {
+      const queued = pendingFeedbackCount();
+      notify(
+        "info",
+        queued > 0
+          ? `Opted out — no new corrections will be collected (${queued} previously queued; clear anytime in Media -> Privacy Firewall)`
+          : "Opted out — manual edits stay 100% local and are never collected"
+      );
+    }
+  }
+
+  async function clearCollectedFeedback(): Promise<void> {
+    if (isTauriRuntime()) {
+      try {
+        const cleared = await commands.clearTelemetryQueue();
+        setPendingFeedbackCount(0);
+        setRecentFeedback([]);
+        notify("info", `Cleared ${cleared} queued feedback item(s)`);
+      } catch (e) {
+        notify("error", `Failed to clear feedback queue: ${String(e)}`);
+      }
+    } else {
+      const cleared = pendingFeedbackCount();
+      setPendingFeedbackCount(0);
+      setRecentFeedback([]);
+      notify("info", `Cleared ${cleared} queued feedback item(s)`);
+    }
+  }
+
+  /**
+   * Records a user manual label correction for improving future models.
+   * Strictly enforces user opt-in consent AND the per-project NDA lock:
+   * when opted out or NDA-locked, zero data is collected or persisted.
+   */
+  function recordLabelCorrection(input: LabelCorrectionInput): boolean {
+    if (!canCollectFeedback()) {
+      return false;
+    }
+    const proj = project();
+    const feedback: LabelCorrectionFeedback = {
+      id: newUuid(),
+      feature: input.feature,
+      correction: input.correction,
+      machine_label:
+        input.machine_label !== undefined && input.machine_label !== null
+          ? scrubPiiLocal(input.machine_label)
+          : null,
+      user_label:
+        input.user_label !== undefined && input.user_label !== null
+          ? scrubPiiLocal(input.user_label)
+          : null,
+      machine_text:
+        input.machine_text !== undefined && input.machine_text !== null
+          ? scrubPiiLocal(input.machine_text)
+          : null,
+      user_text:
+        input.user_text !== undefined && input.user_text !== null
+          ? scrubPiiLocal(input.user_text)
+          : null,
+      machine_bbox: input.machine_bbox ?? null,
+      user_bbox: input.user_bbox ?? null,
+      machine_start_ms: input.machine_start_ms ?? null,
+      machine_end_ms: input.machine_end_ms ?? null,
+      user_start_ms: input.user_start_ms ?? null,
+      user_end_ms: input.user_end_ms ?? null,
+      model_version: input.model_version ?? null,
+      machine_confidence: input.machine_confidence ?? null,
+      locale: proj.locale,
+      content_domain: proj.content_domain,
+      created_at_unix: Math.floor(Date.now() / 1000),
+    };
+
+    if (isTauriRuntime()) {
+      void commands
+        .recordLabelCorrection(proj, feedback, optInTelemetry())
+        .then((recorded) => {
+          if (recorded) {
+            setPendingFeedbackCount((c) => c + 1);
+            setRecentFeedback((prev) => [feedback, ...prev].slice(0, 25));
+          }
+        })
+        .catch(() => {});
+    } else {
+      setPendingFeedbackCount((c) => c + 1);
+      setRecentFeedback((prev) => [feedback, ...prev].slice(0, 25));
+    }
+    return true;
+  }
+
+  function visionModelVersionForKind(kind: RedactionKind): string {
+    switch (kind) {
+      case "license_plate":
+        return "rtdetrv2-r18-plate";
+      case "face":
+        return "yunet-2023mar";
+      case "screen_pii":
+        return "ppocrv4-mobile-det";
+      case "qr_code":
+        return "rqrr-builtin";
+    }
+  }
+
+  function markTrackNotPii(trackId: number): void {
+    const target = tracks().find((t) => t.track_id === trackId);
+    if (!target) return;
+    const alreadyRejected = trackVerdicts()[trackId] === "not_pii";
+    pushUndo();
+    if (alreadyRejected) {
+      setTrackVerdicts((v) => {
+        const next = { ...v };
+        delete next[trackId];
+        return next;
+      });
+      setTracks((prev) =>
+        prev.map((t) => (t.track_id === trackId ? { ...t, enabled: true } : t))
+      );
+      notify("info", `Restored Track #${trackId}`);
+      return;
+    }
+
+    setTrackVerdicts((v) => ({ ...v, [trackId]: "not_pii" }));
+    setTracks((prev) =>
+      prev.map((t) =>
+        t.track_id === trackId ? { ...t, enabled: false, whitelisted: false } : t
+      )
+    );
+    if (!manualTrackIds().has(trackId)) {
+      const fpsVal = Math.max(1, project().media.fps);
+      const firstKf = target.keyframes[0];
+      const lastKf = target.keyframes[target.keyframes.length - 1];
+      recordLabelCorrection({
+        feature: "vision_shield",
+        correction: "false_label",
+        machine_label: target.kind,
+        user_label: null,
+        machine_bbox: firstKf?.bbox ?? null,
+        machine_start_ms: firstKf ? frameToMs(firstKf.frame_index, fpsVal) : null,
+        machine_end_ms: lastKf ? frameToMs(lastKf.frame_index, fpsVal) : null,
+        model_version: visionModelVersionForKind(target.kind),
+        machine_confidence: firstKf?.confidence ?? null,
+      });
+    }
+    notify("info", `Marked Track #${trackId} as Not PII`);
   }
 
   function toggleFaceWhitelist(trackId: number, label = "Host"): void {
@@ -498,6 +739,9 @@ export function createStudioState() {
       return;
     }
     const proj = project();
+    const overrideList: SpokenPiiOverride[] = Object.entries(
+      spokenPiiOverrides()
+    ).map(([segment_id, pii_kind]) => ({ segment_id, pii_kind }));
     const workspace: ProjectWorkspaceState = {
       project_id: proj.id,
       transcript: transcript(),
@@ -505,6 +749,8 @@ export function createStudioState() {
       shield_config: shieldCfg(),
       beeped_segment_ids: Array.from(beepedSegments()),
       cut_spans: cutSpans(),
+      spoken_pii_overrides: overrideList,
+      manual_track_ids: Array.from(manualTrackIds()),
     };
     try {
       await commands.saveProject(proj);
@@ -550,6 +796,13 @@ export function createStudioState() {
           setShieldCfg(saved.shield_config);
           setBeepedSegments(new Set(saved.beeped_segment_ids ?? []));
           setCutSpans(saved.cut_spans ?? []);
+          const restoredOverrides: Record<string, string | null> = {};
+          for (const ov of saved.spoken_pii_overrides ?? []) {
+            restoredOverrides[ov.segment_id] = ov.pii_kind;
+          }
+          setSpokenPiiOverrides(restoredOverrides);
+          setManualTrackIds(new Set(saved.manual_track_ids ?? []));
+          setSelectedCutIndex(null);
           const verdicts: Record<number, TrackVerdict> = {};
           for (const t of saved.tracks) {
             if (t.whitelisted) verdicts[t.track_id] = "whitelisted";
@@ -575,7 +828,10 @@ export function createStudioState() {
     setTracks([]);
     setTrackVerdicts({});
     setBeepedSegments(new Set<string>());
+    setSpokenPiiOverrides({});
+    setManualTrackIds(new Set<number>());
     setCutSpans([]);
+    setSelectedCutIndex(null);
     setSelectedSegmentId(null);
     setSelectedTrackId(null);
     setDirty(false);
@@ -661,7 +917,10 @@ export function createStudioState() {
     setTracks(trk);
     setTrackVerdicts(sampleTrackVerdicts(trk));
     setBeepedSegments(new Set<string>());
+    setSpokenPiiOverrides({});
+    setManualTrackIds(new Set<number>());
     setCutSpans([]);
+    setSelectedCutIndex(null);
     setDrawingMaskKind(null);
     setSelectedSegmentId(tr.segments[0]?.id ?? null);
     setSelectedTrackId(trk[0]?.track_id ?? null);
@@ -741,13 +1000,27 @@ export function createStudioState() {
     setGlossary,
     beepedSegments,
     setBeepedSegments,
+    spokenPiiOverrides,
+    setSpokenPiiOverrides,
     audioRedactMode,
     setAudioRedactMode,
     getAudioRedactionRanges,
     cutSpans,
     setCutSpans,
+    selectedCutIndex,
+    setSelectedCutIndex,
     skipCutsOnPlayback,
     setSkipCutsOnPlayback,
+
+    // Per-Feature Manual Edit Modes
+    subtitlesManualEdit,
+    setSubtitlesManualEdit,
+    shieldManualEdit,
+    setShieldManualEdit,
+    autoCutManualEdit,
+    setAutoCutManualEdit,
+    glossaryManualEdit,
+    setGlossaryManualEdit,
 
     // Timeline View
     timelineZoom,
@@ -764,6 +1037,8 @@ export function createStudioState() {
     setTrackVerdicts,
     whitelistedFaces,
     setWhitelistedFaces,
+    manualTrackIds,
+    setManualTrackIds,
     drawingMaskKind,
     setDrawingMaskKind,
     showMasks,
@@ -772,6 +1047,16 @@ export function createStudioState() {
     setShowZeroLeakMargin,
     optInTelemetry,
     setOptInTelemetry,
+    pendingFeedbackCount,
+    setPendingFeedbackCount,
+    recentFeedback,
+    canCollectFeedback,
+    refreshTelemetryStatus,
+    setTelemetryOptIn,
+    clearCollectedFeedback,
+    recordLabelCorrection,
+    visionModelVersionForKind,
+    markTrackNotPii,
 
     // Export Drawer
     exportFormat,

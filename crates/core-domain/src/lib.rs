@@ -5,8 +5,8 @@ use uuid::Uuid;
 pub mod protocol;
 pub use protocol::{
     CloudBoostTaskKind, CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, JobProgressEvent,
-    ModelManifestResponse, PROTOCOL_VERSION, TextDiffTelemetryBatch, VisionHardNegativeRequest,
-    VisionHardNegativeUploadResponse,
+    LabelCorrectionTelemetryBatch, ModelManifestResponse, PROTOCOL_VERSION,
+    TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
 };
 
 #[derive(Debug, Error)]
@@ -154,6 +154,15 @@ pub struct JobProgressUpdate {
     pub message: String,
 }
 
+/// User manual override for machine Spoken PII detection on a transcript segment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct SpokenPiiOverride {
+    pub segment_id: String,
+    /// `Some(category)` marks a missed spoken PII; `None` dismisses a false machine PII flag.
+    pub pii_kind: Option<String>,
+}
+
 /// Full editable Studio workspace state persisted per project in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -166,6 +175,10 @@ pub struct ProjectWorkspaceState {
     pub beeped_segment_ids: Vec<String>,
     #[serde(default)]
     pub cut_spans: Vec<CutSpan>,
+    #[serde(default)]
+    pub spoken_pii_overrides: Vec<SpokenPiiOverride>,
+    #[serde(default)]
+    pub manual_track_ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -194,6 +207,70 @@ pub struct EditDiff {
     pub user_final: String,
     pub edit_type: EditType,
     pub audio_clip_ref: Option<String>,
+}
+
+/// Feature area where a user manually corrected a machine-generated or missed label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureArea {
+    Subtitles,
+    SpokenPii,
+    VisionShield,
+    AutoCut,
+    Glossary,
+}
+
+/// Type of manual correction applied by the user to machine labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionKind {
+    /// Machine missed a label/span/object (false negative); user added it manually.
+    MissingLabel,
+    /// Machine created a spurious/false label (false positive); user dismissed or removed it.
+    FalseLabel,
+    /// Machine detected a span/object with the wrong category; user changed its label.
+    ReclassifiedLabel,
+    /// Machine box or start/end timing was inaccurate; user adjusted bounds.
+    AdjustedBounds,
+    /// User corrected subtitle text, speaker, or glossary mapping.
+    TextFix,
+}
+
+/// Opt-in, PII-scrubbed manual label correction record used to improve future models.
+/// Never collected when the user opts out or when the project is locked in NDA/private mode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct LabelCorrectionFeedback {
+    pub id: Uuid,
+    pub feature: FeatureArea,
+    pub correction: CorrectionKind,
+    pub machine_label: Option<String>,
+    pub user_label: Option<String>,
+    pub machine_text: Option<String>,
+    pub user_text: Option<String>,
+    pub machine_bbox: Option<NormalizedBox>,
+    pub user_bbox: Option<NormalizedBox>,
+    pub machine_start_ms: Option<u64>,
+    pub machine_end_ms: Option<u64>,
+    pub user_start_ms: Option<u64>,
+    pub user_end_ms: Option<u64>,
+    pub model_version: Option<String>,
+    pub machine_confidence: Option<f32>,
+    pub locale: String,
+    pub content_domain: Option<String>,
+    pub created_at_unix: u64,
+}
+
+/// Local summary of opt-in model-improvement telemetry preference and queued items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TelemetryStatus {
+    pub opt_in: bool,
+    pub pending_text_diffs: u32,
+    pub pending_label_corrections: u32,
+    pub total_pending: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

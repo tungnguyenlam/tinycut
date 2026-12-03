@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use tinycut_core_domain::{
-    DomainError, DomainResult, EditDiff, GlossaryEntry, InferenceMode, MediaRef, Project,
-    ProjectWorkspaceState, WhitelistedFaceInfo,
+    DomainError, DomainResult, EditDiff, GlossaryEntry, InferenceMode, LabelCorrectionFeedback,
+    MediaRef, Project, ProjectWorkspaceState, WhitelistedFaceInfo,
 };
 use uuid::Uuid;
 
@@ -110,6 +110,20 @@ impl SqliteStore {
 
                 CREATE TABLE IF NOT EXISTS telemetry_queue (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    payload_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+                );
+
+                CREATE TABLE IF NOT EXISTS app_preferences (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+                );
+
+                CREATE TABLE IF NOT EXISTS label_correction_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    feature TEXT NOT NULL,
+                    correction TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     created_at INTEGER NOT NULL DEFAULT (unixepoch())
                 );
@@ -516,6 +530,181 @@ impl SqliteStore {
             .map_err(|e| DomainError::Storage(format!("failed committing telemetry delete: {e}")))?;
         Ok(total)
     }
+
+    /// Reads whether the user has explicitly opted in to model-improvement telemetry.
+    /// Strictly defaults to `false` (opted out) when unset.
+    pub fn get_telemetry_opt_in(&self) -> DomainResult<bool> {
+        let val: Option<String> = self
+            .lock_conn()?
+            .query_row(
+                "SELECT value FROM app_preferences WHERE key = 'telemetry_opt_in'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to read telemetry opt-in preference: {e}"))
+            })?;
+        Ok(matches!(val.as_deref(), Some("true")))
+    }
+
+    /// Persists the user's explicit telemetry opt-in choice (`true` = opt in, `false` = opt out).
+    pub fn set_telemetry_opt_in(&self, enabled: bool) -> DomainResult<bool> {
+        let val = if enabled { "true" } else { "false" };
+        self.lock_conn()?
+            .execute(
+                "INSERT INTO app_preferences (key, value, updated_at)
+                 VALUES ('telemetry_opt_in', ?1, unixepoch())
+                 ON CONFLICT(key) DO UPDATE SET
+                     value = excluded.value,
+                     updated_at = unixepoch()",
+                params![val],
+            )
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to save telemetry opt-in preference: {e}"))
+            })?;
+        Ok(enabled)
+    }
+
+    /// Enqueues a PII-scrubbed manual label correction into the offline opt-in queue.
+    pub fn enqueue_label_correction(
+        &self,
+        feedback: &LabelCorrectionFeedback,
+    ) -> DomainResult<()> {
+        let feature = serde_json::to_string(&feedback.feature).map_err(|e| {
+            DomainError::Storage(format!("failed to serialize correction feature: {e}"))
+        })?;
+        let correction = serde_json::to_string(&feedback.correction).map_err(|e| {
+            DomainError::Storage(format!("failed to serialize correction kind: {e}"))
+        })?;
+        let payload = serde_json::to_string(feedback).map_err(|e| {
+            DomainError::Storage(format!("failed to serialize label correction: {e}"))
+        })?;
+        self.lock_conn()?
+            .execute(
+                "INSERT INTO label_correction_queue (feature, correction, payload_json)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    feature.trim_matches('"'),
+                    correction.trim_matches('"'),
+                    payload
+                ],
+            )
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to enqueue label correction: {e}"))
+            })?;
+        Ok(())
+    }
+
+    pub fn pending_label_correction_count(&self) -> DomainResult<usize> {
+        let count: i64 = self
+            .lock_conn()?
+            .query_row("SELECT COUNT(*) FROM label_correction_queue", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to count label corrections: {e}"))
+            })?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn clear_label_correction_queue(&self) -> DomainResult<usize> {
+        let deleted = self
+            .lock_conn()?
+            .execute("DELETE FROM label_correction_queue", [])
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to clear label correction queue: {e}"))
+            })?;
+        Ok(deleted)
+    }
+
+    /// Reads up to `limit` queued label corrections in FIFO order, purging any corrupt legacy rows.
+    pub fn list_pending_label_corrections(
+        &self,
+        limit: usize,
+    ) -> DomainResult<Vec<(i64, LabelCorrectionFeedback)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, payload_json FROM label_correction_queue ORDER BY id ASC LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to query label correction queue: {e}"))
+            })?;
+
+        let mut out = Vec::new();
+        let mut offset = 0_i64;
+        loop {
+            let remaining = limit - out.len();
+            let rows: Vec<(i64, String)> = stmt
+                .query_map(params![remaining as i64, offset], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| {
+                    DomainError::Storage(format!("failed to map label correction rows: {e}"))
+                })?
+                .collect::<Result<_, _>>()
+                .map_err(|e| {
+                    DomainError::Storage(format!("failed to read label correction row: {e}"))
+                })?;
+            if rows.is_empty() {
+                break;
+            }
+            offset += rows.len() as i64;
+
+            let mut corrupt_ids = Vec::new();
+            for (id, json) in rows {
+                match serde_json::from_str::<LabelCorrectionFeedback>(&json) {
+                    Ok(item) => out.push((id, item)),
+                    Err(_) => corrupt_ids.push(id),
+                }
+            }
+            for id in &corrupt_ids {
+                conn.execute(
+                    "DELETE FROM label_correction_queue WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(|e| {
+                    DomainError::Storage(format!(
+                        "failed purging corrupt label correction row {id}: {e}"
+                    ))
+                })?;
+            }
+            offset -= corrupt_ids.len() as i64;
+            if corrupt_ids.is_empty() || out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_label_correction_ids(&self, ids: &[i64]) -> DomainResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| {
+            DomainError::Storage(format!("failed to begin label correction delete tx: {e}"))
+        })?;
+        let mut total = 0usize;
+        for &id in ids {
+            total += tx
+                .execute(
+                    "DELETE FROM label_correction_queue WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(|e| {
+                    DomainError::Storage(format!("failed deleting label correction row {id}: {e}"))
+                })?;
+        }
+        tx.commit().map_err(|e| {
+            DomainError::Storage(format!("failed committing label correction delete: {e}"))
+        })?;
+        Ok(total)
+    }
 }
 
 impl GlossaryStore for SqliteStore {
@@ -699,7 +888,7 @@ mod tests {
     fn sqlite_store_workspace_state_roundtrip_and_project_delete_cascade() {
         use tinycut_core_domain::{
             CutReason, CutSpan, NormalizedBox, RedactionKeyframe, RedactionKind, RedactionTrack,
-            ShieldConfig, Transcript, TranscriptSegment,
+            ShieldConfig, SpokenPiiOverride, Transcript, TranscriptSegment,
         };
 
         let store = SqliteStore::open_in_memory().unwrap();
@@ -783,6 +972,11 @@ mod tests {
                 reason: CutReason::Silence,
                 enabled: true,
             }],
+            spoken_pii_overrides: vec![SpokenPiiOverride {
+                segment_id: seg_id.to_string(),
+                pii_kind: Some("Phone #".into()),
+            }],
+            manual_track_ids: vec![1],
         };
         let ws_b = ProjectWorkspaceState {
             project_id: project_b.id,
@@ -796,6 +990,8 @@ mod tests {
             shield_config: ShieldConfig::default(),
             beeped_segment_ids: Vec::new(),
             cut_spans: Vec::new(),
+            spoken_pii_overrides: Vec::new(),
+            manual_track_ids: Vec::new(),
         };
 
         store.save_workspace_state(&ws_a).unwrap();
@@ -982,5 +1178,91 @@ mod tests {
 
         let all = store.list_pending_telemetry(10).unwrap();
         assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn telemetry_opt_in_defaults_false_and_label_correction_queue_roundtrips() {
+        use tinycut_core_domain::{CorrectionKind, FeatureArea, NormalizedBox};
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        assert!(!store.get_telemetry_opt_in().unwrap());
+
+        assert!(store.set_telemetry_opt_in(true).unwrap());
+        assert!(store.get_telemetry_opt_in().unwrap());
+
+        let fb1 = LabelCorrectionFeedback {
+            id: Uuid::new_v4(),
+            feature: FeatureArea::VisionShield,
+            correction: CorrectionKind::FalseLabel,
+            machine_label: Some("license_plate".into()),
+            user_label: None,
+            machine_text: None,
+            user_text: None,
+            machine_bbox: Some(NormalizedBox {
+                x: 0.1,
+                y: 0.2,
+                w: 0.3,
+                h: 0.15,
+            }),
+            user_bbox: None,
+            machine_start_ms: Some(1_000),
+            machine_end_ms: Some(3_000),
+            user_start_ms: None,
+            user_end_ms: None,
+            model_version: Some("rtdetrv2-r18-plate".into()),
+            machine_confidence: Some(0.74),
+            locale: "en-US".into(),
+            content_domain: Some("street_vlog".into()),
+            created_at_unix: 1_700_000_000,
+        };
+        let fb2 = LabelCorrectionFeedback {
+            id: Uuid::new_v4(),
+            feature: FeatureArea::AutoCut,
+            correction: CorrectionKind::MissingLabel,
+            machine_label: None,
+            user_label: Some("silence".into()),
+            machine_text: None,
+            user_text: None,
+            machine_bbox: None,
+            user_bbox: None,
+            machine_start_ms: None,
+            machine_end_ms: None,
+            user_start_ms: Some(4_000),
+            user_end_ms: Some(5_200),
+            model_version: Some("silero-vad-v5".into()),
+            machine_confidence: None,
+            locale: "en-US".into(),
+            content_domain: None,
+            created_at_unix: 1_700_000_005,
+        };
+
+        store.enqueue_label_correction(&fb1).unwrap();
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO label_correction_queue (feature, correction, payload_json) VALUES ('legacy', 'bad', '{broken')",
+                [],
+            )
+            .unwrap();
+        store.enqueue_label_correction(&fb2).unwrap();
+
+        let items = store.list_pending_label_corrections(10).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].1.feature, FeatureArea::VisionShield);
+        assert_eq!(items[1].1.feature, FeatureArea::AutoCut);
+        assert_eq!(store.pending_label_correction_count().unwrap(), 2);
+
+        assert_eq!(
+            store.delete_label_correction_ids(&[items[0].0]).unwrap(),
+            1
+        );
+        assert_eq!(store.pending_label_correction_count().unwrap(), 1);
+
+        assert_eq!(store.clear_label_correction_queue().unwrap(), 1);
+        assert_eq!(store.pending_label_correction_count().unwrap(), 0);
+
+        assert!(!store.set_telemetry_opt_in(false).unwrap());
+        assert!(!store.get_telemetry_opt_in().unwrap());
     }
 }

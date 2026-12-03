@@ -1,13 +1,17 @@
-import { For, createMemo, createSignal, type Component } from "solid-js";
+import { For, Show, createMemo, createSignal, type Component } from "solid-js";
 import { commands, isTauriRuntime } from "../bridge";
 import { useStudio } from "../state";
-import { IconClose, IconPlus, IconSearch } from "./Icons";
+import { IconCheck, IconClose, IconEdit, IconPlus, IconSearch } from "./Icons";
+import { ManualEditBanner } from "./ManualEditBanner";
 
 export const GlossaryInspector: Component = () => {
   const state = useStudio();
   const [search, setSearch] = createSignal("");
   const [spokenIn, setSpokenIn] = createSignal("");
   const [preferredIn, setPreferredIn] = createSignal("");
+  const [editingKey, setEditingKey] = createSignal<string | null>(null);
+  const [editSpoken, setEditSpoken] = createSignal("");
+  const [editPreferred, setEditPreferred] = createSignal("");
 
   const filtered = createMemo(() => {
     const q = search().trim().toLowerCase();
@@ -42,6 +46,7 @@ export const GlossaryInspector: Component = () => {
         state.notify("success", `Saved to Glossary: ${s} → ${p}`);
       } catch (e) {
         state.notify("error", `Glossary save failed: ${String(e)}`);
+        return;
       }
     } else {
       state.setGlossary((prev) => {
@@ -62,6 +67,59 @@ export const GlossaryInspector: Component = () => {
       });
       state.notify("success", `Added ${s} → ${p}`);
     }
+
+    state.recordLabelCorrection({
+      feature: "glossary",
+      correction: "missing_label",
+      machine_label: "asr_term",
+      user_label: "glossary_term",
+      machine_text: s,
+      user_text: p,
+      model_version: state.transcript().asr_model_version,
+    });
+  }
+
+  async function onSaveEdit(origSpoken: string, origPreferred: string): Promise<void> {
+    const nextSpoken = editSpoken().trim();
+    const nextPreferred = editPreferred().trim();
+    if (!nextSpoken || !nextPreferred) {
+      state.notify("warning", "Spoken variant and preferred term must be non-empty");
+      return;
+    }
+    setEditingKey(null);
+    if (nextSpoken === origSpoken && nextPreferred === origPreferred) return;
+
+    if (isTauriRuntime()) {
+      try {
+        if (nextSpoken.toLowerCase() !== origSpoken.toLowerCase()) {
+          await commands.deleteGlossaryTerm(origSpoken);
+        }
+        const list = await commands.upsertGlossaryTerm(nextSpoken, nextPreferred);
+        state.setGlossary(list);
+      } catch (e) {
+        state.notify("error", `Glossary update failed: ${String(e)}`);
+        return;
+      }
+    } else {
+      state.setGlossary((prev) =>
+        prev.map((g) =>
+          g.spoken_variant.toLowerCase() === origSpoken.toLowerCase()
+            ? { ...g, spoken_variant: nextSpoken, preferred_term: nextPreferred }
+            : g
+        )
+      );
+    }
+
+    state.recordLabelCorrection({
+      feature: "glossary",
+      correction: "text_fix",
+      machine_label: origPreferred,
+      user_label: nextPreferred,
+      machine_text: nextSpoken,
+      user_text: nextPreferred,
+      model_version: state.transcript().asr_model_version,
+    });
+    state.notify("success", `Updated Glossary: ${nextSpoken} → ${nextPreferred}`);
   }
 
   return (
@@ -73,8 +131,28 @@ export const GlossaryInspector: Component = () => {
             {state.glossary().length}
           </span>
         </div>
-        <span class="tc-form-row__sub">SQLite Local</span>
+        <button
+          class={
+            state.glossaryManualEdit()
+              ? "tc-btn tc-btn--sm tc-btn--active"
+              : "tc-btn tc-btn--ghost tc-btn--sm"
+          }
+          aria-pressed={state.glossaryManualEdit()}
+          title="Toggle Manual Edit Mode to fix existing glossary mappings or remove false terms"
+          onClick={() => {
+            const next = !state.glossaryManualEdit();
+            state.setGlossaryManualEdit(next);
+            if (!next) setEditingKey(null);
+          }}
+        >
+          <IconEdit />
+          Manual
+        </button>
       </div>
+
+      <Show when={state.glossaryManualEdit()}>
+        <ManualEditBanner hint="Edit or remove saved spoken-to-preferred mappings, or add missing domain terms." />
+      </Show>
 
       <div class="tc-insp-toolbar">
         <div class="tc-search-wrap">
@@ -143,50 +221,137 @@ export const GlossaryInspector: Component = () => {
 
         <div class="tc-insp-body--list">
           <For each={filtered()}>
-            {(entry) => (
-              <div class="tc-row">
-                <div class="tc-flex-between">
-                  <div class="tc-flex-row">
-                    <span class="tc-muted">{entry.spoken_variant}</span>
-                    <span class="tc-muted">→</span>
-                    <span>{entry.preferred_term}</span>
-                  </div>
-                  <div class="tc-flex-row tc-gap-1">
-                    <span class="tc-form-row__sub tc-mono">
-                      ×{entry.hit_count}
-                    </span>
-                    <button
-                      class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
-                      title="Remove term"
-                      onClick={() => {
-                        const s = entry.spoken_variant;
-                        if (isTauriRuntime()) {
-                          void commands
-                            .deleteGlossaryTerm(s)
-                            .then((list) => {
-                              state.setGlossary(list);
-                              state.notify("info", `Removed '${s}'`);
-                            })
-                            .catch((e) =>
-                              state.notify("error", `Delete failed: ${String(e)}`)
+            {(entry) => {
+              const rowKey = () => entry.spoken_variant.toLowerCase();
+              const isEditingRow = () =>
+                state.glossaryManualEdit() && editingKey() === rowKey();
+              return (
+                <div class={isEditingRow() ? "tc-row tc-row--active" : "tc-row"}>
+                  <Show
+                    when={isEditingRow()}
+                    fallback={
+                      <div class="tc-flex-between">
+                        <div class="tc-flex-row">
+                          <span class="tc-muted">{entry.spoken_variant}</span>
+                          <span class="tc-muted">→</span>
+                          <span>{entry.preferred_term}</span>
+                        </div>
+                        <div class="tc-flex-row tc-gap-1">
+                          <span class="tc-form-row__sub tc-mono">
+                            ×{entry.hit_count}
+                          </span>
+                          <Show when={state.glossaryManualEdit()}>
+                            <button
+                              class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                              title="Edit glossary mapping"
+                              onClick={() => {
+                                setEditingKey(rowKey());
+                                setEditSpoken(entry.spoken_variant);
+                                setEditPreferred(entry.preferred_term);
+                              }}
+                            >
+                              <IconEdit />
+                            </button>
+                          </Show>
+                          <button
+                            class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                            title="Remove term"
+                            onClick={() => {
+                              const s = entry.spoken_variant;
+                              const p = entry.preferred_term;
+                              if (isTauriRuntime()) {
+                                void commands
+                                  .deleteGlossaryTerm(s)
+                                  .then((list) => {
+                                    state.setGlossary(list);
+                                    state.notify("info", `Removed '${s}'`);
+                                  })
+                                  .catch((e) =>
+                                    state.notify("error", `Delete failed: ${String(e)}`)
+                                  );
+                              } else {
+                                state.setGlossary((prev) =>
+                                  prev.filter(
+                                    (g) =>
+                                      g.spoken_variant.toLowerCase() !== s.toLowerCase()
+                                  )
+                                );
+                                state.notify("info", `Removed '${s}'`);
+                              }
+                              if (state.glossaryManualEdit()) {
+                                state.recordLabelCorrection({
+                                  feature: "glossary",
+                                  correction: "false_label",
+                                  machine_label: p,
+                                  user_label: null,
+                                  machine_text: s,
+                                  model_version: state.transcript().asr_model_version,
+                                });
+                              }
+                            }}
+                          >
+                            <IconClose />
+                          </button>
+                        </div>
+                      </div>
+                    }
+                  >
+                    <div class="tc-flex-row tc-gap-1">
+                      <input
+                        class="tc-input tc-grow"
+                        value={editSpoken()}
+                        onFocus={() => state.setEditingText(true)}
+                        onBlur={() => state.setEditingText(false)}
+                        onInput={(e) => setEditSpoken(e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.isComposing) {
+                            void onSaveEdit(
+                              entry.spoken_variant,
+                              entry.preferred_term
                             );
-                        } else {
-                          state.setGlossary((prev) =>
-                            prev.filter(
-                              (g) =>
-                                g.spoken_variant.toLowerCase() !== s.toLowerCase()
-                            )
-                          );
-                          state.notify("info", `Removed '${s}'`);
+                          }
+                        }}
+                      />
+                      <span class="tc-muted">→</span>
+                      <input
+                        class="tc-input tc-grow"
+                        value={editPreferred()}
+                        onFocus={() => state.setEditingText(true)}
+                        onBlur={() => state.setEditingText(false)}
+                        onInput={(e) => setEditPreferred(e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.isComposing) {
+                            void onSaveEdit(
+                              entry.spoken_variant,
+                              entry.preferred_term
+                            );
+                          }
+                        }}
+                      />
+                      <button
+                        class="tc-btn tc-btn--sm tc-btn--active tc-btn--icon"
+                        title="Save term edit"
+                        onClick={() =>
+                          void onSaveEdit(
+                            entry.spoken_variant,
+                            entry.preferred_term
+                          )
                         }
-                      }}
-                    >
-                      <IconClose />
-                    </button>
-                  </div>
+                      >
+                        <IconCheck />
+                      </button>
+                      <button
+                        class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                        title="Cancel edit"
+                        onClick={() => setEditingKey(null)}
+                      >
+                        <IconClose />
+                      </button>
+                    </div>
+                  </Show>
                 </div>
-              </div>
-            )}
+              );
+            }}
           </For>
         </div>
       </div>
