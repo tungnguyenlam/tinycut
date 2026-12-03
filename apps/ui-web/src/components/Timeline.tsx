@@ -16,6 +16,7 @@ import {
 } from "../domainExt";
 import { sampleSilences, useStudio } from "../state";
 import {
+  IconChevronDown,
   IconClose,
   IconEdit,
   IconFace,
@@ -96,10 +97,214 @@ function totalCutSeconds(spans: CutSpan[]): number {
   return ms / 1000;
 }
 
+type RedactionLaneKey = "plate" | "face" | "pii";
+
+interface PositionedTrack {
+  track: RedactionTrack;
+  sMs: number;
+  eMs: number;
+  psMs: number;
+  peMs: number;
+  leftPx: number;
+  widthPx: number;
+  rightPx: number;
+  padLeftPx: number;
+  padWidthPx: number;
+}
+
+interface PackedTrack extends PositionedTrack {
+  row: number;
+}
+
+interface TrackCluster {
+  leftPx: number;
+  rightPx: number;
+  widthPx: number;
+  sMs: number;
+  eMs: number;
+  items: PositionedTrack[];
+  density: number[];
+}
+
+interface RedactionLaneLayout {
+  packed: PackedTrack[];
+  rowCount: number;
+  clusters: TrackCluster[];
+}
+
+const RED_LANE_COLLAPSED_H = 32;
+const RED_SUBLANE_H = 22;
+const RED_SUBLANE_PAD_Y = 4;
+const RED_MIN_BAR_PX = 8;
+
+function redactionKindLabel(kind: RedactionKind): string {
+  switch (kind) {
+    case "license_plate":
+      return "Plate";
+    case "face":
+      return "Face";
+    case "screen_pii":
+      return "Screen PII";
+    case "qr_code":
+      return "QR Code";
+  }
+}
+
+function redactionLaneDisplayName(lane: RedactionLaneKey): string {
+  switch (lane) {
+    case "plate":
+      return "Plates";
+    case "face":
+      return "Faces";
+    case "pii":
+      return "Screen PII";
+  }
+}
+
+function computeRedactionLaneLayout(
+  tracks: RedactionTrack[],
+  shieldCfg: ReturnType<ReturnType<typeof useStudio>["shieldCfg"]>,
+  totalFrames: number,
+  fps: number,
+  pxPerMs: number
+): RedactionLaneLayout {
+  const positioned: PositionedTrack[] = [];
+  for (const track of tracks) {
+    const b = trackFrameBounds(track, shieldCfg, totalFrames);
+    if (!b) continue;
+    const sMs = frameToMs(b[0], fps);
+    const eMs = Math.max(sMs + 150, frameToMs(b[1], fps));
+    const psMs = frameToMs(b[2], fps);
+    const peMs = Math.max(eMs, frameToMs(b[3], fps));
+    const leftPx = sMs * pxPerMs;
+    const widthPx = Math.max(RED_MIN_BAR_PX, (eMs - sMs) * pxPerMs);
+    const padLeftPx = psMs * pxPerMs;
+    const padWidthPx = Math.max(widthPx, (peMs - psMs) * pxPerMs);
+    positioned.push({
+      track,
+      sMs,
+      eMs,
+      psMs,
+      peMs,
+      leftPx,
+      widthPx,
+      rightPx: leftPx + widthPx,
+      padLeftPx,
+      padWidthPx,
+    });
+  }
+
+  positioned.sort((a, b) => a.leftPx - b.leftPx || a.rightPx - b.rightPx);
+
+  // 1. Greedy interval packing into minimal non-overlapping sub-lanes
+  const rowEnds: number[] = [];
+  const packed: PackedTrack[] = [];
+  const PACK_GAP_PX = 3;
+  for (const item of positioned) {
+    let row = rowEnds.findIndex((end) => end + PACK_GAP_PX <= item.leftPx);
+    if (row === -1) {
+      row = rowEnds.length;
+      rowEnds.push(item.rightPx);
+    } else {
+      rowEnds[row] = item.rightPx;
+    }
+    packed.push({ ...item, row });
+  }
+  const rowCount = Math.max(1, rowEnds.length);
+
+  // 2. Merge overlapping intervals into clean clusters for collapsed view
+  const CLUSTER_GAP_PX = 2;
+  const rawClusters: Array<{
+    leftPx: number;
+    rightPx: number;
+    sMs: number;
+    eMs: number;
+    items: PositionedTrack[];
+  }> = [];
+
+  for (const item of positioned) {
+    const last = rawClusters[rawClusters.length - 1];
+    if (!last || item.leftPx > last.rightPx + CLUSTER_GAP_PX) {
+      rawClusters.push({
+        leftPx: item.leftPx,
+        rightPx: item.rightPx,
+        sMs: item.sMs,
+        eMs: item.eMs,
+        items: [item],
+      });
+    } else {
+      last.rightPx = Math.max(last.rightPx, item.rightPx);
+      last.eMs = Math.max(last.eMs, item.eMs);
+      last.items.push(item);
+    }
+  }
+
+  const DENSITY_BINS = 8;
+  const clusters: TrackCluster[] = rawClusters.map((c) => {
+    const widthPx = Math.max(RED_MIN_BAR_PX, c.rightPx - c.leftPx);
+    let density: number[] = [];
+    if (c.items.length > 1) {
+      const span = Math.max(1, c.rightPx - c.leftPx);
+      const counts: number[] = [];
+      let peak = 1;
+      for (let i = 0; i < DENSITY_BINS; i++) {
+        const sampleX = c.leftPx + ((i + 0.5) / DENSITY_BINS) * span;
+        let active = 0;
+        for (const it of c.items) {
+          if (sampleX >= it.leftPx && sampleX <= it.rightPx) active++;
+        }
+        counts.push(active);
+        if (active > peak) peak = active;
+      }
+      density = counts.map((cnt) => cnt / peak);
+    }
+    return {
+      leftPx: c.leftPx,
+      rightPx: c.rightPx,
+      widthPx,
+      sMs: c.sMs,
+      eMs: c.eMs,
+      items: c.items,
+      density,
+    };
+  });
+
+  return { packed, rowCount, clusters };
+}
+
 export const Timeline: Component = () => {
   const state = useStudio();
+  let sectionEl: HTMLElement | undefined;
+  let bodyEl: HTMLDivElement | undefined;
   let canvasEl: HTMLDivElement | undefined;
   let dragging = false;
+  let timelineResizeDrag: {
+    pointerId: number;
+    startY: number;
+    startHeight: number;
+  } | null = null;
+
+  const [expandedLanes, setExpandedLanes] = createSignal<
+    Record<RedactionLaneKey, boolean>
+  >({
+    plate: false,
+    face: false,
+    pii: false,
+  });
+  const [hoveredTrackId, setHoveredTrackId] = createSignal<number | null>(null);
+  const [resizingTimeline, setResizingTimeline] = createSignal(false);
+
+  function toggleLaneExpanded(lane: RedactionLaneKey): void {
+    setExpandedLanes((prev) => ({ ...prev, [lane]: !prev[lane] }));
+  }
+
+  function setTimelineHeightPx(heightPx: number): void {
+    const clamped = Math.max(180, Math.min(520, Math.round(heightPx)));
+    const studio = sectionEl?.closest(".tc-studio") as HTMLElement | null;
+    if (studio) {
+      studio.style.setProperty("--timeline-h", `${clamped}px`);
+    }
+  }
 
   const [newCutReason, setNewCutReason] = createSignal<CutReason>("silence");
   const [cutDrawDraft, setCutDrawDraft] = createSignal<{
@@ -451,10 +656,263 @@ export const Timeline: Component = () => {
       .filter((t) => t.kind === "screen_pii" || t.kind === "qr_code")
   );
 
-  function renderRedactionLane(
-    laneTracks: () => RedactionTrack[],
-    altBg: boolean
+  const plateLayout = createMemo(() =>
+    computeRedactionLaneLayout(
+      plateTracks(),
+      state.shieldCfg(),
+      totalFrames(),
+      fps(),
+      pxPerMs()
+    )
+  );
+  const faceLayout = createMemo(() =>
+    computeRedactionLaneLayout(
+      faceTracks(),
+      state.shieldCfg(),
+      totalFrames(),
+      fps(),
+      pxPerMs()
+    )
+  );
+  const piiLayout = createMemo(() =>
+    computeRedactionLaneLayout(
+      piiTracks(),
+      state.shieldCfg(),
+      totalFrames(),
+      fps(),
+      pxPerMs()
+    )
+  );
+
+  const laneLayout = (lane: RedactionLaneKey): RedactionLaneLayout => {
+    switch (lane) {
+      case "plate":
+        return plateLayout();
+      case "face":
+        return faceLayout();
+      case "pii":
+        return piiLayout();
+    }
+  };
+
+  const isLaneExpanded = (lane: RedactionLaneKey): boolean =>
+    expandedLanes()[lane] && laneLayout(lane).rowCount > 1;
+
+  const laneHeightPx = (lane: RedactionLaneKey): number => {
+    const layout = laneLayout(lane);
+    if (!expandedLanes()[lane] || layout.rowCount <= 1) {
+      return RED_LANE_COLLAPSED_H;
+    }
+    return layout.rowCount * RED_SUBLANE_H + RED_SUBLANE_PAD_Y * 2;
+  };
+
+  const overlappingLaneKeys = createMemo<RedactionLaneKey[]>(() => {
+    const keys: RedactionLaneKey[] = [];
+    if (plateLayout().rowCount > 1) keys.push("plate");
+    if (faceLayout().rowCount > 1) keys.push("face");
+    if (piiLayout().rowCount > 1) keys.push("pii");
+    return keys;
+  });
+
+  const allOverlappingExpanded = createMemo(() => {
+    const keys = overlappingLaneKeys();
+    return keys.length > 0 && keys.every((k) => expandedLanes()[k]);
+  });
+
+  function trackBarClasses(track: RedactionTrack): [string, string] {
+    const isRejected = state.trackVerdicts()[track.track_id] === "not_pii";
+    if (isRejected) {
+      return ["tc-tl-rbar tc-tl-rbar--rejected", ""];
+    }
+    if (track.whitelisted) {
+      return ["tc-tl-rbar tc-tl-rbar--whitelist", ""];
+    }
+    switch (track.kind) {
+      case "license_plate":
+        return [
+          "tc-tl-rbar tc-tl-rbar--plate",
+          "tc-tl-rbar-pad tc-tl-rbar-pad--plate",
+        ];
+      case "face":
+        return [
+          "tc-tl-rbar tc-tl-rbar--face",
+          "tc-tl-rbar-pad tc-tl-rbar-pad--face",
+        ];
+      case "screen_pii":
+      case "qr_code":
+        return [
+          "tc-tl-rbar tc-tl-rbar--pii",
+          "tc-tl-rbar-pad tc-tl-rbar-pad--pii",
+        ];
+    }
+  }
+
+  function adaptiveTrackLabel(track: RedactionTrack, widthPx: number): string {
+    const isRejected = state.trackVerdicts()[track.track_id] === "not_pii";
+    const full = track.whitelisted
+      ? `Creator #${track.track_id}`
+      : isRejected
+        ? `Not PII #${track.track_id}`
+        : `#${track.track_id}`;
+    const short = `#${track.track_id}`;
+    if (widthPx >= full.length * 6.4 + 12) return full;
+    if (widthPx >= short.length * 6.4 + 10) return short;
+    return "";
+  }
+
+  function trackTooltip(item: PositionedTrack): string {
+    const { track, sMs, eMs } = item;
+    const isRejected = state.trackVerdicts()[track.track_id] === "not_pii";
+    const status = track.whitelisted
+      ? " · Whitelisted"
+      : isRejected
+        ? " · Not PII"
+        : "";
+    const durSec = ((eMs - sMs) / 1000).toFixed(2);
+    return `${redactionKindLabel(track.kind)} #${track.track_id}${status} · ${formatSegTime(sMs)} – ${formatSegTime(eMs)} (${durSec}s)`;
+  }
+
+  function renderSingleTrackBar(
+    item: PositionedTrack,
+    topPx: number,
+    heightPx: number
   ) {
+    const track = item.track;
+    const isSelected = () => state.selectedTrackId() === track.track_id;
+    const isHovered = () => hoveredTrackId() === track.track_id;
+    const isAtPlayhead = () => {
+      const cur = state.currentMs();
+      return cur >= item.sMs && cur <= item.eMs;
+    };
+    const classes = () => trackBarClasses(track);
+    const label = () => adaptiveTrackLabel(track, item.widthPx);
+
+    return (
+      <>
+        <Show
+          when={
+            state.shieldCfg().temporal_padding_frames > 0 &&
+            classes()[1] !== "" &&
+            (isSelected() || isHovered())
+          }
+        >
+          <div
+            class={classes()[1]}
+            style={{
+              left: `${item.padLeftPx.toFixed(1)}px`,
+              width: `${item.padWidthPx.toFixed(1)}px`,
+              top: `${Math.max(1, topPx - 1)}px`,
+              height: `${heightPx + 2}px`,
+            }}
+          />
+        </Show>
+        <div
+          class={[
+            classes()[0],
+            isSelected() ? "tc-tl-rbar--selected" : "",
+            isAtPlayhead() ? "tc-tl-rbar--playhead" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+          style={{
+            left: `${item.leftPx.toFixed(1)}px`,
+            width: `${item.widthPx.toFixed(1)}px`,
+            top: `${topPx}px`,
+            height: `${heightPx}px`,
+          }}
+          title={trackTooltip(item)}
+          onMouseEnter={() => setHoveredTrackId(track.track_id)}
+          onMouseLeave={() => {
+            if (hoveredTrackId() === track.track_id) {
+              setHoveredTrackId(null);
+            }
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            state.setSelectedTrackId(track.track_id);
+            state.seekMs(item.sMs);
+            state.setMode("shield");
+          }}
+        >
+          {label()}
+        </div>
+      </>
+    );
+  }
+
+  function renderRedactionHeader(
+    lane: RedactionLaneKey,
+    count: () => number,
+    icon: () => ReturnType<Component>
+  ) {
+    const layout = () => laneLayout(lane);
+    const hasOverlaps = () => layout().rowCount > 1;
+    const expanded = () => isLaneExpanded(lane);
+    const swatchClass = `tc-tl-swatch tc-tl-swatch--${lane}`;
+
+    return (
+      <div
+        class={[
+          "tc-tl-header-cell tc-tl-header-cell--red",
+          hasOverlaps() ? "tc-tl-header-cell--expandable" : "",
+          expanded() ? "tc-tl-header-cell--expanded" : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
+        style={{ height: `${laneHeightPx(lane)}px` }}
+        title={
+          hasOverlaps()
+            ? expanded()
+              ? `Collapse ${redactionLaneDisplayName(lane)} into merged overlap clusters`
+              : `Expand ${redactionLaneDisplayName(lane)} into ${layout().rowCount} packed sub-lanes`
+            : redactionLaneDisplayName(lane)
+        }
+        onClick={() => {
+          if (hasOverlaps()) toggleLaneExpanded(lane);
+        }}
+      >
+        <span class={swatchClass} />
+        <span
+          class={
+            hasOverlaps()
+              ? expanded()
+                ? "tc-tl-chev tc-tl-chev--open"
+                : "tc-tl-chev"
+              : "tc-tl-chev tc-tl-chev--hidden"
+          }
+          aria-hidden="true"
+        >
+          <IconChevronDown />
+        </span>
+        <div class="tc-tl-header-stack">
+          <div class="tc-tl-header-top">
+            {icon()}
+            <span class="tc-tl-header-name">
+              {redactionLaneDisplayName(lane)}
+            </span>
+            <span class="tc-tl-header-count tc-mono">{count()}</span>
+          </div>
+          <Show when={expanded()}>
+            <span class="tc-tl-header-sub">
+              {layout().rowCount} packed rows
+            </span>
+          </Show>
+        </div>
+      </div>
+    );
+  }
+
+  function renderRedactionLane(lane: RedactionLaneKey, altBg: boolean) {
+    const layout = () => laneLayout(lane);
+    const expanded = () => isLaneExpanded(lane);
+    const sublaneDividers = () => {
+      const n = layout().rowCount;
+      const out: number[] = [];
+      for (let r = 1; r < n; r++) out.push(r);
+      return out;
+    };
+
     return (
       <div
         class={
@@ -462,116 +920,200 @@ export const Timeline: Component = () => {
             ? "tc-tl-lane tc-tl-lane--alt tc-tl-lane--red"
             : "tc-tl-lane tc-tl-lane--red"
         }
+        style={{ height: `${laneHeightPx(lane)}px` }}
       >
-        <For each={laneTracks()}>
-          {(track) => {
-            const bounds = () =>
-              trackFrameBounds(track, state.shieldCfg(), totalFrames());
-            return (
-              <Show when={bounds()}>
-                {(b) => {
-                  const sMs = () => frameToMs(b()[0], fps());
-                  const eMs = () => Math.max(sMs() + 150, frameToMs(b()[1], fps()));
-                  const psMs = () => frameToMs(b()[2], fps());
-                  const peMs = () => Math.max(eMs(), frameToMs(b()[3], fps()));
+        <Show
+          when={expanded()}
+          fallback={
+            <For each={layout().clusters}>
+              {(cluster) => {
+                if (cluster.items.length === 1) {
+                  return renderSingleTrackBar(
+                    cluster.items[0],
+                    4,
+                    RED_LANE_COLLAPSED_H - 8
+                  );
+                }
+                const selectedInCluster = () =>
+                  cluster.items.find(
+                    (it) => it.track.track_id === state.selectedTrackId()
+                  ) ?? null;
+                const isAtPlayhead = () => {
+                  const cur = state.currentMs();
+                  return cur >= cluster.sMs && cur <= cluster.eMs;
+                };
+                const idsPreview = () => {
+                  const first = cluster.items[0].track.track_id;
+                  const last =
+                    cluster.items[cluster.items.length - 1].track.track_id;
+                  return `#${first}–#${last}`;
+                };
+                const clusterTitle = () => {
+                  const idList = cluster.items
+                    .slice(0, 8)
+                    .map((it) => `#${it.track.track_id}`)
+                    .join(", ");
+                  const more =
+                    cluster.items.length > 8
+                      ? ` +${cluster.items.length - 8} more`
+                      : "";
+                  return `${cluster.items.length} overlapping ${redactionLaneDisplayName(lane).toLowerCase()} (${idList}${more}) · ${formatSegTime(cluster.sMs)} – ${formatSegTime(cluster.eMs)} — Click to expand`;
+                };
+                const compact = () => cluster.widthPx < 36;
+                const tiny = () => cluster.widthPx < 20;
 
-                  const padLeft = () => psMs() * pxPerMs();
-                  const padWidth = () =>
-                    Math.max(16, (peMs() - psMs()) * pxPerMs());
-                  const left = () => sMs() * pxPerMs();
-                  const width = () => Math.max(20, (eMs() - sMs()) * pxPerMs());
-
-                  const isRejected = () =>
-                    state.trackVerdicts()[track.track_id] === "not_pii";
-                  const isSelected = () =>
-                    state.selectedTrackId() === track.track_id;
-
-                  const kindClass = (k: RedactionKind): [string, string] => {
-                    switch (k) {
-                      case "license_plate":
-                        return [
-                          "tc-tl-rbar tc-tl-rbar--plate",
-                          "tc-tl-rbar-pad tc-tl-rbar-pad--plate",
-                        ];
-                      case "face":
-                        return [
-                          "tc-tl-rbar tc-tl-rbar--face",
-                          "tc-tl-rbar-pad tc-tl-rbar-pad--face",
-                        ];
-                      case "screen_pii":
-                      case "qr_code":
-                        return [
-                          "tc-tl-rbar tc-tl-rbar--pii",
-                          "tc-tl-rbar-pad tc-tl-rbar-pad--pii",
-                        ];
-                    }
-                  };
-
-                  const classes = () => {
-                    if (isRejected()) {
-                      return ["tc-tl-rbar tc-tl-rbar--rejected", ""];
-                    }
-                    if (track.whitelisted) {
-                      return ["tc-tl-rbar tc-tl-rbar--whitelist", ""];
-                    }
-                    return kindClass(track.kind);
-                  };
-
-                  const label = () => {
-                    if (track.whitelisted) return `Creator #${track.track_id}`;
-                    if (isRejected()) return `Not PII #${track.track_id}`;
-                    return `#${track.track_id}`;
-                  };
-
-                  return (
-                    <>
+                return (
+                  <div
+                    class={[
+                      `tc-tl-cluster tc-tl-cluster--${lane}`,
+                      compact() ? "tc-tl-cluster--compact" : "",
+                      isAtPlayhead() ? "tc-tl-cluster--playhead" : "",
+                      selectedInCluster() ? "tc-tl-cluster--has-selected" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    style={{
+                      left: `${cluster.leftPx.toFixed(1)}px`,
+                      width: `${cluster.widthPx.toFixed(1)}px`,
+                    }}
+                    title={clusterTitle()}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const clickMs = clientXToTimelineMs(e.clientX);
+                      const hit =
+                        cluster.items.find(
+                          (it) => clickMs >= it.sMs && clickMs <= it.eMs
+                        ) ?? cluster.items[0];
+                      setExpandedLanes((prev) => ({ ...prev, [lane]: true }));
+                      if (hit) {
+                        state.setSelectedTrackId(hit.track.track_id);
+                        state.seekMs(hit.sMs);
+                        state.setMode("shield");
+                      }
+                    }}
+                  >
+                    <Show when={!tiny()}>
                       <Show
-                        when={
-                          state.shieldCfg().temporal_padding_frames > 0 &&
-                          classes()[1] !== ""
+                        when={!compact()}
+                        fallback={
+                          <span class="tc-tl-cluster__mini tc-mono">
+                            ×{cluster.items.length}
+                          </span>
                         }
                       >
+                        <span class="tc-tl-cluster__badge tc-mono">
+                          ×{cluster.items.length}
+                        </span>
+                        <Show when={cluster.widthPx >= 78}>
+                          <span class="tc-tl-cluster__ids tc-mono">
+                            {idsPreview()}
+                          </span>
+                        </Show>
+                      </Show>
+                    </Show>
+
+                    <Show when={selectedInCluster()}>
+                      {(sel) => (
                         <div
-                          class={classes()[1]}
+                          class="tc-tl-cluster__sel-span"
                           style={{
-                            left: `${padLeft().toFixed(1)}px`,
-                            width: `${padWidth().toFixed(1)}px`,
+                            left: `${Math.max(0, sel().leftPx - cluster.leftPx).toFixed(1)}px`,
+                            width: `${Math.max(4, sel().widthPx).toFixed(1)}px`,
                           }}
                         />
-                      </Show>
-                      <div
-                        class={
-                          isSelected()
-                            ? `${classes()[0]} tc-tl-rbar--selected`
-                            : classes()[0]
-                        }
-                        style={{
-                          left: `${left().toFixed(1)}px`,
-                          width: `${width().toFixed(1)}px`,
-                        }}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          state.setSelectedTrackId(track.track_id);
-                          state.seekMs(sMs());
-                          state.setMode("shield");
-                        }}
-                      >
-                        {label()}
-                      </div>
-                    </>
-                  );
-                }}
-              </Show>
-            );
-          }}
-        </For>
+                      )}
+                    </Show>
+
+                    <div class="tc-tl-density" aria-hidden="true">
+                      <For each={cluster.density}>
+                        {(intensity) => (
+                          <span
+                            class={`tc-tl-density__bin tc-tl-density__bin--${lane}`}
+                            style={{
+                              opacity: (0.2 + intensity * 0.8).toFixed(2),
+                            }}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  </div>
+                );
+              }}
+            </For>
+          }
+        >
+          <>
+            <For each={sublaneDividers()}>
+              {(rowIdx) => (
+                <div
+                  class="tc-tl-sublane-sep"
+                  style={{
+                    top: `${RED_SUBLANE_PAD_Y + rowIdx * RED_SUBLANE_H}px`,
+                  }}
+                />
+              )}
+            </For>
+            <For each={layout().packed}>
+              {(item) =>
+                renderSingleTrackBar(
+                  item,
+                  RED_SUBLANE_PAD_Y + item.row * RED_SUBLANE_H + 2,
+                  RED_SUBLANE_H - 4
+                )
+              }
+            </For>
+          </>
+        </Show>
       </div>
     );
   }
 
   return (
-    <section class="tc-timeline">
+    <section ref={sectionEl} class="tc-timeline">
+      {/* Top Drag-Splitter Handle for Resizing Timeline Drawer */}
+      <div
+        class={
+          resizingTimeline()
+            ? "tc-tl-resizer tc-tl-resizer--active"
+            : "tc-tl-resizer"
+        }
+        title="Drag to resize timeline height · Double-click to reset"
+        onDblClick={() => setTimelineHeightPx(240)}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          const currentH = sectionEl?.getBoundingClientRect().height ?? 240;
+          timelineResizeDrag = {
+            pointerId: e.pointerId,
+            startY: e.clientY,
+            startHeight: currentH,
+          };
+          setResizingTimeline(true);
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={(e) => {
+          if (!timelineResizeDrag || timelineResizeDrag.pointerId !== e.pointerId) {
+            return;
+          }
+          const deltaY = timelineResizeDrag.startY - e.clientY;
+          setTimelineHeightPx(timelineResizeDrag.startHeight + deltaY);
+        }}
+        onPointerUp={(e) => {
+          if (timelineResizeDrag && timelineResizeDrag.pointerId === e.pointerId) {
+            timelineResizeDrag = null;
+            setResizingTimeline(false);
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          }
+        }}
+        onPointerCancel={() => {
+          timelineResizeDrag = null;
+          setResizingTimeline(false);
+        }}
+      />
+
       {/* Slim NLE Timeline Toolbar */}
       <div class="tc-tl-topbar">
         <div class="tc-tl-topbar__group">
@@ -622,6 +1164,27 @@ export const Timeline: Component = () => {
             <IconMagnet />
             Snap
           </button>
+          <Show when={overlappingLaneKeys().length > 0}>
+            <button
+              class={
+                allOverlappingExpanded()
+                  ? "tc-btn tc-btn--sm tc-btn--active"
+                  : "tc-btn tc-btn--ghost tc-btn--sm"
+              }
+              title={
+                allOverlappingExpanded()
+                  ? "Collapse overlapping redaction lanes back into compact ×N clusters"
+                  : "Expand overlapping redaction lanes into non-overlapping sub-rows"
+              }
+              aria-pressed={allOverlappingExpanded()}
+              onClick={() => {
+                const next = !allOverlappingExpanded();
+                setExpandedLanes({ plate: next, face: next, pii: next });
+              }}
+            >
+              {allOverlappingExpanded() ? "Collapse Lanes" : "Expand Lanes"}
+            </button>
+          </Show>
         </div>
 
         <div class="tc-tl-topbar__group">
@@ -862,47 +1425,64 @@ export const Timeline: Component = () => {
         </div>
       </Show>
 
-      <div class="tc-tl-body">
-        {/* Fixed 156px Track Headers */}
-        <div class="tc-tl-headers">
-          <div class="tc-tl-header-cell tc-tl-header-cell--ruler tc-mono">
-            Timecode
-          </div>
-          <div class="tc-tl-header-cell tc-tl-header-cell--sub">
-            <span class="tc-tl-swatch tc-tl-swatch--sub" />
-            <IconSubtitles />
-            <span class="tc-tl-header-name">Subtitles</span>
-            <span class="tc-tl-header-count tc-mono">
-              {state.transcript().segments.length}
-            </span>
-          </div>
-          <div class="tc-tl-header-cell tc-tl-header-cell--wav">
-            <span class="tc-tl-swatch tc-tl-swatch--wav" />
-            <IconWave />
-            <span class="tc-tl-header-name">Audio</span>
-          </div>
-          <div class="tc-tl-header-cell tc-tl-header-cell--red">
-            <span class="tc-tl-swatch tc-tl-swatch--plate" />
-            <IconPlate />
-            <span class="tc-tl-header-name">Plates</span>
-            <span class="tc-tl-header-count tc-mono">{plateTracks().length}</span>
-          </div>
-          <div class="tc-tl-header-cell tc-tl-header-cell--red">
-            <span class="tc-tl-swatch tc-tl-swatch--face" />
-            <IconFace />
-            <span class="tc-tl-header-name">Faces</span>
-            <span class="tc-tl-header-count tc-mono">{faceTracks().length}</span>
-          </div>
-          <div class="tc-tl-header-cell tc-tl-header-cell--red">
-            <span class="tc-tl-swatch tc-tl-swatch--pii" />
-            <IconMonitor />
-            <span class="tc-tl-header-name">Screen PII</span>
-            <span class="tc-tl-header-count tc-mono">{piiTracks().length}</span>
-          </div>
-        </div>
+      <div
+        ref={bodyEl}
+        class="tc-tl-body"
+        onWheel={(e) => {
+          if (!(e.ctrlKey || e.metaKey || e.altKey)) return;
+          e.preventDefault();
+          const prevZoom = state.timelineZoom();
+          const step = e.deltaY < 0 ? 16 : -16;
+          const nextZoom = Math.max(32, Math.min(240, prevZoom + step));
+          if (nextZoom === prevZoom) return;
 
-        {/* Scrollable Multi-Track Canvas with Drag Scrubbing */}
-        <div class="tc-tl-scroll">
+          // Keep the timestamp under the cursor anchored while zooming
+          const scrollContainer = bodyEl;
+          const canvas = canvasEl;
+          let anchorMs: number | null = null;
+          let viewportOffsetX = 0;
+          if (scrollContainer && canvas) {
+            const canvasRect = canvas.getBoundingClientRect();
+            const cursorCanvasX = Math.max(0, e.clientX - canvasRect.left);
+            anchorMs = cursorCanvasX / (prevZoom / 1000);
+            viewportOffsetX = e.clientX - scrollContainer.getBoundingClientRect().left - 156;
+          }
+
+          state.setTimelineZoom(nextZoom);
+
+          if (scrollContainer && anchorMs !== null) {
+            const nextAnchorX = anchorMs * (nextZoom / 1000);
+            scrollContainer.scrollLeft = Math.max(0, nextAnchorX - viewportOffsetX);
+          }
+        }}
+      >
+        <div class="tc-tl-grid">
+          {/* Sticky-Left 156px Track Headers */}
+          <div class="tc-tl-headers">
+            <div class="tc-tl-header-cell tc-tl-header-cell--ruler tc-mono">
+              Timecode
+            </div>
+            <div class="tc-tl-header-cell tc-tl-header-cell--sub">
+              <span class="tc-tl-swatch tc-tl-swatch--sub" />
+              <span class="tc-tl-chev tc-tl-chev--hidden" aria-hidden="true" />
+              <IconSubtitles />
+              <span class="tc-tl-header-name">Subtitles</span>
+              <span class="tc-tl-header-count tc-mono">
+                {state.transcript().segments.length}
+              </span>
+            </div>
+            <div class="tc-tl-header-cell tc-tl-header-cell--wav">
+              <span class="tc-tl-swatch tc-tl-swatch--wav" />
+              <span class="tc-tl-chev tc-tl-chev--hidden" aria-hidden="true" />
+              <IconWave />
+              <span class="tc-tl-header-name">Audio</span>
+            </div>
+            {renderRedactionHeader("plate", () => plateTracks().length, () => <IconPlate />)}
+            {renderRedactionHeader("face", () => faceTracks().length, () => <IconFace />)}
+            {renderRedactionHeader("pii", () => piiTracks().length, () => <IconMonitor />)}
+          </div>
+
+          {/* Multi-Track Canvas with Drag Scrubbing */}
           <div
             ref={canvasEl}
             id="tc-timeline-canvas"
@@ -1321,13 +1901,13 @@ export const Timeline: Component = () => {
             </div>
 
             {/* 4. License Plate Lane */}
-            {renderRedactionLane(plateTracks, false)}
+            {renderRedactionLane("plate", false)}
 
             {/* 5. Face Lane */}
-            {renderRedactionLane(faceTracks, true)}
+            {renderRedactionLane("face", true)}
 
             {/* 6. Screen PII / QR Lane */}
-            {renderRedactionLane(piiTracks, false)}
+            {renderRedactionLane("pii", false)}
 
             {/* Playhead Needle */}
             <div

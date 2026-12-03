@@ -68,6 +68,7 @@
 
   --playhead:        rgb(255, 59, 82);
   --wav-fill:        rgba(235, 235, 245, 0.34);
+  --tl-badge-bg:     rgba(0, 0, 0, 0.42);
 
   /* Diff & Syntax */
   --diff-del:        rgb(255, 112, 104);
@@ -177,6 +178,7 @@
 
   --playhead:        rgb(224, 28, 56);
   --wav-fill:        rgba(30, 40, 56, 0.32);
+  --tl-badge-bg:     rgba(0, 0, 0, 0.11);
 
   --diff-del:        rgb(196, 24, 38);
   --diff-llm:        rgb(16, 132, 68);
@@ -327,7 +329,7 @@ textarea:focus-visible {
    ========================================================================== */
 .tc-studio {
   display: grid;
-  grid-template-rows: 48px 1fr 240px 22px;
+  grid-template-rows: 48px 1fr var(--timeline-h, 240px) 22px;
   grid-template-columns: 56px 1fr 368px;
   grid-template-areas:
     "bar    bar      bar"
@@ -1733,11 +1735,30 @@ textarea:focus-visible {
    ========================================================================== */
 .tc-timeline {
   grid-area: timeline;
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   background: var(--bg-panel);
+}
+
+.tc-tl-resizer {
+  position: absolute;
+  top: -2px;
+  left: 0;
+  right: 0;
+  height: 5px;
+  cursor: ns-resize;
+  z-index: 35;
+  background: transparent;
+  transition: background-color 120ms ease;
+}
+
+.tc-tl-resizer:hover,
+.tc-tl-resizer--active {
+  background: var(--accent);
+  opacity: 0.72;
 }
 
 .tc-tl-topbar {
@@ -1766,12 +1787,25 @@ textarea:focus-visible {
 .tc-tl-body {
   flex: 1;
   min-height: 0;
-  display: grid;
-  grid-template-columns: 156px 1fr;
-  overflow: hidden;
+  overflow: auto;
+  background: var(--bg-sunken);
+  position: relative;
+}
+
+.tc-tl-grid {
+  display: flex;
+  align-items: stretch;
+  width: max-content;
+  min-width: 100%;
+  min-height: 100%;
 }
 
 .tc-tl-headers {
+  position: sticky;
+  left: 0;
+  z-index: 25;
+  width: 156px;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   background: var(--bg-panel);
@@ -1781,16 +1815,20 @@ textarea:focus-visible {
 .tc-tl-header-cell {
   display: flex;
   align-items: center;
-  gap: var(--s2);
-  padding: 0 var(--s3) 0 0;
+  gap: 6px;
+  padding: 0 10px 0 0;
   border-bottom: 1px solid var(--sep);
   font-size: var(--t-sm);
   font-weight: 500;
   color: var(--fg-2);
   flex-shrink: 0;
+  background: var(--bg-panel);
 }
 
 .tc-tl-header-cell--ruler {
+  position: sticky;
+  top: 0;
+  z-index: 30;
   height: 24px;
   padding-left: var(--s3);
   font-size: var(--t-xs);
@@ -1799,7 +1837,72 @@ textarea:focus-visible {
 
 .tc-tl-header-cell--sub { height: 40px; }
 .tc-tl-header-cell--wav { height: 48px; }
-.tc-tl-header-cell--red { height: 30px; }
+.tc-tl-header-cell--red { height: 32px; }
+
+.tc-tl-header-cell--expandable {
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.tc-tl-header-cell--expandable:hover {
+  background: var(--bg-hover);
+}
+
+.tc-tl-header-cell--expanded {
+  align-items: flex-start;
+  padding-top: 6px;
+}
+
+.tc-tl-header-cell--expanded .tc-tl-swatch {
+  margin-top: -6px;
+}
+
+.tc-tl-chev {
+  width: 12px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-3);
+  flex-shrink: 0;
+  transform: rotate(-90deg);
+  transition: transform 140ms ease, color 120ms ease;
+}
+
+.tc-tl-chev--open {
+  transform: rotate(0deg);
+  color: var(--fg-1);
+}
+
+.tc-tl-chev--hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.tc-tl-header-stack {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tc-tl-header-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tc-tl-header-sub {
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--fg-3);
+  padding-left: 19px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .tc-tl-swatch {
   width: 3px;
@@ -1827,24 +1930,20 @@ textarea:focus-visible {
   color: var(--fg-3);
 }
 
-.tc-tl-scroll {
-  overflow-x: auto;
-  overflow-y: hidden;
-  background: var(--bg-sunken);
-  position: relative;
-}
-
 .tc-tl-canvas {
   position: relative;
-  min-width: 100%;
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
   cursor: crosshair;
+  background: var(--bg-sunken);
 }
 
 .tc-tl-ruler {
+  position: sticky;
+  top: 0;
+  z-index: 18;
   height: 24px;
-  position: relative;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--sep);
 }
@@ -1879,7 +1978,17 @@ textarea:focus-visible {
 
 .tc-tl-lane--sub { height: 40px; }
 .tc-tl-lane--wav { height: 48px; }
-.tc-tl-lane--red { height: 30px; }
+.tc-tl-lane--red { height: 32px; }
+
+.tc-tl-sublane-sep {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--sep);
+  opacity: 0.6;
+  pointer-events: none;
+}
 
 /* Flat Non-Gradient NLE Clips */
 .tc-tl-sub-clip {
@@ -1936,23 +2045,33 @@ textarea:focus-visible {
 
 .tc-tl-rbar-pad {
   position: absolute;
-  top: 5px;
-  bottom: 5px;
   border-radius: var(--r-xs);
   pointer-events: none;
+  z-index: 1;
 }
 
-.tc-tl-rbar-pad--plate { background: var(--trk-plate-pad); }
-.tc-tl-rbar-pad--face  { background: var(--trk-face-pad); }
-.tc-tl-rbar-pad--pii   { background: var(--trk-pii-pad); }
+.tc-tl-rbar-pad--plate {
+  background: var(--trk-plate-pad);
+  border: 1px dashed var(--trk-plate);
+  opacity: 0.72;
+}
+.tc-tl-rbar-pad--face {
+  background: var(--trk-face-pad);
+  border: 1px dashed var(--trk-face);
+  opacity: 0.72;
+}
+.tc-tl-rbar-pad--pii {
+  background: var(--trk-pii-pad);
+  border: 1px dashed var(--trk-pii);
+  opacity: 0.72;
+}
 
 .tc-tl-rbar {
   position: absolute;
-  top: 4px;
-  bottom: 4px;
   border-radius: var(--r-xs);
-  padding: 0 6px;
-  font-size: var(--t-xs);
+  padding: 0 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
   font-weight: 500;
   color: var(--fg-1);
   display: flex;
@@ -1960,6 +2079,13 @@ textarea:focus-visible {
   overflow: hidden;
   white-space: nowrap;
   cursor: pointer;
+  z-index: 2;
+  transition: filter 100ms ease, box-shadow 100ms ease;
+}
+
+.tc-tl-rbar:hover {
+  filter: brightness(1.16);
+  z-index: 4;
 }
 
 .tc-tl-rbar--plate {
@@ -1984,11 +2110,126 @@ textarea:focus-visible {
   border: 1px solid var(--stroke);
   color: var(--fg-3);
 }
+.tc-tl-rbar--playhead {
+  filter: brightness(1.18);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+  z-index: 3;
+}
 .tc-tl-rbar--selected {
   outline: 1.5px solid var(--fg-1);
   outline-offset: -1.5px;
+  z-index: 6;
+}
+
+/* Collapsed Overlap Cluster Bar */
+.tc-tl-cluster {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  border-radius: var(--r-xs);
+  padding: 0 5px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  white-space: nowrap;
+  cursor: pointer;
+  z-index: 2;
+  transition: filter 100ms ease;
+}
+
+.tc-tl-cluster:hover {
+  filter: brightness(1.16);
+  z-index: 4;
+}
+
+.tc-tl-cluster--compact {
+  padding: 0 2px;
+  justify-content: center;
+}
+
+.tc-tl-cluster--plate {
+  background: var(--trk-plate-fill);
+  border: 1px solid var(--trk-plate);
+}
+.tc-tl-cluster--face {
+  background: var(--trk-face-fill);
+  border: 1px solid var(--trk-face);
+}
+.tc-tl-cluster--pii {
+  background: var(--trk-pii-fill);
+  border: 1px solid var(--trk-pii);
+}
+
+.tc-tl-cluster--playhead {
+  filter: brightness(1.14);
+}
+
+.tc-tl-cluster--has-selected {
   z-index: 5;
 }
+
+.tc-tl-cluster__badge {
+  position: relative;
+  z-index: 2;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 4px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: 3px;
+  background: var(--tl-badge-bg);
+  color: var(--fg-1);
+  flex-shrink: 0;
+}
+
+.tc-tl-cluster__mini {
+  position: relative;
+  z-index: 2;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--fg-1);
+}
+
+.tc-tl-cluster__ids {
+  position: relative;
+  z-index: 2;
+  font-size: 10px;
+  color: var(--fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tc-tl-cluster__sel-span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border: 1.5px solid var(--fg-1);
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.1);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.tc-tl-density {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  display: flex;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.tc-tl-density__bin {
+  flex: 1;
+  height: 100%;
+}
+
+.tc-tl-density__bin--plate { background: var(--trk-plate); }
+.tc-tl-density__bin--face  { background: var(--trk-face); }
+.tc-tl-density__bin--pii   { background: var(--trk-pii); }
 
 /* Crisp 1px Playhead + Solid Head (Zero Blurry Glow) */
 .tc-playhead {
