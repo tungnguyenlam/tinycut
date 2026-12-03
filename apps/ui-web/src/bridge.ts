@@ -70,8 +70,35 @@ export function convertFileSrc(path: string): string | null {
 // Browser / WebView Helpers (Theme, Clipboard & Download Fallback)
 // ============================================================================
 
+import {
+  createDefaultStudioSettings,
+  normalizeStudioSettings,
+  type StudioSettings,
+} from "./settings";
+
 const THEME_STORAGE_KEY = "tinycut-theme";
 const TELEMETRY_OPT_IN_KEY = "tinycut-telemetry-opt-in";
+const STUDIO_SETTINGS_KEY = "tinycut-studio-settings-v1";
+
+export function loadWebStudioSettings(): StudioSettings {
+  if (typeof window === "undefined") return createDefaultStudioSettings();
+  try {
+    const raw = window.localStorage.getItem(STUDIO_SETTINGS_KEY);
+    if (!raw) return createDefaultStudioSettings();
+    return normalizeStudioSettings(JSON.parse(raw));
+  } catch {
+    return createDefaultStudioSettings();
+  }
+}
+
+export function saveWebStudioSettings(settings: StudioSettings): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(STUDIO_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage errors in restricted webviews
+  }
+}
 
 export function loadWebTelemetryOptIn(): boolean {
   if (typeof window === "undefined") return false;

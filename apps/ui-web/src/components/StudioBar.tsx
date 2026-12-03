@@ -38,6 +38,8 @@ export const StudioBar: Component = () => {
         return "Visual Privacy Shield";
       case "glossary":
         return "Personal Glossary";
+      case "settings":
+        return "Settings";
     }
   };
 
@@ -279,13 +281,22 @@ export const StudioBar: Component = () => {
           <button
             class={
               state.project().inference_mode === "cloud_boost" &&
-              !state.project().is_nda_private
+              !state.project().is_nda_private &&
+              !state.settings().disableCloudBoostGlobally
                 ? "tc-popover__item tc-popover__item--active"
                 : "tc-popover__item"
             }
-            disabled={state.project().is_nda_private}
+            disabled={
+              state.project().is_nda_private ||
+              state.settings().disableCloudBoostGlobally
+            }
             onClick={() => {
-              if (state.project().is_nda_private) return;
+              if (
+                state.project().is_nda_private ||
+                state.settings().disableCloudBoostGlobally
+              ) {
+                return;
+              }
               persistProject({
                 ...state.project(),
                 inference_mode: "cloud_boost",
@@ -298,13 +309,16 @@ export const StudioBar: Component = () => {
               <div class="tc-form-row__sub">
                 {state.project().is_nda_private
                   ? "Blocked while NDA Privacy Lock is enabled."
-                  : "Uploads compact Opus/720p proxy only; raw 4K stays local."}
+                  : state.settings().disableCloudBoostGlobally
+                    ? "Disabled globally in Settings."
+                    : "Uploads compact Opus/720p proxy only; raw 4K stays local."}
               </div>
             </div>
             <Show
               when={
                 state.project().inference_mode === "cloud_boost" &&
-                !state.project().is_nda_private
+                !state.project().is_nda_private &&
+                !state.settings().disableCloudBoostGlobally
               }
             >
               <IconCheck />

@@ -12,6 +12,11 @@ import {
   resolveSpokenPii,
   scrubPiiLocal,
 } from "../src/domainExt.ts";
+import {
+  createDefaultStudioSettings,
+  normalizeStudioSettings,
+  spokenPiiOptionsFromSettings,
+} from "../src/settings.ts";
 
 test("computeVideoContentRect maps 16:9, 9:16 vertical, 4:3, and 21:9 accurately", () => {
   // Exact 16:9 fit fills container
@@ -265,4 +270,73 @@ test("adjustTrackFrameRange trims and extends RedactionTrack keyframes accuratel
   assert.equal(extended.keyframes[3].frame_index, 40);
   assert.ok(Math.abs(extended.keyframes[0].bbox.x - 0.1) < 1e-5);
   assert.ok(Math.abs(extended.keyframes[3].bbox.x - 0.3) < 1e-5);
+});
+
+test("detectSpokenPii and resolveSpokenPii honor master and per-category disable options", () => {
+  assert.equal(detectSpokenPii("nhắn qua số 0901 234 567", { enabled: false }), null);
+  assert.equal(detectSpokenPii("nhắn qua số 0901 234 567", { phone: false }), null);
+  assert.equal(detectSpokenPii("gửi mail alice@tinycut.dev", { email: false }), null);
+  assert.equal(detectSpokenPii("key sk-live98abc765def", { apiKey: false }), null);
+  assert.equal(detectSpokenPii("CCCD 012345678912", { idNumber: false }), null);
+  // Disabling phone detection does not suppress unrelated email detection
+  assert.equal(
+    detectSpokenPii("mail alice@tinycut.dev", { phone: false, email: true }),
+    "Email"
+  );
+
+  // Manual added overrides remain preserved even when automatic detection is disabled
+  assert.deepEqual(
+    resolveSpokenPii("seg-1", "nhắn qua số 0901 234 567", {}, { enabled: false }),
+    { kind: null, machineKind: null, source: "none" }
+  );
+  assert.deepEqual(
+    resolveSpokenPii(
+      "seg-2",
+      "clean text",
+      { "seg-2": "Sensitive" },
+      { enabled: false }
+    ),
+    { kind: "Sensitive", machineKind: null, source: "manual_added" }
+  );
+});
+
+test("normalizeStudioSettings clamps numeric bounds, validates enums, and preserves defaults", () => {
+  const defaults = createDefaultStudioSettings();
+  assert.equal(defaults.autoSaveWorkspace, true);
+  assert.equal(defaults.enableSpokenPiiDetection, true);
+  assert.equal(defaults.minSilenceMs, 400);
+
+  const normalized = normalizeStudioSettings({
+    autoSaveWorkspace: false,
+    autoSaveDelayMs: 999_999,
+    stageHudMode: "invalid-mode",
+    minSilenceMs: 10,
+    manualMaskDurationSec: 40,
+    defaultExportMaxChars: 4,
+    defaultShieldConfig: {
+      detect_plates: false,
+      blur_style: "pixelate",
+      spatial_padding_ratio: 0.99,
+      temporal_padding_frames: 99,
+    },
+  });
+
+  assert.equal(normalized.autoSaveWorkspace, false);
+  assert.equal(normalized.autoSaveDelayMs, 10_000);
+  assert.equal(normalized.stageHudMode, "hover");
+  assert.equal(normalized.minSilenceMs, 200);
+  assert.equal(normalized.manualMaskDurationSec, 15);
+  assert.equal(normalized.defaultExportMaxChars, 24);
+  assert.equal(normalized.defaultShieldConfig.detect_plates, false);
+  assert.equal(normalized.defaultShieldConfig.blur_style, "pixelate");
+  assert.equal(normalized.defaultShieldConfig.spatial_padding_ratio, 0.3);
+  assert.equal(normalized.defaultShieldConfig.temporal_padding_frames, 15);
+
+  const piiOpts = spokenPiiOptionsFromSettings({
+    ...defaults,
+    piiDetectPhone: false,
+  });
+  assert.equal(piiOpts.enabled, true);
+  assert.equal(piiOpts.phone, false);
+  assert.equal(piiOpts.email, true);
 });

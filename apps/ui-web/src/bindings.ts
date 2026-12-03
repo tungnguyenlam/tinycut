@@ -47,6 +47,8 @@ export const commands = {
 	pendingTelemetryCount: (options?: InvokeOptions) => __TAURI_INVOKE<number>("pending_telemetry_count", undefined, options),
 	clearTelemetryQueue: (options?: InvokeOptions) => __TAURI_INVOKE<number>("clear_telemetry_queue", undefined, options),
 	scrubTextPreview: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("scrub_text_preview", { text }, options),
+	getStudioSettings: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_studio_settings", undefined, options),
+	saveStudioSettings: (settingsJson: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_studio_settings", { settingsJson }, options),
 };
 
 /* Types */

@@ -257,7 +257,7 @@ export const Stage: Component = () => {
   // Live preview muting during armed Spoken PII Auto-Beep / Mute segments
   createEffect(() => {
     const src = activeVideoSrc();
-    const muted = isActiveBeeped();
+    const muted = state.settings().muteAudioOnBeepPreview && isActiveBeeped();
     if (!src || !videoEl) return;
     if (videoEl.muted !== muted) {
       videoEl.muted = muted;
@@ -292,6 +292,7 @@ export const Stage: Component = () => {
     const selectedId = state.selectedTrackId();
     const showMasks = state.showMasks();
     const showMargin = state.showZeroLeakMargin();
+    const showTrackBoxes = state.settings().showTrackBoxes;
     const hasLiveVideo =
       activeVideoSrc() !== null &&
       videoEl !== undefined &&
@@ -420,54 +421,56 @@ export const Stage: Component = () => {
         ctx.restore();
       }
 
-      // 3. Outer Padded Detection Box Border
-      ctx.save();
-      ctx.strokeStyle = color;
-      ctx.lineWidth = isSelected ? 2 : 1.5;
-      if (track.whitelisted) {
-        ctx.setLineDash([5, 4]);
-      } else if (isRejected || (!track.enabled && !track.whitelisted)) {
-        ctx.setLineDash([2, 3]);
-        ctx.globalAlpha = 0.55;
-      }
-      ctx.strokeRect(x, y, w, h);
-      ctx.restore();
-
-      // 4. Corner Handles for Selected Track
-      if (isSelected) {
+      // 3. Outer Padded Detection Box Border, Corner Handles & Tag
+      if (showTrackBoxes) {
         ctx.save();
-        ctx.fillStyle = "#ffffff";
-        ctx.strokeStyle = "rgba(0,0,0,0.45)";
-        ctx.lineWidth = 1;
-        const hs = 7;
-        const corners = [
-          [x - hs / 2, y - hs / 2],
-          [x + w - hs / 2, y - hs / 2],
-          [x - hs / 2, y + h - hs / 2],
-          [x + w - hs / 2, y + h - hs / 2],
-        ];
-        for (const [cx, cy] of corners) {
-          ctx.fillRect(cx, cy, hs, hs);
-          ctx.strokeRect(cx, cy, hs, hs);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isSelected ? 2 : 1.5;
+        if (track.whitelisted) {
+          ctx.setLineDash([5, 4]);
+        } else if (isRejected || (!track.enabled && !track.whitelisted)) {
+          ctx.setLineDash([2, 3]);
+          ctx.globalAlpha = 0.55;
         }
+        ctx.strokeRect(x, y, w, h);
+        ctx.restore();
+
+        // 4. Corner Handles for Selected Track
+        if (isSelected) {
+          ctx.save();
+          ctx.fillStyle = "#ffffff";
+          ctx.strokeStyle = "rgba(0,0,0,0.45)";
+          ctx.lineWidth = 1;
+          const hs = 7;
+          const corners = [
+            [x - hs / 2, y - hs / 2],
+            [x + w - hs / 2, y - hs / 2],
+            [x - hs / 2, y + h - hs / 2],
+            [x + w - hs / 2, y + h - hs / 2],
+          ];
+          for (const [cx, cy] of corners) {
+            ctx.fillRect(cx, cy, hs, hs);
+            ctx.strokeRect(cx, cy, hs, hs);
+          }
+          ctx.restore();
+        }
+
+        // 5. Track Label Tag
+        const tagText = `${trackKindLabel(track)} #${track.track_id}`;
+        ctx.save();
+        ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        const tm = ctx.measureText(tagText);
+        const tagW = tm.width + 10;
+        const tagH = 16;
+        const tagY = y >= tagH + 4 ? y - tagH - 3 : y + 3;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.roundRect(x, tagY, tagW, tagH, 4);
+        ctx.fill();
+        ctx.fillStyle = track.kind === "face" && !track.whitelisted && !isRejected ? "#ffffff" : "#0b0d10";
+        ctx.fillText(tagText, x + 5, tagY + 11.5);
         ctx.restore();
       }
-
-      // 5. Track Label Tag
-      const tagText = `${trackKindLabel(track)} #${track.track_id}`;
-      ctx.save();
-      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-      const tm = ctx.measureText(tagText);
-      const tagW = tm.width + 10;
-      const tagH = 16;
-      const tagY = y >= tagH + 4 ? y - tagH - 3 : y + 3;
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.roundRect(x, tagY, tagW, tagH, 4);
-      ctx.fill();
-      ctx.fillStyle = track.kind === "face" && !track.whitelisted && !isRejected ? "#ffffff" : "#0b0d10";
-      ctx.fillText(tagText, x + 5, tagY + 11.5);
-      ctx.restore();
     }
 
     lastHits = hits;
@@ -519,6 +522,7 @@ export const Stage: Component = () => {
     state.shieldCfg();
     state.showMasks();
     state.showZeroLeakMargin();
+    state.settings().showTrackBoxes;
     state.selectedTrackId();
     state.videoReady();
     viewportDims();
@@ -817,9 +821,10 @@ export const Stage: Component = () => {
           h: clamp(h, MIN_BOX_SIZE, 1 - y),
         };
         const startFrame = currentFrame();
+        const maskDurSec = Math.max(1, state.settings().manualMaskDurationSec);
         const endFrame = Math.min(
           totalFrames(),
-          startFrame + Math.round(fps() * 3)
+          startFrame + Math.round(fps() * maskDurSec)
         );
         const newTrackId =
           state.tracks().reduce((maxId, t) => Math.max(maxId, t.track_id), 0) + 1;
@@ -941,13 +946,22 @@ export const Stage: Component = () => {
     <section class="tc-stage-wrap">
       <div class="tc-stage-canvas-area">
         {/* Hover-revealed Minimal Stage HUD */}
-        <div
-          class={
-            state.showViewMenu() || state.drawingMaskKind() !== null
-              ? "tc-stage-hud tc-stage-hud--pinned"
-              : "tc-stage-hud tc-stage-hud--hoverable"
+        <Show
+          when={
+            state.settings().stageHudMode !== "hidden" ||
+            state.drawingMaskKind() !== null ||
+            state.showViewMenu()
           }
         >
+          <div
+            class={
+              state.showViewMenu() ||
+              state.drawingMaskKind() !== null ||
+              state.settings().stageHudMode === "always"
+                ? "tc-stage-hud tc-stage-hud--pinned"
+                : "tc-stage-hud tc-stage-hud--hoverable"
+            }
+          >
           <div class="tc-stage-hud__group">
             <Show when={state.isDemoMedia()}>
               <span class="tc-hud-chip">Demo</span>
@@ -986,7 +1000,8 @@ export const Stage: Component = () => {
               <IconChevronDown />
             </button>
           </div>
-        </div>
+          </div>
+        </Show>
 
         {/* View Options Glass Popover */}
         <Show when={state.showViewMenu()}>
@@ -1179,7 +1194,13 @@ export const Stage: Component = () => {
           />
 
           {/* Floating Quick-Action Pill for Selected Track */}
-          <Show when={state.drawingMaskKind() === null && selectedVisibleTrack()}>
+          <Show
+            when={
+              state.settings().showTrackActionPill &&
+              state.drawingMaskKind() === null &&
+              selectedVisibleTrack()
+            }
+          >
             {(sel) => {
               const p = () => sel().interp.padded;
               const t = () => sel().track;

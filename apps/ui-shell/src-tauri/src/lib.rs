@@ -28,6 +28,17 @@ use tinycut_vision_shield::{
 use uuid::Uuid;
 
 pub const JOB_PROGRESS_EVENT: &str = "tinycut://job-progress";
+const STUDIO_SETTINGS_PREF_KEY: &str = "studio_settings_v1";
+
+fn read_studio_setting_bool(store: &SqliteStore, field: &str, default: bool) -> bool {
+    let Ok(Some(raw)) = store.get_preference(STUDIO_SETTINGS_PREF_KEY) else {
+        return default;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get(field).and_then(|b| b.as_bool()))
+        .unwrap_or(default)
+}
 
 pub struct AppState {
     pub store: SqliteStore,
@@ -342,11 +353,21 @@ async fn transcribe_local(
     media: MediaRef,
     locale: Option<String>,
 ) -> Result<Transcript, String> {
-    let preferred = state
-        .store
-        .list_preferred_terms()
-        .map_err(|e| e.to_string())?;
-    let entries = state.store.all_entries().map_err(|e| e.to_string())?;
+    let use_glossary = read_studio_setting_bool(&state.store, "enableGlossaryInjection", true);
+    let use_llm_cleanup = read_studio_setting_bool(&state.store, "enableLlmCleanup", true);
+    let preferred = if use_glossary {
+        state
+            .store
+            .list_preferred_terms()
+            .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    let entries = if use_glossary {
+        state.store.all_entries().map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
     let mut audio = state.audio_engine();
     if let Some(loc) = locale
         && !loc.trim().is_empty()
@@ -359,12 +380,20 @@ async fn transcribe_local(
         let raw = rt
             .block_on(audio.transcribe_local(&media, &preferred))
             .map_err(|e| e.to_string())?;
+        if !use_llm_cleanup {
+            emit_progress(&app, "transcribe", "done", 100, "Raw ASR transcription complete");
+            return Ok(raw);
+        }
         emit_progress(
             &app,
             "transcribe",
             "cleanup",
             80,
-            "Applying Personal Glossary & punctuation cleanup…",
+            if use_glossary {
+                "Applying Personal Glossary & punctuation cleanup…"
+            } else {
+                "Applying local LLM punctuation cleanup…"
+            },
         );
         let cleaned = rt
             .block_on(audio.fix_subtitles_local(&raw, &entries))
@@ -382,7 +411,12 @@ async fn fix_subtitles_local(
     state: State<'_, AppState>,
     transcript: Transcript,
 ) -> Result<Transcript, String> {
-    let entries = state.store.all_entries().map_err(|e| e.to_string())?;
+    let use_glossary = read_studio_setting_bool(&state.store, "enableGlossaryInjection", true);
+    let entries = if use_glossary {
+        state.store.all_entries().map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
     let audio = state.audio_engine();
     tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current()
@@ -789,13 +823,18 @@ async fn detect_privacy_local(
     media: MediaRef,
     config: ShieldConfig,
 ) -> Result<Vec<RedactionTrack>, String> {
-    let whitelist: Vec<Vec<f32>> = state
-        .store
-        .list_face_whitelist()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|f| f.embedding)
-        .collect();
+    let use_whitelist = read_studio_setting_bool(&state.store, "enableFaceWhitelist", true);
+    let whitelist: Vec<Vec<f32>> = if use_whitelist {
+        state
+            .store
+            .list_face_whitelist()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|f| f.embedding)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let media_id = media.id;
     let vision = state.vision_engine();
     let app_for_worker = app.clone();
@@ -1179,6 +1218,26 @@ fn scrub_text_preview(text: String) -> String {
     scrub_pii(&text)
 }
 
+#[tauri::command]
+#[specta::specta]
+fn get_studio_settings(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    state
+        .store
+        .get_preference(STUDIO_SETTINGS_PREF_KEY)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn save_studio_settings(state: State<'_, AppState>, settings_json: String) -> Result<(), String> {
+    serde_json::from_str::<serde_json::Value>(&settings_json)
+        .map_err(|e| format!("invalid studio settings JSON: {e}"))?;
+    state
+        .store
+        .set_preference(STUDIO_SETTINGS_PREF_KEY, &settings_json)
+        .map_err(|e| e.to_string())
+}
+
 pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
     tauri_specta::Builder::<tauri::Wry>::new()
         .disable_serde_phases()
@@ -1229,6 +1288,8 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             pending_telemetry_count,
             clear_telemetry_queue,
             scrub_text_preview,
+            get_studio_settings,
+            save_studio_settings,
         ])
 }
 
@@ -1281,6 +1342,8 @@ mod tests {
         assert!(content.contains("pickMediaFile") || content.contains("pick_media_file"));
         assert!(content.contains("recordLabelCorrection") || content.contains("record_label_correction"));
         assert!(content.contains("setTelemetryOptIn") || content.contains("set_telemetry_opt_in"));
+        assert!(content.contains("getStudioSettings") || content.contains("get_studio_settings"));
+        assert!(content.contains("saveStudioSettings") || content.contains("save_studio_settings"));
     }
 
     #[test]

@@ -522,7 +522,9 @@ export const ShieldInspector: Component = () => {
             <div class="tc-group__title">
               <span>Creator Face Whitelist</span>
               <span class="tc-group__sub tc-mono">
-                {state.whitelistedFaces().length} enrolled
+                {state.settings().enableFaceWhitelist
+                  ? `${state.whitelistedFaces().length} enrolled`
+                  : "Paused in Settings"}
               </span>
             </div>
             <div class="tc-group__card">

@@ -1,5 +1,6 @@
 import {
   Match,
+  Show,
   Switch,
   createEffect,
   createMemo,
@@ -19,6 +20,7 @@ import { GlossaryInspector } from "./components/GlossaryInspector";
 import { MediaInspector } from "./components/MediaInspector";
 import { NavRail } from "./components/NavRail";
 import { ShortcutsModal, StatusBar, ToastStack } from "./components/Overlays";
+import { SettingsPage } from "./components/SettingsPage";
 import { ShieldInspector } from "./components/ShieldInspector";
 import { Stage } from "./components/Stage";
 import { StudioBar } from "./components/StudioBar";
@@ -41,7 +43,14 @@ const StudioWorkspace: Component = () => {
   });
   createEffect(
     on(playheadSegmentId, (segId) => {
-      if (!segId || !state.playing() || segId === state.selectedSegmentId()) return;
+      if (
+        !state.settings().autoFollowPlayhead ||
+        !segId ||
+        !state.playing() ||
+        segId === state.selectedSegmentId()
+      ) {
+        return;
+      }
       const el = document.activeElement;
       if (
         el instanceof HTMLElement &&
@@ -57,10 +66,12 @@ const StudioWorkspace: Component = () => {
   createEffect(() => {
     const isDirty = state.dirty();
     const isDemo = state.isDemoMedia();
-    if (!isDirty || isDemo || !isTauriRuntime()) return;
+    const autoSave = state.settings().autoSaveWorkspace;
+    const delayMs = state.settings().autoSaveDelayMs;
+    if (!autoSave || !isDirty || isDemo || !isTauriRuntime()) return;
     const timer = window.setTimeout(() => {
       void state.persistWorkspaceNow(true);
-    }, 1500);
+    }, delayMs);
     onCleanup(() => window.clearTimeout(timer));
   });
 
@@ -98,6 +109,7 @@ const StudioWorkspace: Component = () => {
         })
         .catch(() => {});
 
+      void state.refreshStudioSettings();
       void state.refreshTelemetryStatus();
 
       void listenJobProgress((payload) => {
@@ -116,7 +128,9 @@ const StudioWorkspace: Component = () => {
       void listenFileDrop((paths) => {
         const first = paths[0];
         if (first) {
-          void state.openMediaPath(first, state.project().is_nda_private).then((ok) => {
+          const useNda =
+            state.project().is_nda_private || state.settings().defaultNdaPrivate;
+          void state.openMediaPath(first, useNda).then((ok) => {
             if (ok) state.setMode("subtitles");
           });
         }
@@ -240,6 +254,14 @@ const StudioWorkspace: Component = () => {
           state.setMode("media");
           return;
         }
+        if (key === ",") {
+          evt.preventDefault();
+          state.closeOverlays();
+          state.setMode(
+            state.mode() === "settings" ? state.lastEditorMode() : "settings"
+          );
+          return;
+        }
         if (lower === "l" && evt.shiftKey) {
           evt.preventDefault();
           state.toggleTheme();
@@ -263,7 +285,7 @@ const StudioWorkspace: Component = () => {
         }
       }
 
-      if (editing) return;
+      if (editing || !state.settings().enableSingleKeyShortcuts) return;
 
       if (key === " ") {
         evt.preventDefault();
@@ -332,30 +354,49 @@ const StudioWorkspace: Component = () => {
 
   return (
     <StudioContext.Provider value={state}>
-      <div class="tc-studio">
+      <div
+        class={
+          state.settings().showStatusBar
+            ? "tc-studio"
+            : "tc-studio tc-studio--no-status"
+        }
+      >
         <StudioBar />
         <NavRail />
-        <Stage />
 
-        <aside class="tc-inspector">
-          <Switch>
-            <Match when={state.mode() === "subtitles"}>
-              <SubtitlesInspector />
-            </Match>
-            <Match when={state.mode() === "shield"}>
-              <ShieldInspector />
-            </Match>
-            <Match when={state.mode() === "glossary"}>
-              <GlossaryInspector />
-            </Match>
-            <Match when={state.mode() === "media"}>
-              <MediaInspector />
-            </Match>
-          </Switch>
-        </aside>
+        <Show
+          when={state.mode() === "settings"}
+          fallback={
+            <>
+              <Stage />
 
-        <Timeline />
-        <StatusBar />
+              <aside class="tc-inspector">
+                <Switch>
+                  <Match when={state.mode() === "subtitles"}>
+                    <SubtitlesInspector />
+                  </Match>
+                  <Match when={state.mode() === "shield"}>
+                    <ShieldInspector />
+                  </Match>
+                  <Match when={state.mode() === "glossary"}>
+                    <GlossaryInspector />
+                  </Match>
+                  <Match when={state.mode() === "media"}>
+                    <MediaInspector />
+                  </Match>
+                </Switch>
+              </aside>
+
+              <Timeline />
+            </>
+          }
+        >
+          <SettingsPage />
+        </Show>
+
+        <Show when={state.settings().showStatusBar}>
+          <StatusBar />
+        </Show>
         <ExportDrawer />
         <ShortcutsModal />
         <ToastStack />

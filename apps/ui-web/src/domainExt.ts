@@ -421,12 +421,32 @@ export function computeThreeWayDiff(
 // Spoken PII Detection (VN phone numbers, emails, API keys, CCCD)
 // ============================================================================
 
-export function detectSpokenPii(text: string): string | null {
-  if (/\S+@\S+\.\S+/.test(text)) {
+export interface SpokenPiiDetectOptions {
+  enabled?: boolean;
+  phone?: boolean;
+  email?: boolean;
+  apiKey?: boolean;
+  idNumber?: boolean;
+}
+
+export function detectSpokenPii(
+  text: string,
+  options?: SpokenPiiDetectOptions
+): string | null {
+  if (options?.enabled === false) {
+    return null;
+  }
+  if (options?.email !== false && /\S+@\S+\.\S+/.test(text)) {
     return "Email";
   }
-  if (/\b(?:sk-|pk_live_|ghp_|gho_|AIza|AKIA|xoxb-)/i.test(text)) {
+  if (
+    options?.apiKey !== false &&
+    /\b(?:sk-|pk_live_|ghp_|gho_|AIza|AKIA|xoxb-)/i.test(text)
+  ) {
     return "API Key";
+  }
+  if (options?.phone === false && options?.idNumber === false) {
+    return null;
   }
   // Match contiguous phone / CCCD / bank / card number spans (digits separated only by
   // spaces, hyphens, dots, parentheses, or leading '+') to avoid false positives from
@@ -435,17 +455,22 @@ export function detectSpokenPii(text: string): string | null {
   for (const span of numericSpans) {
     const digitsOnly = span.replace(/\D/g, "");
     if (digitsOnly.length >= 9) {
-      if (
+      const looksLikePhone =
         digitsOnly.startsWith("09") ||
         digitsOnly.startsWith("08") ||
         digitsOnly.startsWith("03") ||
         digitsOnly.startsWith("07") ||
         digitsOnly.startsWith("05") ||
-        digitsOnly.startsWith("84")
-      ) {
-        return "Phone #";
+        digitsOnly.startsWith("84");
+      if (looksLikePhone) {
+        if (options?.phone !== false) {
+          return "Phone #";
+        }
+        continue;
       }
-      return "ID / Number";
+      if (options?.idNumber !== false) {
+        return "ID / Number";
+      }
     }
   }
   return null;
@@ -479,9 +504,10 @@ export interface ResolvedSpokenPii {
 export function resolveSpokenPii(
   segmentId: string,
   text: string,
-  overrides: Record<string, string | null>
+  overrides: Record<string, string | null>,
+  options?: SpokenPiiDetectOptions
 ): ResolvedSpokenPii {
-  const machineKind = detectSpokenPii(text);
+  const machineKind = detectSpokenPii(text, options);
   if (Object.prototype.hasOwnProperty.call(overrides, segmentId)) {
     const manual = overrides[segmentId];
     if (manual === null) {

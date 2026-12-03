@@ -3,20 +3,8 @@ import type { ModelType, Project } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import { formatSegTime } from "../domainExt";
 import { DEMO_MEDIA_PATH, useStudio } from "../state";
+import { LOCALE_OPTIONS } from "../settings";
 import { IconClose, IconLock, IconUpload } from "./Icons";
-
-const LOCALE_OPTIONS: { code: string; label: string }[] = [
-  { code: "en-US", label: "en-US · English (US)" },
-  { code: "en-GB", label: "en-GB · English (UK)" },
-  { code: "en-AU", label: "en-AU · English (Australia)" },
-  { code: "en-CA", label: "en-CA · English (Canada)" },
-  { code: "vi-VN", label: "vi-VN · Vietnamese (Vietnam)" },
-  { code: "ja-JP", label: "ja-JP · Japanese (Japan)" },
-  { code: "ko-KR", label: "ko-KR · Korean (Korea)" },
-  { code: "es-ES", label: "es-ES · Spanish" },
-  { code: "fr-FR", label: "fr-FR · French" },
-  { code: "de-DE", label: "de-DE · German" },
-];
 
 function formatModelSize(bytes: number): string {
   if (bytes >= 1_000_000) {
@@ -32,7 +20,7 @@ export const MediaInspector: Component = () => {
   const state = useStudio();
   const [pathInput, setPathInput] = createSignal(state.project().media.path);
   const [openAsNda, setOpenAsNda] = createSignal(
-    state.project().is_nda_private
+    state.project().is_nda_private || state.settings().defaultNdaPrivate
   );
   const [showFeedbackAudit, setShowFeedbackAudit] = createSignal(false);
 

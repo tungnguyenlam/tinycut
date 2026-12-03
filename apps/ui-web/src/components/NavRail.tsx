@@ -4,6 +4,7 @@ import {
   IconGlossary,
   IconKeyboard,
   IconMedia,
+  IconSettings,
   IconShield,
   IconSubtitles,
 } from "./Icons";
@@ -85,6 +86,24 @@ export const NavRail: Component = () => {
         </div>
 
         <div class="tc-rail__group">
+          <button
+            class={
+              state.mode() === "settings"
+                ? "tc-rail__btn tc-rail__btn--active"
+                : "tc-rail__btn"
+            }
+            title="Settings (Ctrl/⌘+,)"
+            aria-label="Settings"
+            onClick={() => {
+              state.closeOverlays();
+              state.setMode(
+                state.mode() === "settings" ? state.lastEditorMode() : "settings"
+              );
+            }}
+          >
+            <IconSettings />
+          </button>
+
           <button
             class="tc-rail__btn"
             title="Keyboard Shortcuts (?)"

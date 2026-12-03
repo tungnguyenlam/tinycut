@@ -531,38 +531,48 @@ impl SqliteStore {
         Ok(total)
     }
 
-    /// Reads whether the user has explicitly opted in to model-improvement telemetry.
-    /// Strictly defaults to `false` (opted out) when unset.
-    pub fn get_telemetry_opt_in(&self) -> DomainResult<bool> {
-        let val: Option<String> = self
-            .lock_conn()?
+    /// Reads an arbitrary preference value from `app_preferences` by key.
+    pub fn get_preference(&self, key: &str) -> DomainResult<Option<String>> {
+        self.lock_conn()?
             .query_row(
-                "SELECT value FROM app_preferences WHERE key = 'telemetry_opt_in'",
-                [],
+                "SELECT value FROM app_preferences WHERE key = ?1",
+                params![key],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| {
-                DomainError::Storage(format!("failed to read telemetry opt-in preference: {e}"))
+                DomainError::Storage(format!("failed to read preference '{key}': {e}"))
+            })
+    }
+
+    /// Persists an arbitrary preference value into `app_preferences`.
+    pub fn set_preference(&self, key: &str, value: &str) -> DomainResult<()> {
+        self.lock_conn()?
+            .execute(
+                "INSERT INTO app_preferences (key, value, updated_at)
+                 VALUES (?1, ?2, unixepoch())
+                 ON CONFLICT(key) DO UPDATE SET
+                     value = excluded.value,
+                     updated_at = unixepoch()",
+                params![key, value],
+            )
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to save preference '{key}': {e}"))
             })?;
+        Ok(())
+    }
+
+    /// Reads whether the user has explicitly opted in to model-improvement telemetry.
+    /// Strictly defaults to `false` (opted out) when unset.
+    pub fn get_telemetry_opt_in(&self) -> DomainResult<bool> {
+        let val = self.get_preference("telemetry_opt_in")?;
         Ok(matches!(val.as_deref(), Some("true")))
     }
 
     /// Persists the user's explicit telemetry opt-in choice (`true` = opt in, `false` = opt out).
     pub fn set_telemetry_opt_in(&self, enabled: bool) -> DomainResult<bool> {
         let val = if enabled { "true" } else { "false" };
-        self.lock_conn()?
-            .execute(
-                "INSERT INTO app_preferences (key, value, updated_at)
-                 VALUES ('telemetry_opt_in', ?1, unixepoch())
-                 ON CONFLICT(key) DO UPDATE SET
-                     value = excluded.value,
-                     updated_at = unixepoch()",
-                params![val],
-            )
-            .map_err(|e| {
-                DomainError::Storage(format!("failed to save telemetry opt-in preference: {e}"))
-            })?;
+        self.set_preference("telemetry_opt_in", val)?;
         Ok(enabled)
     }
 
@@ -1264,5 +1274,27 @@ mod tests {
 
         assert!(!store.set_telemetry_opt_in(false).unwrap());
         assert!(!store.get_telemetry_opt_in().unwrap());
+    }
+
+    #[test]
+    fn generic_app_preferences_roundtrip_and_overwrite() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        assert_eq!(store.get_preference("studio_settings_v1").unwrap(), None);
+
+        store
+            .set_preference("studio_settings_v1", r#"{"theme":"light","autoSave":false}"#)
+            .unwrap();
+        assert_eq!(
+            store.get_preference("studio_settings_v1").unwrap().as_deref(),
+            Some(r#"{"theme":"light","autoSave":false}"#)
+        );
+
+        store
+            .set_preference("studio_settings_v1", r#"{"theme":"dark","autoSave":true}"#)
+            .unwrap();
+        assert_eq!(
+            store.get_preference("studio_settings_v1").unwrap().as_deref(),
+            Some(r#"{"theme":"dark","autoSave":true}"#)
+        );
     }
 }

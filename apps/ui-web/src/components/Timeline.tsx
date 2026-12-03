@@ -15,6 +15,7 @@ import {
   trackFrameBounds,
 } from "../domainExt";
 import { sampleSilences, useStudio } from "../state";
+import { spokenPiiOptionsFromSettings } from "../settings";
 import {
   IconChevronDown,
   IconClose,
@@ -572,21 +573,29 @@ export const Timeline: Component = () => {
   }
 
   async function onDetectSilences(): Promise<void> {
+    if (!state.settings().enableSilenceDetection) {
+      state.notify("info", "Silence detection is disabled in Settings");
+      return;
+    }
+    const minMs = state.settings().minSilenceMs;
     state.setBusyJob("Detect Silences");
     try {
       let detected: CutSpan[];
       if (isTauriRuntime() && !state.isDemoMedia()) {
         detected = await commands.detectSilencesLocal(
           state.project().media,
-          400
+          minMs
         );
       } else if (state.isDemoMedia()) {
         detected = sampleSilences();
       } else {
-        detected = deriveSilencesFromTranscript(400);
+        detected = deriveSilencesFromTranscript(minMs);
       }
       if (detected.length === 0) {
-        state.notify("info", "No silence spans >= 0.4s detected");
+        state.notify(
+          "info",
+          `No silence spans >= ${(minMs / 1000).toFixed(2)}s detected`
+        );
         return;
       }
       state.pushUndo();
@@ -605,6 +614,10 @@ export const Timeline: Component = () => {
   }
 
   async function onDetectBadTakes(): Promise<void> {
+    if (!state.settings().enableBadTakeDetection) {
+      state.notify("info", "Repeated take detection is disabled in Settings");
+      return;
+    }
     const tr = state.transcript();
     if (tr.segments.length < 2) return;
     state.setBusyJob("Detect Bad Takes");
@@ -1209,17 +1222,24 @@ export const Timeline: Component = () => {
             Manual Cuts
           </button>
 
-          <button
-            class="tc-btn tc-btn--ghost tc-btn--sm"
-            disabled={busy()}
-            title="Detect silence spans (>= 400ms) with local Silero VAD"
-            onClick={() => void onDetectSilences()}
-          >
-            <IconScissors />
-            Detect Silences
-          </button>
+          <Show when={state.settings().enableSilenceDetection}>
+            <button
+              class="tc-btn tc-btn--ghost tc-btn--sm"
+              disabled={busy()}
+              title={`Detect silence spans (>= ${(state.settings().minSilenceMs / 1000).toFixed(2)}s) with local Silero VAD`}
+              onClick={() => void onDetectSilences()}
+            >
+              <IconScissors />
+              Detect Silences
+            </button>
+          </Show>
 
-          <Show when={state.transcript().segments.length >= 2}>
+          <Show
+            when={
+              state.settings().enableBadTakeDetection &&
+              state.transcript().segments.length >= 2
+            }
+          >
             <button
               class="tc-btn tc-btn--ghost tc-btn--sm"
               disabled={busy()}
@@ -1462,24 +1482,34 @@ export const Timeline: Component = () => {
             <div class="tc-tl-header-cell tc-tl-header-cell--ruler tc-mono">
               Timecode
             </div>
-            <div class="tc-tl-header-cell tc-tl-header-cell--sub">
-              <span class="tc-tl-swatch tc-tl-swatch--sub" />
-              <span class="tc-tl-chev tc-tl-chev--hidden" aria-hidden="true" />
-              <IconSubtitles />
-              <span class="tc-tl-header-name">Subtitles</span>
-              <span class="tc-tl-header-count tc-mono">
-                {state.transcript().segments.length}
-              </span>
-            </div>
-            <div class="tc-tl-header-cell tc-tl-header-cell--wav">
-              <span class="tc-tl-swatch tc-tl-swatch--wav" />
-              <span class="tc-tl-chev tc-tl-chev--hidden" aria-hidden="true" />
-              <IconWave />
-              <span class="tc-tl-header-name">Audio</span>
-            </div>
-            {renderRedactionHeader("plate", () => plateTracks().length, () => <IconPlate />)}
-            {renderRedactionHeader("face", () => faceTracks().length, () => <IconFace />)}
-            {renderRedactionHeader("pii", () => piiTracks().length, () => <IconMonitor />)}
+            <Show when={state.settings().showTimelineSubtitlesLane}>
+              <div class="tc-tl-header-cell tc-tl-header-cell--sub">
+                <span class="tc-tl-swatch tc-tl-swatch--sub" />
+                <span class="tc-tl-chev tc-tl-chev--hidden" aria-hidden="true" />
+                <IconSubtitles />
+                <span class="tc-tl-header-name">Subtitles</span>
+                <span class="tc-tl-header-count tc-mono">
+                  {state.transcript().segments.length}
+                </span>
+              </div>
+            </Show>
+            <Show when={state.settings().showTimelineAudioLane}>
+              <div class="tc-tl-header-cell tc-tl-header-cell--wav">
+                <span class="tc-tl-swatch tc-tl-swatch--wav" />
+                <span class="tc-tl-chev tc-tl-chev--hidden" aria-hidden="true" />
+                <IconWave />
+                <span class="tc-tl-header-name">Audio</span>
+              </div>
+            </Show>
+            <Show when={state.settings().showTimelinePlatesLane}>
+              {renderRedactionHeader("plate", () => plateTracks().length, () => <IconPlate />)}
+            </Show>
+            <Show when={state.settings().showTimelineFacesLane}>
+              {renderRedactionHeader("face", () => faceTracks().length, () => <IconFace />)}
+            </Show>
+            <Show when={state.settings().showTimelinePiiLane}>
+              {renderRedactionHeader("pii", () => piiTracks().length, () => <IconMonitor />)}
+            </Show>
           </div>
 
           {/* Multi-Track Canvas with Drag Scrubbing */}
@@ -1537,166 +1567,173 @@ export const Timeline: Component = () => {
             </div>
 
             {/* 2. Subtitle Lane */}
-            <div class="tc-tl-lane tc-tl-lane--sub">
-              <For each={state.transcript().segments}>
-                {(seg) => {
-                  const left = () => seg.start_ms * pxPerMs();
-                  const width = () =>
-                    Math.max(16, (seg.end_ms - seg.start_ms) * pxPerMs());
-                  const isActive = () =>
-                    state.selectedSegmentId() === seg.id ||
-                    (state.currentMs() >= seg.start_ms &&
-                      state.currentMs() <= seg.end_ms);
-                  return (
-                    <div
-                      class={
-                        isActive()
-                          ? "tc-tl-sub-clip tc-tl-sub-clip--active"
-                          : "tc-tl-sub-clip"
-                      }
-                      style={{
-                        left: `${left().toFixed(1)}px`,
-                        width: `${width().toFixed(1)}px`,
-                      }}
-                      title={seg.text}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        state.setSelectedSegmentId(seg.id);
-                        state.seekMs(seg.start_ms);
-                        state.setMode("subtitles");
-                      }}
-                    >
-                      {seg.text}
-                    </div>
-                  );
-                }}
-              </For>
-            </div>
+            <Show when={state.settings().showTimelineSubtitlesLane}>
+              <div class="tc-tl-lane tc-tl-lane--sub">
+                <For each={state.transcript().segments}>
+                  {(seg) => {
+                    const left = () => seg.start_ms * pxPerMs();
+                    const width = () =>
+                      Math.max(16, (seg.end_ms - seg.start_ms) * pxPerMs());
+                    const isActive = () =>
+                      state.selectedSegmentId() === seg.id ||
+                      (state.currentMs() >= seg.start_ms &&
+                        state.currentMs() <= seg.end_ms);
+                    return (
+                      <div
+                        class={
+                          isActive()
+                            ? "tc-tl-sub-clip tc-tl-sub-clip--active"
+                            : "tc-tl-sub-clip"
+                        }
+                        style={{
+                          left: `${left().toFixed(1)}px`,
+                          width: `${width().toFixed(1)}px`,
+                        }}
+                        title={seg.text}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          state.setSelectedSegmentId(seg.id);
+                          state.seekMs(seg.start_ms);
+                          state.setMode("subtitles");
+                        }}
+                      >
+                        {seg.text}
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
 
             {/* 3. Audio Waveform + Interactive Cut Spans / Silence Hints + Spoken PII Pins */}
-            <div
-              class={
-                state.autoCutManualEdit()
-                  ? "tc-tl-lane tc-tl-lane--alt tc-tl-lane--wav tc-tl-lane--cut-draw"
-                  : "tc-tl-lane tc-tl-lane--alt tc-tl-lane--wav"
-              }
-              onPointerDown={(e) => {
-                if (!state.autoCutManualEdit() || e.button !== 0) return;
-                e.stopPropagation();
-                const ms = clientXToTimelineMs(e.clientX);
-                setCutDrawDraft({
-                  pointerId: e.pointerId,
-                  anchorMs: ms,
-                  curMs: ms,
-                });
-                e.currentTarget.setPointerCapture(e.pointerId);
-              }}
-              onPointerMove={(e) => {
-                const draft = cutDrawDraft();
-                if (draft && draft.pointerId === e.pointerId) {
-                  e.stopPropagation();
-                  setCutDrawDraft({
-                    ...draft,
-                    curMs: clientXToTimelineMs(e.clientX),
-                  });
+            <Show when={state.settings().showTimelineAudioLane}>
+              <div
+                class={
+                  state.autoCutManualEdit()
+                    ? "tc-tl-lane tc-tl-lane--alt tc-tl-lane--wav tc-tl-lane--cut-draw"
+                    : "tc-tl-lane tc-tl-lane--alt tc-tl-lane--wav"
                 }
-                if (cutResizeDrag && cutResizeDrag.pointerId === e.pointerId) {
+                onPointerDown={(e) => {
+                  if (!state.autoCutManualEdit() || e.button !== 0) return;
                   e.stopPropagation();
-                  const drag = cutResizeDrag;
                   const ms = clientXToTimelineMs(e.clientX);
-                  if (!drag.undoPushed) {
-                    state.pushUndo();
-                    drag.undoPushed = true;
+                  setCutDrawDraft({
+                    pointerId: e.pointerId,
+                    anchorMs: ms,
+                    curMs: ms,
+                  });
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  const draft = cutDrawDraft();
+                  if (draft && draft.pointerId === e.pointerId) {
+                    e.stopPropagation();
+                    setCutDrawDraft({
+                      ...draft,
+                      curMs: clientXToTimelineMs(e.clientX),
+                    });
                   }
-                  state.setCutSpans((prev) =>
-                    prev.map((c, j) => {
-                      if (j !== drag.index) return c;
-                      if (drag.edge === "start") {
+                  if (cutResizeDrag && cutResizeDrag.pointerId === e.pointerId) {
+                    e.stopPropagation();
+                    const drag = cutResizeDrag;
+                    const ms = clientXToTimelineMs(e.clientX);
+                    if (!drag.undoPushed) {
+                      state.pushUndo();
+                      drag.undoPushed = true;
+                    }
+                    state.setCutSpans((prev) =>
+                      prev.map((c, j) => {
+                        if (j !== drag.index) return c;
+                        if (drag.edge === "start") {
+                          return {
+                            ...c,
+                            start_ms: Math.max(0, Math.min(c.end_ms - 150, ms)),
+                          };
+                        }
                         return {
                           ...c,
-                          start_ms: Math.max(0, Math.min(c.end_ms - 150, ms)),
+                          end_ms: Math.min(durMs(), Math.max(c.start_ms + 150, ms)),
                         };
-                      }
-                      return {
-                        ...c,
-                        end_ms: Math.min(durMs(), Math.max(c.start_ms + 150, ms)),
-                      };
-                    })
-                  );
-                }
-              }}
-              onPointerUp={(e) => {
-                const draft = cutDrawDraft();
-                if (draft && draft.pointerId === e.pointerId) {
-                  e.stopPropagation();
-                  setCutDrawDraft(null);
-                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                    e.currentTarget.releasePointerCapture(e.pointerId);
+                      })
+                    );
                   }
-                  const spanMs = Math.abs(draft.curMs - draft.anchorMs);
-                  if (spanMs >= 150) {
-                    addManualCutRange(draft.anchorMs, draft.curMs, newCutReason());
-                  } else {
-                    state.setSelectedCutIndex(null);
-                    state.seekMs(draft.anchorMs);
-                  }
-                }
-                if (cutResizeDrag && cutResizeDrag.pointerId === e.pointerId) {
-                  e.stopPropagation();
-                  const drag = cutResizeDrag;
-                  cutResizeDrag = null;
-                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                    e.currentTarget.releasePointerCapture(e.pointerId);
-                  }
-                  if (drag.undoPushed) {
-                    const updated = state.cutSpans()[drag.index];
-                    if (updated) {
-                      state.recordLabelCorrection({
-                        feature: "auto_cut",
-                        correction: "adjusted_bounds",
-                        machine_label: updated.reason,
-                        user_label: updated.reason,
-                        machine_start_ms: drag.origStart,
-                        machine_end_ms: drag.origEnd,
-                        user_start_ms: updated.start_ms,
-                        user_end_ms: updated.end_ms,
-                        model_version: cutModelVersionForReason(updated.reason),
-                      });
+                }}
+                onPointerUp={(e) => {
+                  const draft = cutDrawDraft();
+                  if (draft && draft.pointerId === e.pointerId) {
+                    e.stopPropagation();
+                    setCutDrawDraft(null);
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    const spanMs = Math.abs(draft.curMs - draft.anchorMs);
+                    if (spanMs >= 150) {
+                      addManualCutRange(draft.anchorMs, draft.curMs, newCutReason());
+                    } else {
+                      state.setSelectedCutIndex(null);
+                      state.seekMs(draft.anchorMs);
                     }
                   }
-                }
-              }}
-              onPointerCancel={() => {
-                setCutDrawDraft(null);
-                cutResizeDrag = null;
-              }}
-            >
-              <svg
-                class="tc-tl-wav-svg"
-                style={{ width: `${(durMs() * pxPerMs()).toFixed(1)}px` }}
-                viewBox="0 0 1000 100"
-                preserveAspectRatio="none"
+                  if (cutResizeDrag && cutResizeDrag.pointerId === e.pointerId) {
+                    e.stopPropagation();
+                    const drag = cutResizeDrag;
+                    cutResizeDrag = null;
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    if (drag.undoPushed) {
+                      const updated = state.cutSpans()[drag.index];
+                      if (updated) {
+                        state.recordLabelCorrection({
+                          feature: "auto_cut",
+                          correction: "adjusted_bounds",
+                          machine_label: updated.reason,
+                          user_label: updated.reason,
+                          machine_start_ms: drag.origStart,
+                          machine_end_ms: drag.origEnd,
+                          user_start_ms: updated.start_ms,
+                          user_end_ms: updated.end_ms,
+                          model_version: cutModelVersionForReason(updated.reason),
+                        });
+                      }
+                    }
+                  }
+                }}
+                onPointerCancel={() => {
+                  setCutDrawDraft(null);
+                  cutResizeDrag = null;
+                }}
               >
-                <path d={wavPath()} fill="currentColor" />
-              </svg>
-              <Show
-                when={state.cutSpans().length > 0}
-                fallback={
-                  <For each={silences()}>
-                    {([sStart, sEnd]) => (
-                      <div
-                        class="tc-tl-silence"
-                        style={{
-                          left: `${(sStart * pxPerMs()).toFixed(1)}px`,
-                          width: `${((sEnd - sStart) * pxPerMs()).toFixed(1)}px`,
-                        }}
-                        title="Silence span"
-                      />
-                    )}
-                  </For>
-                }
-              >
+                <Show when={state.settings().showTimelineWaveform}>
+                  <svg
+                    class="tc-tl-wav-svg"
+                    style={{ width: `${(durMs() * pxPerMs()).toFixed(1)}px` }}
+                    viewBox="0 0 1000 100"
+                    preserveAspectRatio="none"
+                  >
+                    <path d={wavPath()} fill="currentColor" />
+                  </svg>
+                </Show>
+                <Show
+                  when={state.cutSpans().length > 0}
+                  fallback={
+                    <Show when={state.settings().showSilenceHints}>
+                      <For each={silences()}>
+                        {([sStart, sEnd]) => (
+                          <div
+                            class="tc-tl-silence"
+                            style={{
+                              left: `${(sStart * pxPerMs()).toFixed(1)}px`,
+                              width: `${((sEnd - sStart) * pxPerMs()).toFixed(1)}px`,
+                            }}
+                            title="Silence span"
+                          />
+                        )}
+                      </For>
+                    </Show>
+                  }
+                >
                 <For each={state.cutSpans()}>
                   {(cut, idx) => {
                     const leftPx = () => cut.start_ms * pxPerMs();
@@ -1870,44 +1907,54 @@ export const Timeline: Component = () => {
                   );
                 }}
               </Show>
-              <For each={state.transcript().segments}>
-                {(seg) => {
-                  const resolved = () =>
-                    resolveSpokenPii(
-                      seg.id,
-                      seg.text,
-                      state.spokenPiiOverrides()
+              <Show when={state.settings().showTimelinePiiPins}>
+                <For each={state.transcript().segments}>
+                  {(seg) => {
+                    const resolved = () =>
+                      resolveSpokenPii(
+                        seg.id,
+                        seg.text,
+                        state.spokenPiiOverrides(),
+                        spokenPiiOptionsFromSettings(state.settings())
+                      );
+                    return (
+                      <Show when={resolved().kind !== null}>
+                        <div
+                          class="tc-tl-pii-pin"
+                          style={{
+                            left: `${(seg.start_ms * pxPerMs()).toFixed(1)}px`,
+                            width: `${Math.max(8, (seg.end_ms - seg.start_ms) * pxPerMs()).toFixed(1)}px`,
+                          }}
+                          title={
+                            state.beepedSegments().has(seg.id)
+                              ? `Spoken PII Auto-Beep armed (${resolved().kind})`
+                              : resolved().source === "manual_added"
+                                ? `Manual Spoken PII (${resolved().kind})`
+                                : `Spoken PII detected (${resolved().kind})`
+                          }
+                        />
+                      </Show>
                     );
-                  return (
-                    <Show when={resolved().kind !== null}>
-                      <div
-                        class="tc-tl-pii-pin"
-                        style={{
-                          left: `${(seg.start_ms * pxPerMs()).toFixed(1)}px`,
-                          width: `${Math.max(8, (seg.end_ms - seg.start_ms) * pxPerMs()).toFixed(1)}px`,
-                        }}
-                        title={
-                          state.beepedSegments().has(seg.id)
-                            ? `Spoken PII Auto-Beep armed (${resolved().kind})`
-                            : resolved().source === "manual_added"
-                              ? `Manual Spoken PII (${resolved().kind})`
-                              : `Spoken PII detected (${resolved().kind})`
-                        }
-                      />
-                    </Show>
-                  );
-                }}
-              </For>
+                  }}
+                </For>
+              </Show>
             </div>
+            </Show>
 
             {/* 4. License Plate Lane */}
-            {renderRedactionLane("plate", false)}
+            <Show when={state.settings().showTimelinePlatesLane}>
+              {renderRedactionLane("plate", false)}
+            </Show>
 
             {/* 5. Face Lane */}
-            {renderRedactionLane("face", true)}
+            <Show when={state.settings().showTimelineFacesLane}>
+              {renderRedactionLane("face", true)}
+            </Show>
 
             {/* 6. Screen PII / QR Lane */}
-            {renderRedactionLane("pii", false)}
+            <Show when={state.settings().showTimelinePiiLane}>
+              {renderRedactionLane("pii", false)}
+            </Show>
 
             {/* Playhead Needle */}
             <div

@@ -38,13 +38,33 @@ import {
   commands,
   detectInitialIsLight,
   isTauriRuntime,
+  loadWebStudioSettings,
   loadWebTelemetryOptIn,
+  saveWebStudioSettings,
   saveWebTelemetryOptIn,
   type JobProgressPayload,
 } from "./bridge";
+import {
+  EXPORT_FORMATS,
+  createDefaultStudioSettings,
+  getExportFormatInfo,
+  normalizeStudioSettings,
+  type ExportFormat,
+  type ExportFormatInfo,
+  type StudioSettings,
+  type StudioTheme,
+} from "./settings";
 
-export type StudioMode = "subtitles" | "shield" | "glossary" | "media";
-export type StudioTheme = "light" | "dark";
+export {
+  EXPORT_FORMATS,
+  getExportFormatInfo,
+  type ExportFormat,
+  type ExportFormatInfo,
+  type StudioSettings,
+  type StudioTheme,
+};
+
+export type StudioMode = "subtitles" | "shield" | "glossary" | "media" | "settings";
 export type TrackVerdict = "not_pii" | "whitelisted";
 export type ToastSeverity = "info" | "success" | "warning" | "error";
 
@@ -52,37 +72,6 @@ export interface ToastItem {
   id: number;
   severity: ToastSeverity;
   message: string;
-}
-
-export type ExportFormat = "srt" | "ass" | "fcpxml" | "premiere_xml" | "edl";
-
-export interface ExportFormatInfo {
-  id: ExportFormat;
-  label: string;
-  hint: string;
-  extension: string;
-}
-
-export const EXPORT_FORMATS: ExportFormatInfo[] = [
-  { id: "srt", label: "SRT", hint: "YouTube, CapCut, universal", extension: "srt" },
-  { id: "ass", label: "ASS", hint: "Styled bilingual burn-in", extension: "ass" },
-  {
-    id: "fcpxml",
-    label: "FCPXML",
-    hint: "Final Cut Pro 10.6+ titles",
-    extension: "fcpxml",
-  },
-  {
-    id: "premiere_xml",
-    label: "Premiere XML",
-    hint: "XMEML v5 timeline markers",
-    extension: "xml",
-  },
-  { id: "edl", label: "DaVinci EDL", hint: "CMX 3600 Resolve / Pro", extension: "edl" },
-];
-
-export function getExportFormatInfo(fmt: ExportFormat): ExportFormatInfo {
-  return EXPORT_FORMATS.find((f) => f.id === fmt) ?? EXPORT_FORMATS[0];
 }
 
 export interface UndoSnapshot {
@@ -216,9 +205,17 @@ export function createStudioState() {
 
   const initialTheme: StudioTheme = detectInitialIsLight() ? "light" : "dark";
   applyThemeToDocument(initialTheme === "light", false);
+  const initialSettings = loadWebStudioSettings();
+
+  // Persisted Comprehensive Studio Settings
+  const [settings, setSettings] = createSignal<StudioSettings>(initialSettings);
 
   // Active Project & Media
-  const [project, setProject] = createSignal<Project>(demoProject);
+  const [project, setProject] = createSignal<Project>({
+    ...demoProject,
+    is_nda_private: initialSettings.defaultNdaPrivate || demoProject.is_nda_private,
+    locale: initialSettings.defaultLocale || demoProject.locale,
+  });
   const [recentProjects, setRecentProjects] = createSignal<Project[]>([demoProject]);
   const [isDemoMedia, setIsDemoMedia] = createSignal<boolean>(true);
   const [videoReady, setVideoReady] = createSignal<boolean>(false);
@@ -231,14 +228,23 @@ export function createStudioState() {
   // Playback & Selection
   const [currentMs, setCurrentMs] = createSignal<number>(1_200);
   const [playing, setPlaying] = createSignal<boolean>(false);
-  const [playbackRate, setPlaybackRate] = createSignal<number>(1.0);
+  const [playbackRate, setPlaybackRate] = createSignal<number>(
+    initialSettings.defaultPlaybackRate
+  );
   const [selectedSegmentId, setSelectedSegmentId] = createSignal<string | null>(firstSeg);
   const [selectedTrackId, setSelectedTrackId] = createSignal<number | null>(
     demoTracks[0]?.track_id ?? null
   );
 
   // Workspace Mode & UI Panels
-  const [mode, setMode] = createSignal<StudioMode>("subtitles");
+  const [mode, setRawMode] = createSignal<StudioMode>("subtitles");
+  const [lastEditorMode, setLastEditorMode] = createSignal<Exclude<StudioMode, "settings">>("subtitles");
+  function setMode(next: StudioMode): void {
+    if (next !== "settings") {
+      setLastEditorMode(next);
+    }
+    setRawMode(next);
+  }
   const [theme, setTheme] = createSignal<StudioTheme>(initialTheme);
   const [showExportDrawer, setShowExportDrawer] = createSignal<boolean>(false);
   const [showProjectMenu, setShowProjectMenu] = createSignal<boolean>(false);
@@ -249,8 +255,10 @@ export function createStudioState() {
 
   // Subtitles, Glossary & Smart Auto-Cut
   const [transcript, setTranscript] = createSignal<Transcript>(demoTranscript);
-  const [showDiffs, setShowDiffs] = createSignal<boolean>(true);
-  const [showSubtitlesOverlay, setShowSubtitlesOverlay] = createSignal<boolean>(true);
+  const [showDiffs, setShowDiffs] = createSignal<boolean>(initialSettings.defaultShowDiffs);
+  const [showSubtitlesOverlay, setShowSubtitlesOverlay] = createSignal<boolean>(
+    initialSettings.defaultShowSubtitlesOverlay
+  );
   const [subFilter, setSubFilter] = createSignal<string>("");
   const [subOnlyPii, setSubOnlyPii] = createSignal<boolean>(false);
   const [glossary, setGlossary] = createSignal<GlossaryEntry[]>(sampleGlossary());
@@ -258,10 +266,14 @@ export function createStudioState() {
   const [spokenPiiOverrides, setSpokenPiiOverrides] = createSignal<
     Record<string, string | null>
   >({});
-  const [audioRedactMode, setAudioRedactMode] = createSignal<AudioRedactMode>("beep");
+  const [audioRedactMode, setAudioRedactMode] = createSignal<AudioRedactMode>(
+    initialSettings.defaultAudioRedactMode
+  );
   const [cutSpans, setCutSpans] = createSignal<CutSpan[]>([]);
   const [selectedCutIndex, setSelectedCutIndex] = createSignal<number | null>(null);
-  const [skipCutsOnPlayback, setSkipCutsOnPlayback] = createSignal<boolean>(false);
+  const [skipCutsOnPlayback, setSkipCutsOnPlayback] = createSignal<boolean>(
+    initialSettings.defaultSkipCutsOnPlayback
+  );
 
   // Per-Feature Manual Edit Modes (for correcting missing or false machine labels)
   const [subtitlesManualEdit, setSubtitlesManualEdit] = createSignal<boolean>(false);
@@ -270,18 +282,16 @@ export function createStudioState() {
   const [glossaryManualEdit, setGlossaryManualEdit] = createSignal<boolean>(false);
 
   // Timeline View
-  const [timelineZoom, setTimelineZoom] = createSignal<number>(36.0);
-  const [timelineSnap, setTimelineSnap] = createSignal<boolean>(true);
+  const [timelineZoom, setTimelineZoom] = createSignal<number>(
+    initialSettings.defaultTimelineZoom
+  );
+  const [timelineSnap, setTimelineSnap] = createSignal<boolean>(
+    initialSettings.defaultTimelineSnap
+  );
 
   // Privacy Shield
   const [shieldCfg, setShieldCfg] = createSignal<ShieldConfig>({
-    detect_plates: true,
-    detect_faces: true,
-    detect_screen_pii: true,
-    detect_qr: true,
-    blur_style: "gaussian",
-    spatial_padding_ratio: 0.1,
-    temporal_padding_frames: 3,
+    ...initialSettings.defaultShieldConfig,
   });
   const [tracks, setTracks] = createSignal<RedactionTrack[]>(demoTracks);
   const [trackVerdicts, setTrackVerdicts] = createSignal<Record<number, TrackVerdict>>(
@@ -290,8 +300,10 @@ export function createStudioState() {
   const [whitelistedFaces, setWhitelistedFaces] = createSignal<WhitelistedFaceInfo[]>([]);
   const [manualTrackIds, setManualTrackIds] = createSignal<Set<number>>(new Set());
   const [drawingMaskKind, setDrawingMaskKind] = createSignal<RedactionKind | null>(null);
-  const [showMasks, setShowMasks] = createSignal<boolean>(true);
-  const [showZeroLeakMargin, setShowZeroLeakMargin] = createSignal<boolean>(true);
+  const [showMasks, setShowMasks] = createSignal<boolean>(initialSettings.defaultShowMasks);
+  const [showZeroLeakMargin, setShowZeroLeakMargin] = createSignal<boolean>(
+    initialSettings.defaultShowZeroLeakMargin
+  );
   const [optInTelemetry, setOptInTelemetry] = createSignal<boolean>(
     isTauriRuntime() ? false : loadWebTelemetryOptIn()
   );
@@ -299,11 +311,21 @@ export function createStudioState() {
   const [recentFeedback, setRecentFeedback] = createSignal<LabelCorrectionFeedback[]>([]);
 
   // Export Drawer
-  const [exportFormat, setExportFormat] = createSignal<ExportFormat>("srt");
-  const [exportStripFillers, setExportStripFillers] = createSignal<boolean>(true);
-  const [exportIncludeSpeaker, setExportIncludeSpeaker] = createSignal<boolean>(false);
-  const [exportApplyCuts, setExportApplyCuts] = createSignal<boolean>(false);
-  const [exportMaxChars, setExportMaxChars] = createSignal<number>(42);
+  const [exportFormat, setExportFormat] = createSignal<ExportFormat>(
+    initialSettings.defaultExportFormat
+  );
+  const [exportStripFillers, setExportStripFillers] = createSignal<boolean>(
+    initialSettings.defaultExportStripFillers
+  );
+  const [exportIncludeSpeaker, setExportIncludeSpeaker] = createSignal<boolean>(
+    initialSettings.defaultExportIncludeSpeaker
+  );
+  const [exportApplyCuts, setExportApplyCuts] = createSignal<boolean>(
+    initialSettings.defaultExportApplyCuts
+  );
+  const [exportMaxChars, setExportMaxChars] = createSignal<number>(
+    initialSettings.defaultExportMaxChars
+  );
   const [exportCopied, setExportCopied] = createSignal<boolean>(false);
 
   // Local Lightweight Models
@@ -396,11 +418,84 @@ export function createStudioState() {
 
   function notify(severity: ToastSeverity, message: string): void {
     setStatusMsg([severity, message]);
+    if (!settings().enableToastNotifications) return;
     const id = nextToastId++;
     setToasts((prev) => {
       const next = [...prev, { id, severity, message }];
       return next.length > 3 ? next.slice(next.length - 3) : next;
     });
+  }
+
+  function applySettingsToLiveSession(s: StudioSettings): void {
+    setPlaybackRate(s.defaultPlaybackRate);
+    setShowDiffs(s.defaultShowDiffs);
+    setShowMasks(s.defaultShowMasks);
+    setShowZeroLeakMargin(s.defaultShowZeroLeakMargin);
+    setShowSubtitlesOverlay(s.defaultShowSubtitlesOverlay);
+    setAudioRedactMode(s.defaultAudioRedactMode);
+    setSkipCutsOnPlayback(s.defaultSkipCutsOnPlayback);
+    setTimelineZoom(s.defaultTimelineZoom);
+    setTimelineSnap(s.defaultTimelineSnap);
+    setShieldCfg({ ...s.defaultShieldConfig });
+    setExportFormat(s.defaultExportFormat);
+    setExportStripFillers(s.defaultExportStripFillers);
+    setExportIncludeSpeaker(s.defaultExportIncludeSpeaker);
+    setExportApplyCuts(s.defaultExportApplyCuts);
+    setExportMaxChars(s.defaultExportMaxChars);
+    if (s.disableCloudBoostGlobally && project().inference_mode === "cloud_boost") {
+      const updated = { ...project(), inference_mode: "local" as const };
+      setProject(updated);
+      if (isTauriRuntime() && !isDemoMedia()) {
+        void commands.saveProject(updated).catch(() => {});
+      }
+    }
+  }
+
+  function updateSettings(
+    updater: Partial<StudioSettings> | ((prev: StudioSettings) => StudioSettings)
+  ): void {
+    const prev = settings();
+    const rawNext =
+      typeof updater === "function" ? updater(prev) : { ...prev, ...updater };
+    const next = normalizeStudioSettings(rawNext);
+    setSettings(next);
+    saveWebStudioSettings(next);
+    if (isTauriRuntime()) {
+      void commands.saveStudioSettings(JSON.stringify(next)).catch(() => {});
+    }
+    if (next.disableCloudBoostGlobally && project().inference_mode === "cloud_boost") {
+      const updated = { ...project(), inference_mode: "local" as const };
+      setProject(updated);
+      if (isTauriRuntime() && !isDemoMedia()) {
+        void commands.saveProject(updated).catch(() => {});
+      }
+    }
+  }
+
+  async function refreshStudioSettings(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      const raw = await commands.getStudioSettings();
+      if (raw) {
+        const parsed = normalizeStudioSettings(JSON.parse(raw));
+        setSettings(parsed);
+        saveWebStudioSettings(parsed);
+        applySettingsToLiveSession(parsed);
+      }
+    } catch {
+      // Keep local/default settings on parse or storage error
+    }
+  }
+
+  function resetAllSettings(): void {
+    const defaults = createDefaultStudioSettings();
+    setSettings(defaults);
+    saveWebStudioSettings(defaults);
+    applySettingsToLiveSession(defaults);
+    if (isTauriRuntime()) {
+      void commands.saveStudioSettings(JSON.stringify(defaults)).catch(() => {});
+    }
+    notify("info", "Restored all Studio settings to defaults");
   }
 
   function dismissToast(id: number): void {
@@ -866,7 +961,7 @@ export function createStudioState() {
       media: sampleMedia(p),
       is_nda_private: isNdaPrivate,
       inference_mode: "local",
-      locale: "en-US",
+      locale: settings().defaultLocale || "en-US",
       content_domain: "creator",
     };
     setProject(proj);
@@ -881,28 +976,33 @@ export function createStudioState() {
     setWaveformPeaks(null);
     const mediaPath = media.path;
     if (!isTauriRuntime() || !mediaPath.trim()) return;
+    const cfg = settings();
 
-    void commands
-      .preparePreviewProxy(media)
-      .then((proxy) => {
-        if (proxy && project().media.path === mediaPath) {
-          setPreviewProxyPath(proxy);
-        }
-      })
-      .catch(() => {
-        // Fallback to direct source path via convertFileSrc
-      });
+    if (cfg.enablePreviewProxy) {
+      void commands
+        .preparePreviewProxy(media)
+        .then((proxy) => {
+          if (proxy && project().media.path === mediaPath) {
+            setPreviewProxyPath(proxy);
+          }
+        })
+        .catch(() => {
+          // Fallback to direct source path via convertFileSrc
+        });
+    }
 
-    void commands
-      .extractWaveform(media, 160)
-      .then((peaks) => {
-        if (peaks.length > 0 && project().media.path === mediaPath) {
-          setWaveformPeaks(peaks);
-        }
-      })
-      .catch(() => {
-        // Fallback to synthetic waveform
-      });
+    if (cfg.enableWaveformExtraction) {
+      void commands
+        .extractWaveform(media, 160)
+        .then((peaks) => {
+          if (peaks.length > 0 && project().media.path === mediaPath) {
+            setWaveformPeaks(peaks);
+          }
+        })
+        .catch(() => {
+          // Fallback to synthetic waveform
+        });
+    }
   }
 
   function loadDemo(): void {
@@ -970,8 +1070,13 @@ export function createStudioState() {
     // Workspace Mode & UI Panels
     mode,
     setMode,
+    lastEditorMode,
     theme,
     setTheme,
+    settings,
+    updateSettings,
+    refreshStudioSettings,
+    resetAllSettings,
     showExportDrawer,
     setShowExportDrawer,
     showProjectMenu,

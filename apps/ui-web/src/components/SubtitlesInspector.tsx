@@ -19,6 +19,7 @@ import {
   stripFillersText,
 } from "../domainExt";
 import { newUuid, sampleTranscript, useStudio } from "../state";
+import { spokenPiiOptionsFromSettings } from "../settings";
 import {
   IconClose,
   IconEdit,
@@ -260,15 +261,17 @@ export const SubtitlesInspector: Component = () => {
   const busy = () => state.busyJob() !== null;
   const filterQ = () => state.subFilter().trim().toLowerCase();
 
-  const totalFillers = createMemo(() =>
-    segments().reduce((acc, s) => acc + countFillersInText(s.text), 0)
-  );
+  const totalFillers = createMemo(() => {
+    if (!state.settings().enableFillerDetection) return 0;
+    return segments().reduce((acc, s) => acc + countFillersInText(s.text), 0);
+  });
+  const piiOpts = createMemo(() => spokenPiiOptionsFromSettings(state.settings()));
   const piiCount = createMemo(
     () =>
       segments().filter(
         (s) =>
-          resolveSpokenPii(s.id, s.text, state.spokenPiiOverrides()).kind !==
-          null
+          resolveSpokenPii(s.id, s.text, state.spokenPiiOverrides(), piiOpts())
+            .kind !== null
       ).length
   );
   const [newPiiCategory, setNewPiiCategory] = createSignal<string>(
@@ -287,7 +290,7 @@ export const SubtitlesInspector: Component = () => {
   // Keep the line being spoken visible while playback advances through the transcript.
   createEffect(
     on(expandedId, (id) => {
-      if (!id || !state.playing()) return;
+      if (!id || !state.playing() || !state.settings().autoFollowPlayhead) return;
       const row = document.querySelector<HTMLElement>(
         `.tc-row[data-seg-id="${CSS.escape(id)}"]`
       );
@@ -297,21 +300,38 @@ export const SubtitlesInspector: Component = () => {
 
   async function onTranscribe(): Promise<void> {
     const media = state.project().media;
+    const cfg = state.settings();
+    const opts = spokenPiiOptionsFromSettings(cfg);
+    const computeAutoBeep = (segs: TranscriptSegment[]): Set<string> => {
+      const armed = new Set<string>();
+      if (!cfg.autoArmSpokenPii) return armed;
+      for (const s of segs) {
+        if (resolveSpokenPii(s.id, s.text, {}, opts).kind !== null) {
+          armed.add(s.id);
+        }
+      }
+      return armed;
+    };
     state.setBusyJob("Transcribe + Clean");
     try {
       if (isTauriRuntime() && !state.isDemoMedia()) {
         const t = await commands.transcribeLocal(media, state.project().locale);
         state.pushUndo();
         state.setTranscript(t);
-        state.setBeepedSegments(new Set<string>());
+        state.setBeepedSegments(computeAutoBeep(t.segments));
         state.setSpokenPiiOverrides({});
         state.setSelectedSegmentId(t.segments[0]?.id ?? null);
-        state.notify("success", "Local Whisper + Glossary cleanup complete");
+        state.notify(
+          "success",
+          cfg.enableLlmCleanup
+            ? "Local Whisper + Glossary cleanup complete"
+            : "Local Whisper raw ASR complete (LLM polish disabled)"
+        );
       } else {
         state.pushUndo();
         const t = sampleTranscript();
         state.setTranscript(t);
-        state.setBeepedSegments(new Set<string>());
+        state.setBeepedSegments(computeAutoBeep(t.segments));
         state.setSpokenPiiOverrides({});
         state.setSelectedSegmentId(t.segments[0]?.id ?? null);
         state.notify(
@@ -368,6 +388,10 @@ export const SubtitlesInspector: Component = () => {
   }
 
   async function onFixSubtitles(): Promise<void> {
+    if (!state.settings().enableLlmCleanup) {
+      state.notify("info", "Local LLM subtitle cleanup is disabled in Settings");
+      return;
+    }
     const current = state.transcript();
     if (current.segments.length === 0) return;
     state.setBusyJob("Fix Subtitles (LLM)");
@@ -379,11 +403,14 @@ export const SubtitlesInspector: Component = () => {
         state.notify("success", "Local Qwen + Glossary subtitle fix complete");
       } else {
         state.pushUndo();
-        const gloss = state.glossary();
+        const gloss = state.settings().enableGlossaryInjection
+          ? state.glossary()
+          : [];
+        const stripFillers = state.settings().enableFillerDetection;
         state.setTranscript((tr) => ({
           ...tr,
           segments: tr.segments.map((seg) => {
-            let nextText = stripFillersText(seg.text);
+            let nextText = stripFillers ? stripFillersText(seg.text) : seg.text;
             for (const g of gloss) {
               const re = new RegExp(
                 g.spoken_variant.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
@@ -433,10 +460,14 @@ export const SubtitlesInspector: Component = () => {
     const q = filterQ();
     const onlyPii = state.subOnlyPii();
     const overrides = state.spokenPiiOverrides();
+    const opts = piiOpts();
     return segments()
       .filter((seg) => {
         if (q && !seg.text.toLowerCase().includes(q)) return false;
-        if (onlyPii && resolveSpokenPii(seg.id, seg.text, overrides).kind === null)
+        if (
+          onlyPii &&
+          resolveSpokenPii(seg.id, seg.text, overrides, opts).kind === null
+        )
           return false;
         return true;
       })
@@ -605,7 +636,12 @@ export const SubtitlesInspector: Component = () => {
             const idx = () => entry()?.idx ?? 0;
             const isExpanded = () => expandedId() === segId;
             const piiInfo = () =>
-              resolveSpokenPii(segId, seg().text, state.spokenPiiOverrides());
+              resolveSpokenPii(
+                segId,
+                seg().text,
+                state.spokenPiiOverrides(),
+                piiOpts()
+              );
             const piiKind = () => piiInfo().kind;
             const isBeeped = () => state.beepedSegments().has(segId);
             const isManualSeg = () => seg().raw_asr.trim().length === 0;
@@ -1203,7 +1239,11 @@ export const SubtitlesInspector: Component = () => {
                               cls = "tc-diff-llm";
                             else if (tok.origin === "inserted_user")
                               cls = "tc-diff-user";
-                            if (tok.is_filler && tok.origin !== "deleted_asr") {
+                            if (
+                              state.settings().enableFillerDetection &&
+                              tok.is_filler &&
+                              tok.origin !== "deleted_asr"
+                            ) {
                               cls = cls ? `${cls} tc-diff-filler` : "tc-diff-filler";
                             }
                             return <span class={cls}>{tok.text}</span>;
@@ -1213,7 +1253,12 @@ export const SubtitlesInspector: Component = () => {
                     </Show>
 
                     {/* 1-Click Glossary Suggestion Pills */}
-                    <Show when={diffResult().candidates.length > 0}>
+                    <Show
+                      when={
+                        state.settings().enableGlossarySuggestions &&
+                        diffResult().candidates.length > 0
+                      }
+                    >
                       <div class="tc-row__chips">
                         <For each={diffResult().candidates}>
                           {(cand) => {

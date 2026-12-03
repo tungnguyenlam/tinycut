@@ -138,6 +138,7 @@ const SHORTCUTS: [string, string][] = [
   ["Switch Light / Dark", "⌘⇧L"],
   ["Save workspace to SQLite", "Ctrl/⌘+S"],
   ["Export", "⌘E"],
+  ["Open Settings", "⌘,"],
   ["Undo / Redo", "⌘Z / ⌘⇧Z"],
   ["Close Sheet / Popover", "Esc"],
 ];

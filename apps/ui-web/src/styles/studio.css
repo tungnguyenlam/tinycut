@@ -349,6 +349,14 @@ textarea:focus-visible {
   }
 }
 
+.tc-studio--no-status {
+  grid-template-rows: 48px 1fr var(--timeline-h, 240px);
+  grid-template-areas:
+    "bar    bar      bar"
+    "rail   stage    inspector"
+    "rail   timeline timeline";
+}
+
 /* ==========================================================================
    Top Transparent Toolbar Band with Floating Liquid Glass Capsules
    ========================================================================== */
@@ -2973,4 +2981,159 @@ textarea:focus-visible {
 .tc-feedback-audit__tag {
   color: var(--fg-1);
   font-weight: 500;
+}
+
+/* ==========================================================================
+   Comprehensive Settings Page (Two-Column macOS Tahoe Layout)
+   ========================================================================== */
+.tc-settings-page {
+  grid-area: 2 / 2 / 4 / 4;
+  display: grid;
+  grid-template-columns: 248px 1fr;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-window);
+}
+
+@media (max-width: 900px) {
+  .tc-settings-page {
+    grid-template-columns: 204px 1fr;
+  }
+}
+
+.tc-settings-nav {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--sep);
+}
+
+.tc-settings-nav__search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: var(--s3);
+  border-bottom: 1px solid var(--sep);
+}
+
+.tc-settings-nav__list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--s2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tc-settings-nav__item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  text-align: left;
+  font-size: var(--t-sm);
+  font-weight: 500;
+  color: var(--fg-2);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.tc-settings-nav__item:hover {
+  background: var(--bg-hover);
+  color: var(--fg-1);
+}
+
+.tc-settings-nav__item--active {
+  background: var(--bg-selected);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.tc-settings-nav__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.tc-settings-nav__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tc-settings-nav__foot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--s3);
+  border-top: 1px solid var(--sep);
+}
+
+.tc-settings-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-window);
+}
+
+.tc-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding: var(--s3) var(--s5);
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--sep);
+  flex-shrink: 0;
+}
+
+.tc-settings-head__title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--fg-1);
+}
+
+.tc-settings-head__sub {
+  margin: 2px 0 0;
+  font-size: var(--t-xs);
+  color: var(--fg-3);
+}
+
+.tc-settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--s5);
+}
+
+.tc-settings-stack {
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s5);
+  padding-bottom: var(--s5);
+}
+
+.tc-settings-row__info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tc-settings-empty {
+  padding: var(--s5);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--s2);
 }
