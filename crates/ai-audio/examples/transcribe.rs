@@ -12,7 +12,7 @@ use tinycut_model_hub::ModelManager;
 fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("usage: transcribe <media> [locale] [start_ms] [end_ms]");
-    let locale = args.next().unwrap_or_else(|| "vi-VN".into());
+    let locale = args.next().unwrap_or_else(|| "en-US".into());
     let start_ms: u64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let end_ms: Option<u64> = args.next().and_then(|v| v.parse().ok());
 

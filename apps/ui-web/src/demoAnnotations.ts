@@ -4,7 +4,7 @@
 // Generated directly by TinyCut's local inference stack:
 // - Audio Waveform : FfmpegMediaExtractor::extract_waveform_peaks (160 buckets)
 // - Silence / VAD  : Silero-VAD v5 ONNX (silero_vad.onnx)
-// - Speech-to-Text : whisper-rs (ggml-large-v3-turbo-q5_0) + Personal Glossary
+// - Speech-to-Text : whisper-rs (ggml-base-q5_1, en-US) + Personal Glossary
 // - Face Detection : YuNet 2023mar ONNX (face_detection_yunet_2023mar.onnx)
 // - Face Whitelist : SFace 2021dec ONNX (face_recognition_sface_2021dec.onnx)
 // - License Plates : RT-DETRv2 R18 Plate ONNX (plate_rtdetr.onnx)
@@ -23,34 +23,29 @@ export interface DemoSegmentSeed {
   speaker: string | null;
 }
 
-export const DEMO_ASR_MODEL_VERSION = "whisper-large-v3-turbo-q5_0";
+export const DEMO_ASR_MODEL_VERSION = "whisper-base-q5_1";
 export const DEMO_LLM_MODEL_VERSION = "qwen2.5-0.5b-instruct-q4_k_m:glossary";
 
 export const DEMO_GLOSSARY_SEEDS: readonly GlossaryEntry[] = [
   {
-    "spoken_variant": "Quoc Anh",
-    "preferred_term": "Quốc Anh",
-    "hit_count": 1
+    "hit_count": 1,
+    "preferred_term": "any kind of",
+    "spoken_variant": "Vendeni Kanedasa"
   },
   {
-    "spoken_variant": "LawCode",
-    "preferred_term": "Claude Code",
-    "hit_count": 1
+    "hit_count": 1,
+    "preferred_term": "password",
+    "spoken_variant": "patch out"
   },
   {
-    "spoken_variant": "từ đọc dự án",
-    "preferred_term": "tự đọc dự án",
-    "hit_count": 1
+    "hit_count": 1,
+    "preferred_term": "flat in",
+    "spoken_variant": "flat-in"
   },
   {
-    "spoken_variant": "từ viết code",
-    "preferred_term": "tự viết code",
-    "hit_count": 1
-  },
-  {
-    "spoken_variant": "từ trại thử",
-    "preferred_term": "tự chạy thử",
-    "hit_count": 1
+    "hit_count": 1,
+    "preferred_term": "flat in",
+    "spoken_variant": "flying"
   }
 ];
 
@@ -58,750 +53,4588 @@ export const DEMO_GLOSSARY_SEEDS: readonly GlossaryEntry[] = [
 // subtitles appear when the words are actually spoken.
 export const DEMO_TRANSCRIPT_SEEDS: readonly DemoSegmentSeed[] = [
   {
-    "start_ms": 320,
-    "end_ms": 2960,
-    "raw_asr": "Mình là Cô Con, đã làm mobile app với hơn 10 năm.",
-    "llm_draft": "Mình là Quốc Anh, đã làm mobile app với hơn 10 năm.",
-    "text": "Mình là Quốc Anh, đã làm mobile app với hơn 10 năm.",
-    "speaker": "Quốc Anh"
+    "end_ms": 1680,
+    "llm_draft": "I was talking yesterday,",
+    "raw_asr": "I was talking yesterday,",
+    "speaker": null,
+    "start_ms": 50,
+    "text": "I was talking yesterday,"
   },
   {
-    "start_ms": 3090,
-    "end_ms": 5490,
-    "raw_asr": "Trong video này, mình cho các bạn xem",
-    "llm_draft": "Trong video này, mình cho các bạn xem",
-    "text": "Trong video này, mình cho các bạn xem",
-    "speaker": "Quốc Anh"
+    "end_ms": 3700,
+    "llm_draft": "We have an entrepreneur call.",
+    "raw_asr": "we have an entrepreneur call.",
+    "speaker": null,
+    "start_ms": 1740,
+    "text": "We have an entrepreneur call."
   },
   {
-    "start_ms": 5490,
-    "end_ms": 9040,
-    "raw_asr": "LawCode, một trợ lý AI từ đọc dự án,",
-    "llm_draft": "Claude Code, một trợ lý AI tự đọc dự án,",
-    "text": "Claude Code, một trợ lý AI tự đọc dự án,",
-    "speaker": "Quốc Anh"
+    "end_ms": 7482,
+    "llm_draft": "And, I was talking yesterday,",
+    "raw_asr": "And, um, I was talking yesterday,",
+    "speaker": null,
+    "start_ms": 4532,
+    "text": "And, I was talking yesterday,"
   },
   {
-    "start_ms": 9050,
-    "end_ms": 10700,
-    "raw_asr": "từ viết code và từ trại thử.",
-    "llm_draft": "tự viết code và tự chạy thử.",
-    "text": "tự viết code và tự chạy thử.",
-    "speaker": "Quốc Anh"
+    "end_ms": 9312,
+    "llm_draft": "We have an entrepreneur call.",
+    "raw_asr": "we have an entrepreneur call.",
+    "speaker": null,
+    "start_ms": 7482,
+    "text": "We have an entrepreneur call."
   },
   {
-    "start_ms": 22120,
-    "end_ms": 25090,
-    "raw_asr": "my channel we are here again at the",
-    "llm_draft": "My channel, we are here again at the",
-    "text": "My channel, we are here again at the",
-    "speaker": null
+    "end_ms": 10836,
+    "llm_draft": "And um...",
+    "raw_asr": "And um...",
+    "speaker": null,
+    "start_ms": 10026,
+    "text": "And um..."
   },
   {
-    "start_ms": 26576,
-    "end_ms": 28000,
-    "raw_asr": "so-called flat-in.",
-    "llm_draft": "So-called flat-in.",
-    "text": "So-called flat-in.",
-    "speaker": null
+    "end_ms": 24962,
+    "llm_draft": "We are here again at the...",
+    "raw_asr": "We are here again at the...",
+    "speaker": null,
+    "start_ms": 22112,
+    "text": "We are here again at the..."
   },
   {
-    "start_ms": 30088,
-    "end_ms": 30438,
-    "raw_asr": "Uh...",
-    "llm_draft": "Uh...",
-    "text": "Uh...",
-    "speaker": null
+    "end_ms": 27936,
+    "llm_draft": "So called flat in.",
+    "raw_asr": "So called flat in.",
+    "speaker": null,
+    "start_ms": 26516,
+    "text": "So called flat in."
   },
   {
-    "start_ms": 31936,
-    "end_ms": 33374,
-    "raw_asr": "So that is the beginning of...",
-    "llm_draft": "So that is the beginning of...",
-    "text": "So that is the beginning of...",
-    "speaker": null
+    "end_ms": 30398,
+    "llm_draft": "Uh.",
+    "raw_asr": "Uh.",
+    "speaker": null,
+    "start_ms": 30048,
+    "text": "Uh."
   },
   {
-    "start_ms": 33604,
-    "end_ms": 36974,
-    "raw_asr": "...accounts and import after them, click on the channel, that's a chance.",
-    "llm_draft": "...accounts and import after them, click on the channel, that's a chance.",
-    "text": "...accounts and import after them, click on the channel, that's a chance.",
-    "speaker": null
+    "end_ms": 33862,
+    "llm_draft": "So that is the beginning of the problem.",
+    "raw_asr": "So that is the beginning of the problem.",
+    "speaker": null,
+    "start_ms": 31722,
+    "text": "So that is the beginning of the problem."
   },
   {
-    "start_ms": 37544,
-    "end_ms": 40264,
-    "raw_asr": "to change patch or progressive enhancement",
-    "llm_draft": "To change patch or progressive enhancement",
-    "text": "To change patch or progressive enhancement",
-    "speaker": null
+    "end_ms": 35352,
+    "llm_draft": "Accounts and importantly,",
+    "raw_asr": "Accounts and importantly,",
+    "speaker": null,
+    "start_ms": 33862,
+    "text": "Accounts and importantly,"
   },
   {
-    "start_ms": 40978,
-    "end_ms": 43198,
-    "raw_asr": "These enhancements make forms easier and",
-    "llm_draft": "These enhancements make forms easier and",
-    "text": "These enhancements make forms easier and",
-    "speaker": null
+    "end_ms": 37592,
+    "llm_draft": "For Vendene Kanedasa's change, password,",
+    "raw_asr": "for Vendene Kanedasa's change, patch out,",
+    "speaker": null,
+    "start_ms": 35362,
+    "text": "For Vendene Kanedasa's change, password,"
   },
   {
-    "start_ms": 43248,
-    "end_ms": 44878,
-    "raw_asr": "quicker for users to complete,",
-    "llm_draft": "quicker for users to complete.",
-    "text": "quicker for users to complete.",
-    "speaker": null
+    "end_ms": 38812,
+    "llm_draft": "To change, password,",
+    "raw_asr": "to change, patch out,",
+    "speaker": null,
+    "start_ms": 37752,
+    "text": "To change, password,"
+  },
+  {
+    "end_ms": 40192,
+    "llm_draft": "To the rest of enhancements.",
+    "raw_asr": "to the rest of enhancements.",
+    "speaker": null,
+    "start_ms": 38942,
+    "text": "To the rest of enhancements."
+  },
+  {
+    "end_ms": 43088,
+    "llm_draft": "These enhancements makes forms easier and",
+    "raw_asr": "These enhancements makes forms easier and",
+    "speaker": null,
+    "start_ms": 40928,
+    "text": "These enhancements makes forms easier and"
+  },
+  {
+    "end_ms": 44978,
+    "llm_draft": "Quicker for users to complete.",
+    "raw_asr": "quicker for users to complete.",
+    "speaker": null,
+    "start_ms": 43088,
+    "text": "Quicker for users to complete."
   }
 ];
 
 export const DEMO_SILENCE_SEEDS: readonly CutSpan[] = [
   {
-    "start_ms": 11104,
-    "end_ms": 22144,
+    "enabled": true,
+    "end_ms": 4512,
     "reason": "silence",
-    "enabled": true
+    "start_ms": 3776
   },
   {
-    "start_ms": 25312,
-    "end_ms": 26528,
+    "enabled": true,
+    "end_ms": 10016,
     "reason": "silence",
-    "enabled": true
+    "start_ms": 9312
   },
   {
-    "start_ms": 28000,
-    "end_ms": 30080,
+    "enabled": true,
+    "end_ms": 22112,
     "reason": "silence",
-    "enabled": true
+    "start_ms": 12000
   },
   {
-    "start_ms": 30560,
-    "end_ms": 31936,
+    "enabled": true,
+    "end_ms": 26496,
     "reason": "silence",
-    "enabled": true
+    "start_ms": 25248
   },
   {
-    "start_ms": 37056,
-    "end_ms": 37536,
+    "enabled": true,
+    "end_ms": 30048,
     "reason": "silence",
-    "enabled": true
+    "start_ms": 27936
   },
   {
-    "start_ms": 40256,
-    "end_ms": 40960,
+    "enabled": true,
+    "end_ms": 31872,
     "reason": "silence",
-    "enabled": true
+    "start_ms": 30496
+  },
+  {
+    "enabled": true,
+    "end_ms": 40928,
+    "reason": "silence",
+    "start_ms": 40192
   }
 ];
 
 export const DEMO_WAVEFORM_PEAKS: readonly number[] = [
-  0.1322, 0.8932, 0.8899, 0.7454, 0.8876, 0.9002, 0.8931, 0.9311, 0.9040, 0.7106,
-  0.5915, 0.9245, 0.9088, 0.8972, 0.1206, 0.8874, 0.9252, 0.6061, 0.9334, 0.4457,
-  0.8619, 0.6586, 0.0820, 0.9279, 0.8891, 0.8787, 0.8725, 0.1365, 0.9161, 0.5379,
-  0.7103, 0.2369, 0.9029, 0.8679, 0.6247, 0.6752, 0.9208, 0.3421, 0.6274, 0.2867,
-  0.3899, 0.3232, 0.3082, 0.2871, 0.3129, 0.3542, 0.3170, 0.3189, 0.2711, 0.2716,
-  0.2757, 0.2651, 0.2277, 0.2793, 0.2895, 0.3212, 0.2968, 0.2603, 0.1453, 0.3242,
-  0.3487, 0.3023, 0.3698, 0.3287, 0.3343, 0.3256, 0.3047, 0.3416, 0.3196, 0.2851,
-  0.3619, 0.3323, 0.3891, 0.3127, 0.3321, 0.3356, 0.3528, 0.2434, 0.5395, 0.9309,
-  0.8696, 0.8212, 0.9425, 0.9313, 0.9307, 0.8438, 0.9217, 0.6865, 0.9086, 0.4724,
-  0.1810, 0.2201, 0.2116, 0.1659, 0.9358, 0.9291, 0.4112, 0.4878, 0.5461, 0.2952,
-  0.3007, 0.1822, 0.2239, 0.1977, 0.2744, 0.2366, 0.8874, 0.9388, 0.1732, 0.1930,
-  0.2607, 0.1936, 0.2139, 0.9340, 1.0000, 0.9646, 0.9325, 0.3118, 0.6858, 0.6556,
-  0.0949, 0.2090, 0.3711, 0.0724, 0.1369, 0.2519, 0.2129, 0.2461, 0.5792, 0.3792,
-  0.3181, 0.0402, 0.6467, 0.6716, 0.3035, 0.1766, 0.0830, 0.6567, 0.1643, 0.1670,
-  0.1452, 0.1187, 0.0707, 0.0095, 0.0440, 0.2461, 0.3891, 0.2513, 0.1675, 0.1522,
-  0.1444, 0.2409, 0.2448, 0.2545, 0.1377, 0.1990, 0.1385, 0.2039, 0.1868, 0.1416,
+  0.3395,
+  0.2544,
+  0.4468,
+  0.5164,
+  0.5338,
+  0.5497,
+  0.511,
+  0.5136,
+  0.5375,
+  0.4577,
+  0.4847,
+  0.4332,
+  0.4063,
+  0.202,
+  0.0046,
+  0.0039,
+  0.3368,
+  0.4121,
+  0.337,
+  0.2814,
+  0.3451,
+  0.4467,
+  0.5162,
+  0.5336,
+  0.4206,
+  0.5499,
+  0.5137,
+  0.5378,
+  0.4956,
+  0.4849,
+  0.4331,
+  0.4331,
+  0.3832,
+  0.0045,
+  0.004,
+  0.2944,
+  0.3371,
+  0.4123,
+  0.0534,
+  0.5474,
+  0.5956,
+  0.6276,
+  0.5309,
+  0.5969,
+  0.5351,
+  0.4892,
+  0.5435,
+  0.5538,
+  0.5431,
+  0.5265,
+  0.5465,
+  0.5442,
+  0.5417,
+  0.5625,
+  0.5235,
+  0.5904,
+  0.5714,
+  0.5521,
+  0.5366,
+  0.5949,
+  0.629,
+  0.5189,
+  0.5335,
+  0.5965,
+  0.5342,
+  0.5425,
+  0.5107,
+  0.5527,
+  0.5426,
+  0.5462,
+  0.5437,
+  0.5455,
+  0.5402,
+  0.5621,
+  0.5912,
+  0.5551,
+  0.5702,
+  0.5361,
+  0.5319,
+  0.9091,
+  0.8563,
+  0.8078,
+  0.9321,
+  0.9229,
+  0.9196,
+  0.8293,
+  0.9069,
+  0.8715,
+  0.9027,
+  0.4657,
+  0.1487,
+  0.2159,
+  0.2074,
+  0.2088,
+  0.9339,
+  0.9247,
+  0.2527,
+  0.48,
+  0.5456,
+  0.2992,
+  0.1794,
+  0.1818,
+  0.222,
+  0.1958,
+  0.2732,
+  0.2332,
+  0.8821,
+  0.9234,
+  0.1736,
+  0.1908,
+  0.2568,
+  0.1945,
+  0.2106,
+  0.9546,
+  1.0,
+  0.9566,
+  0.9207,
+  0.2615,
+  0.6608,
+  0.6503,
+  0.1365,
+  0.2061,
+  0.3431,
+  0.0723,
+  0.1357,
+  0.2443,
+  0.1988,
+  0.2449,
+  0.5713,
+  0.3359,
+  0.2598,
+  0.0437,
+  0.6481,
+  0.6614,
+  0.3039,
+  0.168,
+  0.0728,
+  0.6671,
+  0.1618,
+  0.1658,
+  0.1432,
+  0.0939,
+  0.0544,
+  0.0296,
+  0.0434,
+  0.2433,
+  0.3897,
+  0.2475,
+  0.166,
+  0.1502,
+  0.1447,
+  0.2428,
+  0.2408,
+  0.2519,
+  0.1407,
+  0.1964,
+  0.139,
+  0.1873,
+  0.1859,
+  0.1404
 ];
 
 export const DEMO_TRACK_SEEDS: readonly RedactionTrack[] = [
   {
-    track_id: 1,
-    kind: "face",
-    enabled: false,
-    whitelisted: true,
-    keyframes: [
-      { frame_index: 0, bbox: { x: 0.6995, y: 0.3296, w: 0.1277, h: 0.2201 }, confidence: 0.917 },
-      { frame_index: 5, bbox: { x: 0.7099, y: 0.3315, w: 0.1221, h: 0.2034 }, confidence: 0.894 },
-      { frame_index: 10, bbox: { x: 0.7126, y: 0.3343, w: 0.1205, h: 0.1998 }, confidence: 0.895 },
-      { frame_index: 15, bbox: { x: 0.7191, y: 0.3223, w: 0.1124, h: 0.2136 }, confidence: 0.884 },
-      { frame_index: 20, bbox: { x: 0.704, y: 0.3249, w: 0.1271, h: 0.2153 }, confidence: 0.904 },
-      { frame_index: 25, bbox: { x: 0.6891, y: 0.3346, w: 0.1304, h: 0.2245 }, confidence: 0.896 },
-      { frame_index: 30, bbox: { x: 0.6871, y: 0.3396, w: 0.126, h: 0.2171 }, confidence: 0.891 },
-      { frame_index: 35, bbox: { x: 0.699, y: 0.3395, w: 0.128, h: 0.2228 }, confidence: 0.893 },
-      { frame_index: 40, bbox: { x: 0.7046, y: 0.3409, w: 0.1248, h: 0.2238 }, confidence: 0.895 },
-      { frame_index: 45, bbox: { x: 0.7023, y: 0.3365, w: 0.1286, h: 0.2231 }, confidence: 0.901 },
-      { frame_index: 50, bbox: { x: 0.7061, y: 0.3408, w: 0.1205, h: 0.2031 }, confidence: 0.886 },
-      { frame_index: 55, bbox: { x: 0.698, y: 0.3342, w: 0.127, h: 0.2185 }, confidence: 0.887 },
-      { frame_index: 60, bbox: { x: 0.7065, y: 0.3213, w: 0.1085, h: 0.2262 }, confidence: 0.85 },
-      { frame_index: 65, bbox: { x: 0.6934, y: 0.3355, w: 0.1291, h: 0.223 }, confidence: 0.891 },
-      { frame_index: 70, bbox: { x: 0.6879, y: 0.3355, w: 0.1298, h: 0.222 }, confidence: 0.898 },
-      { frame_index: 75, bbox: { x: 0.6887, y: 0.3421, w: 0.1243, h: 0.2078 }, confidence: 0.86 },
-      { frame_index: 80, bbox: { x: 0.6925, y: 0.3461, w: 0.1225, h: 0.2051 }, confidence: 0.881 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.035882942378520966,
+          "w": 0.02567523717880249,
+          "x": 0.9106418490409851,
+          "y": 0.07302157580852509
+        },
+        "confidence": 0.7156120538711548,
+        "frame_index": 0
+      },
+      {
+        "bbox": {
+          "h": 0.03626146912574768,
+          "w": 0.025848388671875,
+          "x": 0.9106631278991699,
+          "y": 0.0729142278432846
+        },
+        "confidence": 0.7108981609344482,
+        "frame_index": 5
+      },
+      {
+        "bbox": {
+          "h": 0.0360063835978508,
+          "w": 0.02577918767929077,
+          "x": 0.9106601476669312,
+          "y": 0.07327483594417572
+        },
+        "confidence": 0.698799192905426,
+        "frame_index": 10
+      },
+      {
+        "bbox": {
+          "h": 0.035126298666000366,
+          "w": 0.02520751953125,
+          "x": 0.9109734296798706,
+          "y": 0.07408042252063751
+        },
+        "confidence": 0.7255252599716187,
+        "frame_index": 15
+      },
+      {
+        "bbox": {
+          "h": 0.038737401366233826,
+          "w": 0.027805864810943604,
+          "x": 0.90797358751297,
+          "y": 0.07211766391992569
+        },
+        "confidence": 0.6381871700286865,
+        "frame_index": 20
+      },
+      {
+        "bbox": {
+          "h": 0.036486752331256866,
+          "w": 0.0257074236869812,
+          "x": 0.9068571329116821,
+          "y": 0.07419557124376297
+        },
+        "confidence": 0.6748188138008118,
+        "frame_index": 25
+      },
+      {
+        "bbox": {
+          "h": 0.03803909569978714,
+          "w": 0.02698153257369995,
+          "x": 0.9024544954299927,
+          "y": 0.07119740545749664
+        },
+        "confidence": 0.6130722165107727,
+        "frame_index": 40
+      }
     ],
+    "kind": "face",
+    "track_id": 1,
+    "whitelisted": false
   },
   {
-    track_id: 2,
-    kind: "face",
-    enabled: false,
-    whitelisted: true,
-    keyframes: [
-      { frame_index: 90, bbox: { x: 0.8529, y: 0.411, w: 0.0794, h: 0.137 }, confidence: 0.902 },
-      { frame_index: 95, bbox: { x: 0.8509, y: 0.4083, w: 0.0809, h: 0.1483 }, confidence: 0.906 },
-      { frame_index: 100, bbox: { x: 0.8488, y: 0.4025, w: 0.084, h: 0.1459 }, confidence: 0.891 },
-      { frame_index: 105, bbox: { x: 0.8481, y: 0.3976, w: 0.0802, h: 0.1545 }, confidence: 0.886 },
-      { frame_index: 110, bbox: { x: 0.8489, y: 0.397, w: 0.081, h: 0.162 }, confidence: 0.886 },
-      { frame_index: 115, bbox: { x: 0.8477, y: 0.4023, w: 0.0816, h: 0.1586 }, confidence: 0.899 },
-      { frame_index: 120, bbox: { x: 0.8487, y: 0.4039, w: 0.0808, h: 0.1554 }, confidence: 0.894 },
-      { frame_index: 125, bbox: { x: 0.8491, y: 0.4032, w: 0.0816, h: 0.1511 }, confidence: 0.891 },
-      { frame_index: 130, bbox: { x: 0.8492, y: 0.402, w: 0.0846, h: 0.154 }, confidence: 0.889 },
-      { frame_index: 135, bbox: { x: 0.8508, y: 0.4049, w: 0.0817, h: 0.1515 }, confidence: 0.887 },
-      { frame_index: 140, bbox: { x: 0.8479, y: 0.4031, w: 0.0829, h: 0.1438 }, confidence: 0.891 },
-      { frame_index: 145, bbox: { x: 0.8449, y: 0.4006, w: 0.082, h: 0.1494 }, confidence: 0.899 },
-      { frame_index: 150, bbox: { x: 0.8488, y: 0.4063, w: 0.0787, h: 0.1483 }, confidence: 0.9 },
-      { frame_index: 155, bbox: { x: 0.8483, y: 0.4046, w: 0.0802, h: 0.1464 }, confidence: 0.897 },
-      { frame_index: 160, bbox: { x: 0.8479, y: 0.4004, w: 0.0817, h: 0.1493 }, confidence: 0.894 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.12575185298919678,
+          "w": 0.061661481857299805,
+          "x": 0.937437891960144,
+          "y": 0.8715830445289612
+        },
+        "confidence": 0.08050449937582016,
+        "frame_index": 20
+      },
+      {
+        "bbox": {
+          "h": 0.1257312297821045,
+          "w": 0.061644792556762695,
+          "x": 0.937448263168335,
+          "y": 0.8716024160385132
+        },
+        "confidence": 0.08037271350622177,
+        "frame_index": 25
+      },
+      {
+        "bbox": {
+          "h": 0.12573456764221191,
+          "w": 0.06167483329772949,
+          "x": 0.9374364614486694,
+          "y": 0.8715978860855103
+        },
+        "confidence": 0.0801558718085289,
+        "frame_index": 30
+      },
+      {
+        "bbox": {
+          "h": 0.1257542371749878,
+          "w": 0.06167125701904297,
+          "x": 0.9374340772628784,
+          "y": 0.8715836405754089
+        },
+        "confidence": 0.08016381412744522,
+        "frame_index": 35
+      },
+      {
+        "bbox": {
+          "h": 0.12577247619628906,
+          "w": 0.06167113780975342,
+          "x": 0.9374403357505798,
+          "y": 0.871581494808197
+        },
+        "confidence": 0.08025489747524261,
+        "frame_index": 40
+      },
+      {
+        "bbox": {
+          "h": 0.12574255466461182,
+          "w": 0.06166243553161621,
+          "x": 0.9374426603317261,
+          "y": 0.8715961575508118
+        },
+        "confidence": 0.08039301633834839,
+        "frame_index": 45
+      },
+      {
+        "bbox": {
+          "h": 0.125748872756958,
+          "w": 0.06166386604309082,
+          "x": 0.9374411106109619,
+          "y": 0.8715888261795044
+        },
+        "confidence": 0.08046084642410278,
+        "frame_index": 50
+      },
+      {
+        "bbox": {
+          "h": 0.12583613395690918,
+          "w": 0.061666011810302734,
+          "x": 0.9374411106109619,
+          "y": 0.8715478181838989
+        },
+        "confidence": 0.08002041280269623,
+        "frame_index": 60
+      },
+      {
+        "bbox": {
+          "h": 0.12584424018859863,
+          "w": 0.061644792556762695,
+          "x": 0.9374327659606934,
+          "y": 0.8715505003929138
+        },
+        "confidence": 0.0800953134894371,
+        "frame_index": 65
+      },
+      {
+        "bbox": {
+          "h": 0.12621378898620605,
+          "w": 0.06153261661529541,
+          "x": 0.9374670386314392,
+          "y": 0.8712351322174072
+        },
+        "confidence": 0.08096709102392197,
+        "frame_index": 75
+      },
+      {
+        "bbox": {
+          "h": 0.12618565559387207,
+          "w": 0.061528563499450684,
+          "x": 0.9374669194221497,
+          "y": 0.871250569820404
+        },
+        "confidence": 0.08089634031057358,
+        "frame_index": 80
+      },
+      {
+        "bbox": {
+          "h": 0.12624573707580566,
+          "w": 0.06151390075683594,
+          "x": 0.9374702572822571,
+          "y": 0.8712193369865417
+        },
+        "confidence": 0.08054386079311371,
+        "frame_index": 85
+      },
+      {
+        "bbox": {
+          "h": 0.12624073028564453,
+          "w": 0.061519622802734375,
+          "x": 0.9374719858169556,
+          "y": 0.8712253570556641
+        },
+        "confidence": 0.08070505410432816,
+        "frame_index": 90
+      },
+      {
+        "bbox": {
+          "h": 0.1262291669845581,
+          "w": 0.06151294708251953,
+          "x": 0.937477707862854,
+          "y": 0.8712249398231506
+        },
+        "confidence": 0.0811108946800232,
+        "frame_index": 95
+      },
+      {
+        "bbox": {
+          "h": 0.12623202800750732,
+          "w": 0.061508893966674805,
+          "x": 0.9374785423278809,
+          "y": 0.8712224960327148
+        },
+        "confidence": 0.08103235065937042,
+        "frame_index": 100
+      },
+      {
+        "bbox": {
+          "h": 0.12624692916870117,
+          "w": 0.06152999401092529,
+          "x": 0.9374668598175049,
+          "y": 0.8712215423583984
+        },
+        "confidence": 0.08054722100496292,
+        "frame_index": 105
+      },
+      {
+        "bbox": {
+          "h": 0.1262739896774292,
+          "w": 0.061484456062316895,
+          "x": 0.9374915361404419,
+          "y": 0.871192991733551
+        },
+        "confidence": 0.08050946146249771,
+        "frame_index": 110
+      },
+      {
+        "bbox": {
+          "h": 0.12629687786102295,
+          "w": 0.061460137367248535,
+          "x": 0.9374998807907104,
+          "y": 0.8711776733398438
+        },
+        "confidence": 0.08019738644361496,
+        "frame_index": 115
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 2,
+    "whitelisted": false
   },
   {
-    track_id: 3,
-    kind: "face",
-    enabled: false,
-    whitelisted: true,
-    keyframes: [
-      { frame_index: 165, bbox: { x: 0.4204, y: 0.2054, w: 0.0412, h: 0.0678 }, confidence: 0.884 },
-      { frame_index: 170, bbox: { x: 0.4213, y: 0.2061, w: 0.043, h: 0.0704 }, confidence: 0.867 },
-      { frame_index: 175, bbox: { x: 0.4242, y: 0.2022, w: 0.0386, h: 0.0565 }, confidence: 0.885 },
-      { frame_index: 180, bbox: { x: 0.4208, y: 0.202, w: 0.0414, h: 0.0667 }, confidence: 0.887 },
-      { frame_index: 185, bbox: { x: 0.4202, y: 0.2078, w: 0.0425, h: 0.0683 }, confidence: 0.901 },
-      { frame_index: 190, bbox: { x: 0.4209, y: 0.2063, w: 0.0422, h: 0.0695 }, confidence: 0.901 },
-      { frame_index: 195, bbox: { x: 0.421, y: 0.206, w: 0.0429, h: 0.0707 }, confidence: 0.896 },
-      { frame_index: 200, bbox: { x: 0.4221, y: 0.2053, w: 0.0432, h: 0.0707 }, confidence: 0.883 },
-      { frame_index: 205, bbox: { x: 0.422, y: 0.205, w: 0.0421, h: 0.0639 }, confidence: 0.887 },
-      { frame_index: 210, bbox: { x: 0.4207, y: 0.2027, w: 0.0417, h: 0.066 }, confidence: 0.89 },
-      { frame_index: 215, bbox: { x: 0.4189, y: 0.2021, w: 0.0451, h: 0.0762 }, confidence: 0.895 },
-      { frame_index: 220, bbox: { x: 0.4172, y: 0.2025, w: 0.0452, h: 0.0784 }, confidence: 0.892 },
-      { frame_index: 225, bbox: { x: 0.418, y: 0.2038, w: 0.0447, h: 0.0778 }, confidence: 0.891 },
-      { frame_index: 230, bbox: { x: 0.4195, y: 0.2057, w: 0.0439, h: 0.0763 }, confidence: 0.896 },
-      { frame_index: 235, bbox: { x: 0.42, y: 0.205, w: 0.0441, h: 0.0764 }, confidence: 0.895 },
-      { frame_index: 240, bbox: { x: 0.4206, y: 0.2049, w: 0.0449, h: 0.076 }, confidence: 0.889 },
-      { frame_index: 245, bbox: { x: 0.4214, y: 0.2054, w: 0.0433, h: 0.0735 }, confidence: 0.895 },
-      { frame_index: 250, bbox: { x: 0.42, y: 0.2063, w: 0.043, h: 0.0736 }, confidence: 0.893 },
-      { frame_index: 255, bbox: { x: 0.4195, y: 0.2056, w: 0.0426, h: 0.0788 }, confidence: 0.896 },
-      { frame_index: 260, bbox: { x: 0.4194, y: 0.2062, w: 0.0427, h: 0.077 }, confidence: 0.897 },
-      { frame_index: 265, bbox: { x: 0.4204, y: 0.2059, w: 0.0431, h: 0.0748 }, confidence: 0.894 },
-      { frame_index: 270, bbox: { x: 0.4213, y: 0.206, w: 0.0436, h: 0.0737 }, confidence: 0.895 },
-      { frame_index: 275, bbox: { x: 0.422, y: 0.2051, w: 0.0438, h: 0.0734 }, confidence: 0.896 },
-      { frame_index: 280, bbox: { x: 0.4202, y: 0.2047, w: 0.0454, h: 0.0744 }, confidence: 0.89 },
-      { frame_index: 285, bbox: { x: 0.419, y: 0.205, w: 0.0452, h: 0.0741 }, confidence: 0.894 },
-      { frame_index: 290, bbox: { x: 0.4193, y: 0.2057, w: 0.0434, h: 0.0707 }, confidence: 0.895 },
-      { frame_index: 295, bbox: { x: 0.4189, y: 0.2063, w: 0.0428, h: 0.0706 }, confidence: 0.894 },
-      { frame_index: 300, bbox: { x: 0.4187, y: 0.2061, w: 0.0435, h: 0.0693 }, confidence: 0.892 },
-      { frame_index: 305, bbox: { x: 0.4195, y: 0.2082, w: 0.043, h: 0.0628 }, confidence: 0.879 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.03358665108680725,
+          "w": 0.02422577142715454,
+          "x": 0.9047444462776184,
+          "y": 0.07525472342967987
+        },
+        "confidence": 0.7440500259399414,
+        "frame_index": 120
+      },
+      {
+        "bbox": {
+          "h": 0.03474126756191254,
+          "w": 0.024702847003936768,
+          "x": 0.904482364654541,
+          "y": 0.07432524114847183
+        },
+        "confidence": 0.761799156665802,
+        "frame_index": 125
+      },
+      {
+        "bbox": {
+          "h": 0.03384702652692795,
+          "w": 0.024298667907714844,
+          "x": 0.9043077230453491,
+          "y": 0.07407177239656448
+        },
+        "confidence": 0.7540988922119141,
+        "frame_index": 130
+      },
+      {
+        "bbox": {
+          "h": 0.03458297997713089,
+          "w": 0.024962961673736572,
+          "x": 0.9037157297134399,
+          "y": 0.07360310852527618
+        },
+        "confidence": 0.7232020497322083,
+        "frame_index": 135
+      },
+      {
+        "bbox": {
+          "h": 0.03513563424348831,
+          "w": 0.025503158569335938,
+          "x": 0.9036725759506226,
+          "y": 0.07357217371463776
+        },
+        "confidence": 0.6761753559112549,
+        "frame_index": 140
+      },
+      {
+        "bbox": {
+          "h": 0.0364735946059227,
+          "w": 0.0262603759765625,
+          "x": 0.9034725427627563,
+          "y": 0.07278416305780411
+        },
+        "confidence": 0.6602953672409058,
+        "frame_index": 145
+      },
+      {
+        "bbox": {
+          "h": 0.03970510512590408,
+          "w": 0.027780532836914062,
+          "x": 0.9032979011535645,
+          "y": 0.07167764008045197
+        },
+        "confidence": 0.6019709706306458,
+        "frame_index": 150
+      },
+      {
+        "bbox": {
+          "h": 0.03971514850854874,
+          "w": 0.027786970138549805,
+          "x": 0.9032970666885376,
+          "y": 0.07167641818523407
+        },
+        "confidence": 0.602936327457428,
+        "frame_index": 155
+      }
     ],
+    "kind": "face",
+    "track_id": 3,
+    "whitelisted": false
   },
   {
-    track_id: 4,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 165, bbox: { x: 0.7785, y: 0.8025, w: 0.0664, h: 0.1147 }, confidence: 0.855 },
-      { frame_index: 170, bbox: { x: 0.781, y: 0.7998, w: 0.0644, h: 0.1132 }, confidence: 0.846 },
-      { frame_index: 175, bbox: { x: 0.7836, y: 0.8061, w: 0.0604, h: 0.1054 }, confidence: 0.819 },
-      { frame_index: 180, bbox: { x: 0.7831, y: 0.7994, w: 0.0689, h: 0.1183 }, confidence: 0.821 },
-      { frame_index: 185, bbox: { x: 0.7826, y: 0.8005, w: 0.0688, h: 0.1175 }, confidence: 0.851 },
-      { frame_index: 190, bbox: { x: 0.7839, y: 0.7986, w: 0.0717, h: 0.1196 }, confidence: 0.851 },
-      { frame_index: 195, bbox: { x: 0.7887, y: 0.7981, w: 0.0671, h: 0.117 }, confidence: 0.84 },
-      { frame_index: 200, bbox: { x: 0.7893, y: 0.8026, w: 0.0694, h: 0.1153 }, confidence: 0.837 },
-      { frame_index: 205, bbox: { x: 0.7914, y: 0.7967, w: 0.0688, h: 0.1215 }, confidence: 0.821 },
-      { frame_index: 210, bbox: { x: 0.7958, y: 0.7886, w: 0.0666, h: 0.1286 }, confidence: 0.824 },
-      { frame_index: 215, bbox: { x: 0.8102, y: 0.7854, w: 0.0627, h: 0.1176 }, confidence: 0.801 },
-      { frame_index: 220, bbox: { x: 0.8138, y: 0.782, w: 0.0674, h: 0.1249 }, confidence: 0.797 },
-      { frame_index: 225, bbox: { x: 0.8119, y: 0.7799, w: 0.069, h: 0.1259 }, confidence: 0.801 },
-      { frame_index: 230, bbox: { x: 0.8126, y: 0.7824, w: 0.0656, h: 0.1215 }, confidence: 0.828 },
-      { frame_index: 235, bbox: { x: 0.8136, y: 0.7823, w: 0.0639, h: 0.1187 }, confidence: 0.808 },
-      { frame_index: 240, bbox: { x: 0.8152, y: 0.7862, w: 0.0618, h: 0.1152 }, confidence: 0.779 },
-      { frame_index: 245, bbox: { x: 0.8149, y: 0.7877, w: 0.0628, h: 0.1178 }, confidence: 0.798 },
-      { frame_index: 250, bbox: { x: 0.8138, y: 0.7901, w: 0.0616, h: 0.1162 }, confidence: 0.797 },
-      { frame_index: 255, bbox: { x: 0.8115, y: 0.8001, w: 0.0589, h: 0.1046 }, confidence: 0.78 },
-      { frame_index: 260, bbox: { x: 0.8099, y: 0.799, w: 0.0584, h: 0.1088 }, confidence: 0.802 },
-      { frame_index: 265, bbox: { x: 0.8054, y: 0.7936, w: 0.0645, h: 0.1167 }, confidence: 0.809 },
-      { frame_index: 270, bbox: { x: 0.7958, y: 0.7928, w: 0.0676, h: 0.1243 }, confidence: 0.84 },
-      { frame_index: 275, bbox: { x: 0.792, y: 0.8068, w: 0.0595, h: 0.1044 }, confidence: 0.799 },
-      { frame_index: 280, bbox: { x: 0.7863, y: 0.8158, w: 0.0553, h: 0.0966 }, confidence: 0.782 },
-      { frame_index: 285, bbox: { x: 0.7716, y: 0.8138, w: 0.0567, h: 0.1002 }, confidence: 0.755 },
-      { frame_index: 290, bbox: { x: 0.757, y: 0.8201, w: 0.0552, h: 0.0978 }, confidence: 0.818 },
-      { frame_index: 295, bbox: { x: 0.7535, y: 0.8139, w: 0.0569, h: 0.1033 }, confidence: 0.826 },
-      { frame_index: 300, bbox: { x: 0.7515, y: 0.8035, w: 0.0646, h: 0.1156 }, confidence: 0.853 },
-      { frame_index: 305, bbox: { x: 0.756, y: 0.8043, w: 0.0611, h: 0.1106 }, confidence: 0.857 },
-      { frame_index: 310, bbox: { x: 0.7557, y: 0.8034, w: 0.0626, h: 0.1138 }, confidence: 0.855 },
-      { frame_index: 315, bbox: { x: 0.7558, y: 0.8025, w: 0.0618, h: 0.1127 }, confidence: 0.861 },
-      { frame_index: 320, bbox: { x: 0.7557, y: 0.8015, w: 0.0625, h: 0.1134 }, confidence: 0.861 },
-      { frame_index: 325, bbox: { x: 0.7497, y: 0.8006, w: 0.0652, h: 0.118 }, confidence: 0.856 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.11173135042190552,
+          "w": 0.06180840730667114,
+          "x": 0.7559553980827332,
+          "y": 0.8024228811264038
+        },
+        "confidence": 0.8605931401252747,
+        "frame_index": 165
+      },
+      {
+        "bbox": {
+          "h": 0.11155968904495239,
+          "w": 0.06250804662704468,
+          "x": 0.7566201686859131,
+          "y": 0.8016807436943054
+        },
+        "confidence": 0.8650603294372559,
+        "frame_index": 170
+      },
+      {
+        "bbox": {
+          "h": 0.1174478530883789,
+          "w": 0.06545788049697876,
+          "x": 0.7503312230110168,
+          "y": 0.7979409098625183
+        },
+        "confidence": 0.8547559976577759,
+        "frame_index": 175
+      },
+      {
+        "bbox": {
+          "h": 0.11789131164550781,
+          "w": 0.06391465663909912,
+          "x": 0.7451847195625305,
+          "y": 0.7991834878921509
+        },
+        "confidence": 0.8637301921844482,
+        "frame_index": 180
+      },
+      {
+        "bbox": {
+          "h": 0.10734748840332031,
+          "w": 0.06047016382217407,
+          "x": 0.7422546744346619,
+          "y": 0.8097368478775024
+        },
+        "confidence": 0.8528444766998291,
+        "frame_index": 185
+      },
+      {
+        "bbox": {
+          "h": 0.0968279242515564,
+          "w": 0.057522475719451904,
+          "x": 0.7376792430877686,
+          "y": 0.8219813108444214
+        },
+        "confidence": 0.8267475366592407,
+        "frame_index": 190
+      },
+      {
+        "bbox": {
+          "h": 0.09742414951324463,
+          "w": 0.058771491050720215,
+          "x": 0.7340732216835022,
+          "y": 0.8217810392379761
+        },
+        "confidence": 0.8283190131187439,
+        "frame_index": 195
+      },
+      {
+        "bbox": {
+          "h": 0.09955692291259766,
+          "w": 0.061102211475372314,
+          "x": 0.73399418592453,
+          "y": 0.8211526870727539
+        },
+        "confidence": 0.7958477139472961,
+        "frame_index": 200
+      },
+      {
+        "bbox": {
+          "h": 0.09610152244567871,
+          "w": 0.05943483114242554,
+          "x": 0.7349268198013306,
+          "y": 0.8197585344314575
+        },
+        "confidence": 0.7705496549606323,
+        "frame_index": 205
+      },
+      {
+        "bbox": {
+          "h": 0.10172843933105469,
+          "w": 0.05874830484390259,
+          "x": 0.739958643913269,
+          "y": 0.813639760017395
+        },
+        "confidence": 0.8069069385528564,
+        "frame_index": 210
+      },
+      {
+        "bbox": {
+          "h": 0.10937237739562988,
+          "w": 0.06404966115951538,
+          "x": 0.7526225447654724,
+          "y": 0.8015888929367065
+        },
+        "confidence": 0.8196150064468384,
+        "frame_index": 215
+      },
+      {
+        "bbox": {
+          "h": 0.11059403419494629,
+          "w": 0.0651964545249939,
+          "x": 0.7709006071090698,
+          "y": 0.7965506315231323
+        },
+        "confidence": 0.8081796765327454,
+        "frame_index": 220
+      },
+      {
+        "bbox": {
+          "h": 0.11157125234603882,
+          "w": 0.06265103816986084,
+          "x": 0.7879284024238586,
+          "y": 0.7893950939178467
+        },
+        "confidence": 0.8304989337921143,
+        "frame_index": 225
+      },
+      {
+        "bbox": {
+          "h": 0.12237799167633057,
+          "w": 0.062478065490722656,
+          "x": 0.8099890947341919,
+          "y": 0.7769624590873718
+        },
+        "confidence": 0.7694846987724304,
+        "frame_index": 230
+      },
+      {
+        "bbox": {
+          "h": 0.12440776824951172,
+          "w": 0.0680999755859375,
+          "x": 0.8296283483505249,
+          "y": 0.7589559555053711
+        },
+        "confidence": 0.8127689361572266,
+        "frame_index": 235
+      },
+      {
+        "bbox": {
+          "h": 0.11899453401565552,
+          "w": 0.06290894746780396,
+          "x": 0.8342965245246887,
+          "y": 0.758625864982605
+        },
+        "confidence": 0.6148476004600525,
+        "frame_index": 240
+      },
+      {
+        "bbox": {
+          "h": 0.135001540184021,
+          "w": 0.06788462400436401,
+          "x": 0.8158761858940125,
+          "y": 0.7583902478218079
+        },
+        "confidence": 0.8402488827705383,
+        "frame_index": 245
+      },
+      {
+        "bbox": {
+          "h": 0.1277868151664734,
+          "w": 0.06674712896347046,
+          "x": 0.8025361895561218,
+          "y": 0.7693091630935669
+        },
+        "confidence": 0.8119499683380127,
+        "frame_index": 250
+      },
+      {
+        "bbox": {
+          "h": 0.13490235805511475,
+          "w": 0.07411766052246094,
+          "x": 0.7933523058891296,
+          "y": 0.7668430805206299
+        },
+        "confidence": 0.862876296043396,
+        "frame_index": 255
+      },
+      {
+        "bbox": {
+          "h": 0.12546497583389282,
+          "w": 0.06608200073242188,
+          "x": 0.7964900135993958,
+          "y": 0.7600772976875305
+        },
+        "confidence": 0.848426878452301,
+        "frame_index": 260
+      },
+      {
+        "bbox": {
+          "h": 0.1061212420463562,
+          "w": 0.058147430419921875,
+          "x": 0.8012258410453796,
+          "y": 0.7519828677177429
+        },
+        "confidence": 0.8331183791160583,
+        "frame_index": 265
+      },
+      {
+        "bbox": {
+          "h": 0.1279626488685608,
+          "w": 0.06678354740142822,
+          "x": 0.8034397959709167,
+          "y": 0.7385903596878052
+        },
+        "confidence": 0.8087924122810364,
+        "frame_index": 270
+      },
+      {
+        "bbox": {
+          "h": 0.12503474950790405,
+          "w": 0.06289249658584595,
+          "x": 0.8096591234207153,
+          "y": 0.7379199862480164
+        },
+        "confidence": 0.8104448318481445,
+        "frame_index": 275
+      },
+      {
+        "bbox": {
+          "h": 0.11255896091461182,
+          "w": 0.05746901035308838,
+          "x": 0.8172502517700195,
+          "y": 0.7324662208557129
+        },
+        "confidence": 0.8030298948287964,
+        "frame_index": 280
+      },
+      {
+        "bbox": {
+          "h": 0.11659234762191772,
+          "w": 0.059896111488342285,
+          "x": 0.8178181648254395,
+          "y": 0.7243066430091858
+        },
+        "confidence": 0.7853217720985413,
+        "frame_index": 285
+      },
+      {
+        "bbox": {
+          "h": 0.11098664999008179,
+          "w": 0.05865687131881714,
+          "x": 0.8141892552375793,
+          "y": 0.7311961650848389
+        },
+        "confidence": 0.8180431127548218,
+        "frame_index": 290
+      },
+      {
+        "bbox": {
+          "h": 0.11301767826080322,
+          "w": 0.05888921022415161,
+          "x": 0.8125718235969543,
+          "y": 0.7300443649291992
+        },
+        "confidence": 0.8050481081008911,
+        "frame_index": 295
+      },
+      {
+        "bbox": {
+          "h": 0.10863709449768066,
+          "w": 0.05702251195907593,
+          "x": 0.8162123560905457,
+          "y": 0.7339220643043518
+        },
+        "confidence": 0.6965000033378601,
+        "frame_index": 300
+      },
+      {
+        "bbox": {
+          "h": 0.10721999406814575,
+          "w": 0.05753821134567261,
+          "x": 0.8184128999710083,
+          "y": 0.7349146604537964
+        },
+        "confidence": 0.6075835227966309,
+        "frame_index": 305
+      },
+      {
+        "bbox": {
+          "h": 0.11232846975326538,
+          "w": 0.060258328914642334,
+          "x": 0.8115590810775757,
+          "y": 0.7354576587677002
+        },
+        "confidence": 0.7225430607795715,
+        "frame_index": 310
+      },
+      {
+        "bbox": {
+          "h": 0.114887535572052,
+          "w": 0.059844791889190674,
+          "x": 0.8162835836410522,
+          "y": 0.7386932373046875
+        },
+        "confidence": 0.6977648735046387,
+        "frame_index": 320
+      },
+      {
+        "bbox": {
+          "h": 0.11672687530517578,
+          "w": 0.06573790311813354,
+          "x": 0.8095269203186035,
+          "y": 0.7308281660079956
+        },
+        "confidence": 0.7157742977142334,
+        "frame_index": 325
+      }
     ],
+    "kind": "face",
+    "track_id": 4,
+    "whitelisted": false
   },
   {
-    track_id: 5,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 185, bbox: { x: 0.559, y: 0.656, w: 0.05, h: 0.0693 }, confidence: 0.757 },
-      { frame_index: 190, bbox: { x: 0.574, y: 0.6389, w: 0.047, h: 0.0658 }, confidence: 0.89 },
-      { frame_index: 195, bbox: { x: 0.5899, y: 0.6373, w: 0.048, h: 0.0682 }, confidence: 0.875 },
-      { frame_index: 200, bbox: { x: 0.5954, y: 0.638, w: 0.05, h: 0.0688 }, confidence: 0.885 },
-      { frame_index: 205, bbox: { x: 0.5997, y: 0.6377, w: 0.0499, h: 0.0694 }, confidence: 0.881 },
-      { frame_index: 210, bbox: { x: 0.6041, y: 0.6435, w: 0.0514, h: 0.0683 }, confidence: 0.888 },
-      { frame_index: 215, bbox: { x: 0.6062, y: 0.6451, w: 0.051, h: 0.0648 }, confidence: 0.888 },
-      { frame_index: 220, bbox: { x: 0.6046, y: 0.6454, w: 0.051, h: 0.0662 }, confidence: 0.886 },
-      { frame_index: 225, bbox: { x: 0.5778, y: 0.6356, w: 0.0567, h: 0.0796 }, confidence: 0.858 },
-      { frame_index: 230, bbox: { x: 0.5442, y: 0.6298, w: 0.0494, h: 0.0672 }, confidence: 0.83 },
-      { frame_index: 235, bbox: { x: 0.516, y: 0.6103, w: 0.0621, h: 0.0845 }, confidence: 0.803 },
-      { frame_index: 240, bbox: { x: 0.5203, y: 0.6131, w: 0.0582, h: 0.0823 }, confidence: 0.777 },
-      { frame_index: 245, bbox: { x: 0.5389, y: 0.6158, w: 0.048, h: 0.0809 }, confidence: 0.742 },
-      { frame_index: 250, bbox: { x: 0.5491, y: 0.6215, w: 0.0469, h: 0.0749 }, confidence: 0.829 },
-      { frame_index: 255, bbox: { x: 0.5696, y: 0.6269, w: 0.0425, h: 0.0674 }, confidence: 0.852 },
-      { frame_index: 260, bbox: { x: 0.5958, y: 0.6445, w: 0.038, h: 0.0586 }, confidence: 0.805 },
-      { frame_index: 265, bbox: { x: 0.6202, y: 0.6578, w: 0.0357, h: 0.0549 }, confidence: 0.804 },
-      { frame_index: 270, bbox: { x: 0.6306, y: 0.6662, w: 0.0348, h: 0.0509 }, confidence: 0.718 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.08465725183486938,
+          "w": 0.05691659450531006,
+          "x": 0.8486807942390442,
+          "y": 0.8244875073432922
+        },
+        "confidence": 0.699857234954834,
+        "frame_index": 165
+      },
+      {
+        "bbox": {
+          "h": 0.09072399139404297,
+          "w": 0.06058979034423828,
+          "x": 0.8459575772285461,
+          "y": 0.8206518292427063
+        },
+        "confidence": 0.702107310295105,
+        "frame_index": 170
+      },
+      {
+        "bbox": {
+          "h": 0.07969796657562256,
+          "w": 0.054879188537597656,
+          "x": 0.8467991948127747,
+          "y": 0.8320871591567993
+        },
+        "confidence": 0.6817996501922607,
+        "frame_index": 175
+      },
+      {
+        "bbox": {
+          "h": 0.08283692598342896,
+          "w": 0.061331748962402344,
+          "x": 0.8367597460746765,
+          "y": 0.8262008428573608
+        },
+        "confidence": 0.800166130065918,
+        "frame_index": 185
+      }
     ],
+    "kind": "face",
+    "track_id": 5,
+    "whitelisted": false
   },
   {
-    track_id: 6,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 280, bbox: { x: 0.6749, y: 0.1806, w: 0.1408, h: 0.2787 }, confidence: 0.905 },
-      { frame_index: 285, bbox: { x: 0.673, y: 0.1896, w: 0.1433, h: 0.2608 }, confidence: 0.909 },
-      { frame_index: 290, bbox: { x: 0.679, y: 0.1921, w: 0.1327, h: 0.2825 }, confidence: 0.892 },
-      { frame_index: 295, bbox: { x: 0.6751, y: 0.1993, w: 0.1362, h: 0.2763 }, confidence: 0.899 },
-      { frame_index: 300, bbox: { x: 0.6717, y: 0.1959, w: 0.1393, h: 0.2811 }, confidence: 0.901 },
-      { frame_index: 305, bbox: { x: 0.673, y: 0.1934, w: 0.1381, h: 0.2764 }, confidence: 0.899 },
-      { frame_index: 310, bbox: { x: 0.676, y: 0.1964, w: 0.1358, h: 0.2761 }, confidence: 0.901 },
-      { frame_index: 315, bbox: { x: 0.6764, y: 0.198, w: 0.1343, h: 0.2714 }, confidence: 0.896 },
-      { frame_index: 320, bbox: { x: 0.6751, y: 0.191, w: 0.1355, h: 0.2776 }, confidence: 0.901 },
-      { frame_index: 325, bbox: { x: 0.6744, y: 0.1883, w: 0.1376, h: 0.2789 }, confidence: 0.899 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.06037616729736328,
+          "w": 0.03756105899810791,
+          "x": 0.8586434125900269,
+          "y": 0.7965971231460571
+        },
+        "confidence": 0.7559723854064941,
+        "frame_index": 190
+      },
+      {
+        "bbox": {
+          "h": 0.0674322247505188,
+          "w": 0.039055824279785156,
+          "x": 0.8410729169845581,
+          "y": 0.7819947004318237
+        },
+        "confidence": 0.6831403970718384,
+        "frame_index": 200
+      },
+      {
+        "bbox": {
+          "h": 0.0659475326538086,
+          "w": 0.03877466917037964,
+          "x": 0.84071284532547,
+          "y": 0.7710041999816895
+        },
+        "confidence": 0.8140753507614136,
+        "frame_index": 205
+      },
+      {
+        "bbox": {
+          "h": 0.06335049867630005,
+          "w": 0.03713667392730713,
+          "x": 0.8473407626152039,
+          "y": 0.7746179699897766
+        },
+        "confidence": 0.6896490454673767,
+        "frame_index": 210
+      },
+      {
+        "bbox": {
+          "h": 0.06121826171875,
+          "w": 0.038187265396118164,
+          "x": 0.8630160093307495,
+          "y": 0.7780649065971375
+        },
+        "confidence": 0.6448757648468018,
+        "frame_index": 215
+      },
+      {
+        "bbox": {
+          "h": 0.06719052791595459,
+          "w": 0.04001164436340332,
+          "x": 0.882369875907898,
+          "y": 0.7701930999755859
+        },
+        "confidence": 0.7216480374336243,
+        "frame_index": 220
+      },
+      {
+        "bbox": {
+          "h": 0.06371629238128662,
+          "w": 0.0402340292930603,
+          "x": 0.9045435786247253,
+          "y": 0.7673706412315369
+        },
+        "confidence": 0.831579327583313,
+        "frame_index": 225
+      }
     ],
+    "kind": "face",
+    "track_id": 6,
+    "whitelisted": false
   },
   {
-    track_id: 7,
-    kind: "face",
-    enabled: false,
-    whitelisted: true,
-    keyframes: [
-      { frame_index: 315, bbox: { x: 0.4257, y: 0.398, w: 0.0257, h: 0.0383 }, confidence: 0.795 },
-      { frame_index: 320, bbox: { x: 0.4238, y: 0.3977, w: 0.0261, h: 0.0394 }, confidence: 0.857 },
-      { frame_index: 325, bbox: { x: 0.4242, y: 0.3984, w: 0.0248, h: 0.0376 }, confidence: 0.84 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.051017582416534424,
+          "w": 0.03616708517074585,
+          "x": 0.5972400903701782,
+          "y": 0.655310869216919
+        },
+        "confidence": 0.6101675629615784,
+        "frame_index": 190
+      },
+      {
+        "bbox": {
+          "h": 0.055289506912231445,
+          "w": 0.03564882278442383,
+          "x": 0.5933360457420349,
+          "y": 0.650164008140564
+        },
+        "confidence": 0.6289438009262085,
+        "frame_index": 205
+      }
     ],
+    "kind": "face",
+    "track_id": 7,
+    "whitelisted": false
   },
   {
-    track_id: 8,
-    kind: "license_plate",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 350, bbox: { x: 0.6651, y: 0.567, w: 0.0238, h: 0.023 }, confidence: 0.086 },
-      { frame_index: 355, bbox: { x: 0.6695, y: 0.5679, w: 0.0251, h: 0.0246 }, confidence: 0.088 },
-      { frame_index: 360, bbox: { x: 0.6762, y: 0.569, w: 0.0252, h: 0.027 }, confidence: 0.09 },
-      { frame_index: 365, bbox: { x: 0.6827, y: 0.5696, w: 0.0341, h: 0.0315 }, confidence: 0.098 },
-      { frame_index: 370, bbox: { x: 0.6929, y: 0.5708, w: 0.03, h: 0.0326 }, confidence: 0.094 },
-      { frame_index: 375, bbox: { x: 0.7034, y: 0.5724, w: 0.0303, h: 0.0348 }, confidence: 0.092 },
-      { frame_index: 380, bbox: { x: 0.715, y: 0.5735, w: 0.0417, h: 0.0385 }, confidence: 0.106 },
-      { frame_index: 385, bbox: { x: 0.7306, y: 0.5765, w: 0.0366, h: 0.0404 }, confidence: 0.122 },
-      { frame_index: 390, bbox: { x: 0.7478, y: 0.5785, w: 0.0391, h: 0.0456 }, confidence: 0.103 },
-      { frame_index: 395, bbox: { x: 0.7709, y: 0.5807, w: 0.0444, h: 0.051 }, confidence: 0.1 },
-      { frame_index: 400, bbox: { x: 0.7985, y: 0.5836, w: 0.0538, h: 0.0574 }, confidence: 0.105 },
-      { frame_index: 405, bbox: { x: 0.8368, y: 0.587, w: 0.0645, h: 0.0651 }, confidence: 0.116 },
-      { frame_index: 410, bbox: { x: 0.8924, y: 0.5874, w: 0.082, h: 0.0755 }, confidence: 0.136 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.028494656085968018,
+          "w": 0.017240524291992188,
+          "x": 0.9812192916870117,
+          "y": 0.73369300365448
+        },
+        "confidence": 0.6405479907989502,
+        "frame_index": 195
+      },
+      {
+        "bbox": {
+          "h": 0.025991737842559814,
+          "w": 0.017561733722686768,
+          "x": 0.978890597820282,
+          "y": 0.7334504723548889
+        },
+        "confidence": 0.7166120409965515,
+        "frame_index": 200
+      },
+      {
+        "bbox": {
+          "h": 0.02769404649734497,
+          "w": 0.01822870969772339,
+          "x": 0.9779106378555298,
+          "y": 0.7328194379806519
+        },
+        "confidence": 0.7020604610443115,
+        "frame_index": 205
+      }
     ],
+    "kind": "face",
+    "track_id": 8,
+    "whitelisted": false
   },
   {
-    track_id: 9,
-    kind: "license_plate",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 495, bbox: { x: 0.3793, y: 0.871, w: 0.0216, h: 0.0291 }, confidence: 0.093 },
-      { frame_index: 500, bbox: { x: 0.3878, y: 0.8747, w: 0.024, h: 0.0295 }, confidence: 0.09 },
-      { frame_index: 505, bbox: { x: 0.3982, y: 0.8746, w: 0.0262, h: 0.0322 }, confidence: 0.098 },
-      { frame_index: 510, bbox: { x: 0.4111, y: 0.8797, w: 0.0294, h: 0.033 }, confidence: 0.095 },
-      { frame_index: 515, bbox: { x: 0.4231, y: 0.8827, w: 0.0323, h: 0.0345 }, confidence: 0.109 },
-      { frame_index: 520, bbox: { x: 0.4356, y: 0.8861, w: 0.0353, h: 0.0341 }, confidence: 0.099 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.052209317684173584,
+          "w": 0.03784918785095215,
+          "x": 0.6126745939254761,
+          "y": 0.6406881213188171
+        },
+        "confidence": 0.7429262399673462,
+        "frame_index": 215
+      },
+      {
+        "bbox": {
+          "h": 0.060504913330078125,
+          "w": 0.04187220335006714,
+          "x": 0.6209911108016968,
+          "y": 0.6297234296798706
+        },
+        "confidence": 0.7451821565628052,
+        "frame_index": 220
+      },
+      {
+        "bbox": {
+          "h": 0.05841273069381714,
+          "w": 0.04327821731567383,
+          "x": 0.6222835779190063,
+          "y": 0.6225267052650452
+        },
+        "confidence": 0.7410034537315369,
+        "frame_index": 225
+      },
+      {
+        "bbox": {
+          "h": 0.05922365188598633,
+          "w": 0.045468807220458984,
+          "x": 0.6213380098342896,
+          "y": 0.6172951459884644
+        },
+        "confidence": 0.8309090733528137,
+        "frame_index": 230
+      },
+      {
+        "bbox": {
+          "h": 0.06081104278564453,
+          "w": 0.04427027702331543,
+          "x": 0.6159673929214478,
+          "y": 0.6143782734870911
+        },
+        "confidence": 0.6563796997070312,
+        "frame_index": 235
+      }
     ],
+    "kind": "face",
+    "track_id": 9,
+    "whitelisted": false
   },
   {
-    track_id: 10,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 500, bbox: { x: 0.497, y: 0.1232, w: 0.0291, h: 0.0361 }, confidence: 0.805 },
-      { frame_index: 505, bbox: { x: 0.4967, y: 0.1081, w: 0.0331, h: 0.043 }, confidence: 0.611 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.06376725435256958,
+          "w": 0.04288727045059204,
+          "x": 0.8826006054878235,
+          "y": 0.8425586819648743
+        },
+        "confidence": 0.629664421081543,
+        "frame_index": 225
+      }
     ],
+    "kind": "face",
+    "track_id": 10,
+    "whitelisted": false
   },
   {
-    track_id: 11,
-    kind: "license_plate",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 510, bbox: { x: 0.2545, y: 0.8995, w: 0.0246, h: 0.0389 }, confidence: 0.094 },
-      { frame_index: 515, bbox: { x: 0.261, y: 0.9055, w: 0.0243, h: 0.0349 }, confidence: 0.104 },
-      { frame_index: 520, bbox: { x: 0.2657, y: 0.9053, w: 0.0246, h: 0.0346 }, confidence: 0.106 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.09148252010345459,
+          "w": 0.055048346519470215,
+          "x": 0.9170272946357727,
+          "y": 0.7837269306182861
+        },
+        "confidence": 0.6267784833908081,
+        "frame_index": 245
+      },
+      {
+        "bbox": {
+          "h": 0.09391480684280396,
+          "w": 0.06458204984664917,
+          "x": 0.892746090888977,
+          "y": 0.7902817726135254
+        },
+        "confidence": 0.7635217308998108,
+        "frame_index": 250
+      },
+      {
+        "bbox": {
+          "h": 0.09485006332397461,
+          "w": 0.06552755832672119,
+          "x": 0.8918163180351257,
+          "y": 0.7826706171035767
+        },
+        "confidence": 0.6289125680923462,
+        "frame_index": 255
+      },
+      {
+        "bbox": {
+          "h": 0.08798736333847046,
+          "w": 0.06416738033294678,
+          "x": 0.8925391435623169,
+          "y": 0.7848331332206726
+        },
+        "confidence": 0.668006420135498,
+        "frame_index": 260
+      },
+      {
+        "bbox": {
+          "h": 0.10027426481246948,
+          "w": 0.06261634826660156,
+          "x": 0.89625483751297,
+          "y": 0.7687003016471863
+        },
+        "confidence": 0.6870833039283752,
+        "frame_index": 275
+      }
     ],
+    "kind": "face",
+    "track_id": 11,
+    "whitelisted": false
   },
   {
-    track_id: 12,
-    kind: "license_plate",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 510, bbox: { x: 0.3681, y: 0.8588, w: 0.0172, h: 0.0198 }, confidence: 0.08 },
-      { frame_index: 515, bbox: { x: 0.3742, y: 0.8615, w: 0.0177, h: 0.0203 }, confidence: 0.094 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.07528340816497803,
+          "w": 0.053804874420166016,
+          "x": 0.5704149603843689,
+          "y": 0.6014354228973389
+        },
+        "confidence": 0.6016518473625183,
+        "frame_index": 250
+      }
     ],
+    "kind": "face",
+    "track_id": 12,
+    "whitelisted": false
   },
   {
-    track_id: 13,
-    kind: "license_plate",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 615, bbox: { x: 0.2957, y: 0.8828, w: 0.0171, h: 0.0267 }, confidence: 0.09 },
-      { frame_index: 620, bbox: { x: 0.2973, y: 0.8861, w: 0.0154, h: 0.0246 }, confidence: 0.085 },
-      { frame_index: 625, bbox: { x: 0.3004, y: 0.8889, w: 0.0134, h: 0.0171 }, confidence: 0.106 },
-      { frame_index: 630, bbox: { x: 0.3026, y: 0.8878, w: 0.0164, h: 0.0281 }, confidence: 0.092 },
-      { frame_index: 635, bbox: { x: 0.3065, y: 0.888, w: 0.0173, h: 0.0281 }, confidence: 0.089 },
-      { frame_index: 640, bbox: { x: 0.3129, y: 0.8898, w: 0.0162, h: 0.0262 }, confidence: 0.091 },
-      { frame_index: 655, bbox: { x: 0.3301, y: 0.8855, w: 0.0169, h: 0.0271 }, confidence: 0.085 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.07309776544570923,
+          "w": 0.05267155170440674,
+          "x": 0.5262216925621033,
+          "y": 0.5880295038223267
+        },
+        "confidence": 0.6279025673866272,
+        "frame_index": 260
+      },
+      {
+        "bbox": {
+          "h": 0.09666311740875244,
+          "w": 0.05696767568588257,
+          "x": 0.5022432208061218,
+          "y": 0.5657965540885925
+        },
+        "confidence": 0.7625654339790344,
+        "frame_index": 265
+      },
+      {
+        "bbox": {
+          "h": 0.10884571075439453,
+          "w": 0.06476104259490967,
+          "x": 0.4967052936553955,
+          "y": 0.5496104955673218
+        },
+        "confidence": 0.6926716566085815,
+        "frame_index": 270
+      },
+      {
+        "bbox": {
+          "h": 0.08449095487594604,
+          "w": 0.062184810638427734,
+          "x": 0.5057693719863892,
+          "y": 0.5364999175071716
+        },
+        "confidence": 0.8423945307731628,
+        "frame_index": 280
+      },
+      {
+        "bbox": {
+          "h": 0.08091288805007935,
+          "w": 0.05925232172012329,
+          "x": 0.5182402729988098,
+          "y": 0.5401288866996765
+        },
+        "confidence": 0.8562179803848267,
+        "frame_index": 285
+      },
+      {
+        "bbox": {
+          "h": 0.0738992691040039,
+          "w": 0.05191659927368164,
+          "x": 0.5239501595497131,
+          "y": 0.5493268966674805
+        },
+        "confidence": 0.85689777135849,
+        "frame_index": 290
+      },
+      {
+        "bbox": {
+          "h": 0.06815207004547119,
+          "w": 0.044640421867370605,
+          "x": 0.532231330871582,
+          "y": 0.5570797324180603
+        },
+        "confidence": 0.7465853095054626,
+        "frame_index": 295
+      }
     ],
+    "kind": "face",
+    "track_id": 13,
+    "whitelisted": false
   },
   {
-    track_id: 14,
-    kind: "license_plate",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 635, bbox: { x: 0.8687, y: 0.4226, w: 0.0213, h: 0.0276 }, confidence: 0.087 },
-      { frame_index: 640, bbox: { x: 0.8751, y: 0.4318, w: 0.0252, h: 0.0284 }, confidence: 0.084 },
-      { frame_index: 645, bbox: { x: 0.8836, y: 0.4417, w: 0.0284, h: 0.0305 }, confidence: 0.095 },
-      { frame_index: 650, bbox: { x: 0.8952, y: 0.4508, w: 0.0298, h: 0.0322 }, confidence: 0.099 },
-      { frame_index: 655, bbox: { x: 0.9132, y: 0.4633, w: 0.033, h: 0.0348 }, confidence: 0.089 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.06550377607345581,
+          "w": 0.046373218297958374,
+          "x": 0.20052237808704376,
+          "y": 0.6496987342834473
+        },
+        "confidence": 0.8522265553474426,
+        "frame_index": 280
+      },
+      {
+        "bbox": {
+          "h": 0.06413257122039795,
+          "w": 0.04554644227027893,
+          "x": 0.201555535197258,
+          "y": 0.6504724025726318
+        },
+        "confidence": 0.8465722799301147,
+        "frame_index": 285
+      },
+      {
+        "bbox": {
+          "h": 0.05824899673461914,
+          "w": 0.04450836777687073,
+          "x": 0.2032819241285324,
+          "y": 0.6510789394378662
+        },
+        "confidence": 0.8541128039360046,
+        "frame_index": 290
+      },
+      {
+        "bbox": {
+          "h": 0.05826759338378906,
+          "w": 0.04091005027294159,
+          "x": 0.20162466168403625,
+          "y": 0.6499479413032532
+        },
+        "confidence": 0.8274005055427551,
+        "frame_index": 295
+      },
+      {
+        "bbox": {
+          "h": 0.06448793411254883,
+          "w": 0.04273542761802673,
+          "x": 0.1982111781835556,
+          "y": 0.6438317894935608
+        },
+        "confidence": 0.8329372406005859,
+        "frame_index": 300
+      },
+      {
+        "bbox": {
+          "h": 0.0612407922744751,
+          "w": 0.041194021701812744,
+          "x": 0.19848746061325073,
+          "y": 0.6450390815734863
+        },
+        "confidence": 0.820633053779602,
+        "frame_index": 305
+      },
+      {
+        "bbox": {
+          "h": 0.06311655044555664,
+          "w": 0.04266442358493805,
+          "x": 0.19775834679603577,
+          "y": 0.6435481905937195
+        },
+        "confidence": 0.7984752058982849,
+        "frame_index": 310
+      },
+      {
+        "bbox": {
+          "h": 0.06114053726196289,
+          "w": 0.0425051748752594,
+          "x": 0.1991863250732422,
+          "y": 0.6448644399642944
+        },
+        "confidence": 0.7729125618934631,
+        "frame_index": 315
+      },
+      {
+        "bbox": {
+          "h": 0.062037765979766846,
+          "w": 0.043204039335250854,
+          "x": 0.1973293423652649,
+          "y": 0.6431280374526978
+        },
+        "confidence": 0.706595778465271,
+        "frame_index": 320
+      }
     ],
+    "kind": "face",
+    "track_id": 14,
+    "whitelisted": false
   },
   {
-    track_id: 15,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 685, bbox: { x: 0.4902, y: 0.1676, w: 0.1133, h: 0.2153 }, confidence: 0.751 },
-      { frame_index: 690, bbox: { x: 0.5178, y: 0.199, w: 0.117, h: 0.1947 }, confidence: 0.777 },
-      { frame_index: 695, bbox: { x: 0.5485, y: 0.1965, w: 0.1125, h: 0.2062 }, confidence: 0.739 },
-      { frame_index: 700, bbox: { x: 0.562, y: 0.2274, w: 0.1063, h: 0.189 }, confidence: 0.804 },
-      { frame_index: 705, bbox: { x: 0.56, y: 0.2331, w: 0.1065, h: 0.1966 }, confidence: 0.835 },
-      { frame_index: 710, bbox: { x: 0.5322, y: 0.2259, w: 0.1029, h: 0.2007 }, confidence: 0.751 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.024700045585632324,
+          "w": 0.01748824119567871,
+          "x": 0.2673757076263428,
+          "y": 0.9453824758529663
+        },
+        "confidence": 0.09050196409225464,
+        "frame_index": 330
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 15,
+    "whitelisted": false
   },
   {
-    track_id: 16,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 730, bbox: { x: 0.375, y: 0.1706, w: 0.0961, h: 0.153 }, confidence: 0.773 },
-      { frame_index: 735, bbox: { x: 0.3565, y: 0.1874, w: 0.0972, h: 0.1438 }, confidence: 0.709 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.02927708625793457,
+          "w": 0.022748708724975586,
+          "x": 0.21835234761238098,
+          "y": 0.9664605855941772
+        },
+        "confidence": 0.09056457877159119,
+        "frame_index": 335
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 16,
+    "whitelisted": false
   },
   {
-    track_id: 17,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 780, bbox: { x: 0.302, y: 0.1568, w: 0.1115, h: 0.1667 }, confidence: 0.747 },
-      { frame_index: 785, bbox: { x: 0.3232, y: 0.1441, w: 0.105, h: 0.1636 }, confidence: 0.808 },
-      { frame_index: 790, bbox: { x: 0.3601, y: 0.1614, w: 0.0994, h: 0.1484 }, confidence: 0.843 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.015669703483581543,
+          "w": 0.01485183835029602,
+          "x": 0.22058631479740143,
+          "y": 0.9141015410423279
+        },
+        "confidence": 0.08195281773805618,
+        "frame_index": 335
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 17,
+    "whitelisted": false
   },
   {
-    track_id: 18,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 825, bbox: { x: 0.1412, y: 0.0764, w: 0.0735, h: 0.1331 }, confidence: 0.875 },
-      { frame_index: 830, bbox: { x: 0.1442, y: 0.0734, w: 0.0731, h: 0.1283 }, confidence: 0.877 },
-      { frame_index: 835, bbox: { x: 0.1514, y: 0.0829, w: 0.0666, h: 0.1089 }, confidence: 0.865 },
-      { frame_index: 840, bbox: { x: 0.1682, y: 0.0917, w: 0.0594, h: 0.0907 }, confidence: 0.869 },
-      { frame_index: 845, bbox: { x: 0.1879, y: 0.1039, w: 0.052, h: 0.085 }, confidence: 0.864 },
-      { frame_index: 850, bbox: { x: 0.1915, y: 0.0997, w: 0.0567, h: 0.0989 }, confidence: 0.899 },
-      { frame_index: 855, bbox: { x: 0.1855, y: 0.0825, w: 0.0623, h: 0.1028 }, confidence: 0.897 },
-      { frame_index: 860, bbox: { x: 0.1678, y: 0.0667, w: 0.0697, h: 0.1137 }, confidence: 0.879 },
-      { frame_index: 865, bbox: { x: 0.1455, y: 0.0544, w: 0.0743, h: 0.1253 }, confidence: 0.876 },
-      { frame_index: 870, bbox: { x: 0.1193, y: 0.034, w: 0.0827, h: 0.1533 }, confidence: 0.877 },
-      { frame_index: 875, bbox: { x: 0.1149, y: 0.0154, w: 0.095, h: 0.1737 }, confidence: 0.889 },
-      { frame_index: 880, bbox: { x: 0.0719, y: 0.0039, w: 0.1202, h: 0.2073 }, confidence: 0.88 },
-      { frame_index: 885, bbox: { x: 0.0013, y: 0.0, w: 0.1338, h: 0.2973 }, confidence: 0.885 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.018550634384155273,
+          "w": 0.020700305700302124,
+          "x": 0.1445460170507431,
+          "y": 0.9360530376434326
+        },
+        "confidence": 0.08985424786806107,
+        "frame_index": 340
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 18,
+    "whitelisted": false
   },
   {
-    track_id: 19,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 825, bbox: { x: 0.7357, y: 0.4763, w: 0.0887, h: 0.1393 }, confidence: 0.845 },
-      { frame_index: 830, bbox: { x: 0.729, y: 0.4852, w: 0.0871, h: 0.1383 }, confidence: 0.851 },
-      { frame_index: 835, bbox: { x: 0.73, y: 0.4908, w: 0.0874, h: 0.1328 }, confidence: 0.849 },
-      { frame_index: 840, bbox: { x: 0.7305, y: 0.4718, w: 0.0913, h: 0.149 }, confidence: 0.842 },
-      { frame_index: 845, bbox: { x: 0.7265, y: 0.4775, w: 0.0958, h: 0.1362 }, confidence: 0.725 },
-      { frame_index: 850, bbox: { x: 0.7412, y: 0.477, w: 0.0897, h: 0.1542 }, confidence: 0.839 },
-      { frame_index: 855, bbox: { x: 0.7451, y: 0.4855, w: 0.0872, h: 0.1442 }, confidence: 0.837 },
-      { frame_index: 860, bbox: { x: 0.7446, y: 0.4806, w: 0.0863, h: 0.1521 }, confidence: 0.836 },
-      { frame_index: 865, bbox: { x: 0.7355, y: 0.4792, w: 0.0899, h: 0.1531 }, confidence: 0.802 },
-      { frame_index: 870, bbox: { x: 0.7301, y: 0.4837, w: 0.0878, h: 0.1494 }, confidence: 0.846 },
-      { frame_index: 875, bbox: { x: 0.7275, y: 0.4855, w: 0.0887, h: 0.1434 }, confidence: 0.837 },
-      { frame_index: 880, bbox: { x: 0.7253, y: 0.4811, w: 0.09, h: 0.1488 }, confidence: 0.829 },
-      { frame_index: 885, bbox: { x: 0.7255, y: 0.4807, w: 0.0892, h: 0.1513 }, confidence: 0.825 },
-      { frame_index: 890, bbox: { x: 0.7241, y: 0.4816, w: 0.091, h: 0.1514 }, confidence: 0.83 },
-      { frame_index: 895, bbox: { x: 0.7269, y: 0.4859, w: 0.0859, h: 0.1467 }, confidence: 0.833 },
-      { frame_index: 900, bbox: { x: 0.7244, y: 0.4852, w: 0.085, h: 0.1461 }, confidence: 0.834 },
-      { frame_index: 905, bbox: { x: 0.7233, y: 0.4839, w: 0.0878, h: 0.1502 }, confidence: 0.828 },
-      { frame_index: 910, bbox: { x: 0.7212, y: 0.4881, w: 0.0883, h: 0.1434 }, confidence: 0.839 },
-      { frame_index: 915, bbox: { x: 0.7227, y: 0.4896, w: 0.0879, h: 0.1434 }, confidence: 0.845 },
-      { frame_index: 920, bbox: { x: 0.7203, y: 0.4964, w: 0.0876, h: 0.1376 }, confidence: 0.883 },
-      { frame_index: 925, bbox: { x: 0.718, y: 0.4951, w: 0.0888, h: 0.1449 }, confidence: 0.889 },
-      { frame_index: 930, bbox: { x: 0.7217, y: 0.4971, w: 0.0856, h: 0.1434 }, confidence: 0.885 },
-      { frame_index: 935, bbox: { x: 0.7234, y: 0.494, w: 0.0872, h: 0.1499 }, confidence: 0.852 },
-      { frame_index: 940, bbox: { x: 0.7235, y: 0.4966, w: 0.0842, h: 0.1479 }, confidence: 0.858 },
-      { frame_index: 945, bbox: { x: 0.7243, y: 0.496, w: 0.0842, h: 0.149 }, confidence: 0.855 },
-      { frame_index: 950, bbox: { x: 0.7228, y: 0.4911, w: 0.087, h: 0.15 }, confidence: 0.849 },
-      { frame_index: 955, bbox: { x: 0.7235, y: 0.4904, w: 0.0852, h: 0.1481 }, confidence: 0.838 },
-      { frame_index: 960, bbox: { x: 0.7191, y: 0.4947, w: 0.0888, h: 0.1385 }, confidence: 0.823 },
-      { frame_index: 965, bbox: { x: 0.7152, y: 0.4916, w: 0.0918, h: 0.1474 }, confidence: 0.842 },
-      { frame_index: 970, bbox: { x: 0.7182, y: 0.499, w: 0.0876, h: 0.1369 }, confidence: 0.849 },
-      { frame_index: 975, bbox: { x: 0.7196, y: 0.4915, w: 0.0888, h: 0.1438 }, confidence: 0.835 },
-      { frame_index: 980, bbox: { x: 0.7207, y: 0.4931, w: 0.0881, h: 0.1381 }, confidence: 0.83 },
-      { frame_index: 985, bbox: { x: 0.7153, y: 0.492, w: 0.0903, h: 0.1458 }, confidence: 0.845 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.027444958686828613,
+          "w": 0.01627272367477417,
+          "x": 0.24725830554962158,
+          "y": 0.952832043170929
+        },
+        "confidence": 0.08361318707466125,
+        "frame_index": 345
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 19,
+    "whitelisted": false
   },
   {
-    track_id: 20,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 875, bbox: { x: 0.3102, y: 0.7079, w: 0.0462, h: 0.0693 }, confidence: 0.888 },
-      { frame_index: 880, bbox: { x: 0.3182, y: 0.7045, w: 0.0466, h: 0.0741 }, confidence: 0.889 },
-      { frame_index: 885, bbox: { x: 0.331, y: 0.7061, w: 0.0516, h: 0.0767 }, confidence: 0.892 },
-      { frame_index: 890, bbox: { x: 0.3477, y: 0.7067, w: 0.0529, h: 0.0771 }, confidence: 0.893 },
-      { frame_index: 895, bbox: { x: 0.3599, y: 0.7064, w: 0.0506, h: 0.0845 }, confidence: 0.889 },
-      { frame_index: 900, bbox: { x: 0.3721, y: 0.7034, w: 0.0569, h: 0.087 }, confidence: 0.889 },
-      { frame_index: 905, bbox: { x: 0.3847, y: 0.7008, w: 0.051, h: 0.0853 }, confidence: 0.872 },
-      { frame_index: 910, bbox: { x: 0.3972, y: 0.6983, w: 0.0555, h: 0.0827 }, confidence: 0.881 },
-      { frame_index: 915, bbox: { x: 0.4151, y: 0.7001, w: 0.0561, h: 0.09 }, confidence: 0.872 },
-      { frame_index: 920, bbox: { x: 0.4311, y: 0.7003, w: 0.0566, h: 0.091 }, confidence: 0.872 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.014227151870727539,
+          "w": 0.013590812683105469,
+          "x": 0.8312410116195679,
+          "y": 0.9023478031158447
+        },
+        "confidence": 0.0832752138376236,
+        "frame_index": 355
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 20,
+    "whitelisted": false
   },
   {
-    track_id: 21,
-    kind: "license_plate",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 910, bbox: { x: 0.5788, y: 0.3341, w: 0.0217, h: 0.0329 }, confidence: 0.085 },
-      { frame_index: 915, bbox: { x: 0.5824, y: 0.3319, w: 0.0217, h: 0.0326 }, confidence: 0.083 },
-      { frame_index: 920, bbox: { x: 0.5866, y: 0.3314, w: 0.0211, h: 0.0288 }, confidence: 0.088 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.017263174057006836,
+          "w": 0.015795350074768066,
+          "x": 0.8609717488288879,
+          "y": 0.9069628715515137
+        },
+        "confidence": 0.08026395738124847,
+        "frame_index": 360
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 21,
+    "whitelisted": false
   },
   {
-    track_id: 22,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 925, bbox: { x: 0.0066, y: 0.7365, w: 0.0238, h: 0.0325 }, confidence: 0.793 },
-      { frame_index: 930, bbox: { x: 0.0031, y: 0.7285, w: 0.0257, h: 0.0392 }, confidence: 0.788 },
-      { frame_index: 935, bbox: { x: 0.0002, y: 0.7266, w: 0.0251, h: 0.0395 }, confidence: 0.763 },
-      { frame_index: 940, bbox: { x: 0.0003, y: 0.7236, w: 0.0256, h: 0.0412 }, confidence: 0.731 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.017923593521118164,
+          "w": 0.015080451965332031,
+          "x": 0.910281240940094,
+          "y": 0.9252080917358398
+        },
+        "confidence": 0.09895270317792892,
+        "frame_index": 420
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 22,
+    "whitelisted": false
   },
   {
-    track_id: 23,
-    kind: "screen_pii",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 1045, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.989 },
-      { frame_index: 1050, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.989 },
-      { frame_index: 1055, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.988 },
-      { frame_index: 1060, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.99 },
-      { frame_index: 1065, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.986 },
-      { frame_index: 1070, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.989 },
-      { frame_index: 1075, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.987 },
-      { frame_index: 1080, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.987 },
-      { frame_index: 1085, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.987 },
-      { frame_index: 1090, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.989 },
-      { frame_index: 1095, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.989 },
-      { frame_index: 1100, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.988 },
-      { frame_index: 1105, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.988 },
-      { frame_index: 1110, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.988 },
-      { frame_index: 1115, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.988 },
-      { frame_index: 1120, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.988 },
-      { frame_index: 1125, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.988 },
-      { frame_index: 1130, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.988 },
-      { frame_index: 1135, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.988 },
-      { frame_index: 1140, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.987 },
-      { frame_index: 1145, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.986 },
-      { frame_index: 1150, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.987 },
-      { frame_index: 1155, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.985 },
-      { frame_index: 1160, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.986 },
-      { frame_index: 1165, bbox: { x: 0.3373, y: 0.5158, w: 0.1973, h: 0.0228 }, confidence: 0.986 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.022446036338806152,
+          "w": 0.023503541946411133,
+          "x": 0.974152684211731,
+          "y": 0.9406350255012512
+        },
+        "confidence": 0.09529773145914078,
+        "frame_index": 425
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 23,
+    "whitelisted": false
   },
   {
-    track_id: 24,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 1170, bbox: { x: 0.4079, y: 0.2677, w: 0.0345, h: 0.0505 }, confidence: 0.761 },
-      { frame_index: 1175, bbox: { x: 0.4171, y: 0.28, w: 0.0356, h: 0.0545 }, confidence: 0.842 },
-      { frame_index: 1180, bbox: { x: 0.4173, y: 0.2882, w: 0.0368, h: 0.0534 }, confidence: 0.852 },
-      { frame_index: 1185, bbox: { x: 0.4173, y: 0.2893, w: 0.0371, h: 0.0564 }, confidence: 0.857 },
-      { frame_index: 1190, bbox: { x: 0.4166, y: 0.288, w: 0.0359, h: 0.0566 }, confidence: 0.846 },
-      { frame_index: 1195, bbox: { x: 0.4168, y: 0.289, w: 0.0352, h: 0.0553 }, confidence: 0.842 },
-      { frame_index: 1200, bbox: { x: 0.4171, y: 0.2896, w: 0.0365, h: 0.0554 }, confidence: 0.84 },
-      { frame_index: 1205, bbox: { x: 0.4167, y: 0.2897, w: 0.0364, h: 0.0553 }, confidence: 0.855 },
-      { frame_index: 1210, bbox: { x: 0.4183, y: 0.2889, w: 0.0331, h: 0.0505 }, confidence: 0.799 },
-      { frame_index: 1215, bbox: { x: 0.4176, y: 0.2912, w: 0.0336, h: 0.0485 }, confidence: 0.823 },
-      { frame_index: 1220, bbox: { x: 0.4177, y: 0.2883, w: 0.0331, h: 0.0474 }, confidence: 0.799 },
-      { frame_index: 1225, bbox: { x: 0.4173, y: 0.2884, w: 0.0333, h: 0.0477 }, confidence: 0.781 },
-      { frame_index: 1230, bbox: { x: 0.4171, y: 0.2934, w: 0.0317, h: 0.0436 }, confidence: 0.622 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.010960102081298828,
+          "w": 0.016692042350769043,
+          "x": 0.8777174353599548,
+          "y": 0.9742150902748108
+        },
+        "confidence": 0.09290526807308197,
+        "frame_index": 470
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 24,
+    "whitelisted": false
   },
   {
-    track_id: 25,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 1170, bbox: { x: 0.4259, y: 0.8795, w: 0.0279, h: 0.0446 }, confidence: 0.711 },
-      { frame_index: 1175, bbox: { x: 0.4249, y: 0.8804, w: 0.0277, h: 0.0461 }, confidence: 0.721 },
-      { frame_index: 1180, bbox: { x: 0.4253, y: 0.8804, w: 0.0268, h: 0.0443 }, confidence: 0.713 },
-      { frame_index: 1185, bbox: { x: 0.4238, y: 0.873, w: 0.0279, h: 0.0451 }, confidence: 0.808 },
-      { frame_index: 1190, bbox: { x: 0.4236, y: 0.8755, w: 0.0304, h: 0.049 }, confidence: 0.776 },
-      { frame_index: 1195, bbox: { x: 0.4252, y: 0.8756, w: 0.0301, h: 0.0483 }, confidence: 0.784 },
-      { frame_index: 1200, bbox: { x: 0.4248, y: 0.8712, w: 0.0304, h: 0.0476 }, confidence: 0.816 },
-      { frame_index: 1205, bbox: { x: 0.4252, y: 0.8716, w: 0.0299, h: 0.0464 }, confidence: 0.831 },
-      { frame_index: 1210, bbox: { x: 0.4251, y: 0.8715, w: 0.0304, h: 0.0478 }, confidence: 0.826 },
-      { frame_index: 1215, bbox: { x: 0.429, y: 0.8721, w: 0.0268, h: 0.0391 }, confidence: 0.784 },
-      { frame_index: 1220, bbox: { x: 0.4304, y: 0.872, w: 0.0274, h: 0.0395 }, confidence: 0.77 },
-      { frame_index: 1225, bbox: { x: 0.4308, y: 0.8716, w: 0.0277, h: 0.0398 }, confidence: 0.769 },
-      { frame_index: 1230, bbox: { x: 0.4315, y: 0.8713, w: 0.026, h: 0.0373 }, confidence: 0.746 },
-      { frame_index: 1235, bbox: { x: 0.4303, y: 0.8717, w: 0.027, h: 0.039 }, confidence: 0.774 },
-      { frame_index: 1240, bbox: { x: 0.4288, y: 0.8722, w: 0.0286, h: 0.043 }, confidence: 0.792 },
-      { frame_index: 1245, bbox: { x: 0.4267, y: 0.8722, w: 0.0308, h: 0.0463 }, confidence: 0.812 },
-      { frame_index: 1250, bbox: { x: 0.4278, y: 0.8728, w: 0.0305, h: 0.0456 }, confidence: 0.811 },
-      { frame_index: 1255, bbox: { x: 0.4281, y: 0.8728, w: 0.0309, h: 0.0463 }, confidence: 0.829 },
-      { frame_index: 1260, bbox: { x: 0.427, y: 0.8721, w: 0.0326, h: 0.0493 }, confidence: 0.834 },
-      { frame_index: 1265, bbox: { x: 0.427, y: 0.8724, w: 0.0328, h: 0.0498 }, confidence: 0.835 },
-      { frame_index: 1270, bbox: { x: 0.4276, y: 0.8729, w: 0.0326, h: 0.0495 }, confidence: 0.831 },
-      { frame_index: 1275, bbox: { x: 0.4268, y: 0.8743, w: 0.0339, h: 0.0509 }, confidence: 0.857 },
-      { frame_index: 1280, bbox: { x: 0.427, y: 0.8755, w: 0.0326, h: 0.0481 }, confidence: 0.851 },
-      { frame_index: 1285, bbox: { x: 0.427, y: 0.8757, w: 0.0328, h: 0.0483 }, confidence: 0.849 },
-      { frame_index: 1290, bbox: { x: 0.4274, y: 0.8754, w: 0.0308, h: 0.0454 }, confidence: 0.845 },
-      { frame_index: 1295, bbox: { x: 0.4259, y: 0.8747, w: 0.0324, h: 0.0488 }, confidence: 0.832 },
-      { frame_index: 1300, bbox: { x: 0.4234, y: 0.8772, w: 0.0352, h: 0.0573 }, confidence: 0.828 },
-      { frame_index: 1305, bbox: { x: 0.4239, y: 0.8776, w: 0.0339, h: 0.0544 }, confidence: 0.831 },
-      { frame_index: 1310, bbox: { x: 0.4247, y: 0.8737, w: 0.0315, h: 0.0471 }, confidence: 0.844 },
-      { frame_index: 1315, bbox: { x: 0.4246, y: 0.8732, w: 0.0316, h: 0.0471 }, confidence: 0.839 },
-      { frame_index: 1320, bbox: { x: 0.4251, y: 0.8732, w: 0.0315, h: 0.0472 }, confidence: 0.841 },
-      { frame_index: 1325, bbox: { x: 0.4251, y: 0.8733, w: 0.0317, h: 0.048 }, confidence: 0.838 },
-      { frame_index: 1330, bbox: { x: 0.4254, y: 0.8771, w: 0.0321, h: 0.0505 }, confidence: 0.831 },
-      { frame_index: 1335, bbox: { x: 0.4247, y: 0.878, w: 0.0316, h: 0.0518 }, confidence: 0.816 },
-      { frame_index: 1340, bbox: { x: 0.4255, y: 0.8802, w: 0.0295, h: 0.0523 }, confidence: 0.792 },
-      { frame_index: 1345, bbox: { x: 0.4257, y: 0.8795, w: 0.03, h: 0.0539 }, confidence: 0.791 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.025182098150253296,
+          "w": 0.01952803134918213,
+          "x": 0.508001983165741,
+          "y": 0.20902815461158752
+        },
+        "confidence": 0.6497151851654053,
+        "frame_index": 505
+      }
     ],
+    "kind": "face",
+    "track_id": 25,
+    "whitelisted": false
   },
   {
-    track_id: 26,
-    kind: "screen_pii",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 1170, bbox: { x: 0.6923, y: 0.1862, w: 0.0671, h: 0.0148 }, confidence: 0.955 },
-      { frame_index: 1175, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.955 },
-      { frame_index: 1180, bbox: { x: 0.6923, y: 0.1862, w: 0.0671, h: 0.0148 }, confidence: 0.957 },
-      { frame_index: 1185, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.954 },
-      { frame_index: 1190, bbox: { x: 0.7102, y: 0.1862, w: 0.0491, h: 0.0148 }, confidence: 0.936 },
-      { frame_index: 1195, bbox: { x: 0.6923, y: 0.1862, w: 0.0671, h: 0.0148 }, confidence: 0.961 },
-      { frame_index: 1200, bbox: { x: 0.6907, y: 0.1862, w: 0.0686, h: 0.0148 }, confidence: 0.962 },
-      { frame_index: 1205, bbox: { x: 0.6923, y: 0.1862, w: 0.0663, h: 0.0148 }, confidence: 0.954 },
-      { frame_index: 1210, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.953 },
-      { frame_index: 1215, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.955 },
-      { frame_index: 1220, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.962 },
-      { frame_index: 1225, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.959 },
-      { frame_index: 1230, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.957 },
-      { frame_index: 1235, bbox: { x: 0.6907, y: 0.1862, w: 0.0686, h: 0.0148 }, confidence: 0.952 },
-      { frame_index: 1240, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.954 },
-      { frame_index: 1245, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.956 },
-      { frame_index: 1250, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.954 },
-      { frame_index: 1255, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.951 },
-      { frame_index: 1260, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.951 },
-      { frame_index: 1265, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.949 },
-      { frame_index: 1270, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.949 },
-      { frame_index: 1275, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.951 },
-      { frame_index: 1280, bbox: { x: 0.6915, y: 0.1862, w: 0.0678, h: 0.0148 }, confidence: 0.948 },
-      { frame_index: 1285, bbox: { x: 0.693, y: 0.1862, w: 0.0647, h: 0.0148 }, confidence: 0.95 },
-      { frame_index: 1290, bbox: { x: 0.693, y: 0.1862, w: 0.0655, h: 0.0148 }, confidence: 0.95 },
-      { frame_index: 1295, bbox: { x: 0.693, y: 0.1862, w: 0.0647, h: 0.0148 }, confidence: 0.95 },
-      { frame_index: 1300, bbox: { x: 0.693, y: 0.1862, w: 0.0655, h: 0.0148 }, confidence: 0.957 },
-      { frame_index: 1305, bbox: { x: 0.693, y: 0.1862, w: 0.0655, h: 0.0148 }, confidence: 0.945 },
-      { frame_index: 1310, bbox: { x: 0.693, y: 0.1862, w: 0.0647, h: 0.0148 }, confidence: 0.95 },
-      { frame_index: 1315, bbox: { x: 0.693, y: 0.1862, w: 0.0655, h: 0.0148 }, confidence: 0.94 },
-      { frame_index: 1320, bbox: { x: 0.693, y: 0.1862, w: 0.0647, h: 0.0148 }, confidence: 0.953 },
-      { frame_index: 1325, bbox: { x: 0.693, y: 0.1862, w: 0.0655, h: 0.0148 }, confidence: 0.948 },
-      { frame_index: 1330, bbox: { x: 0.693, y: 0.1862, w: 0.0655, h: 0.0148 }, confidence: 0.951 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.009356498718261719,
+          "w": 0.010517239570617676,
+          "x": 0.5620145797729492,
+          "y": 0.4114498496055603
+        },
+        "confidence": 0.08919090777635574,
+        "frame_index": 545
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 26,
+    "whitelisted": false
   },
   {
-    track_id: 27,
-    kind: "screen_pii",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 1265, bbox: { x: 0.1556, y: 0.2908, w: 0.0287, h: 0.0134 }, confidence: 0.868 },
-      { frame_index: 1270, bbox: { x: 0.1556, y: 0.2908, w: 0.0287, h: 0.0134 }, confidence: 0.864 },
-      { frame_index: 1275, bbox: { x: 0.1556, y: 0.2908, w: 0.0287, h: 0.0134 }, confidence: 0.868 },
-      { frame_index: 1280, bbox: { x: 0.1556, y: 0.2908, w: 0.0287, h: 0.0134 }, confidence: 0.862 },
-      { frame_index: 1285, bbox: { x: 0.1556, y: 0.2908, w: 0.0287, h: 0.0134 }, confidence: 0.859 },
-      { frame_index: 1290, bbox: { x: 0.1556, y: 0.2908, w: 0.0287, h: 0.0134 }, confidence: 0.873 },
-      { frame_index: 1295, bbox: { x: 0.1556, y: 0.2908, w: 0.0287, h: 0.0134 }, confidence: 0.868 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.014449119567871094,
+          "w": 0.012605100870132446,
+          "x": 0.05644463002681732,
+          "y": 0.8162120580673218
+        },
+        "confidence": 0.10077174007892609,
+        "frame_index": 555
+      }
     ],
+    "kind": "license_plate",
+    "track_id": 27,
+    "whitelisted": false
   },
   {
-    track_id: 28,
-    kind: "face",
-    enabled: true,
-    whitelisted: false,
-    keyframes: [
-      { frame_index: 1275, bbox: { x: 0.4191, y: 0.293, w: 0.0355, h: 0.0498 }, confidence: 0.758 },
-      { frame_index: 1280, bbox: { x: 0.4177, y: 0.2901, w: 0.0363, h: 0.0521 }, confidence: 0.784 },
-      { frame_index: 1285, bbox: { x: 0.4188, y: 0.2871, w: 0.0369, h: 0.0546 }, confidence: 0.823 },
-      { frame_index: 1290, bbox: { x: 0.4181, y: 0.2855, w: 0.0353, h: 0.0528 }, confidence: 0.83 },
-      { frame_index: 1295, bbox: { x: 0.4185, y: 0.2865, w: 0.0357, h: 0.0532 }, confidence: 0.821 },
-      { frame_index: 1300, bbox: { x: 0.419, y: 0.2869, w: 0.0357, h: 0.0518 }, confidence: 0.819 },
-      { frame_index: 1305, bbox: { x: 0.4195, y: 0.287, w: 0.0353, h: 0.0523 }, confidence: 0.815 },
-      { frame_index: 1310, bbox: { x: 0.4197, y: 0.2873, w: 0.0354, h: 0.0518 }, confidence: 0.793 },
-      { frame_index: 1315, bbox: { x: 0.4197, y: 0.2847, w: 0.036, h: 0.0516 }, confidence: 0.758 },
-      { frame_index: 1320, bbox: { x: 0.4184, y: 0.2853, w: 0.0357, h: 0.052 }, confidence: 0.796 },
-      { frame_index: 1325, bbox: { x: 0.4182, y: 0.2866, w: 0.0349, h: 0.0519 }, confidence: 0.77 },
-      { frame_index: 1330, bbox: { x: 0.4198, y: 0.2858, w: 0.0357, h: 0.0533 }, confidence: 0.801 },
-      { frame_index: 1335, bbox: { x: 0.4202, y: 0.289, w: 0.0363, h: 0.0536 }, confidence: 0.849 },
-      { frame_index: 1340, bbox: { x: 0.4213, y: 0.2881, w: 0.0351, h: 0.0518 }, confidence: 0.844 },
-      { frame_index: 1345, bbox: { x: 0.4168, y: 0.288, w: 0.0356, h: 0.0519 }, confidence: 0.864 },
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.1817343831062317,
+          "w": 0.09691554307937622,
+          "x": 0.5238561630249023,
+          "y": 0.3383476734161377
+        },
+        "confidence": 0.6302944421768188,
+        "frame_index": 660
+      },
+      {
+        "bbox": {
+          "h": 0.12875014543533325,
+          "w": 0.08251214027404785,
+          "x": 0.5157207250595093,
+          "y": 0.31713321805000305
+        },
+        "confidence": 0.6628440022468567,
+        "frame_index": 665
+      },
+      {
+        "bbox": {
+          "h": 0.21680693328380585,
+          "w": 0.10935014486312866,
+          "x": 0.47729796171188354,
+          "y": 0.15786083042621613
+        },
+        "confidence": 0.6237409114837646,
+        "frame_index": 684
+      },
+      {
+        "bbox": {
+          "h": 0.20693431794643402,
+          "w": 0.12298011779785156,
+          "x": 0.5063279271125793,
+          "y": 0.1900070160627365
+        },
+        "confidence": 0.688046932220459,
+        "frame_index": 689
+      },
+      {
+        "bbox": {
+          "h": 0.1947706788778305,
+          "w": 0.1086587905883789,
+          "x": 0.546291708946228,
+          "y": 0.18275029957294464
+        },
+        "confidence": 0.67380291223526,
+        "frame_index": 694
+      },
+      {
+        "bbox": {
+          "h": 0.16635273396968842,
+          "w": 0.10191744565963745,
+          "x": 0.560045063495636,
+          "y": 0.21935339272022247
+        },
+        "confidence": 0.8080748319625854,
+        "frame_index": 699
+      },
+      {
+        "bbox": {
+          "h": 0.20240645110607147,
+          "w": 0.10789614915847778,
+          "x": 0.5608803033828735,
+          "y": 0.22915272414684296
+        },
+        "confidence": 0.7973005771636963,
+        "frame_index": 704
+      },
+      {
+        "bbox": {
+          "h": 0.20786431431770325,
+          "w": 0.10847610235214233,
+          "x": 0.5314025282859802,
+          "y": 0.22353008389472961
+        },
+        "confidence": 0.7600073218345642,
+        "frame_index": 709
+      }
     ],
+    "kind": "face",
+    "track_id": 28,
+    "whitelisted": false
   },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.0331650972366333,
+          "w": 0.0545496940612793,
+          "x": 0.9454503059387207,
+          "y": 0.9657993316650391
+        },
+        "confidence": 0.08598039299249649,
+        "frame_index": 665
+      }
+    ],
+    "kind": "license_plate",
+    "track_id": 29,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.04117381572723389,
+          "w": 0.09190380573272705,
+          "x": 0.8863371014595032,
+          "y": 0.9585574269294739
+        },
+        "confidence": 0.09273895621299744,
+        "frame_index": 670
+      }
+    ],
+    "kind": "license_plate",
+    "track_id": 30,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.03355896472930908,
+          "w": 0.03696179389953613,
+          "x": 0.6971360445022583,
+          "y": 0.9658585786819458
+        },
+        "confidence": 0.11787688732147217,
+        "frame_index": 679
+      }
+    ],
+    "kind": "license_plate",
+    "track_id": 31,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.06262016296386719,
+          "w": 0.042686402797698975,
+          "x": 0.33884331583976746,
+          "y": 0.4610118269920349
+        },
+        "confidence": 0.0836116224527359,
+        "frame_index": 699
+      }
+    ],
+    "kind": "license_plate",
+    "track_id": 32,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.06034421920776367,
+          "w": 0.07949960231781006,
+          "x": 0.48833346366882324,
+          "y": 0.4855595827102661
+        },
+        "confidence": 0.10808403789997101,
+        "frame_index": 724
+      }
+    ],
+    "kind": "license_plate",
+    "track_id": 33,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.147252157330513,
+          "w": 0.09531190991401672,
+          "x": 0.3793244957923889,
+          "y": 0.17181752622127533
+        },
+        "confidence": 0.8086430430412292,
+        "frame_index": 729
+      },
+      {
+        "bbox": {
+          "h": 0.14170986413955688,
+          "w": 0.1014421284198761,
+          "x": 0.35865750908851624,
+          "y": 0.18523454666137695
+        },
+        "confidence": 0.7237712144851685,
+        "frame_index": 734
+      }
+    ],
+    "kind": "face",
+    "track_id": 34,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.05484992265701294,
+          "w": 0.040229350328445435,
+          "x": 0.3734639286994934,
+          "y": 0.1298023760318756
+        },
+        "confidence": 0.6044599413871765,
+        "frame_index": 764
+      }
+    ],
+    "kind": "face",
+    "track_id": 35,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.16433154046535492,
+          "w": 0.11727085709571838,
+          "x": 0.29517239332199097,
+          "y": 0.15894119441509247
+        },
+        "confidence": 0.7034405469894409,
+        "frame_index": 779
+      },
+      {
+        "bbox": {
+          "h": 0.15607255697250366,
+          "w": 0.10164541006088257,
+          "x": 0.32424113154411316,
+          "y": 0.1476280689239502
+        },
+        "confidence": 0.7797684669494629,
+        "frame_index": 784
+      },
+      {
+        "bbox": {
+          "h": 0.14575543999671936,
+          "w": 0.10083675384521484,
+          "x": 0.3543728291988373,
+          "y": 0.15883693099021912
+        },
+        "confidence": 0.8354292511940002,
+        "frame_index": 789
+      }
+    ],
+    "kind": "face",
+    "track_id": 36,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.15532560646533966,
+          "w": 0.09749746322631836,
+          "x": 0.3853161931037903,
+          "y": 0.21183986961841583
+        },
+        "confidence": 0.6562215685844421,
+        "frame_index": 819
+      }
+    ],
+    "kind": "face",
+    "track_id": 37,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.13769584894180298,
+          "w": 0.07324342429637909,
+          "x": 0.14199331402778625,
+          "y": 0.07791079580783844
+        },
+        "confidence": 0.8640958070755005,
+        "frame_index": 824
+      },
+      {
+        "bbox": {
+          "h": 0.12560251355171204,
+          "w": 0.07413841784000397,
+          "x": 0.14215277135372162,
+          "y": 0.07525207102298737
+        },
+        "confidence": 0.8842377662658691,
+        "frame_index": 829
+      },
+      {
+        "bbox": {
+          "h": 0.1197662428021431,
+          "w": 0.0739300549030304,
+          "x": 0.1489921510219574,
+          "y": 0.07810305804014206
+        },
+        "confidence": 0.8652833700180054,
+        "frame_index": 834
+      },
+      {
+        "bbox": {
+          "h": 0.09273254871368408,
+          "w": 0.057571813464164734,
+          "x": 0.1635197252035141,
+          "y": 0.09020423889160156
+        },
+        "confidence": 0.8542443513870239,
+        "frame_index": 839
+      },
+      {
+        "bbox": {
+          "h": 0.08581212162971497,
+          "w": 0.052176475524902344,
+          "x": 0.1874493807554245,
+          "y": 0.10378991067409515
+        },
+        "confidence": 0.8598667979240417,
+        "frame_index": 844
+      },
+      {
+        "bbox": {
+          "h": 0.09269421547651291,
+          "w": 0.05734008550643921,
+          "x": 0.19148550927639008,
+          "y": 0.10276784747838974
+        },
+        "confidence": 0.8949970006942749,
+        "frame_index": 849
+      },
+      {
+        "bbox": {
+          "h": 0.10357420891523361,
+          "w": 0.05804477632045746,
+          "x": 0.1921788603067398,
+          "y": 0.08447011560201645
+        },
+        "confidence": 0.8806940913200378,
+        "frame_index": 854
+      },
+      {
+        "bbox": {
+          "h": 0.11607077717781067,
+          "w": 0.06323210895061493,
+          "x": 0.17752085626125336,
+          "y": 0.06759993731975555
+        },
+        "confidence": 0.880169689655304,
+        "frame_index": 859
+      },
+      {
+        "bbox": {
+          "h": 0.13402074575424194,
+          "w": 0.07504366338253021,
+          "x": 0.15015946328639984,
+          "y": 0.05218670517206192
+        },
+        "confidence": 0.8848662376403809,
+        "frame_index": 864
+      },
+      {
+        "bbox": {
+          "h": 0.1480596512556076,
+          "w": 0.07804124057292938,
+          "x": 0.12873268127441406,
+          "y": 0.03912776708602905
+        },
+        "confidence": 0.8883479833602905,
+        "frame_index": 869
+      },
+      {
+        "bbox": {
+          "h": 0.1733841449022293,
+          "w": 0.09478165209293365,
+          "x": 0.11413760483264923,
+          "y": 0.015780657529830933
+        },
+        "confidence": 0.888931930065155,
+        "frame_index": 874
+      },
+      {
+        "bbox": {
+          "h": 0.19988784193992615,
+          "w": 0.12309518456459045,
+          "x": 0.08552949130535126,
+          "y": 0.0023402273654937744
+        },
+        "confidence": 0.898023247718811,
+        "frame_index": 879
+      },
+      {
+        "bbox": {
+          "h": 0.2667161822319031,
+          "w": 0.1510765254497528,
+          "x": 0.0,
+          "y": 0.0
+        },
+        "confidence": 0.9007930755615234,
+        "frame_index": 884
+      }
+    ],
+    "kind": "face",
+    "track_id": 38,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.1413823366165161,
+          "w": 0.09368228912353516,
+          "x": 0.7265937924385071,
+          "y": 0.4760999083518982
+        },
+        "confidence": 0.8404688239097595,
+        "frame_index": 824
+      },
+      {
+        "bbox": {
+          "h": 0.13816732168197632,
+          "w": 0.08892881870269775,
+          "x": 0.7329859733581543,
+          "y": 0.4815298914909363
+        },
+        "confidence": 0.8495175242424011,
+        "frame_index": 829
+      },
+      {
+        "bbox": {
+          "h": 0.1347300410270691,
+          "w": 0.087474524974823,
+          "x": 0.7302330136299133,
+          "y": 0.4901043772697449
+        },
+        "confidence": 0.8504052758216858,
+        "frame_index": 834
+      },
+      {
+        "bbox": {
+          "h": 0.13439181447029114,
+          "w": 0.08911788463592529,
+          "x": 0.7332502603530884,
+          "y": 0.4893549382686615
+        },
+        "confidence": 0.8479261994361877,
+        "frame_index": 839
+      },
+      {
+        "bbox": {
+          "h": 0.13636037707328796,
+          "w": 0.09584254026412964,
+          "x": 0.7262154817581177,
+          "y": 0.47618308663368225
+        },
+        "confidence": 0.7115941047668457,
+        "frame_index": 844
+      },
+      {
+        "bbox": {
+          "h": 0.1472337543964386,
+          "w": 0.09414041042327881,
+          "x": 0.7357149124145508,
+          "y": 0.4819144308567047
+        },
+        "confidence": 0.8190147876739502,
+        "frame_index": 849
+      },
+      {
+        "bbox": {
+          "h": 0.14531612396240234,
+          "w": 0.08723294734954834,
+          "x": 0.7453978657722473,
+          "y": 0.485450804233551
+        },
+        "confidence": 0.8507350087165833,
+        "frame_index": 854
+      },
+      {
+        "bbox": {
+          "h": 0.15451690554618835,
+          "w": 0.08650195598602295,
+          "x": 0.7443275451660156,
+          "y": 0.478842169046402
+        },
+        "confidence": 0.8383948802947998,
+        "frame_index": 859
+      },
+      {
+        "bbox": {
+          "h": 0.15183064341545105,
+          "w": 0.08749383687973022,
+          "x": 0.7349912524223328,
+          "y": 0.4729870855808258
+        },
+        "confidence": 0.8371939063072205,
+        "frame_index": 864
+      },
+      {
+        "bbox": {
+          "h": 0.15143778920173645,
+          "w": 0.08805769681930542,
+          "x": 0.7298559546470642,
+          "y": 0.4822755753993988
+        },
+        "confidence": 0.8361089825630188,
+        "frame_index": 869
+      },
+      {
+        "bbox": {
+          "h": 0.13848361372947693,
+          "w": 0.08732640743255615,
+          "x": 0.7291752099990845,
+          "y": 0.48893269896507263
+        },
+        "confidence": 0.842282235622406,
+        "frame_index": 874
+      },
+      {
+        "bbox": {
+          "h": 0.14622953534126282,
+          "w": 0.08989930152893066,
+          "x": 0.7251535654067993,
+          "y": 0.4827662408351898
+        },
+        "confidence": 0.8206506371498108,
+        "frame_index": 879
+      },
+      {
+        "bbox": {
+          "h": 0.15372246503829956,
+          "w": 0.09053057432174683,
+          "x": 0.7245078086853027,
+          "y": 0.4794842600822449
+        },
+        "confidence": 0.8253155946731567,
+        "frame_index": 884
+      },
+      {
+        "bbox": {
+          "h": 0.15080273151397705,
+          "w": 0.09098678827285767,
+          "x": 0.7246178984642029,
+          "y": 0.4814583659172058
+        },
+        "confidence": 0.8267534375190735,
+        "frame_index": 889
+      },
+      {
+        "bbox": {
+          "h": 0.14453279972076416,
+          "w": 0.08795166015625,
+          "x": 0.7257570028305054,
+          "y": 0.487346351146698
+        },
+        "confidence": 0.8310974836349487,
+        "frame_index": 894
+      },
+      {
+        "bbox": {
+          "h": 0.14755457639694214,
+          "w": 0.08554637432098389,
+          "x": 0.7252205014228821,
+          "y": 0.48599743843078613
+        },
+        "confidence": 0.8217312693595886,
+        "frame_index": 899
+      },
+      {
+        "bbox": {
+          "h": 0.1494358777999878,
+          "w": 0.08817017078399658,
+          "x": 0.72381991147995,
+          "y": 0.48557811975479126
+        },
+        "confidence": 0.8161169290542603,
+        "frame_index": 904
+      },
+      {
+        "bbox": {
+          "h": 0.14538687467575073,
+          "w": 0.08950138092041016,
+          "x": 0.7210149765014648,
+          "y": 0.4876825213432312
+        },
+        "confidence": 0.834848165512085,
+        "frame_index": 909
+      },
+      {
+        "bbox": {
+          "h": 0.142788827419281,
+          "w": 0.08735907077789307,
+          "x": 0.7224457263946533,
+          "y": 0.49113792181015015
+        },
+        "confidence": 0.8603578805923462,
+        "frame_index": 914
+      },
+      {
+        "bbox": {
+          "h": 0.1417149305343628,
+          "w": 0.08790600299835205,
+          "x": 0.7212421894073486,
+          "y": 0.4937472343444824
+        },
+        "confidence": 0.8733545541763306,
+        "frame_index": 919
+      },
+      {
+        "bbox": {
+          "h": 0.14561137557029724,
+          "w": 0.09020012617111206,
+          "x": 0.7170225977897644,
+          "y": 0.49418583512306213
+        },
+        "confidence": 0.8849617838859558,
+        "frame_index": 924
+      },
+      {
+        "bbox": {
+          "h": 0.13942337036132812,
+          "w": 0.08503526449203491,
+          "x": 0.7211545705795288,
+          "y": 0.4993346333503723
+        },
+        "confidence": 0.8895992636680603,
+        "frame_index": 929
+      },
+      {
+        "bbox": {
+          "h": 0.14858072996139526,
+          "w": 0.08709251880645752,
+          "x": 0.7228677272796631,
+          "y": 0.4935048222541809
+        },
+        "confidence": 0.8606512546539307,
+        "frame_index": 934
+      },
+      {
+        "bbox": {
+          "h": 0.14575251936912537,
+          "w": 0.08575451374053955,
+          "x": 0.7221091985702515,
+          "y": 0.4946345388889313
+        },
+        "confidence": 0.854630172252655,
+        "frame_index": 939
+      },
+      {
+        "bbox": {
+          "h": 0.14949065446853638,
+          "w": 0.08378797769546509,
+          "x": 0.7238352298736572,
+          "y": 0.495750367641449
+        },
+        "confidence": 0.8611404299736023,
+        "frame_index": 944
+      },
+      {
+        "bbox": {
+          "h": 0.15044516324996948,
+          "w": 0.0864906907081604,
+          "x": 0.7222678661346436,
+          "y": 0.49109888076782227
+        },
+        "confidence": 0.8502838015556335,
+        "frame_index": 949
+      },
+      {
+        "bbox": {
+          "h": 0.1486811339855194,
+          "w": 0.08607935905456543,
+          "x": 0.7224920988082886,
+          "y": 0.4899236261844635
+        },
+        "confidence": 0.8456124663352966,
+        "frame_index": 954
+      },
+      {
+        "bbox": {
+          "h": 0.1414131224155426,
+          "w": 0.08675193786621094,
+          "x": 0.7201701998710632,
+          "y": 0.4940520226955414
+        },
+        "confidence": 0.8287250399589539,
+        "frame_index": 959
+      },
+      {
+        "bbox": {
+          "h": 0.144758403301239,
+          "w": 0.09140759706497192,
+          "x": 0.7154999375343323,
+          "y": 0.49153733253479004
+        },
+        "confidence": 0.8399577140808105,
+        "frame_index": 964
+      },
+      {
+        "bbox": {
+          "h": 0.14011096954345703,
+          "w": 0.09045249223709106,
+          "x": 0.7148715853691101,
+          "y": 0.49457842111587524
+        },
+        "confidence": 0.8401204347610474,
+        "frame_index": 969
+      },
+      {
+        "bbox": {
+          "h": 0.1376023292541504,
+          "w": 0.08766883611679077,
+          "x": 0.7200263738632202,
+          "y": 0.4984002709388733
+        },
+        "confidence": 0.8368558287620544,
+        "frame_index": 974
+      },
+      {
+        "bbox": {
+          "h": 0.13464635610580444,
+          "w": 0.08748137950897217,
+          "x": 0.7203920483589172,
+          "y": 0.4995965361595154
+        },
+        "confidence": 0.8391461968421936,
+        "frame_index": 979
+      },
+      {
+        "bbox": {
+          "h": 0.14693012833595276,
+          "w": 0.09101825952529907,
+          "x": 0.7165247201919556,
+          "y": 0.488363653421402
+        },
+        "confidence": 0.8255137801170349,
+        "frame_index": 984
+      }
+    ],
+    "kind": "face",
+    "track_id": 39,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.015993207693099976,
+          "w": 0.012898385524749756,
+          "x": 0.3218638300895691,
+          "y": 0.35872066020965576
+        },
+        "confidence": 0.611449658870697,
+        "frame_index": 844
+      }
+    ],
+    "kind": "face",
+    "track_id": 40,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.029416292905807495,
+          "w": 0.019980013370513916,
+          "x": 0.16909322142601013,
+          "y": 0.19792164862155914
+        },
+        "confidence": 0.08539117127656937,
+        "frame_index": 844
+      }
+    ],
+    "kind": "license_plate",
+    "track_id": 41,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.06833648681640625,
+          "w": 0.04780706763267517,
+          "x": 0.3054395914077759,
+          "y": 0.7089294195175171
+        },
+        "confidence": 0.8886058926582336,
+        "frame_index": 874
+      },
+      {
+        "bbox": {
+          "h": 0.07376903295516968,
+          "w": 0.046132802963256836,
+          "x": 0.3175354599952698,
+          "y": 0.7049094438552856
+        },
+        "confidence": 0.8900439143180847,
+        "frame_index": 879
+      },
+      {
+        "bbox": {
+          "h": 0.07243651151657104,
+          "w": 0.05204084515571594,
+          "x": 0.3295723497867584,
+          "y": 0.7072653770446777
+        },
+        "confidence": 0.8896963000297546,
+        "frame_index": 884
+      },
+      {
+        "bbox": {
+          "h": 0.07801544666290283,
+          "w": 0.0502171516418457,
+          "x": 0.34387949109077454,
+          "y": 0.7057981491088867
+        },
+        "confidence": 0.8930718898773193,
+        "frame_index": 889
+      },
+      {
+        "bbox": {
+          "h": 0.08197641372680664,
+          "w": 0.050185710191726685,
+          "x": 0.35954639315605164,
+          "y": 0.7057012319564819
+        },
+        "confidence": 0.8877556324005127,
+        "frame_index": 894
+      },
+      {
+        "bbox": {
+          "h": 0.08282190561294556,
+          "w": 0.05502995848655701,
+          "x": 0.37161731719970703,
+          "y": 0.7059823274612427
+        },
+        "confidence": 0.8800110816955566,
+        "frame_index": 899
+      },
+      {
+        "bbox": {
+          "h": 0.08382576704025269,
+          "w": 0.05185958743095398,
+          "x": 0.3809216320514679,
+          "y": 0.7027327418327332
+        },
+        "confidence": 0.8882520198822021,
+        "frame_index": 904
+      },
+      {
+        "bbox": {
+          "h": 0.08247536420822144,
+          "w": 0.05596435070037842,
+          "x": 0.39637571573257446,
+          "y": 0.6978580951690674
+        },
+        "confidence": 0.8854175209999084,
+        "frame_index": 909
+      },
+      {
+        "bbox": {
+          "h": 0.08818721771240234,
+          "w": 0.05366268754005432,
+          "x": 0.4123601019382477,
+          "y": 0.7007088661193848
+        },
+        "confidence": 0.8782787322998047,
+        "frame_index": 914
+      },
+      {
+        "bbox": {
+          "h": 0.08958280086517334,
+          "w": 0.05845832824707031,
+          "x": 0.42443984746932983,
+          "y": 0.7012028694152832
+        },
+        "confidence": 0.8790913224220276,
+        "frame_index": 919
+      }
+    ],
+    "kind": "face",
+    "track_id": 42,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.03302013874053955,
+          "w": 0.0228956937789917,
+          "x": 0.5808563232421875,
+          "y": 0.33185875415802
+        },
+        "confidence": 0.08596368879079819,
+        "frame_index": 914
+      },
+      {
+        "bbox": {
+          "h": 0.031608402729034424,
+          "w": 0.022224068641662598,
+          "x": 0.5856708288192749,
+          "y": 0.33029210567474365
+        },
+        "confidence": 0.09085451811552048,
+        "frame_index": 919
+      },
+      {
+        "bbox": {
+          "h": 0.03098529577255249,
+          "w": 0.021433472633361816,
+          "x": 0.5896965265274048,
+          "y": 0.3253481686115265
+        },
+        "confidence": 0.08047956973314285,
+        "frame_index": 924
+      },
+      {
+        "bbox": {
+          "h": 0.028471648693084717,
+          "w": 0.0202329158782959,
+          "x": 0.5983136892318726,
+          "y": 0.3177521526813507
+        },
+        "confidence": 0.08185403794050217,
+        "frame_index": 934
+      },
+      {
+        "bbox": {
+          "h": 0.025471866130828857,
+          "w": 0.017718791961669922,
+          "x": 0.6245226860046387,
+          "y": 0.30078575015068054
+        },
+        "confidence": 0.08121142536401749,
+        "frame_index": 964
+      }
+    ],
+    "kind": "license_plate",
+    "track_id": 43,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.03234058618545532,
+          "w": 0.023523522540926933,
+          "x": 0.0068244026042521,
+          "y": 0.7372249364852905
+        },
+        "confidence": 0.800606369972229,
+        "frame_index": 924
+      },
+      {
+        "bbox": {
+          "h": 0.035439491271972656,
+          "w": 0.02391078695654869,
+          "x": 0.004185909871011972,
+          "y": 0.7299154996871948
+        },
+        "confidence": 0.762604296207428,
+        "frame_index": 929
+      },
+      {
+        "bbox": {
+          "h": 0.037497520446777344,
+          "w": 0.02324020303785801,
+          "x": 0.0020441971719264984,
+          "y": 0.7273260354995728
+        },
+        "confidence": 0.765175998210907,
+        "frame_index": 934
+      },
+      {
+        "bbox": {
+          "h": 0.040071070194244385,
+          "w": 0.024557538330554962,
+          "x": 0.0001724637986626476,
+          "y": 0.7247351408004761
+        },
+        "confidence": 0.7240633964538574,
+        "frame_index": 939
+      },
+      {
+        "bbox": {
+          "h": 0.034459590911865234,
+          "w": 0.02232406660914421,
+          "x": 0.0,
+          "y": 0.7247490286827087
+        },
+        "confidence": 0.6530120372772217,
+        "frame_index": 944
+      }
+    ],
+    "kind": "face",
+    "track_id": 44,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.03252267837524414,
+          "w": 0.022660911083221436,
+          "x": 0.48158711194992065,
+          "y": 0.6975216269493103
+        },
+        "confidence": 0.763397216796875,
+        "frame_index": 924
+      }
+    ],
+    "kind": "face",
+    "track_id": 45,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.03871607780456543,
+          "w": 0.05453073978424072,
+          "x": 0.9254216551780701,
+          "y": 0.2505747675895691
+        },
+        "confidence": 0.09104403853416443,
+        "frame_index": 989
+      },
+      {
+        "bbox": {
+          "h": 0.038682758808135986,
+          "w": 0.05454516410827637,
+          "x": 0.9254105091094971,
+          "y": 0.2506141662597656
+        },
+        "confidence": 0.09185607731342316,
+        "frame_index": 994
+      },
+      {
+        "bbox": {
+          "h": 0.03868383169174194,
+          "w": 0.05455350875854492,
+          "x": 0.9254051446914673,
+          "y": 0.2506135404109955
+        },
+        "confidence": 0.09177935123443604,
+        "frame_index": 999
+      },
+      {
+        "bbox": {
+          "h": 0.03868281841278076,
+          "w": 0.05455493927001953,
+          "x": 0.9254041910171509,
+          "y": 0.2506142258644104
+        },
+        "confidence": 0.09176822751760483,
+        "frame_index": 1004
+      },
+      {
+        "bbox": {
+          "h": 0.03868812322616577,
+          "w": 0.05453979969024658,
+          "x": 0.9254167675971985,
+          "y": 0.25060996413230896
+        },
+        "confidence": 0.09170233458280563,
+        "frame_index": 1009
+      },
+      {
+        "bbox": {
+          "h": 0.03868246078491211,
+          "w": 0.054543256759643555,
+          "x": 0.9254128932952881,
+          "y": 0.2506118416786194
+        },
+        "confidence": 0.09198389947414398,
+        "frame_index": 1014
+      },
+      {
+        "bbox": {
+          "h": 0.03868287801742554,
+          "w": 0.05454671382904053,
+          "x": 0.9254124760627747,
+          "y": 0.2506115734577179
+        },
+        "confidence": 0.09155532717704773,
+        "frame_index": 1019
+      },
+      {
+        "bbox": {
+          "h": 0.038685381412506104,
+          "w": 0.054551124572753906,
+          "x": 0.9254088401794434,
+          "y": 0.2506115436553955
+        },
+        "confidence": 0.09166944026947021,
+        "frame_index": 1024
+      },
+      {
+        "bbox": {
+          "h": 0.03868412971496582,
+          "w": 0.05455493927001953,
+          "x": 0.9254072904586792,
+          "y": 0.25061219930648804
+        },
+        "confidence": 0.09179133921861649,
+        "frame_index": 1029
+      },
+      {
+        "bbox": {
+          "h": 0.03868234157562256,
+          "w": 0.05456137657165527,
+          "x": 0.9254016876220703,
+          "y": 0.25061410665512085
+        },
+        "confidence": 0.09205752611160278,
+        "frame_index": 1034
+      },
+      {
+        "bbox": {
+          "h": 0.03868269920349121,
+          "w": 0.05455732345581055,
+          "x": 0.9254072904586792,
+          "y": 0.2506120800971985
+        },
+        "confidence": 0.09171707183122635,
+        "frame_index": 1039
+      },
+      {
+        "bbox": {
+          "h": 0.03862500190734863,
+          "w": 0.05443739891052246,
+          "x": 0.9254471063613892,
+          "y": 0.2506512403488159
+        },
+        "confidence": 0.08422724902629852,
+        "frame_index": 1044
+      },
+      {
+        "bbox": {
+          "h": 0.03861069679260254,
+          "w": 0.0544285774230957,
+          "x": 0.9254556894302368,
+          "y": 0.25066450238227844
+        },
+        "confidence": 0.08230642229318619,
+        "frame_index": 1049
+      },
+      {
+        "bbox": {
+          "h": 0.03860509395599365,
+          "w": 0.05445599555969238,
+          "x": 0.925432562828064,
+          "y": 0.25068438053131104
+        },
+        "confidence": 0.08314429223537445,
+        "frame_index": 1054
+      },
+      {
+        "bbox": {
+          "h": 0.03859585523605347,
+          "w": 0.054447174072265625,
+          "x": 0.9254496097564697,
+          "y": 0.25067582726478577
+        },
+        "confidence": 0.08261602371931076,
+        "frame_index": 1059
+      },
+      {
+        "bbox": {
+          "h": 0.03860515356063843,
+          "w": 0.054459333419799805,
+          "x": 0.925430178642273,
+          "y": 0.2506828308105469
+        },
+        "confidence": 0.08325501531362534,
+        "frame_index": 1064
+      },
+      {
+        "bbox": {
+          "h": 0.03858751058578491,
+          "w": 0.05443990230560303,
+          "x": 0.9254522919654846,
+          "y": 0.2506794333457947
+        },
+        "confidence": 0.08286096900701523,
+        "frame_index": 1069
+      },
+      {
+        "bbox": {
+          "h": 0.0385969877243042,
+          "w": 0.054439663887023926,
+          "x": 0.9254564642906189,
+          "y": 0.25067776441574097
+        },
+        "confidence": 0.0827212929725647,
+        "frame_index": 1074
+      },
+      {
+        "bbox": {
+          "h": 0.038718461990356445,
+          "w": 0.05449557304382324,
+          "x": 0.9254241585731506,
+          "y": 0.2505987882614136
+        },
+        "confidence": 0.08383893221616745,
+        "frame_index": 1079
+      },
+      {
+        "bbox": {
+          "h": 0.038732051849365234,
+          "w": 0.05450248718261719,
+          "x": 0.9254206418991089,
+          "y": 0.25058653950691223
+        },
+        "confidence": 0.08382958918809891,
+        "frame_index": 1084
+      },
+      {
+        "bbox": {
+          "h": 0.03875446319580078,
+          "w": 0.05443239212036133,
+          "x": 0.9254711270332336,
+          "y": 0.2505773901939392
+        },
+        "confidence": 0.08295851945877075,
+        "frame_index": 1089
+      },
+      {
+        "bbox": {
+          "h": 0.03873401880264282,
+          "w": 0.05441093444824219,
+          "x": 0.9254815578460693,
+          "y": 0.25058794021606445
+        },
+        "confidence": 0.0827411636710167,
+        "frame_index": 1094
+      },
+      {
+        "bbox": {
+          "h": 0.0387309193611145,
+          "w": 0.05440938472747803,
+          "x": 0.9254814982414246,
+          "y": 0.25058963894844055
+        },
+        "confidence": 0.08251821249723434,
+        "frame_index": 1099
+      },
+      {
+        "bbox": {
+          "h": 0.038738131523132324,
+          "w": 0.054398179054260254,
+          "x": 0.9254888296127319,
+          "y": 0.2505868673324585
+        },
+        "confidence": 0.08268319815397263,
+        "frame_index": 1104
+      },
+      {
+        "bbox": {
+          "h": 0.038733720779418945,
+          "w": 0.05440390110015869,
+          "x": 0.925484836101532,
+          "y": 0.2505899667739868
+        },
+        "confidence": 0.08255065232515335,
+        "frame_index": 1109
+      },
+      {
+        "bbox": {
+          "h": 0.03873145580291748,
+          "w": 0.05440068244934082,
+          "x": 0.9254884719848633,
+          "y": 0.2505913972854614
+        },
+        "confidence": 0.0823574885725975,
+        "frame_index": 1114
+      },
+      {
+        "bbox": {
+          "h": 0.03873586654663086,
+          "w": 0.05440330505371094,
+          "x": 0.9254857897758484,
+          "y": 0.250588595867157
+        },
+        "confidence": 0.0826922208070755,
+        "frame_index": 1119
+      },
+      {
+        "bbox": {
+          "h": 0.03873628377914429,
+          "w": 0.054402828216552734,
+          "x": 0.9254854917526245,
+          "y": 0.25058823823928833
+        },
+        "confidence": 0.08271729201078415,
+        "frame_index": 1124
+      },
+      {
+        "bbox": {
+          "h": 0.03873258829116821,
+          "w": 0.05440640449523926,
+          "x": 0.9254845380783081,
+          "y": 0.25058940052986145
+        },
+        "confidence": 0.08239519596099854,
+        "frame_index": 1129
+      },
+      {
+        "bbox": {
+          "h": 0.03872901201248169,
+          "w": 0.05443286895751953,
+          "x": 0.925463855266571,
+          "y": 0.2505956292152405
+        },
+        "confidence": 0.08323356509208679,
+        "frame_index": 1134
+      },
+      {
+        "bbox": {
+          "h": 0.03868287801742554,
+          "w": 0.05415630340576172,
+          "x": 0.9257462024688721,
+          "y": 0.2504989802837372
+        },
+        "confidence": 0.08598737418651581,
+        "frame_index": 1139
+      },
+      {
+        "bbox": {
+          "h": 0.03882157802581787,
+          "w": 0.05447852611541748,
+          "x": 0.9254076480865479,
+          "y": 0.25053784251213074
+        },
+        "confidence": 0.08607319742441177,
+        "frame_index": 1144
+      },
+      {
+        "bbox": {
+          "h": 0.03877997398376465,
+          "w": 0.05418694019317627,
+          "x": 0.9256972074508667,
+          "y": 0.25043052434921265
+        },
+        "confidence": 0.08545854687690735,
+        "frame_index": 1149
+      },
+      {
+        "bbox": {
+          "h": 0.03877758979797363,
+          "w": 0.0541844367980957,
+          "x": 0.9257023334503174,
+          "y": 0.2504306435585022
+        },
+        "confidence": 0.08550412207841873,
+        "frame_index": 1154
+      },
+      {
+        "bbox": {
+          "h": 0.03877741098403931,
+          "w": 0.054183244705200195,
+          "x": 0.9257033467292786,
+          "y": 0.2504306435585022
+        },
+        "confidence": 0.08548969030380249,
+        "frame_index": 1159
+      },
+      {
+        "bbox": {
+          "h": 0.038782358169555664,
+          "w": 0.0541841983795166,
+          "x": 0.9257012605667114,
+          "y": 0.25042909383773804
+        },
+        "confidence": 0.08545616269111633,
+        "frame_index": 1164
+      }
+    ],
+    "kind": "license_plate",
+    "track_id": 46,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9889574646949768,
+        "frame_index": 1044
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9892414808273315,
+        "frame_index": 1049
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9893326163291931,
+        "frame_index": 1054
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9900000095367432,
+        "frame_index": 1059
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9876322150230408,
+        "frame_index": 1064
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9891875386238098,
+        "frame_index": 1069
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9887788891792297,
+        "frame_index": 1074
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.988117516040802,
+        "frame_index": 1079
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9881374835968018,
+        "frame_index": 1084
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9876010417938232,
+        "frame_index": 1089
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9885770678520203,
+        "frame_index": 1094
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9880478978157043,
+        "frame_index": 1099
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9882445335388184,
+        "frame_index": 1104
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9881646633148193,
+        "frame_index": 1109
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9877839684486389,
+        "frame_index": 1114
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9882826805114746,
+        "frame_index": 1119
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9883628487586975,
+        "frame_index": 1124
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.988190233707428,
+        "frame_index": 1129
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.987980306148529,
+        "frame_index": 1134
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9891697764396667,
+        "frame_index": 1139
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9880903363227844,
+        "frame_index": 1144
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9879611134529114,
+        "frame_index": 1149
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9875284433364868,
+        "frame_index": 1154
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9877265095710754,
+        "frame_index": 1159
+      },
+      {
+        "bbox": {
+          "h": 0.02282613515853882,
+          "w": 0.19312503933906555,
+          "x": 0.33937498927116394,
+          "y": 0.5157608389854431
+        },
+        "confidence": 0.9879758358001709,
+        "frame_index": 1164
+      }
+    ],
+    "kind": "screen_pii",
+    "track_id": 47,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.050804734230041504,
+          "w": 0.036245644092559814,
+          "x": 0.40189242362976074,
+          "y": 0.26771169900894165
+        },
+        "confidence": 0.7535243034362793,
+        "frame_index": 1169
+      },
+      {
+        "bbox": {
+          "h": 0.05615437030792236,
+          "w": 0.03613394498825073,
+          "x": 0.4167068600654602,
+          "y": 0.2786181569099426
+        },
+        "confidence": 0.8363295197486877,
+        "frame_index": 1174
+      },
+      {
+        "bbox": {
+          "h": 0.051102638244628906,
+          "w": 0.035074323415756226,
+          "x": 0.41739311814308167,
+          "y": 0.29090291261672974
+        },
+        "confidence": 0.8560301661491394,
+        "frame_index": 1179
+      },
+      {
+        "bbox": {
+          "h": 0.0565127432346344,
+          "w": 0.03733912110328674,
+          "x": 0.41773176193237305,
+          "y": 0.2888329327106476
+        },
+        "confidence": 0.8522534370422363,
+        "frame_index": 1184
+      },
+      {
+        "bbox": {
+          "h": 0.05717337131500244,
+          "w": 0.03740844130516052,
+          "x": 0.41705289483070374,
+          "y": 0.2888161540031433
+        },
+        "confidence": 0.8537465929985046,
+        "frame_index": 1189
+      },
+      {
+        "bbox": {
+          "h": 0.05476778745651245,
+          "w": 0.03473702073097229,
+          "x": 0.4170875549316406,
+          "y": 0.2892879247665405
+        },
+        "confidence": 0.835467517375946,
+        "frame_index": 1194
+      },
+      {
+        "bbox": {
+          "h": 0.05517780780792236,
+          "w": 0.03512248396873474,
+          "x": 0.4171580374240875,
+          "y": 0.28856319189071655
+        },
+        "confidence": 0.823853611946106,
+        "frame_index": 1199
+      },
+      {
+        "bbox": {
+          "h": 0.0546816885471344,
+          "w": 0.036212533712387085,
+          "x": 0.41672810912132263,
+          "y": 0.2899613082408905
+        },
+        "confidence": 0.8403483033180237,
+        "frame_index": 1204
+      },
+      {
+        "bbox": {
+          "h": 0.05050954222679138,
+          "w": 0.03313741087913513,
+          "x": 0.41841569542884827,
+          "y": 0.2888832092285156
+        },
+        "confidence": 0.797806441783905,
+        "frame_index": 1209
+      },
+      {
+        "bbox": {
+          "h": 0.05060732364654541,
+          "w": 0.03436669707298279,
+          "x": 0.4169847071170807,
+          "y": 0.2895140051841736
+        },
+        "confidence": 0.8342345356941223,
+        "frame_index": 1214
+      },
+      {
+        "bbox": {
+          "h": 0.047078341245651245,
+          "w": 0.03314858675003052,
+          "x": 0.4176616668701172,
+          "y": 0.28897759318351746
+        },
+        "confidence": 0.782828152179718,
+        "frame_index": 1219
+      },
+      {
+        "bbox": {
+          "h": 0.04718804359436035,
+          "w": 0.03310471773147583,
+          "x": 0.41733646392822266,
+          "y": 0.2891470789909363
+        },
+        "confidence": 0.7774717211723328,
+        "frame_index": 1224
+      },
+      {
+        "bbox": {
+          "h": 0.044499993324279785,
+          "w": 0.03213393688201904,
+          "x": 0.41662269830703735,
+          "y": 0.2934582829475403
+        },
+        "confidence": 0.644760251045227,
+        "frame_index": 1229
+      }
+    ],
+    "kind": "face",
+    "track_id": 48,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.04365330934524536,
+          "w": 0.02737724781036377,
+          "x": 0.4261900782585144,
+          "y": 0.8805173635482788
+        },
+        "confidence": 0.6907694935798645,
+        "frame_index": 1169
+      },
+      {
+        "bbox": {
+          "h": 0.04620760679244995,
+          "w": 0.0279710590839386,
+          "x": 0.42486149072647095,
+          "y": 0.8801755905151367
+        },
+        "confidence": 0.7263887524604797,
+        "frame_index": 1174
+      },
+      {
+        "bbox": {
+          "h": 0.043266475200653076,
+          "w": 0.02700069546699524,
+          "x": 0.4246648848056793,
+          "y": 0.8787795901298523
+        },
+        "confidence": 0.7275987267494202,
+        "frame_index": 1179
+      },
+      {
+        "bbox": {
+          "h": 0.050221264362335205,
+          "w": 0.02981129288673401,
+          "x": 0.42491960525512695,
+          "y": 0.8766578435897827
+        },
+        "confidence": 0.7539478540420532,
+        "frame_index": 1184
+      },
+      {
+        "bbox": {
+          "h": 0.042759716510772705,
+          "w": 0.027583986520767212,
+          "x": 0.42605218291282654,
+          "y": 0.8735097646713257
+        },
+        "confidence": 0.7662403583526611,
+        "frame_index": 1189
+      },
+      {
+        "bbox": {
+          "h": 0.047265052795410156,
+          "w": 0.029671669006347656,
+          "x": 0.4245626926422119,
+          "y": 0.8757703900337219
+        },
+        "confidence": 0.7496748566627502,
+        "frame_index": 1194
+      },
+      {
+        "bbox": {
+          "h": 0.04738670587539673,
+          "w": 0.030229955911636353,
+          "x": 0.42483821511268616,
+          "y": 0.8710420727729797
+        },
+        "confidence": 0.8179957866668701,
+        "frame_index": 1199
+      },
+      {
+        "bbox": {
+          "h": 0.047430217266082764,
+          "w": 0.030266374349594116,
+          "x": 0.42488089203834534,
+          "y": 0.8713059425354004
+        },
+        "confidence": 0.8234804272651672,
+        "frame_index": 1204
+      },
+      {
+        "bbox": {
+          "h": 0.0478668212890625,
+          "w": 0.030498981475830078,
+          "x": 0.4247756898403168,
+          "y": 0.8712903261184692
+        },
+        "confidence": 0.8280413746833801,
+        "frame_index": 1209
+      },
+      {
+        "bbox": {
+          "h": 0.04030364751815796,
+          "w": 0.027228355407714844,
+          "x": 0.42870742082595825,
+          "y": 0.8716227412223816
+        },
+        "confidence": 0.7829259634017944,
+        "frame_index": 1214
+      },
+      {
+        "bbox": {
+          "h": 0.0386621356010437,
+          "w": 0.026602834463119507,
+          "x": 0.43031930923461914,
+          "y": 0.8721796870231628
+        },
+        "confidence": 0.7700456380844116,
+        "frame_index": 1219
+      },
+      {
+        "bbox": {
+          "h": 0.038720905780792236,
+          "w": 0.026812374591827393,
+          "x": 0.43087196350097656,
+          "y": 0.8719778060913086
+        },
+        "confidence": 0.7688224911689758,
+        "frame_index": 1224
+      },
+      {
+        "bbox": {
+          "h": 0.037693798542022705,
+          "w": 0.026151657104492188,
+          "x": 0.4313904643058777,
+          "y": 0.8717759847640991
+        },
+        "confidence": 0.7773817777633667,
+        "frame_index": 1229
+      },
+      {
+        "bbox": {
+          "h": 0.03600043058395386,
+          "w": 0.024891763925552368,
+          "x": 0.43141046166419983,
+          "y": 0.8710400462150574
+        },
+        "confidence": 0.770457923412323,
+        "frame_index": 1234
+      },
+      {
+        "bbox": {
+          "h": 0.03929615020751953,
+          "w": 0.027193158864974976,
+          "x": 0.4300873875617981,
+          "y": 0.872210681438446
+        },
+        "confidence": 0.787736713886261,
+        "frame_index": 1239
+      },
+      {
+        "bbox": {
+          "h": 0.03791654109954834,
+          "w": 0.026265889406204224,
+          "x": 0.4300432801246643,
+          "y": 0.8726297616958618
+        },
+        "confidence": 0.7750374674797058,
+        "frame_index": 1244
+      },
+      {
+        "bbox": {
+          "h": 0.04663848876953125,
+          "w": 0.03116750717163086,
+          "x": 0.4275946617126465,
+          "y": 0.8726927638053894
+        },
+        "confidence": 0.8154062628746033,
+        "frame_index": 1249
+      },
+      {
+        "bbox": {
+          "h": 0.045844078063964844,
+          "w": 0.030620932579040527,
+          "x": 0.42815905809402466,
+          "y": 0.8728437423706055
+        },
+        "confidence": 0.8260188102722168,
+        "frame_index": 1254
+      },
+      {
+        "bbox": {
+          "h": 0.048627257347106934,
+          "w": 0.032215774059295654,
+          "x": 0.4271087646484375,
+          "y": 0.8722091913223267
+        },
+        "confidence": 0.8312942981719971,
+        "frame_index": 1259
+      },
+      {
+        "bbox": {
+          "h": 0.049859046936035156,
+          "w": 0.03283795714378357,
+          "x": 0.4267795979976654,
+          "y": 0.8722618818283081
+        },
+        "confidence": 0.8366946578025818,
+        "frame_index": 1264
+      },
+      {
+        "bbox": {
+          "h": 0.04960513114929199,
+          "w": 0.032566338777542114,
+          "x": 0.42732125520706177,
+          "y": 0.8727861642837524
+        },
+        "confidence": 0.8295080661773682,
+        "frame_index": 1269
+      },
+      {
+        "bbox": {
+          "h": 0.050928473472595215,
+          "w": 0.033766478300094604,
+          "x": 0.4266601502895355,
+          "y": 0.8738123178482056
+        },
+        "confidence": 0.8552915453910828,
+        "frame_index": 1274
+      },
+      {
+        "bbox": {
+          "h": 0.04828888177871704,
+          "w": 0.032542139291763306,
+          "x": 0.42701029777526855,
+          "y": 0.8754704594612122
+        },
+        "confidence": 0.8566172122955322,
+        "frame_index": 1279
+      },
+      {
+        "bbox": {
+          "h": 0.04861104488372803,
+          "w": 0.03248080611228943,
+          "x": 0.4270045757293701,
+          "y": 0.8758881688117981
+        },
+        "confidence": 0.848282516002655,
+        "frame_index": 1284
+      },
+      {
+        "bbox": {
+          "h": 0.046482861042022705,
+          "w": 0.03152313828468323,
+          "x": 0.42721933126449585,
+          "y": 0.8754798769950867
+        },
+        "confidence": 0.8456842303276062,
+        "frame_index": 1289
+      },
+      {
+        "bbox": {
+          "h": 0.04837167263031006,
+          "w": 0.03232058882713318,
+          "x": 0.4262823164463043,
+          "y": 0.8745819330215454
+        },
+        "confidence": 0.8366982936859131,
+        "frame_index": 1294
+      },
+      {
+        "bbox": {
+          "h": 0.056907832622528076,
+          "w": 0.03507357835769653,
+          "x": 0.4237980842590332,
+          "y": 0.8774706721305847
+        },
+        "confidence": 0.8285566568374634,
+        "frame_index": 1299
+      },
+      {
+        "bbox": {
+          "h": 0.05541175603866577,
+          "w": 0.034252554178237915,
+          "x": 0.42360320687294006,
+          "y": 0.8777073621749878
+        },
+        "confidence": 0.834303617477417,
+        "frame_index": 1304
+      },
+      {
+        "bbox": {
+          "h": 0.04720073938369751,
+          "w": 0.03158417344093323,
+          "x": 0.4248664379119873,
+          "y": 0.8736312985420227
+        },
+        "confidence": 0.8414962291717529,
+        "frame_index": 1309
+      },
+      {
+        "bbox": {
+          "h": 0.046685636043548584,
+          "w": 0.0313168466091156,
+          "x": 0.4245469570159912,
+          "y": 0.8731969594955444
+        },
+        "confidence": 0.846311092376709,
+        "frame_index": 1314
+      },
+      {
+        "bbox": {
+          "h": 0.04685080051422119,
+          "w": 0.03133583068847656,
+          "x": 0.42524319887161255,
+          "y": 0.8730373382568359
+        },
+        "confidence": 0.8407415747642517,
+        "frame_index": 1319
+      },
+      {
+        "bbox": {
+          "h": 0.047906339168548584,
+          "w": 0.031627535820007324,
+          "x": 0.42522555589675903,
+          "y": 0.8733116984367371
+        },
+        "confidence": 0.8384567499160767,
+        "frame_index": 1324
+      },
+      {
+        "bbox": {
+          "h": 0.04737889766693115,
+          "w": 0.03147858381271362,
+          "x": 0.4255099892616272,
+          "y": 0.8732255101203918
+        },
+        "confidence": 0.8334754109382629,
+        "frame_index": 1329
+      },
+      {
+        "bbox": {
+          "h": 0.04481220245361328,
+          "w": 0.02984762191772461,
+          "x": 0.4260082244873047,
+          "y": 0.8755671381950378
+        },
+        "confidence": 0.8265150785446167,
+        "frame_index": 1334
+      },
+      {
+        "bbox": {
+          "h": 0.05350053310394287,
+          "w": 0.03014478087425232,
+          "x": 0.425762802362442,
+          "y": 0.8792533874511719
+        },
+        "confidence": 0.8023747205734253,
+        "frame_index": 1339
+      },
+      {
+        "bbox": {
+          "h": 0.05409353971481323,
+          "w": 0.030061036348342896,
+          "x": 0.4253677427768707,
+          "y": 0.8796520233154297
+        },
+        "confidence": 0.7871389985084534,
+        "frame_index": 1344
+      }
+    ],
+    "kind": "face",
+    "track_id": 49,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.042353034019470215,
+          "w": 0.06431630253791809,
+          "x": 0.15219919383525848,
+          "y": 0.5686671733856201
+        },
+        "confidence": 0.09018786996603012,
+        "frame_index": 1169
+      },
+      {
+        "bbox": {
+          "h": 0.02688777446746826,
+          "w": 0.06481480598449707,
+          "x": 0.15230056643486023,
+          "y": 0.5836288332939148
+        },
+        "confidence": 0.08782508224248886,
+        "frame_index": 1174
+      },
+      {
+        "bbox": {
+          "h": 0.026996731758117676,
+          "w": 0.06523343920707703,
+          "x": 0.15226636826992035,
+          "y": 0.5832195281982422
+        },
+        "confidence": 0.09184851497411728,
+        "frame_index": 1179
+      },
+      {
+        "bbox": {
+          "h": 0.03333592414855957,
+          "w": 0.06792497634887695,
+          "x": 0.15201225876808167,
+          "y": 0.576444685459137
+        },
+        "confidence": 0.08950895071029663,
+        "frame_index": 1194
+      },
+      {
+        "bbox": {
+          "h": 0.026976466178894043,
+          "w": 0.06535860896110535,
+          "x": 0.15222971141338348,
+          "y": 0.5835621953010559
+        },
+        "confidence": 0.08394064009189606,
+        "frame_index": 1199
+      },
+      {
+        "bbox": {
+          "h": 0.027004599571228027,
+          "w": 0.06520727276802063,
+          "x": 0.1522889882326126,
+          "y": 0.5834671854972839
+        },
+        "confidence": 0.0866662785410881,
+        "frame_index": 1204
+      },
+      {
+        "bbox": {
+          "h": 0.02575969696044922,
+          "w": 0.06530490517616272,
+          "x": 0.15232716500759125,
+          "y": 0.5843254327774048
+        },
+        "confidence": 0.08496008068323135,
+        "frame_index": 1209
+      },
+      {
+        "bbox": {
+          "h": 0.029400944709777832,
+          "w": 0.06729060411453247,
+          "x": 0.15220052003860474,
+          "y": 0.580564558506012
+        },
+        "confidence": 0.08595902472734451,
+        "frame_index": 1214
+      },
+      {
+        "bbox": {
+          "h": 0.021925806999206543,
+          "w": 0.06451615691184998,
+          "x": 0.15253035724163055,
+          "y": 0.586430013179779
+        },
+        "confidence": 0.08418317884206772,
+        "frame_index": 1224
+      },
+      {
+        "bbox": {
+          "h": 0.028778672218322754,
+          "w": 0.06583023071289062,
+          "x": 0.15230026841163635,
+          "y": 0.5819227695465088
+        },
+        "confidence": 0.08384688198566437,
+        "frame_index": 1229
+      }
+    ],
+    "kind": "license_plate",
+    "track_id": 50,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06367182731628418,
+          "x": 0.693554699420929,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9462147355079651,
+        "frame_index": 1169
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.064453125,
+          "x": 0.693554699420929,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9568715691566467,
+        "frame_index": 1174
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.064453125,
+          "x": 0.693554699420929,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9602836966514587,
+        "frame_index": 1179
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.064453125,
+          "x": 0.693554699420929,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9543653130531311,
+        "frame_index": 1184
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.064453125,
+          "x": 0.693554699420929,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9522861838340759,
+        "frame_index": 1189
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.064453125,
+          "x": 0.693554699420929,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9586079716682434,
+        "frame_index": 1194
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.695117175579071,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9475400447845459,
+        "frame_index": 1199
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9493432641029358,
+        "frame_index": 1204
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.064453125,
+          "x": 0.693554699420929,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9529300928115845,
+        "frame_index": 1209
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.064453125,
+          "x": 0.693554699420929,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9517475366592407,
+        "frame_index": 1214
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.064453125,
+          "x": 0.693554699420929,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9627827405929565,
+        "frame_index": 1219
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.064453125,
+          "x": 0.693554699420929,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9572471380233765,
+        "frame_index": 1224
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9558848738670349,
+        "frame_index": 1229
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9518831968307495,
+        "frame_index": 1234
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9486417174339294,
+        "frame_index": 1239
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9486852288246155,
+        "frame_index": 1244
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9468196034431458,
+        "frame_index": 1249
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9541367292404175,
+        "frame_index": 1254
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9476578831672668,
+        "frame_index": 1259
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9484559297561646,
+        "frame_index": 1264
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9484264254570007,
+        "frame_index": 1269
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9473300576210022,
+        "frame_index": 1274
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06523436307907104,
+          "x": 0.6927734613418579,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9486057162284851,
+        "frame_index": 1279
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.6943359375,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9517402648925781,
+        "frame_index": 1284
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.6943359375,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9478422403335571,
+        "frame_index": 1289
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.6943359375,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9504473805427551,
+        "frame_index": 1294
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.6943359375,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9549649357795715,
+        "frame_index": 1299
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.6943359375,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.941527783870697,
+        "frame_index": 1304
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.6943359375,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9419874548912048,
+        "frame_index": 1309
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.6943359375,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9441564083099365,
+        "frame_index": 1314
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.6943359375,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9488717317581177,
+        "frame_index": 1319
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.6943359375,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9579023122787476,
+        "frame_index": 1324
+      },
+      {
+        "bbox": {
+          "h": 0.014266297221183777,
+          "w": 0.06289058923721313,
+          "x": 0.6943359375,
+          "y": 0.18648098409175873
+        },
+        "confidence": 0.9502385258674622,
+        "frame_index": 1329
+      }
+    ],
+    "kind": "screen_pii",
+    "track_id": 51,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.01141306757926941,
+          "w": 0.025781258940696716,
+          "x": 0.15703123807907104,
+          "y": 0.291847825050354
+        },
+        "confidence": 0.8703655004501343,
+        "frame_index": 1264
+      },
+      {
+        "bbox": {
+          "h": 0.01141306757926941,
+          "w": 0.026562511920928955,
+          "x": 0.15625,
+          "y": 0.291847825050354
+        },
+        "confidence": 0.86314857006073,
+        "frame_index": 1269
+      },
+      {
+        "bbox": {
+          "h": 0.01141306757926941,
+          "w": 0.026562511920928955,
+          "x": 0.15625,
+          "y": 0.291847825050354
+        },
+        "confidence": 0.8672692179679871,
+        "frame_index": 1274
+      },
+      {
+        "bbox": {
+          "h": 0.01141306757926941,
+          "w": 0.026562511920928955,
+          "x": 0.15625,
+          "y": 0.291847825050354
+        },
+        "confidence": 0.8833781480789185,
+        "frame_index": 1294
+      }
+    ],
+    "kind": "screen_pii",
+    "track_id": 52,
+    "whitelisted": false
+  },
+  {
+    "enabled": true,
+    "keyframes": [
+      {
+        "bbox": {
+          "h": 0.05044662952423096,
+          "w": 0.03545305132865906,
+          "x": 0.4179975390434265,
+          "y": 0.28979963064193726
+        },
+        "confidence": 0.7776936888694763,
+        "frame_index": 1274
+      },
+      {
+        "bbox": {
+          "h": 0.04970526695251465,
+          "w": 0.035426318645477295,
+          "x": 0.4178426265716553,
+          "y": 0.2915984094142914
+        },
+        "confidence": 0.6838944554328918,
+        "frame_index": 1279
+      },
+      {
+        "bbox": {
+          "h": 0.052479326725006104,
+          "w": 0.03576841950416565,
+          "x": 0.41810598969459534,
+          "y": 0.2884424328804016
+        },
+        "confidence": 0.8127308487892151,
+        "frame_index": 1284
+      },
+      {
+        "bbox": {
+          "h": 0.051620274782180786,
+          "w": 0.03420907258987427,
+          "x": 0.41824206709861755,
+          "y": 0.2853822112083435
+        },
+        "confidence": 0.8308050632476807,
+        "frame_index": 1289
+      },
+      {
+        "bbox": {
+          "h": 0.05255693197250366,
+          "w": 0.03532809019088745,
+          "x": 0.4182963967323303,
+          "y": 0.2874408960342407
+        },
+        "confidence": 0.8077486753463745,
+        "frame_index": 1294
+      },
+      {
+        "bbox": {
+          "h": 0.0515405535697937,
+          "w": 0.035458266735076904,
+          "x": 0.41912221908569336,
+          "y": 0.28679990768432617
+        },
+        "confidence": 0.7992246747016907,
+        "frame_index": 1299
+      },
+      {
+        "bbox": {
+          "h": 0.05189627408981323,
+          "w": 0.03567668795585632,
+          "x": 0.4194198548793793,
+          "y": 0.2865258455276489
+        },
+        "confidence": 0.8179289698600769,
+        "frame_index": 1304
+      },
+      {
+        "bbox": {
+          "h": 0.05157455801963806,
+          "w": 0.035621464252471924,
+          "x": 0.4194614291191101,
+          "y": 0.2867978811264038
+        },
+        "confidence": 0.8192121386528015,
+        "frame_index": 1309
+      },
+      {
+        "bbox": {
+          "h": 0.05065813660621643,
+          "w": 0.035814493894577026,
+          "x": 0.41978520154953003,
+          "y": 0.2847868800163269
+        },
+        "confidence": 0.7887189388275146,
+        "frame_index": 1314
+      },
+      {
+        "bbox": {
+          "h": 0.0520329475402832,
+          "w": 0.0358528196811676,
+          "x": 0.41863417625427246,
+          "y": 0.2854994833469391
+        },
+        "confidence": 0.7900902032852173,
+        "frame_index": 1319
+      },
+      {
+        "bbox": {
+          "h": 0.0529269278049469,
+          "w": 0.03558129072189331,
+          "x": 0.4179203510284424,
+          "y": 0.28510552644729614
+        },
+        "confidence": 0.7792929410934448,
+        "frame_index": 1324
+      },
+      {
+        "bbox": {
+          "h": 0.053623199462890625,
+          "w": 0.03613385558128357,
+          "x": 0.4190882742404938,
+          "y": 0.2843572497367859
+        },
+        "confidence": 0.7894097566604614,
+        "frame_index": 1329
+      },
+      {
+        "bbox": {
+          "h": 0.05235058069229126,
+          "w": 0.03565385937690735,
+          "x": 0.42043009400367737,
+          "y": 0.28844207525253296
+        },
+        "confidence": 0.8376405239105225,
+        "frame_index": 1334
+      },
+      {
+        "bbox": {
+          "h": 0.05331650376319885,
+          "w": 0.035287290811538696,
+          "x": 0.42245978116989136,
+          "y": 0.2916587293148041
+        },
+        "confidence": 0.8519116044044495,
+        "frame_index": 1339
+      },
+      {
+        "bbox": {
+          "h": 0.05075082182884216,
+          "w": 0.03512182831764221,
+          "x": 0.417611688375473,
+          "y": 0.2851801812648773
+        },
+        "confidence": 0.8524916172027588,
+        "frame_index": 1344
+      }
+    ],
+    "kind": "face",
+    "track_id": 53,
+    "whitelisted": false
+  }
 ];

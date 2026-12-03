@@ -103,7 +103,7 @@ export function sampleMedia(path: string): MediaRef {
   return {
     id: newUuid(),
     path,
-    duration_ms: 45_021,
+    duration_ms: 45_067,
     width: 1280,
     height: 720,
     fps: 30.0,
@@ -117,7 +117,7 @@ export function sampleProject(): Project {
     media: sampleMedia(DEMO_MEDIA_PATH),
     is_nda_private: true,
     inference_mode: "local",
-    locale: "vi-VN",
+    locale: "en-US",
     content_domain: "street_vlog",
   };
 }
@@ -128,7 +128,7 @@ export function sampleGlossary(): GlossaryEntry[] {
 
 export function sampleTranscript(): Transcript {
   return {
-    locale: "vi-VN",
+    locale: "en-US",
     asr_model_version: DEMO_ASR_MODEL_VERSION,
     llm_model_version: DEMO_LLM_MODEL_VERSION,
     segments: DEMO_TRANSCRIPT_SEEDS.map((s) => ({
@@ -610,7 +610,7 @@ export function createStudioState() {
       media: sampleMedia(p),
       is_nda_private: isNdaPrivate,
       inference_mode: "local",
-      locale: "vi-VN",
+      locale: "en-US",
       content_domain: "creator",
     };
     setProject(proj);

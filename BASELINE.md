@@ -1,12 +1,12 @@
 # TinyCut — Open-Source Client Baseline & Protocol Spec
 
-> **Tagline:** Fast, local-first AI tricks for creators—clean bilingual subtitles, smart cuts, and instant visual/audio privacy protection, all offline by default with an optional open Cloud Boost protocol.
+> **Tagline:** Fast, local-first AI tricks for creators—clean subtitles, smart cuts, and instant visual/audio privacy protection, all offline by default with an optional open Cloud Boost protocol.
 
 ---
 
 ## 1. Product Vision & Positioning
 
-**TinyCut** is a Rust-first, cross-platform creator utility targeting **macOS, Windows, Linux, iOS, iPadOS, and Android**. It solves painful, repetitive pre-edit and post-edit bottlenecks for video creators (YouTube, TikTok, Reels, Podcasts, street vlogs, and tech screen recordings), with a strong focus on **bilingual speech (Vietnamese + English code-switching)** and **street & screen privacy redaction**.
+**TinyCut** is a Rust-first, cross-platform creator utility targeting **macOS, Windows, Linux, iOS, iPadOS, and Android**. It solves painful, repetitive pre-edit and post-edit bottlenecks for video creators (YouTube, TikTok, Reels, Podcasts, street vlogs, and tech screen recordings), launching **English-first for global creators** (`en-US`, `en-GB`, `en-AU`, `en-CA`) and expanding **country by country** with localized ASR/glossary packs, regional license-plate & PII detectors, and native IME support.
 
 ### Core Principles
 1. **Local-First by Default:** Every core feature runs 100% on-device with zero internet required after downloading open weights.
@@ -20,9 +20,9 @@
 ## 2. Core Feature Pillars
 
 ### Pillar 1: Smart Subtitles & Auto-Cut (Audio / Text)
-- **Local Bilingual Transcription & Cleanup:** Local ASR (`Whisper`) followed by a compact local post-processing LLM (`Qwen2.5`) that restores punctuation, capitalization, English loanwords/brand names, and clean subtitle line-breaks.
-- **Interactive Subtitle & Diff Editor:** Fast keyboard-driven timeline/text editor to fix typos, split/merge lines, and strip filler words (`ờ, à, kiểu như`).
-- **Instant Personal Glossary:** Corrected terms (e.g., `"cơ sơ"` → `"Cursor"`) are stored locally in SQLite and injected into ASR `initial_prompt`/hotwords and the LLM prompt on subsequent projects.
+- **Local Transcription & Cleanup:** Local ASR (`Whisper`) followed by a compact local post-processing LLM (`Qwen2.5`) that restores punctuation, capitalization, technical/brand names, and clean subtitle line-breaks.
+- **Interactive Subtitle & Diff Editor:** Fast keyboard-driven timeline/text editor to fix typos, split/merge lines, and strip filler words (`uh, um, er`, plus regional packs as countries roll out).
+- **Instant Personal Glossary:** Corrected terms (e.g., `"clawed code"` → `"Claude Code"`, `"curser"` → `"Cursor"`) are stored locally in SQLite and injected into ASR `initial_prompt`/hotwords and the LLM prompt on subsequent projects.
 - **Smart Auto-Cut:** Detects silences and repeated bad takes via local VAD (`Silero-VAD`) + transcript similarity.
 - **1-Click Creator Exports:** `SRT`, `ASS`, Final Cut Pro (`.fcpxml`), Premiere Pro / DaVinci Resolve (`.xml` / `.edl`), and CapCut-compatible exports.
 
@@ -112,7 +112,12 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 
 ## 6. Client Roadmap
 
-- **v0.1 — Desktop MVP (macOS, Windows, Linux):** Local bilingual subtitles + Personal Glossary + 1-click Privacy Shield (Plates + Faces + Creator Whitelist) + streaming media/GPU burn-in + Tauri v2 / SolidJS TypeScript (`tauri-specta`) Studio UI.
+- **v0.1 — Desktop MVP (macOS, Windows, Linux):** English-first local subtitles + Personal Glossary + 1-click Privacy Shield (Plates + Faces + Creator Whitelist) + streaming media/GPU burn-in + Tauri v2 / SolidJS TypeScript (`tauri-specta`) Studio UI.
 - **v0.2 — Cloud Boost Client & OTA Model Manifests:** Wire `CloudBoostBackend` HTTP/SSE transport, Smart Proxy Offloading, and signed manifest model updates against the `v1` protocol.
 - **v0.3 — Mobile Expansion (iOS, iPadOS, Android):** Thin native SwiftUI & Jetpack Compose shells over the Rust core (`UniFFI`), native AVFoundation / MediaExtractor bindings, and strict single-model-in-RAM swapping.
 - **v0.4 — Pro Integrations:** Screen-Recording PII detector (`PP-OCRv4` + NER/Regex), Spoken PII Auto-Beep, and non-destructive transparent alpha-mask / keyframed XML export for FCP, Premiere, and DaVinci Resolve.
+
+### Country-by-Country Audience Rollout
+- **Phase 1 (Launch — English-First Global):** `en-US`, `en-GB`, `en-AU`, `en-CA` — English Whisper ASR + Personal Glossary, global car/street plate redaction, bystander face blur, screen-recording PII, and spoken PII auto-beep.
+- **Phase 2 (East & Southeast Asia):** `vi-VN` (Vietnam), `ja-JP` (Japan), `ko-KR` (South Korea) — bilingual code-switching, 2-line motorbike plates, regional phone/ID PII patterns, and IME-safe subtitle editing.
+- **Phase 3 (Europe & LATAM):** `es-ES` / `es-419`, `fr-FR`, `de-DE`, `pt-BR` — regional plate formats, EU/LATAM PII patterns, and localized subtitle typography.

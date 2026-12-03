@@ -304,7 +304,7 @@ export const SubtitlesInspector: Component = () => {
         state.notify(
           "success",
           state.isDemoMedia()
-            ? "Demo preview: loaded pre-computed bilingual Whisper + Glossary transcript"
+            ? "Demo preview: loaded pre-computed Whisper + Glossary transcript"
             : "Preview: ran bilingual Whisper + Glossary cleanup"
         );
       }

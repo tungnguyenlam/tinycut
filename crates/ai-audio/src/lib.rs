@@ -406,7 +406,7 @@ fn replace_case_insensitive_unicode(
     out
 }
 
-/// Builds the Qwen2.5 ChatML prompt for bilingual Vietnamese/English subtitle cleanup.
+/// Builds the Qwen2.5 ChatML prompt for English-first & multilingual subtitle cleanup.
 pub fn build_subtitle_fixer_prompt(raw_text: &str, glossary_entries: &[GlossaryEntry]) -> String {
     let glossary_block = if glossary_entries.is_empty() {
         String::new()
@@ -421,8 +421,8 @@ pub fn build_subtitle_fixer_prompt(raw_text: &str, glossary_entries: &[GlossaryE
 
     format!(
         "<|im_start|>system\n\
-         You are a concise bilingual Vietnamese/English video subtitle editor. \
-         Fix punctuation, capitalization, speech fillers (ờ, à, ừm, kiểu như), and English tech/brand loanwords while preserving the exact meaning. \
+         You are a concise video subtitle editor (English-first, multilingual-aware). \
+         Fix punctuation, capitalization, speech fillers (uh, um, er, ờ, à, ừm, kiểu như), and tech/brand names while preserving the exact meaning. \
          Output ONLY the cleaned subtitle line with no commentary or quotes.{glossary_block}<|im_end|>\n\
          <|im_start|>user\n{raw_text}<|im_end|>\n\
          <|im_start|>assistant\n"
@@ -559,7 +559,7 @@ impl LocalAudioEngine {
             vad_model_path: None,
             llm_model_path: None,
             llm_tokenizer_path: None,
-            locale: "vi-VN".into(),
+            locale: "en-US".into(),
         }
     }
 
@@ -574,7 +574,7 @@ impl LocalAudioEngine {
             vad_model_path: mgr.resolve_if_installed(ModelType::Vad),
             llm_model_path: mgr.resolve_if_installed(ModelType::TextFixer),
             llm_tokenizer_path: mgr.resolve_if_installed(ModelType::TextFixerTokenizer),
-            locale: "vi-VN".into(),
+            locale: "en-US".into(),
         }
     }
 

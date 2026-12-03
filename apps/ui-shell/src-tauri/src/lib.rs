@@ -238,7 +238,7 @@ fn open_project_from_path(
         media,
         is_nda_private,
         inference_mode: InferenceMode::Local,
-        locale: "vi-VN".into(),
+        locale: "en-US".into(),
         content_domain: Some("creator".into()),
     };
     state

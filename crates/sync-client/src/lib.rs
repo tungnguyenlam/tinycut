@@ -466,7 +466,7 @@ impl CloudBoostBackend {
     pub fn new(api_base_url: impl Into<String>, auth_token: Option<String>) -> Self {
         Self {
             endpoint: ApiEndpointConfig::new(api_base_url, auth_token),
-            locale: "vi-VN".into(),
+            locale: "en-US".into(),
             client: build_http_client(),
         }
     }
@@ -474,7 +474,7 @@ impl CloudBoostBackend {
     pub fn from_env(auth_token: Option<String>) -> Option<Self> {
         ApiEndpointConfig::from_env(auth_token).map(|endpoint| Self {
             endpoint,
-            locale: "vi-VN".into(),
+            locale: "en-US".into(),
             client: build_http_client(),
         })
     }

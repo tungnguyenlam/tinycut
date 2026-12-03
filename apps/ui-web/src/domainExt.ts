@@ -643,7 +643,7 @@ export function renderExportLocal(
       let out =
         "[Script Info]\nTitle: TinyCut Subtitles\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n" +
         "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Alignment, MarginV\n" +
-        "Style: Default,Be Vietnam Pro,54,&H00FFFFFF,&H00000000,&H64000000,0,2,48\n\n" +
+        "Style: Default,Inter,54,&H00FFFFFF,&H00000000,&H64000000,0,2,48\n\n" +
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
       for (const seg of transcript.segments) {
         const text = seg.text.trim().replace(/\n/g, "\\N");

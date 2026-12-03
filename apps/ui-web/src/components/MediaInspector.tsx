@@ -6,10 +6,16 @@ import { DEMO_MEDIA_PATH, useStudio } from "../state";
 import { IconClose, IconLock, IconUpload } from "./Icons";
 
 const LOCALE_OPTIONS: { code: string; label: string }[] = [
-  { code: "vi-VN", label: "vi-VN · Vietnamese" },
-  { code: "en-US", label: "en-US · English" },
-  { code: "ja-JP", label: "ja-JP · Japanese" },
-  { code: "ko-KR", label: "ko-KR · Korean" },
+  { code: "en-US", label: "en-US · English (US)" },
+  { code: "en-GB", label: "en-GB · English (UK)" },
+  { code: "en-AU", label: "en-AU · English (Australia)" },
+  { code: "en-CA", label: "en-CA · English (Canada)" },
+  { code: "vi-VN", label: "vi-VN · Vietnamese (Vietnam)" },
+  { code: "ja-JP", label: "ja-JP · Japanese (Japan)" },
+  { code: "ko-KR", label: "ko-KR · Korean (Korea)" },
+  { code: "es-ES", label: "es-ES · Spanish" },
+  { code: "fr-FR", label: "fr-FR · French" },
+  { code: "de-DE", label: "de-DE · German" },
 ];
 
 function formatModelSize(bytes: number): string {
