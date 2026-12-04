@@ -259,6 +259,7 @@ export function createStudioState() {
   const [showPrivacyMenu, setShowPrivacyMenu] = createSignal<boolean>(false);
   const [showViewMenu, setShowViewMenu] = createSignal<boolean>(false);
   const [showShortcutsModal, setShowShortcutsModal] = createSignal<boolean>(false);
+  const [showCommandPalette, setShowCommandPalette] = createSignal<boolean>(false);
   const [editingText, setEditingText] = createSignal<boolean>(false);
 
   // Subtitles, Glossary & Smart Auto-Cut
@@ -830,6 +831,7 @@ export function createStudioState() {
     setShowPrivacyMenu(false);
     setShowViewMenu(false);
     setShowShortcutsModal(false);
+    setShowCommandPalette(false);
   }
 
   function getAudioRedactionRanges(): AudioRedactRange[] {
@@ -1209,6 +1211,8 @@ export function createStudioState() {
     setShowViewMenu,
     showShortcutsModal,
     setShowShortcutsModal,
+    showCommandPalette,
+    setShowCommandPalette,
     editingText,
     setEditingText,
 

@@ -15,6 +15,7 @@ import {
   listenFileDrop,
   listenJobProgress,
 } from "./bridge";
+import { CommandPalette } from "./components/CommandPalette";
 import { ExportDrawer } from "./components/ExportDrawer";
 import { FileDropOverlay } from "./components/FileDropOverlay";
 import { GlossaryInspector } from "./components/GlossaryInspector";
@@ -238,6 +239,13 @@ const StudioWorkspace: Component = () => {
       }
 
       if (cmdOrCtrl) {
+        if (lower === "k") {
+          evt.preventDefault();
+          const cur = state.showCommandPalette();
+          state.closeOverlays();
+          state.setShowCommandPalette(!cur);
+          return;
+        }
         if (lower === "s") {
           evt.preventDefault();
           void state.persistWorkspaceNow(false);
@@ -400,6 +408,7 @@ const StudioWorkspace: Component = () => {
         </Show>
         <ExportDrawer />
         <ShortcutsModal />
+        <CommandPalette />
         <ToastStack />
         <FileDropOverlay />
       </div>

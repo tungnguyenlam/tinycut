@@ -130,6 +130,7 @@ export const ToastStack: Component = () => {
 };
 
 const SHORTCUTS: [string, string][] = [
+  ["Command Palette", "⌘K"],
   ["Play / Pause", "Space"],
   ["Reverse / Pause / Forward", "J / K / L"],
   ["Prev / Next Subtitle", "↑ / ↓"],

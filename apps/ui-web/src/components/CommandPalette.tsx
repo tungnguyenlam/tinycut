@@ -1,0 +1,461 @@
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+  type Component,
+} from "solid-js";
+import { commands, isTauriRuntime } from "../bridge";
+import { useFocusTrap } from "../focus";
+import { useStudio, type StudioState } from "../state";
+import { IconClose } from "./Icons";
+
+interface PaletteCommand {
+  id: string;
+  title: string;
+  keywords: string;
+  section: string;
+  hint?: string;
+  run: () => void;
+}
+
+type PaletteRow =
+  | { kind: "section"; section: string }
+  | { kind: "cmd"; cmd: PaletteCommand; index: number };
+
+/** Opens a native file picker in Tauri, or a transient <input type=file> in the browser. */
+function triggerOpenMedia(state: StudioState): void {
+  if (isTauriRuntime()) {
+    void (async () => {
+      try {
+        const picked = await commands.pickMediaFile();
+        if (!picked) return;
+        const useNda =
+          state.project().is_nda_private || state.settings().defaultNdaPrivate;
+        const ok = await state.openMediaPath(picked, useNda);
+        if (ok) state.setMode("subtitles");
+      } catch (e) {
+        state.notify("error", `File picker failed: ${String(e)}`);
+      }
+    })();
+    return;
+  }
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = "video/*,audio/*";
+  input.addEventListener("change", () => {
+    const file = input.files?.[0];
+    if (file) void state.openBrowserMediaFile(file);
+  });
+  input.click();
+}
+
+function buildCommands(state: StudioState): PaletteCommand[] {
+  const gotoMode = (mode: Parameters<typeof state.setMode>[0]): (() => void) =>
+    () => {
+      state.closeOverlays();
+      state.setMode(mode);
+    };
+
+  return [
+    // Go to
+    {
+      id: "open-media",
+      title: "Open media file…",
+      keywords: "import video audio browse pick file open",
+      section: "Go to",
+      hint: "⌘O",
+      run: () => {
+        state.closeOverlays();
+        triggerOpenMedia(state);
+      },
+    },
+    {
+      id: "load-demo",
+      title: "Load demo project",
+      keywords: "sample example sandbox composite preview",
+      section: "Go to",
+      run: () => {
+        state.closeOverlays();
+        state.loadDemo();
+      },
+    },
+    {
+      id: "go-subtitles",
+      title: "Go to Subtitles editor",
+      keywords: "transcript captions srt text diff",
+      section: "Go to",
+      run: gotoMode("subtitles"),
+    },
+    {
+      id: "go-shield",
+      title: "Go to Privacy Shield",
+      keywords: "blur redact plates faces pii privacy vision",
+      section: "Go to",
+      run: gotoMode("shield"),
+    },
+    {
+      id: "go-glossary",
+      title: "Go to Personal Glossary",
+      keywords: "terms corrections vocabulary hotwords",
+      section: "Go to",
+      run: gotoMode("glossary"),
+    },
+    {
+      id: "go-media",
+      title: "Go to Media library",
+      keywords: "recent projects library media inspector",
+      section: "Go to",
+      run: gotoMode("media"),
+    },
+    {
+      id: "go-settings",
+      title: "Open Settings",
+      keywords: "preferences options theme locale models telemetry",
+      section: "Go to",
+      hint: "⌘,",
+      run: gotoMode("settings"),
+    },
+
+    // Edit
+    {
+      id: "save-workspace",
+      title: "Save workspace to SQLite",
+      keywords: "persist save project store",
+      section: "Edit",
+      hint: "⌘S",
+      run: () => {
+        state.closeOverlays();
+        void state.persistWorkspaceNow(false);
+      },
+    },
+    {
+      id: "export",
+      title: "Export…",
+      keywords: "srt ass fcpxml edl xml mp4 burn in subtitle redaction",
+      section: "Edit",
+      hint: "⌘E",
+      run: () => {
+        const cur = state.showExportDrawer();
+        state.closeOverlays();
+        state.setShowExportDrawer(!cur);
+      },
+    },
+    {
+      id: "undo",
+      title: "Undo last edit",
+      keywords: "revert rollback history",
+      section: "Edit",
+      hint: "⌘Z",
+      run: () => {
+        state.closeOverlays();
+        state.undo();
+      },
+    },
+    {
+      id: "redo",
+      title: "Redo last edit",
+      keywords: "restore history",
+      section: "Edit",
+      hint: "⌘⇧Z",
+      run: () => {
+        state.closeOverlays();
+        state.redo();
+      },
+    },
+
+    // Playback
+    {
+      id: "play-pause",
+      title: "Play / Pause",
+      keywords: "space playback timeline",
+      section: "Playback",
+      hint: "Space",
+      run: () => {
+        state.closeOverlays();
+        state.togglePlay();
+      },
+    },
+    {
+      id: "rewind-1s",
+      title: "Jump back 1 second",
+      keywords: "j rewind back earlier",
+      section: "Playback",
+      hint: "J",
+      run: () => {
+        state.closeOverlays();
+        state.seekMs(Math.max(0, state.currentMs() - 1_000));
+      },
+    },
+
+    // View
+    {
+      id: "toggle-theme",
+      title: "Switch light / dark theme",
+      keywords: "appearance dark light mode contrast",
+      section: "View",
+      hint: "⌘⇧L",
+      run: () => {
+        state.closeOverlays();
+        state.toggleTheme();
+      },
+    },
+    {
+      id: "toggle-diffs",
+      title: "Toggle inline diff view",
+      keywords: "diff asr llm draft comparison",
+      section: "View",
+      hint: "D",
+      run: () => {
+        state.closeOverlays();
+        state.setShowDiffs(!state.showDiffs());
+      },
+    },
+    {
+      id: "toggle-masks",
+      title: "Toggle blur masks on stage",
+      keywords: "masks overlay redaction preview visibility",
+      section: "View",
+      hint: "M",
+      run: () => {
+        state.closeOverlays();
+        state.setShowMasks(!state.showMasks());
+      },
+    },
+    {
+      id: "toggle-subtitles-overlay",
+      title: "Toggle subtitles overlay",
+      keywords: "captions burn preview visibility",
+      section: "View",
+      run: () => {
+        state.closeOverlays();
+        state.setShowSubtitlesOverlay(!state.showSubtitlesOverlay());
+      },
+    },
+    {
+      id: "toggle-zero-leak",
+      title: "Toggle zero-leak safety margin",
+      keywords: "padding margin boxes tracks shield",
+      section: "View",
+      run: () => {
+        state.closeOverlays();
+        state.setShowZeroLeakMargin(!state.showZeroLeakMargin());
+      },
+    },
+    {
+      id: "zoom-in",
+      title: "Timeline zoom in",
+      keywords: "magnify scale bigger",
+      section: "View",
+      hint: "⌘+",
+      run: () => {
+        state.closeOverlays();
+        state.setTimelineZoom(Math.min(240, state.timelineZoom() + 20));
+      },
+    },
+    {
+      id: "zoom-out",
+      title: "Timeline zoom out",
+      keywords: "shrink scale smaller",
+      section: "View",
+      hint: "⌘−",
+      run: () => {
+        state.closeOverlays();
+        state.setTimelineZoom(Math.max(32, state.timelineZoom() - 20));
+      },
+    },
+
+    // Help
+    {
+      id: "shortcuts",
+      title: "Show keyboard shortcuts",
+      keywords: "help keys hotkeys cheatsheet",
+      section: "Help",
+      hint: "?",
+      run: () => {
+        state.closeOverlays();
+        state.setShowShortcutsModal(true);
+      },
+    },
+  ];
+}
+
+/** Ranks commands against the query: title prefix > title substring > keyword match. */
+function scoreCommand(cmd: PaletteCommand, q: string): number {
+  if (!q) return 1;
+  const title = cmd.title.toLowerCase();
+  if (title.startsWith(q)) return 100;
+  if (title.includes(q)) return 90 - Math.min(title.indexOf(q), 40);
+  const words = q.split(/\s+/).filter(Boolean);
+  if (words.length > 1 && words.every((w) => title.includes(w))) return 70;
+  const hay = `${cmd.keywords} ${cmd.section}`.toLowerCase();
+  if (words.length > 0 && words.every((w) => hay.includes(w))) return 40;
+  if (hay.includes(q)) return 30;
+  return 0;
+}
+
+export const CommandPalette: Component = () => {
+  const state = useStudio();
+  const trapFocus = useFocusTrap();
+  const [query, setQuery] = createSignal("");
+  const [activeIndex, setActiveIndex] = createSignal(0);
+
+  // Flat render rows (section headers + commands with stable indices) built from
+  // the ranked match list, so keyboard navigation matches the visible order.
+  const rows = createMemo<PaletteRow[]>(() => {
+    const q = query().trim().toLowerCase();
+    const matches = buildCommands(state)
+      .map((cmd) => ({ cmd, score: scoreCommand(cmd, q) }))
+      .filter((row) => row.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map((row) => row.cmd);
+
+    const out: PaletteRow[] = [];
+    let lastSection = "";
+    for (const [index, cmd] of matches.entries()) {
+      if (cmd.section !== lastSection) {
+        out.push({ kind: "section", section: cmd.section });
+        lastSection = cmd.section;
+      }
+      out.push({ kind: "cmd", cmd, index });
+    }
+    return out;
+  });
+
+  const matchCount = createMemo(
+    () => rows().filter((r) => r.kind === "cmd").length
+  );
+
+  // Reset the highlight on a new query and keep it inside bounds.
+  createEffect(
+    on(query, () => {
+      setActiveIndex(0);
+    })
+  );
+  createEffect(
+    on(matchCount, (count) => {
+      setActiveIndex((prev) => (count === 0 ? 0 : Math.min(prev, count - 1)));
+    })
+  );
+
+  // Keep the highlighted row visible while arrowing through long lists.
+  createEffect(
+    on(activeIndex, (idx) => {
+      const el = document.querySelector<HTMLElement>(
+        `[data-palette-index="${idx}"]`
+      );
+      el?.scrollIntoView({ block: "nearest" });
+    })
+  );
+
+  function runCommand(cmd: PaletteCommand): void {
+    setQuery("");
+    cmd.run();
+  }
+
+  function move(delta: number): void {
+    const count = matchCount();
+    if (count === 0) return;
+    setActiveIndex((prev) => (prev + delta + count) % count);
+  }
+
+  const onInputKeyDown = (evt: KeyboardEvent) => {
+    if (evt.key === "ArrowDown") {
+      evt.preventDefault();
+      move(1);
+    } else if (evt.key === "ArrowUp") {
+      evt.preventDefault();
+      move(-1);
+    } else if (evt.key === "Enter") {
+      evt.preventDefault();
+      const cmd = rows().find(
+        (r) => r.kind === "cmd" && r.index === activeIndex()
+      );
+      if (cmd && cmd.kind === "cmd") runCommand(cmd.cmd);
+    }
+  };
+
+  return (
+    <Show when={state.showCommandPalette()}>
+      <div
+        class="tc-backdrop"
+        onClick={() => state.setShowCommandPalette(false)}
+      />
+      <div
+        class="tc-palette tc-glass-thick"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command Palette"
+        ref={trapFocus}
+      >
+        <div class="tc-palette__search">
+          <input
+            class="tc-palette__input"
+            type="text"
+            placeholder="Type a command… (e.g. export, blur, glossary)"
+            value={query()}
+            data-autofocus
+            onInput={(e) => setQuery(e.currentTarget.value)}
+            onKeyDown={onInputKeyDown}
+            aria-label="Search commands"
+          />
+          <button
+            class="tc-btn tc-btn--ghost tc-btn--icon"
+            onClick={() => state.setShowCommandPalette(false)}
+            aria-label="Close command palette"
+          >
+            <IconClose />
+          </button>
+        </div>
+
+        <div class="tc-palette__list">
+          <Show
+            when={matchCount() > 0}
+            fallback={
+              <div class="tc-palette__empty">
+                No commands match “{query()}”.
+              </div>
+            }
+          >
+            <For each={rows()}>
+              {(row) =>
+                row.kind === "section" ? (
+                  <div class="tc-palette__section">{row.section}</div>
+                ) : (
+                  <button
+                    class="tc-palette__item"
+                    classList={{
+                      "tc-palette__item--active": row.index === activeIndex(),
+                    }}
+                    data-palette-index={row.index}
+                    onMouseEnter={() => setActiveIndex(row.index)}
+                    onClick={() => runCommand(row.cmd)}
+                  >
+                    <span class="tc-palette__item-title">{row.cmd.title}</span>
+                    <Show when={row.cmd.hint}>
+                      <span class="tc-kbd">{row.cmd.hint}</span>
+                    </Show>
+                  </button>
+                )
+              }
+            </For>
+          </Show>
+        </div>
+
+        <div class="tc-palette__foot">
+          <span>
+            <span class="tc-kbd">↑↓</span> navigate
+          </span>
+          <span>
+            <span class="tc-kbd">↵</span> run
+          </span>
+          <span>
+            <span class="tc-kbd">esc</span> close
+          </span>
+        </div>
+      </div>
+    </Show>
+  );
+};
