@@ -469,8 +469,8 @@ pub fn default_lightweight_models() -> Vec<DefaultModelSpec> {
             filename: "ggml-base-q5_1.bin".into(),
             runtime: "whisper-rs (GGML)".into(),
             license: "MIT".into(),
-            download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin".into(),
-            sha256: String::new(),
+            download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base-q5_1.bin".into(),
+            sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898".into(),
             size_bytes: 59_707_625,
             tier: DeviceTier::Mobile,
         },
@@ -482,8 +482,8 @@ pub fn default_lightweight_models() -> Vec<DefaultModelSpec> {
             filename: "silero_vad.onnx".into(),
             runtime: "ort (ONNX)".into(),
             license: "MIT".into(),
-            download_url: "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx".into(),
-            sha256: String::new(),
+            download_url: "https://raw.githubusercontent.com/snakers4/silero-vad/446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4/src/silero_vad/data/silero_vad.onnx".into(),
+            sha256: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31".into(),
             size_bytes: 2_204_103,
             tier: DeviceTier::Mobile,
         },
@@ -495,8 +495,8 @@ pub fn default_lightweight_models() -> Vec<DefaultModelSpec> {
             filename: "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf".into(),
             runtime: "ggml / glossary".into(),
             license: "Apache-2.0".into(),
-            download_url: "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf".into(),
-            sha256: String::new(),
+            download_url: "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/41ba88dbac95fed2528c92514c131d73eb5a174b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf".into(),
+            sha256: "6eb923e7d26e9cea28811e1a8e852009b21242fb157b26149d3b188f3a8c8653".into(),
             size_bytes: 397_808_192,
             tier: DeviceTier::Mobile,
         },
@@ -508,8 +508,8 @@ pub fn default_lightweight_models() -> Vec<DefaultModelSpec> {
             filename: "qwen2.5-0.5b-tokenizer.json".into(),
             runtime: "tokenizers (JSON)".into(),
             license: "Apache-2.0".into(),
-            download_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json".into(),
-            sha256: String::new(),
+            download_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer.json".into(),
+            sha256: "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539".into(),
             size_bytes: 7_031_645,
             tier: DeviceTier::Mobile,
         },
@@ -521,8 +521,8 @@ pub fn default_lightweight_models() -> Vec<DefaultModelSpec> {
             filename: "face_detection_yunet_2023mar.onnx".into(),
             runtime: "ort (ONNX)".into(),
             license: "MIT".into(),
-            download_url: "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx".into(),
-            sha256: String::new(),
+            download_url: "https://media.githubusercontent.com/media/opencv/opencv_zoo/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet/face_detection_yunet_2023mar.onnx".into(),
+            sha256: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4".into(),
             size_bytes: 232_589,
             tier: DeviceTier::Mobile,
         },
@@ -534,8 +534,8 @@ pub fn default_lightweight_models() -> Vec<DefaultModelSpec> {
             filename: "face_recognition_sface_2021dec.onnx".into(),
             runtime: "ort (ONNX)".into(),
             license: "Apache-2.0".into(),
-            download_url: "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx".into(),
-            sha256: String::new(),
+            download_url: "https://media.githubusercontent.com/media/opencv/opencv_zoo/ba91a3b91d00d76e86540d4013f944bd6b514e39/models/face_recognition_sface/face_recognition_sface_2021dec.onnx".into(),
+            sha256: "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79".into(),
             size_bytes: 38_696_353,
             tier: DeviceTier::Mobile,
         },
@@ -547,8 +547,8 @@ pub fn default_lightweight_models() -> Vec<DefaultModelSpec> {
             filename: "plate_rtdetr.onnx".into(),
             runtime: "ort (ONNX)".into(),
             license: "Apache-2.0".into(),
-            download_url: "https://huggingface.co/Topurrra/rtdetr-license-plate-detection-onnx/resolve/main/plate_rtdetr.onnx".into(),
-            sha256: String::new(),
+            download_url: "https://huggingface.co/Topurrra/rtdetr-license-plate-detection-onnx/resolve/aecb24a78e31cea03f59b83156d55dde84f20d94/plate_rtdetr.onnx".into(),
+            sha256: "50f9bf9d7eaa97ade59063ba608107203d0575a84c0fb27e0ebf3bab6f594366".into(),
             size_bytes: 80_671_879,
             tier: DeviceTier::Desktop,
         },
@@ -560,8 +560,8 @@ pub fn default_lightweight_models() -> Vec<DefaultModelSpec> {
             filename: "ch_PP-OCRv4_det_infer.onnx".into(),
             runtime: "ort (ONNX)".into(),
             license: "Apache-2.0".into(),
-            download_url: "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx".into(),
-            sha256: String::new(),
+            download_url: "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx".into(),
+            sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9".into(),
             size_bytes: 4_745_517,
             tier: DeviceTier::Mobile,
         },
@@ -573,8 +573,8 @@ pub fn default_lightweight_models() -> Vec<DefaultModelSpec> {
             filename: "en_PP-OCRv3_rec_infer.onnx".into(),
             runtime: "ort (ONNX)".into(),
             license: "Apache-2.0".into(),
-            download_url: "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv3/en_PP-OCRv3_rec_infer.onnx".into(),
-            sha256: String::new(),
+            download_url: "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv3/en_PP-OCRv3_rec_infer.onnx".into(),
+            sha256: "ef7abd8bd3629ae57ea2c28b425c1bd258a871b93fd2fe7c433946ade9b5d9ea".into(),
             size_bytes: 8_967_018,
             tier: DeviceTier::Mobile,
         },
@@ -689,5 +689,39 @@ mod tests {
             project.allow_cloud_or_telemetry(),
             Err(DomainError::NdaPrivacyBlocked)
         ));
+    }
+
+    #[test]
+    fn default_models_are_pinned_and_hashed() {
+        let models = default_lightweight_models();
+        assert!(!models.is_empty());
+        for spec in &models {
+            assert_eq!(
+                spec.sha256.len(),
+                64,
+                "{} must have a 64-char sha256",
+                spec.id
+            );
+            assert!(
+                spec.sha256
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                "{} sha256 must be lowercase hex",
+                spec.id
+            );
+            assert!(spec.size_bytes > 0, "{} must declare size_bytes", spec.id);
+            let url = &spec.download_url;
+            assert!(url.starts_with("https://"), "{} url must be https", spec.id);
+            for moving in ["/main/", "/master/", "resolve/main"] {
+                assert!(
+                    !url.contains(moving),
+                    "{} url must be pinned to an immutable revision, found {moving:?} in {url}",
+                    spec.id
+                );
+            }
+        }
+        for artifact in default_model_manifest(0).models {
+            assert_eq!(artifact.sha256.len(), 64);
+        }
     }
 }

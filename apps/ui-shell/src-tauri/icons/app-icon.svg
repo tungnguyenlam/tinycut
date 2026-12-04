@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- TinyCut app icon source. Regenerate all platform icons with:
+       cargo tauri icon icons/app-icon.png   (after: rsvg-convert -w 1024 -h 1024 icons/app-icon.svg -o icons/app-icon.png) -->
+  <defs>
+    <linearGradient id="bg" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="rgb(42,154,255)"/>
+      <stop offset="1" stop-color="rgb(0,102,230)"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#gloss)"/>
+  <g transform="translate(512 512) scale(21) translate(-13.5 -12)"
+     fill="#ffffff" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6 4l12 8-12 8V4z"/>
+    <line x1="21" y1="5" x2="21" y2="19" fill="none"/>
+  </g>
+</svg>

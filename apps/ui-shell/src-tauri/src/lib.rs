@@ -107,6 +107,15 @@ fn resolve_app_data_dir(tauri_data_dir: Option<PathBuf>) -> PathBuf {
     PathBuf::from(home).join(".tinycut")
 }
 
+/// Grants the WebView asset protocol read access to exactly one media file.
+/// The static `assetProtocol.scope` in `tauri.conf.json` is empty, so the WebView can only
+/// stream files the user explicitly opened (or the app's own proxy cache).
+fn allow_asset_file(app: &tauri::AppHandle, path: &Path) {
+    if path.is_file() {
+        let _ = app.asset_protocol_scope().allow_file(path);
+    }
+}
+
 fn open_store_in(base_dir: &Path) -> Result<SqliteStore, String> {
     std::fs::create_dir_all(base_dir).map_err(|e| e.to_string())?;
     SqliteStore::open(base_dir.join("tinycut.sqlite")).map_err(|e| e.to_string())
@@ -160,8 +169,20 @@ async fn pick_save_path(
 
 #[tauri::command]
 #[specta::specta]
-fn get_bundled_demo_path() -> Option<String> {
+fn get_bundled_demo_path(app: tauri::AppHandle) -> Option<String> {
+    let found = find_demo_path(app.path().resource_dir().ok());
+    if let Some(p) = found.as_deref() {
+        allow_asset_file(&app, Path::new(p));
+    }
+    found
+}
+
+fn find_demo_path(resource_dir: Option<PathBuf>) -> Option<String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    // Packaged app: bundled via `bundle.resources` in tauri.conf.json.
+    if let Some(dir) = resource_dir {
+        candidates.push(dir.join("demo/tinycut_demo.mp4"));
+    }
     // Development repo layout: apps/ui-shell/src-tauri/../../../demo/tinycut_demo.mp4
     let manifest_demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../demo/tinycut_demo.mp4");
     candidates.push(manifest_demo);
@@ -195,6 +216,7 @@ fn probe_media(state: State<'_, AppState>, path: String) -> Result<MediaRef, Str
 #[tauri::command]
 #[specta::specta]
 fn open_project_from_path(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     path: String,
     is_nda_private: bool,
@@ -211,6 +233,7 @@ fn open_project_from_path(
         .canonicalize()
         .unwrap_or_else(|_| path_obj.to_path_buf());
     let canonical_str = canonical.display().to_string();
+    allow_asset_file(&app, &canonical);
 
     let mut media = state
         .media
@@ -262,8 +285,15 @@ fn open_project_from_path(
 
 #[tauri::command]
 #[specta::specta]
-fn list_recent_projects(state: State<'_, AppState>) -> Result<Vec<Project>, String> {
-    state.store.list_projects().map_err(|e| e.to_string())
+fn list_recent_projects(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<Project>, String> {
+    let projects = state.store.list_projects().map_err(|e| e.to_string())?;
+    for project in &projects {
+        allow_asset_file(&app, Path::new(&project.media.path));
+    }
+    Ok(projects)
 }
 
 #[tauri::command]
@@ -1316,7 +1346,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir().ok();
-            app.manage(AppState::new(data_dir));
+            let state = AppState::new(data_dir);
+            let _ = std::fs::create_dir_all(&state.proxy_cache_dir);
+            let _ = app
+                .asset_protocol_scope()
+                .allow_directory(&state.proxy_cache_dir, true);
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(builder.invoke_handler())
@@ -1420,7 +1455,7 @@ mod tests {
 
     #[test]
     fn finds_bundled_demo_video_in_repo() {
-        let demo = get_bundled_demo_path();
+        let demo = find_demo_path(None);
         assert!(
             demo.as_deref().is_some_and(|p| p.ends_with("tinycut_demo.mp4")),
             "expected demo/tinycut_demo.mp4 to be discoverable, got {demo:?}"

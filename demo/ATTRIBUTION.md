@@ -2,7 +2,7 @@
 
 [`tinycut_demo.mp4`](./tinycut_demo.mp4) (`45.0s`, `1280×720`, `30 fps`, H.264 + AAC) is a stitched composite demo created exclusively from English-language YouTube videos published under the **Creative Commons Attribution license (CC BY — reuse allowed)**.
 
-> **Note:** TinyCut's source code is dual-licensed under `MIT OR Apache-2.0` (see [`Cargo.toml`](../Cargo.toml)). The composite demo media file [`tinycut_demo.mp4`](./tinycut_demo.mp4) is licensed under **CC BY** per the upstream creators listed below; any redistribution of `tinycut_demo.mp4` must preserve this attribution.
+> **Note:** TinyCut's source code is licensed under `AGPL-3.0-or-later` (see [`LICENSE`](../LICENSE)). The composite demo media file [`tinycut_demo.mp4`](./tinycut_demo.mp4) is licensed under **CC BY** per the upstream creators listed below; any redistribution of `tinycut_demo.mp4` must preserve this attribution.
 
 ---
 

@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TinyCut",
   "version": "0.1.0",
-  "identifier": "com.tinycut.app",
+  "identifier": "com.tinycut.studio",
   "build": {
     "beforeDevCommand": "pnpm --dir ../ui-web dev",
     "devUrl": "http://localhost:1420",
@@ -22,15 +22,57 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' asset: http://asset.localhost; media-src 'self' asset: http://asset.localhost blob:; img-src 'self' asset: http://asset.localhost data: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
+      "csp": "default-src 'self' asset: http://asset.localhost; media-src 'self' asset: http://asset.localhost blob:; img-src 'self' asset: http://asset.localhost data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
       "assetProtocol": {
         "enable": true,
-        "scope": ["$HOME/**", "$VIDEO/**", "$DESKTOP/**", "$DOWNLOAD/**", "$APPDATA/**", "$APPLOCALDATA/**"]
+        "scope": []
       }
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all"
+    "targets": "all",
+    "publisher": "TinyCut",
+    "copyright": "Copyright © 2026 TinyCut contributors. Licensed under AGPL-3.0-or-later.",
+    "license": "AGPL-3.0-or-later",
+    "licenseFile": "../../../LICENSE",
+    "category": "Video",
+    "shortDescription": "Local-first AI subtitles, smart cuts, and privacy redaction for creators",
+    "longDescription": "TinyCut runs speech-to-text, subtitle cleanup, silence and retake cuts, and face / license-plate / on-screen PII redaction entirely on your device, then exports to SRT, ASS, FCPXML, Premiere XML, DaVinci EDL, or a finished MP4.",
+    "homepage": "https://github.com/tungnguyenlam/tinycut",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../../../demo/tinycut_demo.mp4": "demo/tinycut_demo.mp4",
+      "../../../demo/ATTRIBUTION.md": "demo/ATTRIBUTION.md",
+      "../../../LICENSE": "LICENSE"
+    },
+    "createUpdaterArtifacts": true,
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "hardenedRuntime": true,
+      "entitlements": "entitlements.plist"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" }
+    },
+    "linux": {
+      "deb": { "section": "video" },
+      "rpm": { "release": "1" }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUzNDcwODQ0MEEyREM5MTMKUldRVHlTMEtSQWhINDE5cnpuWFhLU2lQWUJJRHg1OTJnQnZzWkYyOUYyMGphK3oyd2RKdzVzSkkK",
+      "endpoints": [
+        "https://github.com/tungnguyenlam/tinycut/releases/latest/download/latest.json"
+      ],
+      "windows": { "installMode": "passive" }
+    }
   }
 }
