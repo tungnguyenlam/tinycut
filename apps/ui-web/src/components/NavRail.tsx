@@ -29,6 +29,7 @@ export const NavRail: Component = () => {
             }
             title="Media & Projects (Ctrl/⌘+O)"
             aria-label="Media & Projects"
+            aria-current={state.mode() === "media" ? "page" : undefined}
             onClick={() => state.setMode("media")}
           >
             <IconMedia />
@@ -42,6 +43,7 @@ export const NavRail: Component = () => {
             }
             title={`Subtitles & 3-Way Diff (${segCount()})`}
             aria-label="Subtitles & 3-Way Diff"
+            aria-current={state.mode() === "subtitles" ? "page" : undefined}
             onClick={() => state.setMode("subtitles")}
           >
             <IconSubtitles />
@@ -58,6 +60,7 @@ export const NavRail: Component = () => {
             }
             title={`Visual Privacy Shield (${activeTracks()} active)`}
             aria-label="Visual Privacy Shield"
+            aria-current={state.mode() === "shield" ? "page" : undefined}
             onClick={() => state.setMode("shield")}
           >
             <IconShield />
@@ -76,6 +79,7 @@ export const NavRail: Component = () => {
             }
             title={`Personal Glossary (${glossCount()})`}
             aria-label="Personal Glossary"
+            aria-current={state.mode() === "glossary" ? "page" : undefined}
             onClick={() => state.setMode("glossary")}
           >
             <IconGlossary />
@@ -94,6 +98,7 @@ export const NavRail: Component = () => {
             }
             title="Settings (Ctrl/⌘+,)"
             aria-label="Settings"
+            aria-current={state.mode() === "settings" ? "page" : undefined}
             onClick={() => {
               state.closeOverlays();
               state.setMode(

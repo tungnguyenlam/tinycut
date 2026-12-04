@@ -9,7 +9,8 @@ import {
   msToFrame,
 } from "../domainExt";
 import { sampleTracks, sampleTrackVerdicts, useStudio } from "../state";
-import { IconClose, IconEdit, IconPlus } from "./Icons";
+import { EmptyState } from "./EmptyState";
+import { IconClose, IconEdit, IconPlus, IconShield } from "./Icons";
 import { ManualEditBanner } from "./ManualEditBanner";
 
 const BLUR_STYLES: [BlurStyle, string][] = [
@@ -622,6 +623,25 @@ export const ShieldInspector: Component = () => {
 
         {/* 5. Flat Track List Rows */}
         <div class="tc-insp-body--list">
+          <Show
+            when={tracks().length > 0}
+            fallback={
+              <EmptyState
+                icon={<IconShield />}
+                title="Nothing detected yet"
+                hint="Run an on-device Privacy Shield scan to find faces, license plates, and screen PII, or draw a mask manually."
+                action={
+                  <button
+                    class="tc-btn tc-btn--primary"
+                    disabled={busy()}
+                    onClick={() => void onScan()}
+                  >
+                    Detect Privacy Tracks
+                  </button>
+                }
+              />
+            }
+          >
           <For each={tracks()}>
             {(track) => {
               const tid = track.track_id;
@@ -946,6 +966,7 @@ export const ShieldInspector: Component = () => {
               );
             }}
           </For>
+          </Show>
         </div>
       </div>
     </>

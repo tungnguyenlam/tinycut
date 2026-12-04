@@ -3138,6 +3138,113 @@ textarea:focus-visible {
   gap: var(--s2);
 }
 
+/* ==========================================================================
+   Designed Empty States (Inspector list bodies)
+   ========================================================================== */
+.tc-empty {
+  margin: auto;
+  padding: var(--s5) var(--s4);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--s2);
+  max-width: 280px;
+}
+
+.tc-empty__icon {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--r-lg);
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: var(--accent-tint);
+  margin-bottom: var(--s1);
+}
+
+.tc-empty__title {
+  font-size: var(--t-md);
+  font-weight: 600;
+  color: var(--fg-1);
+}
+
+.tc-empty__hint {
+  font-size: var(--t-xs);
+  line-height: 1.5;
+  color: var(--fg-3);
+}
+
+.tc-empty__action {
+  margin-top: var(--s2);
+}
+
+/* ==========================================================================
+   Entrance Motion & Accessibility Polish
+   ========================================================================== */
+@keyframes tc-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes tc-sheet-in {
+  from { opacity: 0; transform: translate(-50%, calc(-50% + 10px)) scale(0.985); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+
+@keyframes tc-popover-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes tc-toast-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.tc-backdrop {
+  animation: tc-fade-in 140ms ease-out;
+}
+
+.tc-sheet {
+  animation: tc-sheet-in 180ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.tc-popover {
+  animation: tc-popover-in 130ms ease-out;
+}
+
+.tc-toast {
+  animation: tc-toast-in 170ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+/* Tactile press + hover feedback on switches */
+.tc-switch:hover {
+  border-color: var(--stroke-strong);
+}
+
+.tc-switch--on:hover {
+  border-color: var(--accent-hover);
+}
+
+.tc-btn--primary:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.tc-rail__btn:active {
+  transform: scale(0.94);
+}
+
+/* Respect users who ask the OS to reduce motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 /* Subtitle style color swatch (Export drawer ASS typography) */
 .tc-color-swatch {
   display: inline-flex;

@@ -435,6 +435,12 @@ export function createStudioState() {
       const next = [...prev, { id, severity, message }];
       return next.length > 3 ? next.slice(next.length - 3) : next;
     });
+    // Auto-dismiss toasts so they never pile up over the workspace.
+    // Errors linger longer; dismissToast() also removes any stale timer entry.
+    const ttlMs = severity === "error" ? 8000 : severity === "warning" ? 6000 : 4000;
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, ttlMs);
   }
 
   function applySettingsToLiveSession(s: StudioSettings): void {

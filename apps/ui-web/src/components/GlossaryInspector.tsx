@@ -1,7 +1,15 @@
 import { For, Show, createMemo, createSignal, type Component } from "solid-js";
 import { commands, isTauriRuntime } from "../bridge";
 import { useStudio } from "../state";
-import { IconCheck, IconClose, IconEdit, IconPlus, IconSearch } from "./Icons";
+import {
+  IconCheck,
+  IconClose,
+  IconEdit,
+  IconGlossary,
+  IconPlus,
+  IconSearch,
+} from "./Icons";
+import { EmptyState } from "./EmptyState";
 import { ManualEditBanner } from "./ManualEditBanner";
 
 export const GlossaryInspector: Component = () => {
@@ -220,6 +228,34 @@ export const GlossaryInspector: Component = () => {
         </div>
 
         <div class="tc-insp-body--list">
+          <Show
+            when={filtered().length > 0}
+            fallback={
+              <EmptyState
+                icon={<IconGlossary />}
+                title={
+                  state.glossary().length === 0
+                    ? "No glossary terms yet"
+                    : "No terms match the search"
+                }
+                hint={
+                  state.glossary().length === 0
+                    ? "Map how you actually speak to how it should appear on screen — terms are applied locally during subtitle cleanup."
+                    : "Try a shorter search, or clear it to see all saved terms."
+                }
+                action={
+                  state.glossary().length > 0 ? (
+                    <button
+                      class="tc-btn"
+                      onClick={() => setSearch("")}
+                    >
+                      Clear search
+                    </button>
+                  ) : undefined
+                }
+              />
+            }
+          >
           <For each={filtered()}>
             {(entry) => {
               const rowKey = () => entry.spoken_variant.toLowerCase();
@@ -353,6 +389,7 @@ export const GlossaryInspector: Component = () => {
               );
             }}
           </For>
+          </Show>
         </div>
       </div>
     </>

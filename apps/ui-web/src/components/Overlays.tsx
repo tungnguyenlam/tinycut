@@ -48,7 +48,7 @@ export const StatusBar: Component = () => {
 
   return (
     <footer class="tc-status">
-      <div class="tc-status__group">
+      <div class="tc-status__group" role="status" aria-live="polite">
         <Show
           when={activeJob()}
           fallback={
@@ -102,7 +102,7 @@ export const ToastStack: Component = () => {
 
   return (
     <Show when={state.toasts().length > 0}>
-      <div class="tc-toasts">
+      <div class="tc-toasts" role="status" aria-live="polite">
         <For each={state.toasts()}>
           {(t) => (
             <div class="tc-toast tc-glass-thick">
@@ -114,6 +114,8 @@ export const ToastStack: Component = () => {
               <span>{t.message}</span>
               <button
                 class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                title="Dismiss notification"
+                aria-label="Dismiss notification"
                 onClick={() => state.dismissToast(t.id)}
               >
                 <IconClose />

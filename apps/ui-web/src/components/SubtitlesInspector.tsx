@@ -28,8 +28,10 @@ import {
   IconScissors,
   IconSearch,
   IconSparkle,
+  IconSubtitles,
   IconVolumeOff,
 } from "./Icons";
+import { EmptyState } from "./EmptyState";
 import { ManualEditBanner } from "./ManualEditBanner";
 
 /**
@@ -619,6 +621,46 @@ export const SubtitlesInspector: Component = () => {
       </div>
 
       <div class="tc-insp-body tc-insp-body--list">
+        <Show
+          when={visibleSegmentIds().length > 0}
+          fallback={
+            <EmptyState
+              icon={<IconSubtitles />}
+              title={
+                segments().length === 0
+                  ? "No transcript yet"
+                  : "No subtitles match the current filters"
+              }
+              hint={
+                segments().length === 0
+                  ? "Transcribe the open media locally to generate clean, glossary-aware subtitles."
+                  : "Try clearing the search box or the PII-only filter to see all lines again."
+              }
+              action={
+                segments().length === 0 ? (
+                  <button
+                    class="tc-btn tc-btn--primary"
+                    disabled={busy()}
+                    onClick={() => void onTranscribe()}
+                  >
+                    <IconSparkle />
+                    Transcribe & Clean
+                  </button>
+                ) : (
+                  <button
+                    class="tc-btn"
+                    onClick={() => {
+                      state.setSubFilter("");
+                      state.setSubOnlyPii(false);
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                )
+              }
+            />
+          }
+        >
         <For each={visibleSegmentIds()}>
           {(segId) => {
             const entry = createMemo(() => segmentLookup().get(segId));
@@ -1350,6 +1392,7 @@ export const SubtitlesInspector: Component = () => {
             );
           }}
         </For>
+        </Show>
       </div>
     </>
   );

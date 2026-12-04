@@ -859,7 +859,10 @@ export function prepareExportTranscript(
 
 /** Converts `#RRGGBB` / `#RGB` to ASS `&HAABBGGRR`, falling back to opaque black. */
 export function hexToAssColor(raw: string): string {
-  const hex = raw.trim().replace(/^#/, "");
+  const hex = raw
+    .trim()
+    .replace(/^#/, "")
+    .toUpperCase();
   const full =
     /^[0-9a-fA-F]{6}$/.test(hex)
       ? hex
@@ -893,7 +896,11 @@ export function renderExportLocal(
         shadow: 1,
         margin_v: 48,
       };
-      const font = (s.font_name || "Inter").replace(/[,{}\r\n]/g, " ").slice(0, 64);
+      const font = (s.font_name || "Inter")
+        .replace(/[,{}\r\n]/g, " ")
+        .replace(/\s{2,}/g, " ")
+        .trim()
+        .slice(0, 64);
       const size = Math.max(12, Math.min(288, Math.round(s.font_size)));
       let out =
         "[Script Info]\nTitle: TinyCut Subtitles\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n" +
