@@ -5,6 +5,7 @@ import {
   clampSeekMs,
   computeThreeWayDiff,
   computeVideoContentRect,
+  deleteTranscriptSegment,
   detectSpokenPii,
   hexToAssColor,
   interpolateTrackAt,
@@ -522,6 +523,46 @@ test("mergeTranscriptSegments joins text, raw ASR, timings, and LLM draft semant
     { ...nxt, llm_draft: null }
   );
   assert.equal(noDraft.llm_draft, null);
+});
+
+test("deleteTranscriptSegment removes one line and hands selection to the next", () => {
+  const seg = (id: string) => ({
+    id,
+    start_ms: 0,
+    end_ms: 1000,
+    raw_asr: id,
+    llm_draft: null,
+    text: id,
+    speaker: null,
+    words: [],
+  });
+  const segments = [seg("a"), seg("b"), seg("c")];
+
+  // Middle line: selection moves to the next one.
+  const mid = deleteTranscriptSegment(segments, "b");
+  assert.ok(mid);
+  assert.deepEqual(
+    mid.segments.map((s) => s.id),
+    ["a", "c"]
+  );
+  assert.equal(mid.nextSelectedId, "c");
+
+  // Last line: selection falls back to the previous one.
+  const last = deleteTranscriptSegment(segments, "c");
+  assert.ok(last);
+  assert.equal(last.nextSelectedId, "b");
+
+  // Only line: nothing left to select.
+  const solo = deleteTranscriptSegment([seg("a")], "a");
+  assert.ok(solo);
+  assert.deepEqual(solo.segments, []);
+  assert.equal(solo.nextSelectedId, null);
+
+  // Unknown id: no-op.
+  assert.equal(deleteTranscriptSegment(segments, "zzz"), null);
+
+  // Original list is never mutated.
+  assert.equal(segments.length, 3);
 });
 
 test("normalizeStudioSettings sanitizes persisted subtitle styles", () => {

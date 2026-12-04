@@ -30,6 +30,7 @@ import {
 } from "./demoAnnotations";
 import {
   defaultLightweightModels,
+  deleteTranscriptSegment,
   frameToMs,
   scrubPiiLocal,
 } from "./domainExt";
@@ -726,6 +727,61 @@ export function createStudioState() {
     notify("info", `Marked Track #${trackId} as Not PII`);
   }
 
+  /**
+   * Deletes one transcript line with the same semantics as the inspector's Delete
+   * button: undo snapshot, beep/spoken-PII cleanup, selection handoff to the next
+   * (or previous) line, and an opt-in false-label correction for machine lines.
+   */
+  function deleteSegmentById(segmentId: string): boolean {
+    const cur = transcript().segments.find((s) => s.id === segmentId);
+    if (!cur) return false;
+    pushUndo();
+    if (beepedSegments().has(segmentId)) {
+      const nextBeep = new Set(beepedSegments());
+      nextBeep.delete(segmentId);
+      setBeepedSegments(nextBeep);
+    }
+    setSpokenPiiOverrides((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, segmentId)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[segmentId];
+      return next;
+    });
+    const removal = deleteTranscriptSegment(transcript().segments, segmentId);
+    if (removal) {
+      setTranscript((tr) => ({
+        ...tr,
+        segments: removal.segments,
+      }));
+    }
+    if (selectedSegmentId() === segmentId) {
+      setSelectedSegmentId(removal?.nextSelectedId ?? null);
+    }
+    const manualEdit = subtitlesManualEdit();
+    const machineLine = cur.raw_asr.trim().length > 0;
+    if (machineLine) {
+      recordLabelCorrection({
+        feature: "subtitles",
+        correction: "false_label",
+        machine_label: "asr_segment",
+        user_label: null,
+        machine_text: cur.raw_asr,
+        machine_start_ms: cur.start_ms,
+        machine_end_ms: cur.end_ms,
+        model_version: transcript().asr_model_version,
+      });
+    }
+    notify(
+      "warning",
+      manualEdit && machineLine
+        ? "Marked false subtitle & removed — Ctrl/⌘+Z to undo"
+        : "Deleted segment — Ctrl/⌘+Z to undo"
+    );
+    return true;
+  }
+
   function toggleFaceWhitelist(trackId: number, label = "Host"): void {
     const targetTrack = tracks().find(
       (t) => t.track_id === trackId && t.kind === "face"
@@ -1333,6 +1389,7 @@ export function createStudioState() {
     togglePlay,
     toggleTheme,
     toggleFaceWhitelist,
+    deleteSegmentById,
     removeWhitelistedFace,
     closeOverlays,
     loadDemo,

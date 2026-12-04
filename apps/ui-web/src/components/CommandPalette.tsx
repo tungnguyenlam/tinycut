@@ -165,6 +165,22 @@ function buildCommands(state: StudioState): PaletteCommand[] {
         state.redo();
       },
     },
+    {
+      id: "delete-selected-subtitle",
+      title: "Delete selected subtitle line",
+      keywords: "remove delete caption segment transcript backspace",
+      section: "Edit",
+      hint: "Del",
+      run: () => {
+        state.closeOverlays();
+        const selId = state.selectedSegmentId();
+        if (selId) {
+          state.deleteSegmentById(selId);
+        } else {
+          state.notify("info", "Select a subtitle line to delete it");
+        }
+      },
+    },
 
     // Playback
     {

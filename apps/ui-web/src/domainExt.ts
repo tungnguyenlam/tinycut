@@ -312,6 +312,31 @@ export function mergeTranscriptSegments(
   };
 }
 
+export interface DeleteTranscriptSegmentResult {
+  segments: TranscriptSegment[];
+  /** Which line should become selected after the removal (next, else previous). */
+  nextSelectedId: string | null;
+}
+
+/**
+ * Removes one line from the transcript, mirroring the inspector's Delete button:
+ * the line after the removed one becomes selected, falling back to the line
+ * before it (or null when the list ends up empty / the id is unknown).
+ */
+export function deleteTranscriptSegment(
+  segments: TranscriptSegment[],
+  segmentId: string
+): DeleteTranscriptSegmentResult | null {
+  const targetIdx = segments.findIndex((s) => s.id === segmentId);
+  if (targetIdx < 0) return null;
+  const nextSelectedId =
+    segments[targetIdx + 1]?.id ?? segments[targetIdx - 1]?.id ?? null;
+  return {
+    segments: segments.filter((s) => s.id !== segmentId),
+    nextSelectedId,
+  };
+}
+
 // ============================================================================
 // 3-Way Word Diff (Raw ASR -> LLM Draft -> User Final) + Glossary Candidates
 // ============================================================================

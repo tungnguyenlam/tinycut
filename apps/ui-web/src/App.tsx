@@ -426,6 +426,15 @@ const StudioWorkspace: Component = () => {
         evt.preventDefault();
         const dur = Math.max(1, state.project().media.duration_ms);
         state.seekMs(key === "Home" ? 0 : dur);
+      } else if (key === "Delete" || key === "Backspace") {
+        // Delete the selected subtitle line (NLE-style Delete affordance).
+        const selId = state.selectedSegmentId();
+        if (!selId) {
+          state.notify("info", "Select a subtitle line to delete it");
+          return;
+        }
+        evt.preventDefault();
+        state.deleteSegmentById(selId);
       }
     };
 
