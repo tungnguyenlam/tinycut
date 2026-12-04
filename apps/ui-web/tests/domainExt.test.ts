@@ -7,6 +7,8 @@ import {
   detectSpokenPii,
   hexToAssColor,
   interpolateTrackAt,
+  mergeTranscriptSegments,
+  splitTranscriptSegment,
   prepareExportTranscript,
   remapTranscriptForCuts,
   renderExportLocal,
@@ -421,6 +423,103 @@ test("subtitleStyleBinding maps settings onto the Rust DTO", () => {
     shadow: 1,
     margin_v: 48,
   });
+});
+
+test("splitTranscriptSegment halves text, raw ASR, word timings, and duration at the midpoint", () => {
+  const seg = {
+    id: "seg-1",
+    start_ms: 1000,
+    end_ms: 3000,
+    raw_asr: "clawed code is fun",
+    llm_draft: "Claude Code is fun",
+    text: "Claude Code is super fun",
+    speaker: "Host",
+    words: [
+      { word: "Claude", start_ms: 1000, end_ms: 1400, confidence: 0.9 },
+      { word: "Code", start_ms: 1400, end_ms: 1800, confidence: 0.9 },
+      { word: "is", start_ms: 1800, end_ms: 2100, confidence: 0.8 },
+      { word: "super", start_ms: 2100, end_ms: 2500, confidence: 0.8 },
+      { word: "fun", start_ms: 2500, end_ms: 3000, confidence: 0.9 },
+    ],
+  };
+
+  const parts = splitTranscriptSegment(seg, "seg-2");
+  assert.ok(parts);
+  assert.equal(parts.left.text, "Claude Code");
+  assert.equal(parts.right.text, "is super fun");
+  assert.equal(parts.left.raw_asr, "clawed code");
+  assert.equal(parts.right.raw_asr, "is fun");
+  // Timing splits at the segment midpoint; left keeps speaker, right gets a fresh id and no LLM draft.
+  assert.equal(parts.left.start_ms, 1000);
+  assert.equal(parts.left.end_ms, 2000);
+  assert.equal(parts.right.start_ms, 2000);
+  assert.equal(parts.right.end_ms, 3000);
+  assert.equal(parts.left.speaker, "Host");
+  assert.equal(parts.right.id, "seg-2");
+  assert.equal(parts.right.llm_draft, null);
+  // Word timings redistribute by the time midpoint (2000 ms), not the word midpoint.
+  assert.deepEqual(
+    parts.left.words.map((w) => w.word),
+    ["Claude", "Code", "is"]
+  );
+  assert.deepEqual(
+    parts.right.words.map((w) => w.word),
+    ["super", "fun"]
+  );
+
+  // Single-word lines cannot be split.
+  assert.equal(
+    splitTranscriptSegment({ ...seg, text: "Hello", raw_asr: "hello" }, "x"),
+    null
+  );
+  assert.equal(
+    splitTranscriptSegment({ ...seg, text: "", raw_asr: "" }, "x"),
+    null
+  );
+});
+
+test("mergeTranscriptSegments joins text, raw ASR, timings, and LLM draft semantics", () => {
+  const cur = {
+    id: "seg-1",
+    start_ms: 0,
+    end_ms: 2000,
+    raw_asr: "xin chao",
+    llm_draft: null,
+    text: "Xin chào",
+    speaker: "Host",
+    words: [{ word: "Xin", start_ms: 0, end_ms: 800, confidence: 0.98 }],
+  };
+  const nxt = {
+    id: "seg-2",
+    start_ms: 2000,
+    end_ms: 4000,
+    raw_asr: "ban co khoe khong",
+    llm_draft: "Bạn có khỏe không?",
+    text: "Bạn có khỏe không?",
+    speaker: null,
+    words: [{ word: "khỏe", start_ms: 2400, end_ms: 3000, confidence: 0.9 }],
+  };
+
+  const merged = mergeTranscriptSegments(cur, nxt);
+  assert.equal(merged.id, "seg-1");
+  assert.equal(merged.start_ms, 0);
+  assert.equal(merged.end_ms, 4000);
+  assert.equal(merged.text, "Xin chào Bạn có khỏe không?");
+  assert.equal(merged.raw_asr, "xin chao ban co khoe khong");
+  // An LLM draft survives whenever either side has one, preferring each side's draft.
+  assert.equal(merged.llm_draft, "Xin chào Bạn có khỏe không?");
+  assert.equal(merged.speaker, "Host");
+  assert.deepEqual(
+    merged.words.map((w) => w.word),
+    ["Xin", "khỏe"]
+  );
+
+  // Without any LLM drafts, the merged draft stays null.
+  const noDraft = mergeTranscriptSegments(
+    { ...cur, llm_draft: null },
+    { ...nxt, llm_draft: null }
+  );
+  assert.equal(noDraft.llm_draft, null);
 });
 
 test("normalizeStudioSettings sanitizes persisted subtitle styles", () => {

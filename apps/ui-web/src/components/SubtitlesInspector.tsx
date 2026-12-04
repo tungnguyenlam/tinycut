@@ -15,7 +15,9 @@ import {
   computeThreeWayDiff,
   countFillersInText,
   formatSegTime,
+  mergeTranscriptSegments,
   resolveSpokenPii,
+  splitTranscriptSegment,
   stripFillersText,
 } from "../domainExt";
 import { newUuid, sampleTranscript, useStudio } from "../state";
@@ -811,48 +813,14 @@ export const SubtitlesInspector: Component = () => {
                           onClick={(e) => {
                             e.stopPropagation();
                             const cur = seg();
-                            const words = cur.text.trim().split(/\s+/).filter(Boolean);
-                            if (words.length < 2) return;
+                            const parts = splitTranscriptSegment(cur, newUuid());
+                            if (!parts) return;
                             state.pushUndo();
-                            const mid = Math.floor(words.length / 2);
-                            const leftTxt = words.slice(0, mid).join(" ");
-                            const rightTxt = words.slice(mid).join(" ");
-                            const rawWords = cur.raw_asr.trim().split(/\s+/).filter(Boolean);
-                            const rawMid = Math.floor(rawWords.length / 2);
-                            const leftRaw =
-                              rawWords.length >= 2
-                                ? rawWords.slice(0, rawMid).join(" ")
-                                : cur.raw_asr;
-                            const rightRaw =
-                              rawWords.length >= 2
-                                ? rawWords.slice(rawMid).join(" ")
-                                : "";
-                            const midMs =
-                              cur.start_ms +
-                              Math.floor(Math.max(0, cur.end_ms - cur.start_ms) / 2);
-                            const leftWords = cur.words.filter((w) => w.start_ms < midMs);
-                            const rightWords = cur.words.filter((w) => w.start_ms >= midMs);
-                            const nextSeg: TranscriptSegment = {
-                              id: newUuid(),
-                              start_ms: midMs,
-                              end_ms: cur.end_ms,
-                              raw_asr: rightRaw,
-                              llm_draft: null,
-                              text: rightTxt,
-                              speaker: cur.speaker,
-                              words: rightWords,
-                            };
                             const targetIdx = idx();
                             state.setTranscript((tr) => {
                               const nextList = [...tr.segments];
-                              nextList[targetIdx] = {
-                                ...cur,
-                                end_ms: midMs,
-                                raw_asr: leftRaw,
-                                text: leftTxt,
-                                words: leftWords,
-                              };
-                              nextList.splice(targetIdx + 1, 0, nextSeg);
+                              nextList[targetIdx] = parts.left;
+                              nextList.splice(targetIdx + 1, 0, parts.right);
                               return { ...tr, segments: nextList };
                             });
                             state.notify("info", "Split subtitle segment");
@@ -882,18 +850,11 @@ export const SubtitlesInspector: Component = () => {
                                 const cur = nextList[targetIdx];
                                 const nxt = nextList[targetIdx + 1];
                                 if (!cur || !nxt) return tr;
-                                const mergedDraft =
-                                  cur.llm_draft || nxt.llm_draft
-                                    ? `${(cur.llm_draft ?? cur.text).trim()} ${(nxt.llm_draft ?? nxt.text).trim()}`.trim()
-                                    : null;
-                                nextList.splice(targetIdx, 2, {
-                                  ...cur,
-                                  end_ms: nxt.end_ms,
-                                  text: `${cur.text.trim()} ${nxt.text.trim()}`.trim(),
-                                  raw_asr: `${cur.raw_asr.trim()} ${nxt.raw_asr.trim()}`.trim(),
-                                  llm_draft: mergedDraft,
-                                  words: [...cur.words, ...nxt.words],
-                                });
+                                nextList.splice(
+                                  targetIdx,
+                                  2,
+                                  mergeTranscriptSegments(cur, nxt)
+                                );
                                 return { ...tr, segments: nextList };
                               });
                               state.notify("info", "Merged with next segment");

@@ -134,6 +134,8 @@ const SHORTCUTS: [string, string][] = [
   ["Play / Pause", "Space"],
   ["Reverse / Pause / Forward", "J / K / L"],
   ["Prev / Next Subtitle", "↑ / ↓"],
+  ["Split Selected Subtitle", "S"],
+  ["Merge Subtitle With Next", "X"],
   ["Toggle Inline Diff", "D"],
   ["Toggle Blur Masks", "M"],
   ["Whitelist Selected Face", "W"],
@@ -142,7 +144,9 @@ const SHORTCUTS: [string, string][] = [
   ["Switch Light / Dark", "⌘⇧L"],
   ["Save workspace to SQLite", "Ctrl/⌘+S"],
   ["Export", "⌘E"],
+  ["Open Media Library", "⌘O"],
   ["Open Settings", "⌘,"],
+  ["Keyboard Shortcuts", "?"],
   ["Undo / Redo", "⌘Z / ⌘⇧Z"],
   ["Close Sheet / Popover", "Esc"],
 ];

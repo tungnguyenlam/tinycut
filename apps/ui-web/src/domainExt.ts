@@ -7,6 +7,7 @@ import type {
   ShieldConfig,
   SubtitleStyle,
   Transcript,
+  TranscriptSegment,
 } from "./bindings";
 
 function pad2(n: number): string {
@@ -206,6 +207,84 @@ export function remapTranscriptForCuts(
   }
 
   return { ...transcript, segments };
+}
+
+// ============================================================================
+// Subtitle Line Split & Merge (shared by timeline buttons and keyboard shortcuts)
+// ============================================================================
+
+export interface SplitSegmentResult {
+  left: TranscriptSegment;
+  right: TranscriptSegment;
+}
+
+/**
+ * Splits a subtitle segment at its word midpoint, mirroring the Raw-ASR word split,
+ * word-timing redistribution, and midpoint timing used by the inspector's Split button.
+ * Returns `null` when the line has fewer than two words (nothing to split).
+ */
+export function splitTranscriptSegment(
+  seg: TranscriptSegment,
+  rightId: string
+): SplitSegmentResult | null {
+  const words = seg.text.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 2) return null;
+  const mid = Math.floor(words.length / 2);
+  const leftTxt = words.slice(0, mid).join(" ");
+  const rightTxt = words.slice(mid).join(" ");
+  const rawWords = seg.raw_asr.trim().split(/\s+/).filter(Boolean);
+  const rawMid = Math.floor(rawWords.length / 2);
+  const leftRaw =
+    rawWords.length >= 2 ? rawWords.slice(0, rawMid).join(" ") : seg.raw_asr;
+  const rightRaw =
+    rawWords.length >= 2 ? rawWords.slice(rawMid).join(" ") : "";
+  const midMs =
+    seg.start_ms +
+    Math.floor(Math.max(0, seg.end_ms - seg.start_ms) / 2);
+  const leftWords = seg.words.filter((w) => w.start_ms < midMs);
+  const rightWords = seg.words.filter((w) => w.start_ms >= midMs);
+  return {
+    left: {
+      ...seg,
+      end_ms: midMs,
+      raw_asr: leftRaw,
+      text: leftTxt,
+      words: leftWords,
+    },
+    right: {
+      id: rightId,
+      start_ms: midMs,
+      end_ms: seg.end_ms,
+      raw_asr: rightRaw,
+      llm_draft: null,
+      text: rightTxt,
+      speaker: seg.speaker,
+      words: rightWords,
+    },
+  };
+}
+
+/**
+ * Merges `next` into `cur`, mirroring the inspector's Merge button: the merged line keeps
+ * `cur`'s id and speaker, spans to `next.end_ms`, joins text/raw-ASR/word timings, and
+ * only preserves an LLM draft when one of the two lines has one.
+ */
+export function mergeTranscriptSegments(
+  cur: TranscriptSegment,
+  next: TranscriptSegment
+): TranscriptSegment {
+  const mergedDraft =
+    cur.llm_draft || next.llm_draft
+      ? `${(cur.llm_draft ?? cur.text).trim()} ${(next.llm_draft ?? next.text).trim()}`.trim()
+      : null;
+  return {
+    ...cur,
+    end_ms: next.end_ms,
+    text: `${cur.text.trim()} ${next.text.trim()}`.trim(),
+    raw_asr: `${cur.raw_asr.trim()} ${next.raw_asr.trim()}`.trim(),
+    llm_draft: mergedDraft,
+    words: [...cur.words, ...next.words],
+  };
 }
 
 // ============================================================================

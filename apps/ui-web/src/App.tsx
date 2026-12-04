@@ -15,6 +15,10 @@ import {
   listenFileDrop,
   listenJobProgress,
 } from "./bridge";
+import {
+  mergeTranscriptSegments,
+  splitTranscriptSegment,
+} from "./domainExt";
 import { CommandPalette } from "./components/CommandPalette";
 import { ExportDrawer } from "./components/ExportDrawer";
 import { FileDropOverlay } from "./components/FileDropOverlay";
@@ -28,7 +32,7 @@ import { Stage } from "./components/Stage";
 import { StudioBar } from "./components/StudioBar";
 import { SubtitlesInspector } from "./components/SubtitlesInspector";
 import { Timeline } from "./components/Timeline";
-import { StudioContext, createStudioState } from "./state";
+import { StudioContext, createStudioState, newUuid } from "./state";
 
 const StudioWorkspace: Component = () => {
   const state = createStudioState();
@@ -329,6 +333,62 @@ const StudioWorkspace: Component = () => {
         if (tid !== null) {
           state.markTrackNotPii(tid);
         }
+      } else if (lower === "s") {
+        // Split the selected subtitle line at its word midpoint (SPLIT, S).
+        const segs = state.transcript().segments;
+        const selId = state.selectedSegmentId();
+        const idx = selId ? segs.findIndex((s) => s.id === selId) : -1;
+        const cur = idx >= 0 ? segs[idx] : undefined;
+        if (!cur) {
+          state.notify("info", "Select a subtitle line first (S splits it)");
+          return;
+        }
+        const parts = splitTranscriptSegment(cur, newUuid());
+        if (!parts) {
+          state.notify("info", "Need at least two words to split a subtitle");
+          return;
+        }
+        state.pushUndo();
+        state.setTranscript((tr) => {
+          const nextList = [...tr.segments];
+          const at = nextList.findIndex((s) => s.id === cur.id);
+          if (at < 0) return tr;
+          nextList[at] = parts.left;
+          nextList.splice(at + 1, 0, parts.right);
+          return { ...tr, segments: nextList };
+        });
+        state.setSelectedSegmentId(cur.id);
+        state.notify("info", "Split subtitle segment (S) — Ctrl/⌘+Z to undo");
+      } else if (lower === "x") {
+        // Merge the selected subtitle line with the one below it (MERGE, X).
+        const segs = state.transcript().segments;
+        const selId = state.selectedSegmentId();
+        const idx = selId ? segs.findIndex((s) => s.id === selId) : -1;
+        const cur = idx >= 0 ? segs[idx] : undefined;
+        const nxt = idx >= 0 ? segs[idx + 1] : undefined;
+        if (!cur || !nxt) {
+          state.notify(
+            "info",
+            "Select a subtitle line (with one below) to merge (X)"
+          );
+          return;
+        }
+        state.pushUndo();
+        if (state.beepedSegments().has(nxt.id)) {
+          const nextBeep = new Set(state.beepedSegments());
+          nextBeep.delete(nxt.id);
+          nextBeep.add(cur.id);
+          state.setBeepedSegments(nextBeep);
+        }
+        state.setTranscript((tr) => {
+          const nextList = [...tr.segments];
+          const at = nextList.findIndex((s) => s.id === cur.id);
+          const below = nextList[at + 1];
+          if (at < 0 || !below || below.id !== nxt.id) return tr;
+          nextList.splice(at, 2, mergeTranscriptSegments(cur, nxt));
+          return { ...tr, segments: nextList };
+        });
+        state.notify("info", "Merged with next segment (X) — Ctrl/⌘+Z to undo");
       } else if (key === "ArrowUp" || key === "ArrowDown") {
         const segs = state.transcript().segments;
         if (segs.length === 0) return;
