@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   adjustTrackFrameRange,
+  clampSeekMs,
   computeThreeWayDiff,
   computeVideoContentRect,
   detectSpokenPii,
@@ -14,6 +15,7 @@ import {
   renderExportLocal,
   resolveSpokenPii,
   scrubPiiLocal,
+  stepFrameSeek,
 } from "../src/domainExt.ts";
 import {
   createDefaultStudioSettings,
@@ -546,4 +548,37 @@ test("normalizeStudioSettings sanitizes persisted subtitle styles", () => {
   assert.equal(normalized.subtitleStyle.outlineWidth, 0);
   assert.equal(normalized.subtitleStyle.shadow, 16);
   assert.equal(normalized.subtitleStyle.marginV, 1080);
+});
+
+test("clampSeekMs and stepFrameSeek drive NLE arrow-key transport", () => {
+  // clampSeekMs clamps to [0, duration] and rounds.
+  assert.equal(clampSeekMs(-500, 60_000), 0);
+  assert.equal(clampSeekMs(61_000, 60_000), 60_000);
+  assert.equal(clampSeekMs(1_234.6, 60_000), 1_235);
+  assert.equal(clampSeekMs(Number.NaN, 60_000), 0);
+  assert.equal(clampSeekMs(100, 0), 0);
+
+  // 30fps: ±1 frame steps land on exact frame boundaries.
+  const frameMs = 1000 / 30; // 33.333ms per frame
+  assert.equal(stepFrameSeek(5_000, 1, 30, 60_000), Math.round(151 * frameMs));
+  assert.equal(stepFrameSeek(5_000, -1, 30, 60_000), Math.round(149 * frameMs));
+
+  // Snaps mid-frame positions to the nearest boundary before stepping.
+  const snappedFwd = stepFrameSeek(5_000 + frameMs / 4, 1, 30, 60_000);
+  const snappedBack = stepFrameSeek(5_000 + frameMs / 4, -1, 30, 60_000);
+  assert.equal(snappedFwd, Math.round(151 * frameMs));
+  assert.equal(snappedBack, Math.round(149 * frameMs));
+
+  // Repeated forward steps never drift beyond one frame of the frame grid.
+  let pos = 0;
+  for (let i = 0; i < 100; i += 1) pos = stepFrameSeek(pos, 1, 30, 60_000);
+  assert.ok(Math.abs(pos - Math.round(100 * frameMs)) <= 1);
+
+  // Clamps at both ends of the timeline.
+  assert.equal(stepFrameSeek(0, -1, 30, 60_000), 0);
+  assert.equal(stepFrameSeek(60_000, 1, 29.97, 60_000), 60_000);
+
+  // 29.97fps NTSC stays frame-accurate across a second.
+  const ntsc30 = stepFrameSeek(0, 30, 29.97, 60_000);
+  assert.ok(Math.abs(ntsc30 - 1_000.89) <= 5);
 });

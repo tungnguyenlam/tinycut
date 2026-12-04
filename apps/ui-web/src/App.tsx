@@ -16,8 +16,10 @@ import {
   listenJobProgress,
 } from "./bridge";
 import {
+  clampSeekMs,
   mergeTranscriptSegments,
   splitTranscriptSegment,
+  stepFrameSeek,
 } from "./domainExt";
 import { CommandPalette } from "./components/CommandPalette";
 import { ExportDrawer } from "./components/ExportDrawer";
@@ -409,6 +411,21 @@ const StudioWorkspace: Component = () => {
           state.setSelectedSegmentId(seg.id);
           state.seekMs(seg.start_ms);
         }
+      } else if (key === "ArrowLeft" || key === "ArrowRight") {
+        // NLE-style transport: ±1s, or a single frame with Shift held.
+        evt.preventDefault();
+        const dir = key === "ArrowRight" ? 1 : -1;
+        const dur = Math.max(1, state.project().media.duration_ms);
+        const fps = Math.max(1, state.project().media.fps);
+        const target = evt.shiftKey
+          ? stepFrameSeek(state.currentMs(), dir, fps, dur)
+          : clampSeekMs(state.currentMs() + dir * 1_000, dur);
+        state.seekMs(target);
+      } else if (key === "Home" || key === "End") {
+        // Jump to the start / end of the timeline.
+        evt.preventDefault();
+        const dur = Math.max(1, state.project().media.duration_ms);
+        state.seekMs(key === "Home" ? 0 : dur);
       }
     };
 

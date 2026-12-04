@@ -53,6 +53,31 @@ export function frameToMs(frame: number, fps: number): number {
   return Math.round((Math.max(0, frame) / Math.max(1, fps)) * 1000);
 }
 
+/** Clamps a target seek position into the playable range `[0, durationMs]`. */
+export function clampSeekMs(targetMs: number, durationMs: number): number {
+  const dur = Math.max(0, durationMs);
+  if (!Number.isFinite(targetMs)) return 0;
+  return Math.max(0, Math.min(dur, Math.round(targetMs)));
+}
+
+/**
+ * Frame-accurate relative seek for ←/→ NLE transport shortcuts.
+ * Snaps the current position to its frame boundary, moves `frames` frames
+ * (negative to go backwards), and clamps to the playable range.
+ */
+export function stepFrameSeek(
+  currentMs: number,
+  frames: number,
+  fps: number,
+  durationMs: number
+): number {
+  // Snap to the *nearest* frame boundary (not floor), so repeated steps from a
+  // rounded millisecond position never stall on the same frame.
+  const snapped = Math.round((clampSeekMs(currentMs, durationMs) / 1000) * Math.max(1, fps));
+  const next = Math.max(0, snapped + Math.trunc(frames));
+  return clampSeekMs(frameToMs(next, fps), durationMs);
+}
+
 // ============================================================================
 // Aspect-Ratio-Aware Video Content Rect (object-fit: contain geometry)
 // ============================================================================
