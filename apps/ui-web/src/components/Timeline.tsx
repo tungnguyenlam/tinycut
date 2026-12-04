@@ -316,7 +316,8 @@ export const Timeline: Component = () => {
   let cutResizeDrag: {
     pointerId: number;
     index: number;
-    edge: "start" | "end";
+    edge: "start" | "end" | "move";
+    grabOffsetMs: number;
     origStart: number;
     origEnd: number;
     undoPushed: boolean;
@@ -1645,6 +1646,14 @@ export const Timeline: Component = () => {
                     state.setCutSpans((prev) =>
                       prev.map((c, j) => {
                         if (j !== drag.index) return c;
+                        if (drag.edge === "move") {
+                          const spanMs = drag.origEnd - drag.origStart;
+                          const ns = Math.max(
+                            0,
+                            Math.min(durMs() - spanMs, ms - drag.grabOffsetMs)
+                          );
+                          return { ...c, start_ms: ns, end_ms: ns + spanMs };
+                        }
                         if (drag.edge === "start") {
                           return {
                             ...c,
@@ -1743,11 +1752,17 @@ export const Timeline: Component = () => {
                       Math.max(0, (cut.end_ms - cut.start_ms) / 1000).toFixed(2);
                     const reasonText = () => cutReasonLabel(cut.reason);
                     const cutStyle = () => {
+                      const isMovingThisCut = () =>
+                        cutResizeDrag !== null &&
+                        cutResizeDrag.index === idx() &&
+                        cutResizeDrag.edge === "move";
                       const base = {
                         position: "absolute" as const,
                         left: `${leftPx().toFixed(1)}px`,
                         width: `${widthPx().toFixed(1)}px`,
-                        cursor: "pointer",
+                        cursor: state.autoCutManualEdit()
+                          ? isMovingThisCut() ? "grabbing" : "grab"
+                          : "pointer",
                         display: "flex",
                         "align-items": "flex-start",
                         "justify-content": "center",
@@ -1795,10 +1810,28 @@ export const Timeline: Component = () => {
                         }}
                         title={
                           state.autoCutManualEdit()
-                            ? `${reasonText()} · ${durSec()}s — Click to select & edit bounds or dismiss`
+                            ? `${reasonText()} · ${durSec()}s — Drag to move, click to select & edit bounds or dismiss`
                             : `${reasonText()} · ${durSec()}s (${cut.enabled ? "Cut active" : "Cut disabled"}) — Click to toggle cut`
                         }
-                        onPointerDown={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          if (e.button !== 0 || !state.autoCutManualEdit()) return;
+                          const i = idx();
+                          state.setSelectedCutIndex(i);
+                          cutResizeDrag = {
+                            pointerId: e.pointerId,
+                            index: i,
+                            edge: "move",
+                            grabOffsetMs:
+                              clientXToTimelineMs(e.clientX) - cut.start_ms,
+                            origStart: cut.start_ms,
+                            origEnd: cut.end_ms,
+                            undoPushed: false,
+                          };
+                          (e.currentTarget.closest(".tc-tl-lane--wav") as HTMLElement | null)?.setPointerCapture(
+                            e.pointerId
+                          );
+                        }}
                         onClick={(e) => {
                           e.stopPropagation();
                           const i = idx();
@@ -1839,6 +1872,7 @@ export const Timeline: Component = () => {
                                 pointerId: e.pointerId,
                                 index: i,
                                 edge: "start",
+                                grabOffsetMs: 0,
                                 origStart: cut.start_ms,
                                 origEnd: cut.end_ms,
                                 undoPushed: false,
@@ -1859,6 +1893,7 @@ export const Timeline: Component = () => {
                                 pointerId: e.pointerId,
                                 index: i,
                                 edge: "end",
+                                grabOffsetMs: 0,
                                 origStart: cut.start_ms,
                                 origEnd: cut.end_ms,
                                 undoPushed: false,
