@@ -1,9 +1,33 @@
-import type { AudioRedactMode, BlurStyle, ShieldConfig } from "./bindings";
+import type { AudioRedactMode, BlurStyle, ShieldConfig, SubtitleStyle } from "./bindings";
 import type { SpokenPiiDetectOptions } from "./domainExt";
 
 export type StageHudMode = "hover" | "always" | "hidden";
 export type StudioTheme = "light" | "dark";
 export type ExportFormat = "srt" | "ass" | "fcpxml" | "premiere_xml" | "edl";
+
+/** Creator-configurable subtitle typography persisted with Studio settings. */
+export interface SubtitleStyleSettings {
+  fontName: string;
+  /** Font size in px at 1080p (clamped 12–288 by normalize). */
+  fontSize: number;
+  /** `#RRGGBB` fill color. */
+  primaryColor: string;
+  /** `#RRGGBB` stroke color. */
+  outlineColor: string;
+  bold: boolean;
+  /** Outline stroke width 0–16. */
+  outlineWidth: number;
+  /** Drop shadow depth 0–16. */
+  shadow: number;
+  /** Bottom margin in px at 1080p (0–1080). */
+  marginV: number;
+}
+
+export interface SubtitleStylePreset {
+  id: string;
+  label: string;
+  style: SubtitleStyleSettings;
+}
 
 export interface ExportFormatInfo {
   id: ExportFormat;
@@ -116,6 +140,7 @@ export interface StudioSettings {
   defaultExportIncludeSpeaker: boolean;
   defaultExportApplyCuts: boolean;
   defaultExportMaxChars: number;
+  subtitleStyle: SubtitleStyleSettings;
 
   // Media Processing & Storage
   enablePreviewProxy: boolean;
@@ -131,6 +156,77 @@ export const DEFAULT_SHIELD_CONFIG: ShieldConfig = {
   spatial_padding_ratio: 0.1,
   temporal_padding_frames: 3,
 };
+
+export const DEFAULT_SUBTITLE_STYLE: SubtitleStyleSettings = {
+  fontName: "Inter",
+  fontSize: 54,
+  primaryColor: "#FFFFFF",
+  outlineColor: "#000000",
+  bold: false,
+  outlineWidth: 2,
+  shadow: 1,
+  marginV: 48,
+};
+
+export const SUBTITLE_STYLE_PRESETS: SubtitleStylePreset[] = [
+  { id: "default", label: "TinyCut Default", style: { ...DEFAULT_SUBTITLE_STYLE } },
+  {
+    id: "youtube_classic",
+    label: "YouTube Classic",
+    style: {
+      fontName: "Arial",
+      fontSize: 64,
+      primaryColor: "#FFFFFF",
+      outlineColor: "#000000",
+      bold: true,
+      outlineWidth: 3,
+      shadow: 0,
+      marginV: 64,
+    },
+  },
+  {
+    id: "bold_pop",
+    label: "Bold Pop",
+    style: {
+      fontName: "Montserrat",
+      fontSize: 72,
+      primaryColor: "#FFCC00",
+      outlineColor: "#000000",
+      bold: true,
+      outlineWidth: 4,
+      shadow: 2,
+      marginV: 72,
+    },
+  },
+  {
+    id: "clean_minimal",
+    label: "Clean Minimal",
+    style: {
+      fontName: "Inter",
+      fontSize: 48,
+      primaryColor: "#FFFFFF",
+      outlineColor: "#1A1A1A",
+      bold: false,
+      outlineWidth: 1,
+      shadow: 0,
+      marginV: 40,
+    },
+  },
+  {
+    id: "broadcast",
+    label: "Broadcast",
+    style: {
+      fontName: "Georgia",
+      fontSize: 56,
+      primaryColor: "#FFFFFF",
+      outlineColor: "#000000",
+      bold: false,
+      outlineWidth: 2,
+      shadow: 1,
+      marginV: 96,
+    },
+  },
+];
 
 export function createDefaultStudioSettings(): StudioSettings {
   return {
@@ -202,6 +298,7 @@ export function createDefaultStudioSettings(): StudioSettings {
     defaultExportIncludeSpeaker: false,
     defaultExportApplyCuts: false,
     defaultExportMaxChars: 42,
+    subtitleStyle: { ...DEFAULT_SUBTITLE_STYLE },
 
     // Media Processing & Storage
     enablePreviewProxy: true,
@@ -242,6 +339,30 @@ function asExportFormat(v: unknown, fallback: ExportFormat): ExportFormat {
 
 function asLocale(v: unknown, fallback: string): string {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : fallback;
+}
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function asHexColor(v: unknown, fallback: string): string {
+  return typeof v === "string" && HEX_COLOR_RE.test(v.trim()) ? v.trim().toUpperCase() : fallback;
+}
+
+function normalizeSubtitleStyle(raw: unknown, fallback: SubtitleStyleSettings): SubtitleStyleSettings {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const fontName =
+    typeof obj.fontName === "string" && obj.fontName.trim().length > 0
+      ? obj.fontName.trim().slice(0, 64)
+      : fallback.fontName;
+  return {
+    fontName,
+    fontSize: Math.round(asClampedNum(obj.fontSize, fallback.fontSize, 12, 288)),
+    primaryColor: asHexColor(obj.primaryColor, fallback.primaryColor),
+    outlineColor: asHexColor(obj.outlineColor, fallback.outlineColor),
+    bold: asBool(obj.bold, fallback.bold),
+    outlineWidth: Math.round(asClampedNum(obj.outlineWidth, fallback.outlineWidth, 0, 16)),
+    shadow: Math.round(asClampedNum(obj.shadow, fallback.shadow, 0, 16)),
+    marginV: Math.round(asClampedNum(obj.marginV, fallback.marginV, 0, 1080)),
+  };
 }
 
 function normalizeShieldConfig(raw: unknown, fallback: ShieldConfig): ShieldConfig {
@@ -358,9 +479,24 @@ export function normalizeStudioSettings(raw: unknown): StudioSettings {
     defaultExportMaxChars: Math.round(
       asClampedNum(obj.defaultExportMaxChars, d.defaultExportMaxChars, 24, 80)
     ),
+    subtitleStyle: normalizeSubtitleStyle(obj.subtitleStyle, d.subtitleStyle),
 
     enablePreviewProxy: asBool(obj.enablePreviewProxy, d.enablePreviewProxy),
     enableWaveformExtraction: asBool(obj.enableWaveformExtraction, d.enableWaveformExtraction),
+  };
+}
+
+/** Maps persisted subtitle style settings onto the Rust `SubtitleStyle` binding DTO. */
+export function subtitleStyleBinding(style: SubtitleStyleSettings): SubtitleStyle {
+  return {
+    font_name: style.fontName,
+    font_size: style.fontSize,
+    primary_color: style.primaryColor,
+    outline_color: style.outlineColor,
+    bold: style.bold,
+    outline: style.outlineWidth,
+    shadow: style.shadow,
+    margin_v: style.marginV,
   };
 }
 

@@ -24,7 +24,7 @@ export const commands = {
 	upsertGlossaryTerm: (spokenVariant: string, preferredTerm: string, options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("upsert_glossary_term", { spokenVariant, preferredTerm }, options),
 	deleteGlossaryTerm: (spokenVariant: string, options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("delete_glossary_term", { spokenVariant }, options),
 	listGlossary: (options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("list_glossary", undefined, options),
-	exportSubtitles: (transcript: Transcript, media: MediaRef, format: string, cutSpans: CutSpan[] | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_subtitles", { transcript, media, format, cutSpans }, options),
+	exportSubtitles: (transcript: Transcript, media: MediaRef, format: string, cutSpans: CutSpan[] | null, subtitleStyle: SubtitleStyle | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_subtitles", { transcript, media, format, cutSpans, subtitleStyle }, options),
 	exportRedactionXml: (tracks: RedactionTrack[], media: MediaRef, config: ShieldConfig, format: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redaction_xml", { tracks, media, config, format }, options),
 	exportRedactedVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, audioRedactions: AudioRedactRange[], cutSpans: CutSpan[] | null, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redacted_video", { media, tracks, config, audioRedactions, cutSpans, outputPath }, options),
 	exportAlphaMaskVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_alpha_mask_video", { media, tracks, config, outputPath }, options),
@@ -249,6 +249,32 @@ export type SpokenPiiOverride = {
 	segment_id: string,
 	/**  `Some(category)` marks a missed spoken PII; `None` dismisses a false machine PII flag. */
 	pii_kind: string | null,
+};
+
+/**
+ *  Creator-configurable subtitle typography for styled exports (ASS burn-in, preview).
+ * 
+ *  Colors are plain `#RRGGBB` strings; exporters translate them into their
+ *  native formats (e.g. ASS `&HAABBGGRR`). Invalid values fall back to the
+ *  defaults below so exports never fail on a bad color picker value.
+ */
+export type SubtitleStyle = {
+	/**  Font family name used by the ASS `Style:` line (e.g. `Inter`). */
+	font_name: string,
+	/**  Font size in pixels at 1080p (`PlayResY: 1080`). */
+	font_size: number,
+	/**  Primary (fill) text color as `#RRGGBB`. */
+	primary_color: string,
+	/**  Outline (stroke) color as `#RRGGBB`. */
+	outline_color: string,
+	/**  Bold weight. */
+	bold: boolean,
+	/**  Outline stroke width. */
+	outline: number,
+	/**  Drop shadow depth. */
+	shadow: number,
+	/**  Bottom margin in pixels (`MarginV` at 1080p). */
+	margin_v: number,
 };
 
 /**  Local summary of opt-in model-improvement telemetry preference and queued items. */

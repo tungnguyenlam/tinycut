@@ -1,7 +1,7 @@
 use std::path::Path;
 use tinycut_core_domain::{
     BlurStyle, MediaRef, NormalizedBox, RedactionKeyframe, RedactionKind, RedactionTrack,
-    ShieldConfig, Transcript,
+    ShieldConfig, SubtitleStyle, Transcript,
 };
 
 fn format_srt_timestamp(ms: u64) -> String {
@@ -222,8 +222,37 @@ pub fn export_srt(transcript: &Transcript) -> String {
     out
 }
 
-/// Exports a `Transcript` to Advanced SubStation Alpha (`.ass`) format.
+/// Converts a `#RRGGBB` (or `#RGB`) hex string into ASS `&HAABBGGRR` colour format.
+/// Falls back to opaque black for malformed input.
+fn hex_color_to_ass(raw: &str) -> String {
+    let hex = raw.trim().trim_start_matches('#');
+    let expanded = if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        hex.chars().flat_map(|c| [c, c]).collect::<String>()
+    } else if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        hex.to_string()
+    } else {
+        return "&H00000000".to_string();
+    };
+    let r = &expanded[0..2];
+    let g = &expanded[2..4];
+    let b = &expanded[4..6];
+    format!("&H00{b}{g}{r}")
+}
+
+/// Exports a `Transcript` to Advanced SubStation Alpha (`.ass`) format with the
+/// default TinyCut style.
 pub fn export_ass(transcript: &Transcript) -> String {
+    export_ass_with_style(transcript, &SubtitleStyle::default())
+}
+
+/// Exports a `Transcript` to Advanced SubStation Alpha (`.ass`) format using a
+/// creator-configurable [`SubtitleStyle`]. Invalid style values are sanitized
+/// (clamped sizes, fallback colors) instead of failing the export.
+pub fn export_ass_with_style(transcript: &Transcript, style: &SubtitleStyle) -> String {
+    let style = style.sanitized();
+    let primary = hex_color_to_ass(&style.primary_color);
+    let outline = hex_color_to_ass(&style.outline_color);
+    let font_name = style.font_name.replace([',', '{', '}', '\r', '\n'], " ");
     let mut out = String::from(
         "[Script Info]\n\
          Title: TinyCut Subtitles\n\
@@ -231,11 +260,21 @@ pub fn export_ass(transcript: &Transcript) -> String {
          PlayResX: 1920\n\
          PlayResY: 1080\n\n\
          [V4+ Styles]\n\
-         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-         Style: Default,Inter,54,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,48,1\n\n\
+         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+    );
+    out.push_str(&format!(
+        "Style: Default,{font_name},{font_size},{primary},&H000000FF,{outline},&H64000000,{bold},0,0,0,100,100,0,0,1,{outline_width},{shadow},2,40,40,{margin_v},1\n\n\
          [Events]\n\
          Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
-    );
+        font_name = font_name,
+        font_size = style.font_size,
+        primary = primary,
+        outline = outline,
+        bold = if style.bold { -1 } else { 0 },
+        outline_width = style.outline,
+        shadow = style.shadow,
+        margin_v = style.margin_v,
+    ));
 
     for seg in &transcript.segments {
         let normalized = seg.text.trim().replace("\r\n", "\n").replace('\r', "\n");
@@ -866,6 +905,55 @@ mod tests {
         let ass = export_ass(&sample_transcript());
         assert!(ass.contains("[Events]"));
         assert!(ass.contains("Dialogue: 0,0:00:01.25,0:00:04.50,Default,Host,0,0,0,,Hôm nay mình trên tay con MacBook & Air."));
+    }
+
+    #[test]
+    fn exports_valid_ass_with_custom_style() {
+        let ass = export_ass_with_style(
+            &sample_transcript(),
+            &SubtitleStyle {
+                font_name: "Be Vietnam Pro".into(),
+                font_size: 72,
+                primary_color: "#ffcc00".into(),
+                outline_color: "#000".into(),
+                bold: true,
+                outline: 4,
+                shadow: 0,
+                margin_v: 96,
+            },
+        );
+        assert!(ass.contains(
+            "Style: Default,Be Vietnam Pro,72,&H0000CCFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,4,0,2,40,40,96,1"
+        ));
+        // Dialogue events stay identical to the default style.
+        assert!(ass.contains("Dialogue: 0,0:00:01.25,0:00:04.50,Default,Host,0,0,0,,"));
+    }
+
+    #[test]
+    fn ass_style_sanitizes_bad_values_instead_of_failing() {
+        let ass = export_ass_with_style(
+            &sample_transcript(),
+            &SubtitleStyle {
+                font_name: "   ".into(),
+                font_size: 9999,
+                primary_color: "not-a-color".into(),
+                outline_color: "#GGGGGG".into(),
+                bold: false,
+                outline: 999,
+                shadow: 999,
+                margin_v: 99999,
+            },
+        );
+        // Font falls back to Inter, size clamps, colors fall back, metrics clamp.
+        assert!(ass.contains("Style: Default,Inter,288,&H00FFFFFF,&H000000FF,&H00000000"));
+        assert!(ass.contains(",0,0,0,100,100,0,0,1,16,16,2,40,40,1080,1"));
+    }
+
+    #[test]
+    fn default_ass_style_matches_legacy_output() {
+        let legacy = export_ass(&sample_transcript());
+        let explicit = export_ass_with_style(&sample_transcript(), &SubtitleStyle::default());
+        assert_eq!(legacy, explicit);
     }
 
     #[test]

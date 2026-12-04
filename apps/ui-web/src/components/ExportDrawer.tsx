@@ -19,8 +19,11 @@ import {
 } from "../domainExt";
 import {
   EXPORT_FORMATS,
+  SUBTITLE_STYLE_PRESETS,
   getExportFormatInfo,
+  subtitleStyleBinding,
   useStudio,
+  type SubtitleStyleSettings,
 } from "../state";
 import { IconClose, IconExport, IconScissors, IconShield } from "./Icons";
 
@@ -108,11 +111,18 @@ export const ExportDrawer: Component = () => {
       : prepared()
   );
 
+  const isAssFormat = () => state.exportFormat() === "ass";
+
+  const subtitleStyleDto = createMemo(() =>
+    isAssFormat() ? subtitleStyleBinding(state.subtitleStyle()) : null
+  );
+
   const previewText = createMemo(() =>
     renderExportLocal(
       previewTranscript(),
       state.project().media,
-      state.exportFormat()
+      state.exportFormat(),
+      subtitleStyleDto()
     )
   );
 
@@ -131,6 +141,41 @@ export const ExportDrawer: Component = () => {
     );
     return (ms / 1000).toFixed(1);
   });
+
+  function updateSubtitleStyle(patch: Partial<SubtitleStyleSettings>): void {
+    state.setSubtitleStyle({ ...state.subtitleStyle(), ...patch });
+  }
+
+  const activePresetId = createMemo(() => {
+    const cur = state.subtitleStyle();
+    const match = SUBTITLE_STYLE_PRESETS.find((p) =>
+      (Object.keys(p.style) as (keyof SubtitleStyleSettings)[]).every(
+        (k) => p.style[k] === cur[k]
+      )
+    );
+    return match?.id ?? "custom";
+  });
+
+  const NumStepper: Component<{ value: number; min: number; max: number; step?: number; unit: string; onChange: (v: number) => void }> = (props) => (
+    <div class="tc-stepper">
+      <button
+        class="tc-stepper__btn"
+        onClick={() => props.onChange(Math.max(props.min, props.value - (props.step ?? 1)))}
+      >
+        −
+      </button>
+      <span class="tc-stepper__val tc-mono">
+        {props.value}
+        {props.unit}
+      </span>
+      <button
+        class="tc-stepper__btn"
+        onClick={() => props.onChange(Math.min(props.max, props.value + (props.step ?? 1)))}
+      >
+        +
+      </button>
+    </div>
+  );
 
   async function onPickSave(
     defaultFilename: string,
@@ -157,7 +202,8 @@ export const ExportDrawer: Component = () => {
             prepared(),
             state.project().media,
             state.exportFormat(),
-            cutsToApply
+            cutsToApply,
+            subtitleStyleDto()
           );
         } catch {
           // Use local preview fallback
@@ -186,7 +232,8 @@ export const ExportDrawer: Component = () => {
             prepared(),
             state.project().media,
             state.exportFormat(),
-            cutsToApply
+            cutsToApply,
+            subtitleStyleDto()
           );
         } catch {
           // Use local preview fallback
@@ -414,7 +461,8 @@ export const ExportDrawer: Component = () => {
         prepared(),
         state.project().media,
         format,
-        state.cutSpans()
+        state.cutSpans(),
+        null
       );
       const picked = await commands.pickSavePath(defaultName, ext);
       if (picked === null) return;
@@ -574,6 +622,149 @@ export const ExportDrawer: Component = () => {
               </div>
             </div>
           </div>
+
+          <Show when={isAssFormat()}>
+            <div class="tc-group">
+              <div class="tc-group__title">
+                <span>Subtitle Style (ASS)</span>
+                <span class="tc-group__sub tc-mono">burn-in typography</span>
+              </div>
+              <div class="tc-group__card">
+                <div class="tc-form-row">
+                  <span class="tc-form-row__label">Preset</span>
+                  <select
+                    class="tc-select tc-grow"
+                    value={activePresetId()}
+                    onChange={(e) => {
+                      const preset = SUBTITLE_STYLE_PRESETS.find(
+                        (p) => p.id === e.currentTarget.value
+                      );
+                      if (preset) {
+                        state.setSubtitleStyle({ ...preset.style });
+                      }
+                    }}
+                  >
+                    <For each={SUBTITLE_STYLE_PRESETS}>
+                      {(preset) => (
+                        <option value={preset.id}>{preset.label}</option>
+                      )}
+                    </For>
+                    <Show when={activePresetId() === "custom"}>
+                      <option value="custom" disabled>
+                        Custom
+                      </option>
+                    </Show>
+                  </select>
+                </div>
+                <div class="tc-form-row">
+                  <span class="tc-form-row__label">Font</span>
+                  <input
+                    class="tc-input tc-grow"
+                    value={state.subtitleStyle().fontName}
+                    placeholder="Inter"
+                    onFocus={() => state.setEditingText(true)}
+                    onBlur={() => state.setEditingText(false)}
+                    onInput={(e) =>
+                      updateSubtitleStyle({ fontName: e.currentTarget.value })
+                    }
+                  />
+                </div>
+                <div class="tc-form-row">
+                  <span class="tc-form-row__label">Font size</span>
+                  <NumStepper
+                    value={state.subtitleStyle().fontSize}
+                    min={12}
+                    max={288}
+                    step={2}
+                    unit=" px"
+                    onChange={(fontSize) => updateSubtitleStyle({ fontSize })}
+                  />
+                </div>
+                <div class="tc-form-row">
+                  <span class="tc-form-row__label">Bold</span>
+                  <button
+                    class={
+                      state.subtitleStyle().bold
+                        ? "tc-switch tc-switch--on"
+                        : "tc-switch"
+                    }
+                    role="switch"
+                    aria-checked={state.subtitleStyle().bold}
+                    onClick={() =>
+                      updateSubtitleStyle({ bold: !state.subtitleStyle().bold })
+                    }
+                  />
+                </div>
+                <div class="tc-form-row">
+                  <span class="tc-form-row__label">Fill color</span>
+                  <span class="tc-color-swatch">
+                    <input
+                      type="color"
+                      class="tc-color-swatch__input"
+                      value={state.subtitleStyle().primaryColor}
+                      onInput={(e) =>
+                        updateSubtitleStyle({
+                          primaryColor: e.currentTarget.value.toUpperCase(),
+                        })
+                      }
+                    />
+                    <span class="tc-color-swatch__hex tc-mono">
+                      {state.subtitleStyle().primaryColor}
+                    </span>
+                  </span>
+                </div>
+                <div class="tc-form-row">
+                  <span class="tc-form-row__label">Outline color</span>
+                  <span class="tc-color-swatch">
+                    <input
+                      type="color"
+                      class="tc-color-swatch__input"
+                      value={state.subtitleStyle().outlineColor}
+                      onInput={(e) =>
+                        updateSubtitleStyle({
+                          outlineColor: e.currentTarget.value.toUpperCase(),
+                        })
+                      }
+                    />
+                    <span class="tc-color-swatch__hex tc-mono">
+                      {state.subtitleStyle().outlineColor}
+                    </span>
+                  </span>
+                </div>
+                <div class="tc-form-row">
+                  <span class="tc-form-row__label">Outline width</span>
+                  <NumStepper
+                    value={state.subtitleStyle().outlineWidth}
+                    min={0}
+                    max={16}
+                    unit=" px"
+                    onChange={(outlineWidth) => updateSubtitleStyle({ outlineWidth })}
+                  />
+                </div>
+                <div class="tc-form-row">
+                  <span class="tc-form-row__label">Shadow</span>
+                  <NumStepper
+                    value={state.subtitleStyle().shadow}
+                    min={0}
+                    max={16}
+                    unit=" px"
+                    onChange={(shadow) => updateSubtitleStyle({ shadow })}
+                  />
+                </div>
+                <div class="tc-form-row">
+                  <span class="tc-form-row__label">Bottom margin</span>
+                  <NumStepper
+                    value={state.subtitleStyle().marginV}
+                    min={0}
+                    max={1080}
+                    step={8}
+                    unit=" px"
+                    onChange={(marginV) => updateSubtitleStyle({ marginV })}
+                  />
+                </div>
+              </div>
+            </div>
+          </Show>
 
           <Show when={isTauriRuntime()}>
             <div class="tc-group">

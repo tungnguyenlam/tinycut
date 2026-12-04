@@ -5,6 +5,7 @@ import {
   computeThreeWayDiff,
   computeVideoContentRect,
   detectSpokenPii,
+  hexToAssColor,
   interpolateTrackAt,
   prepareExportTranscript,
   remapTranscriptForCuts,
@@ -16,6 +17,7 @@ import {
   createDefaultStudioSettings,
   normalizeStudioSettings,
   spokenPiiOptionsFromSettings,
+  subtitleStyleBinding,
 } from "../src/settings.ts";
 
 test("computeVideoContentRect maps 16:9, 9:16 vertical, 4:3, and 21:9 accurately", () => {
@@ -339,4 +341,110 @@ test("normalizeStudioSettings clamps numeric bounds, validates enums, and preser
   assert.equal(piiOpts.enabled, true);
   assert.equal(piiOpts.phone, false);
   assert.equal(piiOpts.email, true);
+});
+
+test("hexToAssColor converts RGB(A) hex into ASS BGR format with fallback", () => {
+  assert.equal(hexToAssColor("#FFCC00"), "&H0000CCFF");
+  assert.equal(hexToAssColor("#abc"), "&H00CCBBAA");
+  assert.equal(hexToAssColor("  #0a141e "), "&H001E140A");
+  assert.equal(hexToAssColor("not-a-color"), "&H00000000");
+});
+
+test("renderExportLocal ass honors custom subtitle style", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 1000,
+        end_ms: 2500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Hello world",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 5000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const plain = renderExportLocal(
+    transcript as never,
+    media as never,
+    "ass"
+  );
+  assert.ok(plain.includes("Style: Default,Inter,54"));
+
+  const styled = renderExportLocal(
+    transcript as never,
+    media as never,
+    "ass",
+    {
+      font_name: "Bold, Font",
+      font_size: 999,
+      primary_color: "#ffcc00",
+      outline_color: "bad",
+      bold: true,
+      outline: 4,
+      shadow: 2,
+      margin_v: 96,
+    }
+  );
+  assert.ok(styled.includes("Style: Default,Bold Font,288"));
+  assert.ok(styled.includes("&H0000CCFF"));
+  assert.ok(styled.includes("-1,2,96"));
+});
+
+test("subtitleStyleBinding maps settings onto the Rust DTO", () => {
+  const dto = subtitleStyleBinding({
+    fontName: "Inter",
+    fontSize: 64,
+    primaryColor: "#FFFFFF",
+    outlineColor: "#000000",
+    bold: true,
+    outlineWidth: 3,
+    shadow: 1,
+    marginV: 48,
+  });
+  assert.deepEqual(dto, {
+    font_name: "Inter",
+    font_size: 64,
+    primary_color: "#FFFFFF",
+    outline_color: "#000000",
+    bold: true,
+    outline: 3,
+    shadow: 1,
+    margin_v: 48,
+  });
+});
+
+test("normalizeStudioSettings sanitizes persisted subtitle styles", () => {
+  const defaults = createDefaultStudioSettings();
+  assert.deepEqual(defaults.subtitleStyle.fontName, "Inter");
+
+  const normalized = normalizeStudioSettings({
+    subtitleStyle: {
+      fontName: "   ",
+      fontSize: 1000,
+      primaryColor: "zzz",
+      outlineColor: "#0a141e",
+      bold: "yes",
+      outlineWidth: -5,
+      shadow: 99,
+      marginV: 5000,
+    },
+  });
+  assert.equal(normalized.subtitleStyle.fontName, "Inter");
+  assert.equal(normalized.subtitleStyle.fontSize, 288);
+  assert.equal(normalized.subtitleStyle.primaryColor, "#FFFFFF");
+  assert.equal(normalized.subtitleStyle.outlineColor, "#0A141E");
+  assert.equal(normalized.subtitleStyle.bold, false);
+  assert.equal(normalized.subtitleStyle.outlineWidth, 0);
+  assert.equal(normalized.subtitleStyle.shadow, 16);
+  assert.equal(normalized.subtitleStyle.marginV, 1080);
 });

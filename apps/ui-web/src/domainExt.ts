@@ -5,6 +5,7 @@ import type {
   NormalizedBox,
   RedactionTrack,
   ShieldConfig,
+  SubtitleStyle,
   Transcript,
 } from "./bindings";
 
@@ -856,17 +857,48 @@ export function prepareExportTranscript(
   };
 }
 
+/** Converts `#RRGGBB` / `#RGB` to ASS `&HAABBGGRR`, falling back to opaque black. */
+export function hexToAssColor(raw: string): string {
+  const hex = raw.trim().replace(/^#/, "");
+  const full =
+    /^[0-9a-fA-F]{6}$/.test(hex)
+      ? hex
+      : /^[0-9a-fA-F]{3}$/.test(hex)
+        ? hex
+            .split("")
+            .map((c) => c + c)
+            .join("")
+        : "000000";
+  const r = full.slice(0, 2);
+  const g = full.slice(2, 4);
+  const b = full.slice(4, 6);
+  return `&H00${b}${g}${r}`;
+}
+
 export function renderExportLocal(
   transcript: Transcript,
   media: MediaRef,
-  format: string
+  format: string,
+  style?: SubtitleStyle | null
 ): string {
   switch (format) {
     case "ass": {
+      const s = style ?? {
+        font_name: "Inter",
+        font_size: 54,
+        primary_color: "#FFFFFF",
+        outline_color: "#000000",
+        bold: false,
+        outline: 2,
+        shadow: 1,
+        margin_v: 48,
+      };
+      const font = (s.font_name || "Inter").replace(/[,{}\r\n]/g, " ").slice(0, 64);
+      const size = Math.max(12, Math.min(288, Math.round(s.font_size)));
       let out =
         "[Script Info]\nTitle: TinyCut Subtitles\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n" +
         "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Alignment, MarginV\n" +
-        "Style: Default,Inter,54,&H00FFFFFF,&H00000000,&H64000000,0,2,48\n\n" +
+        `Style: Default,${font},${size},${hexToAssColor(s.primary_color)},${hexToAssColor(s.outline_color)},&H64000000,${s.bold ? -1 : 0},2,${Math.max(0, Math.min(1080, Math.round(s.margin_v)))}\n\n` +
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
       for (const seg of transcript.segments) {
         const text = seg.text.trim().replace(/\n/g, "\\N");

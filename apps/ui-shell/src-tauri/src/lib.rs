@@ -9,11 +9,12 @@ use tinycut_ai_audio::{
 use tinycut_core_domain::{
     AudioRedactRange, CutSpan, EditDiff, GlossaryEntry, InferenceMode, JobProgressUpdate,
     LabelCorrectionFeedback, MediaRef, ModelInstallStatus, ModelType, Project,
-    ProjectWorkspaceState, RedactionTrack, ShieldConfig, TelemetryStatus, Transcript,
-    WhitelistedFaceInfo,
+    ProjectWorkspaceState, RedactionTrack, ShieldConfig, SubtitleStyle, TelemetryStatus,
+    Transcript, WhitelistedFaceInfo,
 };
 use tinycut_export_engine::{
-    export_ass, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml, export_premiere_xml,
+    export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
+    export_premiere_xml,
     export_redaction_fcpxml, export_redaction_premiere_xml, export_srt,
     render_alpha_mask_frame_rgba,
 };
@@ -536,6 +537,7 @@ fn export_subtitles(
     media: MediaRef,
     format: String,
     cut_spans: Option<Vec<CutSpan>>,
+    subtitle_style: Option<SubtitleStyle>,
 ) -> Result<String, String> {
     let cuts = cut_spans.unwrap_or_default();
     let has_cuts = cuts.iter().any(|c| c.enabled && c.end_ms > c.start_ms);
@@ -562,7 +564,10 @@ fn export_subtitles(
             };
             match format.as_str() {
                 "srt" => Ok(export_srt(&effective)),
-                "ass" => Ok(export_ass(&effective)),
+                "ass" => {
+                    let style = subtitle_style.unwrap_or_default();
+                    Ok(export_ass_with_style(&effective, &style))
+                }
                 "fcpxml" => Ok(export_fcpxml(&effective, &media)),
                 "premiere_xml" => Ok(export_premiere_xml(&effective, &media)),
                 "edl" => Ok(export_edl(&effective, effective_fps)),

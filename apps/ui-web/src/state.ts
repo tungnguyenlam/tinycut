@@ -53,6 +53,14 @@ import {
   type ExportFormatInfo,
   type StudioSettings,
   type StudioTheme,
+  type SubtitleStyleSettings,
+} from "./settings";
+
+export {
+  subtitleStyleBinding,
+  SUBTITLE_STYLE_PRESETS,
+  type SubtitleStylePreset,
+  type SubtitleStyleSettings,
 } from "./settings";
 
 export {
@@ -326,6 +334,9 @@ export function createStudioState() {
   const [exportMaxChars, setExportMaxChars] = createSignal<number>(
     initialSettings.defaultExportMaxChars
   );
+  const [subtitleStyle, setSubtitleStyle] = createSignal<SubtitleStyleSettings>(
+    { ...initialSettings.subtitleStyle }
+  );
   const [exportCopied, setExportCopied] = createSignal<boolean>(false);
 
   // Local Lightweight Models
@@ -442,6 +453,7 @@ export function createStudioState() {
     setExportIncludeSpeaker(s.defaultExportIncludeSpeaker);
     setExportApplyCuts(s.defaultExportApplyCuts);
     setExportMaxChars(s.defaultExportMaxChars);
+    setSubtitleStyle({ ...s.subtitleStyle });
     if (s.disableCloudBoostGlobally && project().inference_mode === "cloud_boost") {
       const updated = { ...project(), inference_mode: "local" as const };
       setProject(updated);
@@ -1174,6 +1186,8 @@ export function createStudioState() {
     setExportApplyCuts,
     exportMaxChars,
     setExportMaxChars,
+    subtitleStyle,
+    setSubtitleStyle,
     exportCopied,
     setExportCopied,
 

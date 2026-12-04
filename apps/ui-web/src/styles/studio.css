@@ -3137,3 +3137,25 @@ textarea:focus-visible {
   text-align: center;
   gap: var(--s2);
 }
+
+/* Subtitle style color swatch (Export drawer ASS typography) */
+.tc-color-swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.tc-color-swatch__input {
+  width: 32px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--stroke);
+  border-radius: var(--r-sm);
+  background: var(--bg-sunken);
+  cursor: pointer;
+}
+
+.tc-color-swatch__hex {
+  font-size: var(--t-xs);
+  color: var(--fg-2);
+}

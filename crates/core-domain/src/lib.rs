@@ -383,6 +383,98 @@ impl Default for ShieldConfig {
     }
 }
 
+/// Creator-configurable subtitle typography for styled exports (ASS burn-in, preview).
+///
+/// Colors are plain `#RRGGBB` strings; exporters translate them into their
+/// native formats (e.g. ASS `&HAABBGGRR`). Invalid values fall back to the
+/// defaults below so exports never fail on a bad color picker value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct SubtitleStyle {
+    /// Font family name used by the ASS `Style:` line (e.g. `Inter`).
+    pub font_name: String,
+    /// Font size in pixels at 1080p (`PlayResY: 1080`).
+    pub font_size: u32,
+    /// Primary (fill) text color as `#RRGGBB`.
+    pub primary_color: String,
+    /// Outline (stroke) color as `#RRGGBB`.
+    pub outline_color: String,
+    /// Bold weight.
+    pub bold: bool,
+    /// Outline stroke width.
+    pub outline: u32,
+    /// Drop shadow depth.
+    pub shadow: u32,
+    /// Bottom margin in pixels (`MarginV` at 1080p).
+    pub margin_v: u32,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            font_name: "Inter".to_string(),
+            font_size: 54,
+            primary_color: "#FFFFFF".to_string(),
+            outline_color: "#000000".to_string(),
+            bold: false,
+            outline: 2,
+            shadow: 1,
+            margin_v: 48,
+        }
+    }
+}
+
+impl SubtitleStyle {
+    /// Returns a sanitized clone: clamps sizes, falls back to defaults for
+    /// malformed colors, and strips control characters from the font name.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let font_name: String = self
+            .font_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let font_name = if font_name.trim().is_empty() {
+            Self::default().font_name
+        } else {
+            font_name.trim().to_string()
+        };
+        Self {
+            font_name,
+            font_size: self.font_size.clamp(12, 288),
+            primary_color: normalize_hex_color(&self.primary_color)
+                .unwrap_or_else(|| Self::default().primary_color),
+            outline_color: normalize_hex_color(&self.outline_color)
+                .unwrap_or_else(|| Self::default().outline_color),
+            bold: self.bold,
+            outline: self.outline.clamp(0, 16),
+            shadow: self.shadow.clamp(0, 16),
+            margin_v: self.margin_v.clamp(0, 1080),
+        }
+    }
+}
+
+/// Normalizes `#RGB` / `#RRGGBB` (case-insensitive, optional leading `#`) into
+/// uppercase `#RRGGBB`, or `None` when the value is not a valid hex color.
+fn normalize_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    let expanded = match trimmed.len() {
+        3 => trimmed
+            .chars()
+            .flat_map(|c| [c, c])
+            .collect::<String>()
+            .to_uppercase(),
+        6 => trimmed.to_uppercase(),
+        _ => return None,
+    };
+    if expanded.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("#{expanded}"))
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
@@ -644,6 +736,42 @@ pub trait InferenceBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_style_sanitized_clamps_and_falls_back() {
+        let weird = SubtitleStyle {
+            font_name: "  \nMy,Font ".into(),
+            font_size: 5,
+            primary_color: "#abc".into(),
+            outline_color: "zzz".into(),
+            bold: true,
+            outline: u32::MAX,
+            shadow: 3,
+            margin_v: u32::MAX,
+        };
+        let s = weird.sanitized();
+        assert_eq!(s.font_name, "My,Font");
+        assert_eq!(s.font_size, 12);
+        assert_eq!(s.primary_color, "#AABBCC");
+        assert_eq!(s.outline_color, "#000000"); // default fallback for invalid
+        assert_eq!(s.outline, 16);
+        assert_eq!(s.shadow, 3);
+        assert_eq!(s.margin_v, 1080);
+        assert!(s.bold);
+    }
+
+    #[test]
+    fn subtitle_style_default_is_stable() {
+        let d = SubtitleStyle::default();
+        assert_eq!(d.font_name, "Inter");
+        assert_eq!(d.font_size, 54);
+        assert_eq!(d.primary_color, "#FFFFFF");
+        assert_eq!(d.outline_color, "#000000");
+        assert!(!d.bold);
+        assert_eq!(d.outline, 2);
+        assert_eq!(d.shadow, 1);
+        assert_eq!(d.margin_v, 48);
+    }
 
     #[test]
     fn normalized_box_expands_and_clamps() {
