@@ -988,6 +988,109 @@ export function createStudioState() {
     return true;
   }
 
+  /** Probes an object-URL blob for truthful duration & dimensions in the browser preview. */
+  function probeMediaBlob(
+    url: string,
+    mime: string
+  ): Promise<{ durationMs: number; width: number; height: number }> {
+    return new Promise((resolve) => {
+      const fallback = { durationMs: 60_000, width: 1280, height: 720 };
+      const isAudio = mime.startsWith("audio/");
+      const probe = document.createElement(
+        isAudio ? "audio" : "video"
+      ) as HTMLVideoElement;
+      let settled = false;
+      const timer = window.setTimeout(() => finish(fallback), 4000);
+      const finish = (meta: { durationMs: number; width: number; height: number }) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        probe.onloadedmetadata = null;
+        probe.onerror = null;
+        probe.removeAttribute("src");
+        resolve(meta);
+      };
+      probe.preload = "metadata";
+      probe.muted = true;
+      probe.onloadedmetadata = () => {
+        const durationMs = Number.isFinite(probe.duration)
+          ? Math.round(probe.duration * 1000)
+          : fallback.durationMs;
+        finish({
+          durationMs: Math.max(500, durationMs),
+          width: probe.videoWidth > 0 ? probe.videoWidth : fallback.width,
+          height: probe.videoHeight > 0 ? probe.videoHeight : fallback.height,
+        });
+      };
+      probe.onerror = () => finish(fallback);
+      probe.src = url;
+    });
+  }
+
+  let lastBlobUrl: string | null = null;
+
+  /**
+   * Browser runtime: opens a dropped File as a real preview project backed by
+   * an object URL, with probed duration & dimensions so the timeline is truthful.
+   */
+  async function openBrowserMediaFile(file: File): Promise<boolean> {
+    const url = URL.createObjectURL(file);
+    const meta = await probeMediaBlob(url, file.type);
+    if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+    lastBlobUrl = url;
+
+    const title = file.name.replace(/\.[^.]+$/, "") || "dropped media";
+    const proj: Project = {
+      id: newUuid(),
+      title,
+      media: {
+        id: newUuid(),
+        path: url,
+        duration_ms: meta.durationMs,
+        width: meta.width,
+        height: meta.height,
+        fps: 30.0,
+      },
+      is_nda_private: settings().defaultNdaPrivate,
+      inference_mode: "local",
+      locale: settings().defaultLocale || "en-US",
+      content_domain: "creator",
+    };
+    setProject(proj);
+    setIsDemoMedia(false);
+    setRecentProjects((rec) =>
+      [proj, ...rec.filter((x) => x.id !== proj.id)].slice(0, 12)
+    );
+    setTranscript({
+      locale: proj.locale,
+      asr_model_version: "whisper-base-q5_1",
+      llm_model_version: null,
+      segments: [],
+    });
+    setTracks([]);
+    setTrackVerdicts({});
+    setBeepedSegments(new Set<string>());
+    setSpokenPiiOverrides({});
+    setManualTrackIds(new Set<number>());
+    setCutSpans([]);
+    setSelectedCutIndex(null);
+    setSelectedSegmentId(null);
+    setSelectedTrackId(null);
+    setPreviewProxyPath(url);
+    setWaveformPeaks(null);
+    setCurrentMs(0);
+    setSeekNonce((n) => n + 1);
+    setPlaying(false);
+    setUndoStack([]);
+    setRedoStack([]);
+    setDirty(false);
+    notify(
+      "success",
+      `Loaded '${title}' (${meta.width}×${meta.height} browser preview)`
+    );
+    return true;
+  }
+
   /** Hydrates preview proxy and real waveform peaks for a real local media file in Tauri. */
   function hydrateMediaAssets(media: MediaRef): void {
     setPreviewProxyPath(null);
@@ -1071,6 +1174,7 @@ export function createStudioState() {
     persistWorkspaceNow,
     loadProjectWorkspace,
     openMediaPath,
+    openBrowserMediaFile,
 
     // Playback & Selection
     currentMs,

@@ -3202,6 +3202,11 @@ textarea:focus-visible {
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
+@keyframes tc-drop-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
 .tc-backdrop {
   animation: tc-fade-in 140ms ease-out;
 }
@@ -3265,4 +3270,54 @@ textarea:focus-visible {
 .tc-color-swatch__hex {
   font-size: var(--t-xs);
   color: var(--fg-2);
+}
+
+/* ==========================================================================
+   Browser File Drop Overlay (drag video/audio anywhere to open)
+   ========================================================================== */
+.tc-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  background: var(--backdrop-dim);
+  pointer-events: none;
+  animation: tc-fade-in 140ms ease-out;
+}
+
+.tc-drop-overlay__card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--s2);
+  padding: var(--s5) 40px;
+  max-width: 400px;
+  border: 1.5px dashed var(--accent);
+  border-radius: var(--r-lg);
+  animation: tc-drop-in 180ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.tc-drop-overlay__icon {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-lg);
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: var(--accent-tint);
+  margin-bottom: var(--s1);
+}
+
+.tc-drop-overlay__title {
+  font-size: var(--t-lg);
+  font-weight: 600;
+  color: var(--fg-1);
+}
+
+.tc-drop-overlay__hint {
+  font-size: var(--t-xs);
+  line-height: 1.5;
+  color: var(--fg-3);
 }

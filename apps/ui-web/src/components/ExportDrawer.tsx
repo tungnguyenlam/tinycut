@@ -17,6 +17,7 @@ import {
   remapTranscriptForCuts,
   renderExportLocal,
 } from "../domainExt";
+import { useFocusTrap } from "../focus";
 import {
   EXPORT_FORMATS,
   SUBTITLE_STYLE_PRESETS,
@@ -45,6 +46,7 @@ function joinDir(dir: string, filename: string): string {
 
 export const ExportDrawer: Component = () => {
   const state = useStudio();
+  const trapFocus = useFocusTrap();
 
   const fmtInfo = () => getExportFormatInfo(state.exportFormat());
   const baseDir = () => defaultOutputDir(state.project().media.path, state.isDemoMedia());
@@ -483,7 +485,9 @@ export const ExportDrawer: Component = () => {
       <div
         class="tc-sheet tc-glass-thick"
         role="dialog"
+        aria-modal="true"
         aria-label="Export Studio Output"
+        ref={trapFocus}
       >
         <div class="tc-sheet__head">
           <div>

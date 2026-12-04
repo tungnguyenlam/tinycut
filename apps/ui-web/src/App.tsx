@@ -16,6 +16,7 @@ import {
   listenJobProgress,
 } from "./bridge";
 import { ExportDrawer } from "./components/ExportDrawer";
+import { FileDropOverlay } from "./components/FileDropOverlay";
 import { GlossaryInspector } from "./components/GlossaryInspector";
 import { MediaInspector } from "./components/MediaInspector";
 import { NavRail } from "./components/NavRail";
@@ -400,6 +401,7 @@ const StudioWorkspace: Component = () => {
         <ExportDrawer />
         <ShortcutsModal />
         <ToastStack />
+        <FileDropOverlay />
       </div>
     </StudioContext.Provider>
   );

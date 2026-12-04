@@ -1,5 +1,6 @@
 import { For, Show, type Component } from "solid-js";
 import { msToFrame } from "../domainExt";
+import { useFocusTrap } from "../focus";
 import { useStudio, type ToastSeverity } from "../state";
 import { IconAlert, IconCheck, IconClose } from "./Icons";
 
@@ -147,6 +148,7 @@ const SHORTCUTS: [string, string][] = [
 
 export const ShortcutsModal: Component = () => {
   const state = useStudio();
+  const trapFocus = useFocusTrap();
 
   return (
     <Show when={state.showShortcutsModal()}>
@@ -157,7 +159,9 @@ export const ShortcutsModal: Component = () => {
       <div
         class="tc-sheet tc-sheet--compact tc-glass-thick"
         role="dialog"
+        aria-modal="true"
         aria-label="Keyboard Shortcuts"
+        ref={trapFocus}
       >
         <div class="tc-sheet__head">
           <div>

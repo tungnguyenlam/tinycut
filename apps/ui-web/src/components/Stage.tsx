@@ -190,6 +190,10 @@ export const Stage: Component = () => {
       return DEMO_MEDIA_PATH;
     }
     const rawPath = state.previewProxyPath() ?? state.project().media.path;
+    // Browser drag & drop projects use object URLs, which play natively in <video>.
+    if (rawPath.startsWith("blob:") || /^https?:\/\//.test(rawPath)) {
+      return rawPath;
+    }
     return convertFileSrc(rawPath);
   });
 
