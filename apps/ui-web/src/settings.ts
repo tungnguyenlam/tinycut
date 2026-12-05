@@ -3,7 +3,7 @@ import type { SpokenPiiDetectOptions } from "./domainExt";
 
 export type StageHudMode = "hover" | "always" | "hidden";
 export type StudioTheme = "light" | "dark";
-export type ExportFormat = "srt" | "ass" | "fcpxml" | "premiere_xml" | "edl";
+export type ExportFormat = "srt" | "ass" | "fcpxml" | "premiere_xml" | "edl" | "txt";
 
 /** Creator-configurable subtitle typography persisted with Studio settings. */
 export interface SubtitleStyleSettings {
@@ -52,6 +52,12 @@ export const EXPORT_FORMATS: ExportFormatInfo[] = [
     extension: "xml",
   },
   { id: "edl", label: "DaVinci EDL", hint: "CMX 3600 Resolve / Pro", extension: "edl" },
+  {
+    id: "txt",
+    label: "Plain Text",
+    hint: "Timecoded transcript for docs & notes",
+    extension: "txt",
+  },
 ];
 
 export function getExportFormatInfo(fmt: ExportFormat): ExportFormatInfo {
@@ -332,7 +338,8 @@ function asExportFormat(v: unknown, fallback: ExportFormat): ExportFormat {
     v === "ass" ||
     v === "fcpxml" ||
     v === "premiere_xml" ||
-    v === "edl"
+    v === "edl" ||
+    v === "txt"
     ? v
     : fallback;
 }

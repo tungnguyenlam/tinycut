@@ -1308,6 +1308,37 @@ export function renderExportLocal(
       });
       return out;
     }
+    case "txt": {
+      // Plain-text transcript (parity with Rust `export_plain_text`): one
+      // `[HH:MM:SS] text` line per segment, chronological, empty cues skipped,
+      // embedded line breaks collapsed to spaces.
+      const cues = transcript.segments
+        .map((seg) => ({
+          start_ms: seg.start_ms,
+          end_ms: seg.end_ms,
+          text: seg.text
+            .replace(/\r\n/g, "\n")
+            .replace(/\r/g, "\n")
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l.length > 0)
+            .join(" "),
+        }))
+        .filter((c) => c.text.length > 0)
+        .sort(
+          (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+        );
+      let out = "";
+      for (const c of cues) {
+        const totalSecs = Math.floor(c.start_ms / 1000);
+        const hh = Math.floor(totalSecs / 3600);
+        const mm = Math.floor((totalSecs % 3600) / 60);
+        const ss = totalSecs % 60;
+        const pad = (n: number) => n.toString().padStart(2, "0");
+        out += `[${pad(hh)}:${pad(mm)}:${pad(ss)}] ${c.text}\n`;
+      }
+      return out;
+    }
     default: {
       // SRT preview (parity with Rust `export_srt`): skip empty cues, emit in
       // chronological order, renumber sequentially, and bump zero-length

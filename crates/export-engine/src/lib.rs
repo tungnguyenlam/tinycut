@@ -436,6 +436,43 @@ pub fn export_edl(transcript: &Transcript, fps: f32) -> String {
     out
 }
 
+/// Exports a `Transcript` to a plain-text (`.txt`) transcript: one
+/// `[HH:MM:SS] text` line per segment, in chronological order.
+///
+/// Empty cues are skipped and embedded line breaks are collapsed to spaces,
+/// mirroring the chronological/renumbering hygiene of `export_srt` so docs,
+/// notes, and email pastes stay clean.
+pub fn export_plain_text(transcript: &Transcript) -> String {
+    let mut cues: Vec<(u64, u64, String)> = Vec::new();
+    for seg in &transcript.segments {
+        let text: String = seg
+            .text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.is_empty() {
+            continue;
+        }
+        cues.push((seg.start_ms, seg.end_ms, text));
+    }
+    // `sort_by_key` is stable, so equal start times keep their original order.
+    cues.sort_by_key(|(start, end, _)| (*start, *end));
+
+    let mut out = String::new();
+    for (start_ms, _, text) in cues {
+        let total_secs = start_ms / 1_000;
+        let hours = total_secs / 3_600;
+        let minutes = (total_secs % 3_600) / 60;
+        let seconds = total_secs % 60;
+        out.push_str(&format!("[{hours:02}:{minutes:02}:{seconds:02}] {text}\n"));
+    }
+    out
+}
+
 /// Exports non-destructive privacy redaction overlays as Final Cut Pro XML (`.fcpxml` v1.10)
 /// with keyframed `adjust-crop` and `filter-video` Gaussian Blur / Pixellate / Shape Mask clips.
 ///
@@ -959,6 +996,37 @@ mod tests {
         });
         let srt = export_srt(&tr);
         assert_eq!(srt.matches("-->").count(), 1);
+    }
+
+    #[test]
+    fn plain_text_exports_timecoded_chronological_lines() {
+        let mut tr = sample_transcript();
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            end_ms: 1_000,
+            raw_asr: "intro".into(),
+            llm_draft: None,
+            text: "Intro\r\nline here".into(),
+            speaker: None,
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 6_000,
+            end_ms: 6_500,
+            raw_asr: "blank".into(),
+            llm_draft: None,
+            text: "   \r\n ".into(),
+            speaker: None,
+            words: vec![],
+        });
+        let txt = export_plain_text(&tr);
+        // Chronological order, empty cues skipped, embedded newlines collapsed.
+        assert_eq!(
+            txt,
+            "[00:00:00] Intro line here\n[00:00:01] Hôm nay mình trên tay con MacBook & Air.\n"
+        );
     }
 
     #[test]

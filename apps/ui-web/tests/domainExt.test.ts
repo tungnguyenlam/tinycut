@@ -534,6 +534,54 @@ test("renderExportLocal srt sorts chronologically, renumbers, and guards zero-le
   assert.equal(srt.split("-->").length - 1, 3);
 });
 
+test("renderExportLocal txt emits timecoded chronological lines and skips empty cues", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 1250,
+        end_ms: 4500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Main line",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Intro\r\nline here",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 5000,
+        end_ms: 6000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "   \r\n ",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 6000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const txt = renderExportLocal(transcript as never, media as never, "txt");
+  // Chronological order, empty cue skipped, embedded newlines collapsed.
+  assert.equal(txt, "[00:00:00] Intro line here\n[00:00:01] Main line\n");
+});
+
 test("subtitleStyleBinding maps settings onto the Rust DTO", () => {
   const dto = subtitleStyleBinding({
     fontName: "Inter",

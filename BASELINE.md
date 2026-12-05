@@ -24,7 +24,7 @@
 - **Interactive Subtitle & Diff Editor:** Fast keyboard-driven timeline/text editor to fix typos, split/merge lines, and strip filler words (`uh, um, er`, plus regional packs as countries roll out).
 - **Instant Personal Glossary:** Corrected terms (e.g., `"clawed code"` → `"Claude Code"`, `"curser"` → `"Cursor"`) are stored locally in SQLite and injected into ASR `initial_prompt`/hotwords and the LLM prompt on subsequent projects.
 - **Smart Auto-Cut:** Detects silences and repeated bad takes via local VAD (`Silero-VAD`) + transcript similarity.
-- **1-Click Creator Exports:** `SRT`, `ASS`, Final Cut Pro (`.fcpxml`), Premiere Pro / DaVinci Resolve (`.xml` / `.edl`), and CapCut-compatible exports.
+- **1-Click Creator Exports:** `SRT`, `ASS`, Final Cut Pro (`.fcpxml`), Premiere Pro / DaVinci Resolve (`.xml` / `.edl`), plain-text transcript (`.txt`), and CapCut-compatible exports.
 
 ### Pillar 2: Visual Privacy Shield (Video)
 - **License Plate Redaction:** Detects both 1-line car plates and 2-line motorbike plates, including motion blur, night glare, and oblique street-vlog angles.
@@ -52,7 +52,7 @@ tinycut/
 │   ├── ai-audio/          # whisper-rs (GGML ASR) + Silero-VAD (ort ONNX) + extensible SubtitleFixer trait
 │   ├── vision-shield/     # Streaming ONNX Runtime (ort) detectors + PP-OCR + ByteTrack/Kalman tracker
 │   ├── gpu-compositor/    # wgpu shaders (Gaussian blur, pixelate, solid mask) with buffer reuse + CPU fallback
-│   ├── export-engine/     # SRT, ASS, FCPXML, Premiere XML, DaVinci EDL, Alpha Mask
+│   ├── export-engine/     # SRT, ASS, FCPXML, Premiere XML, DaVinci EDL, plain text, Alpha Mask
 │   ├── local-store/       # SQLite (rusqlite) for projects, glossary, face whitelists, offline queue
 │   └── sync-client/       # On-device PII scrubber, NDA guard, feature-gated Cloud Boost & telemetry client
 └── apps/
