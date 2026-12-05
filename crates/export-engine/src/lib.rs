@@ -278,6 +278,66 @@ pub fn export_webvtt(transcript: &Transcript) -> String {
     out
 }
 
+/// Escapes a field per RFC 4180: wraps it in double quotes when it contains a
+/// comma, quote, CR, or LF, and doubles any embedded double quotes.
+fn escape_csv_field(raw: &str) -> String {
+    if raw.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Exports a `Transcript` to spreadsheet-friendly CSV (`.csv`).
+///
+/// Emits a UTF-8 BOM (so Excel/Numbers/Sheets detect UTF-8 for CJK & accented
+/// text) followed by a header row `index,start_ms,end_ms,start_timecode,
+/// end_timecode,speaker,text` and one RFC 4180-escaped row per cue. Like
+/// [`export_srt`], cues are emitted in chronological order (stable by start
+/// time), empty cues are skipped, and zero-length cue ends are bumped by 1 ms.
+/// `start_ms`/`end_ms` stay machine-readable for scripts and data analysis.
+pub fn export_csv(transcript: &Transcript) -> String {
+    let mut cues: Vec<(u64, u64, Vec<String>, String)> = Vec::new();
+    for seg in &transcript.segments {
+        let normalized = seg.text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<String> = normalized
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let speaker = seg
+            .speaker
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        cues.push((seg.start_ms, seg.end_ms, lines, speaker));
+    }
+    // `sort_by_key` is stable, so equal start times keep their original order.
+    cues.sort_by_key(|(start, end, _, _)| (*start, *end));
+
+    let mut out = String::from("\u{feff}");
+    out.push_str("index,start_ms,end_ms,start_timecode,end_timecode,speaker,text\n");
+    for (cue_idx, (start_ms, end_ms, lines, speaker)) in cues.iter().enumerate() {
+        let end_ms = (*end_ms).max(start_ms.saturating_add(1));
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{}\n",
+            cue_idx + 1,
+            start_ms,
+            end_ms,
+            format_vtt_timestamp(*start_ms),
+            format_vtt_timestamp(end_ms),
+            escape_csv_field(speaker),
+            escape_csv_field(&lines.join("\n"))
+        ));
+    }
+    out
+}
+
 /// Converts a `#RRGGBB` (or `#RGB`) hex string into ASS `&HAABBGGRR` colour format.
 /// Falls back to opaque black for malformed input.
 fn hex_color_to_ass(raw: &str) -> String {
@@ -1075,6 +1135,68 @@ mod tests {
         assert!(vtt.contains("00:00:05.000 --> 00:00:05.001\nZero-length cue\n"));
         // Empty cue is skipped entirely.
         assert_eq!(vtt.matches("-->").count(), 3);
+    }
+
+    #[test]
+    fn exports_valid_csv_with_header_and_bom() {
+        let csv = export_csv(&sample_transcript());
+        // UTF-8 BOM first so spreadsheets detect UTF-8 text.
+        assert!(csv.starts_with("\u{feff}index,start_ms,end_ms,start_timecode,end_timecode,speaker,text\n"));
+        assert!(csv.contains("1,1250,4500,00:00:01.250,00:00:04.500,Host,Hôm nay mình trên tay con MacBook & Air.\n"));
+    }
+
+    #[test]
+    fn csv_sorts_chronologically_escapes_fields_and_guards_zero_length() {
+        let mut tr = sample_transcript();
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            end_ms: 1_000,
+            raw_asr: "intro".into(),
+            llm_draft: None,
+            text: "First, we \"split\" the line".into(),
+            speaker: Some("  ".into()),
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 5_000,
+            end_ms: 5_000,
+            raw_asr: "zero".into(),
+            llm_draft: None,
+            text: "Zero-length cue".into(),
+            speaker: None,
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 6_000,
+            end_ms: 7_000,
+            raw_asr: "blank".into(),
+            llm_draft: None,
+            text: "   \r\n ".into(),
+            speaker: None,
+            words: vec![],
+        });
+        let csv = export_csv(&tr);
+        let lines: Vec<&str> = csv.lines().collect();
+        // Header + 3 data rows; the blank cue is skipped.
+        assert_eq!(lines.len(), 4);
+        assert!(lines[1].starts_with("1,0,1000,00:00:00.000,00:00:01.000,,"));
+        // RFC 4180: field with commas/quotes is wrapped and quotes doubled.
+        assert!(lines[1].ends_with("\"First, we \"\"split\"\" the line\""));
+        // Speaker trimmed to empty stays an unquoted empty field.
+        assert!(lines[1].contains(",,"));
+        // Zero-length end bumped by 1 ms.
+        assert!(csv.contains("3,5000,5001,00:00:05.000,00:00:05.001,,Zero-length cue"));
+    }
+
+    #[test]
+    fn csv_quotes_embedded_newlines_per_rfc4180() {
+        let mut tr = sample_transcript();
+        tr.segments[0].text = "line one\nline two".into();
+        let csv = export_csv(&tr);
+        assert!(csv.ends_with("Host,\"line one\nline two\"\n"));
     }
 
     #[test]

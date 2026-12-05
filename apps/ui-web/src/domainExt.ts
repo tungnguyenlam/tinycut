@@ -1478,6 +1478,46 @@ export function renderExportLocal(
       }
       return out;
     }
+    case "csv": {
+      // CSV export (parity with Rust `export_csv`): UTF-8 BOM for spreadsheet
+      // UTF-8 detection, header row, then RFC 4180-escaped rows; chronological
+      // order, empty cues skipped, zero-length ends bumped by 1 ms.
+      const escCsv = (raw: string): string =>
+        /[,"\n\r]/.test(raw) ? `"${raw.replace(/"/g, "\"\"")}"` : raw;
+      const fmtCsvTs = (ms: number): string => {
+        const safe = Math.max(0, Math.floor(ms));
+        const h = Math.floor(safe / 3_600_000);
+        let rem = safe % 3_600_000;
+        const m = Math.floor(rem / 60_000);
+        rem %= 60_000;
+        const s = Math.floor(rem / 1_000);
+        return `${pad2(h)}:${pad2(m)}:${pad2(s)}.${pad3(rem % 1_000)}`;
+      };
+      const cues = transcript.segments
+        .map((seg) => ({
+          start_ms: seg.start_ms,
+          end_ms: seg.end_ms,
+          speaker: (seg.speaker ?? "").trim(),
+          text: seg.text
+            .replace(/\r\n?/g, "\n")
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l.length > 0)
+            .join("\n"),
+        }))
+        .filter((c) => c.text.length > 0)
+        .sort(
+          (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+        );
+      let out = "\u{feff}index,start_ms,end_ms,start_timecode,end_timecode,speaker,text\n";
+      cues.forEach((c, i) => {
+        const end = c.end_ms > c.start_ms ? c.end_ms : c.start_ms + 1;
+        out +=
+          `${i + 1},${c.start_ms},${end},${fmtCsvTs(c.start_ms)},` +
+          `${fmtCsvTs(end)},${escCsv(c.speaker)},${escCsv(c.text)}\n`;
+      });
+      return out;
+    }
     default: {
       // SRT preview (parity with Rust `export_srt`): skip empty cues, emit in
       // chronological order, renumber sequentially, and bump zero-length

@@ -652,6 +652,72 @@ test("renderExportLocal vtt emits WEBVTT header, sorts cues, guards zero-length,
   );
 });
 
+test("renderExportLocal csv emits BOM, header, sorted RFC 4180 rows, guards zero-length", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 1250,
+        end_ms: 4500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Main, \"quoted\" line",
+        speaker: "Host",
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Intro\r\nline",
+        speaker: "  ",
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 5000,
+        end_ms: 5000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Zero-length cue",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s4",
+        start_ms: 6000,
+        end_ms: 7000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "   \r\n ",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 7000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const csv = renderExportLocal(transcript as never, media as never, "csv");
+  // UTF-8 BOM + header, chronological order, empty cue skipped,
+  // quoted field with doubled quotes + embedded newline, zero-length
+  // end bumped by 1 ms, blank trimmed speaker stays empty.
+  assert.equal(
+    csv,
+    "\u{feff}index,start_ms,end_ms,start_timecode,end_timecode,speaker,text\n" +
+      "1,0,1000,00:00:00.000,00:00:01.000,,\"Intro\nline\"\n" +
+      "2,1250,4500,00:00:01.250,00:00:04.500,Host,\"Main, \"\"quoted\"\" line\"\n" +
+      "3,5000,5001,00:00:05.000,00:00:05.001,,Zero-length cue\n"
+  );
+});
+
 test("subtitleStyleBinding maps settings onto the Rust DTO", () => {
   const dto = subtitleStyleBinding({
     fontName: "Inter",

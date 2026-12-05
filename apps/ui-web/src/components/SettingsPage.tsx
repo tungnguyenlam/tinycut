@@ -438,7 +438,7 @@ export const SettingsPage: Component = () => {
     if (
       showSection(
         "export",
-        "srt ass fcpxml premiere edl txt vtt filler speaker auto-cut timing line wrap width"
+        "srt ass fcpxml premiere edl txt vtt csv filler speaker auto-cut timing line wrap width"
       )
     )
       out.push("export");
