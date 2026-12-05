@@ -1379,9 +1379,10 @@ textarea:focus-visible {
 .tc-search-wrap {
   position: relative;
   flex: 1;
-  min-width: 120px;
+  min-width: 160px;
   display: flex;
   align-items: center;
+  gap: 2px;
 }
 
 .tc-search-wrap__icon {
@@ -1393,7 +1394,8 @@ textarea:focus-visible {
 }
 
 .tc-search-input {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   height: var(--h-sm);
   padding: 0 8px 0 26px;
   border-radius: var(--r-sm);
@@ -1410,6 +1412,31 @@ textarea:focus-visible {
 .tc-search-input:focus {
   border-color: var(--accent);
   background: var(--bg-raised);
+}
+
+.tc-search-count {
+  flex-shrink: 0;
+  font-size: var(--t-xs);
+  color: var(--fg-3);
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.tc-search-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tc-search-nav--up {
+  transform: rotate(180deg);
+}
+
+.tc-search-hit {
+  background: var(--accent-tint);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
 }
 
 .tc-filter-btn {

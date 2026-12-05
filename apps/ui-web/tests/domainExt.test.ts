@@ -10,6 +10,7 @@ import {
   deleteTranscriptSegment,
   detectSpokenPii,
   duplicateTranscriptSegment,
+  findSearchMatches,
   hexToAssColor,
   interpolateTrackAt,
   mergeTranscriptSegments,
@@ -23,6 +24,7 @@ import {
   scrubPiiLocal,
   shiftTranscriptSegment,
   stepFrameSeek,
+  stepMatchCursor,
 } from "../src/domainExt.ts";
 import type { Transcript, TranscriptSegment } from "../src/bindings.ts";
 import {
@@ -935,6 +937,48 @@ test("shiftTranscriptSegment nudges line and word timings while preserving durat
   assert.deepEqual(same, seg);
   assert.notEqual(same.words, seg.words);
   assert.equal(seg.start_ms, 5_000);
+});
+
+test("findSearchMatches reports case-insensitive non-overlapping match ranges", () => {
+  // Empty / whitespace queries never match (no highlight-everything).
+  assert.deepEqual(findSearchMatches("hello world", ""), []);
+  assert.deepEqual(findSearchMatches("hello world", "   "), []);
+  assert.deepEqual(findSearchMatches("", "a"), []);
+
+  // Case-insensitive with multiple hits, ranges in [start, end).
+  assert.deepEqual(findSearchMatches("Claude Code, Claude Code again", "claude"), [
+    { start: 0, end: 6 },
+    { start: 13, end: 19 },
+  ]);
+
+  // Non-overlapping scan: "aa" in "aaaa" yields two ranges, not three.
+  assert.deepEqual(findSearchMatches("aaaa", "aa"), [
+    { start: 0, end: 2 },
+    { start: 2, end: 4 },
+  ]);
+
+  // Query longer than the text and no hit both return empty.
+  assert.deepEqual(findSearchMatches("hi", "hello"), []);
+  assert.deepEqual(findSearchMatches("nothing here", "zz"), []);
+
+  // Surrounding whitespace in the query is trimmed like the list filter.
+  assert.deepEqual(findSearchMatches("filler words", " words "), [
+    { start: 7, end: 12 },
+  ]);
+});
+
+test("stepMatchCursor wraps the search match cursor in both directions", () => {
+  // No matches -> -1 sentinel so navigation is a no-op.
+  assert.equal(stepMatchCursor(0, 0, 1), -1);
+  assert.equal(stepMatchCursor(-1, 0, -1), -1);
+
+  // From the pre-first cursor (-1), Enter lands on match 0, Shift+Enter wraps last.
+  assert.equal(stepMatchCursor(-1, 3, 1), 0);
+  assert.equal(stepMatchCursor(-1, 3, -1), 2);
+  assert.equal(stepMatchCursor(0, 3, 1), 1);
+  assert.equal(stepMatchCursor(2, 3, 1), 0); // wraps forward
+  assert.equal(stepMatchCursor(0, 3, -1), 2); // wraps backward
+  assert.equal(stepMatchCursor(1, 1, 1), 0); // single match stays put
 });
 
 test("resolveSegmentPreview returns the selected line's window for Enter preview playback", () => {

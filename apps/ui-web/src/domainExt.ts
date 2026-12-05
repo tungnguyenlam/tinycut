@@ -476,6 +476,55 @@ export function shiftTranscriptSegment(
   };
 }
 
+// ============================================================================
+// Subtitle Search: Match Ranges + Next/Prev Match Navigation
+// ============================================================================
+
+export interface SearchMatchRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Finds all case-insensitive, non-overlapping occurrences of `query` in
+ * `text` as [start, end) character ranges (UTF-16 code units, matching how
+ * `<mark>` highlighting slices the string). An empty/whitespace-only query
+ * matches nothing so the editor never "highlights" every character.
+ */
+export function findSearchMatches(
+  text: string,
+  query: string
+): SearchMatchRange[] {
+  const q = query.trim().toLowerCase();
+  if (!q || text.length === 0) return [];
+  const haystack = text.toLowerCase();
+  const ranges: SearchMatchRange[] = [];
+  let from = 0;
+  while (from <= haystack.length - q.length) {
+    const at = haystack.indexOf(q, from);
+    if (at === -1) break;
+    ranges.push({ start: at, end: at + q.length });
+    from = at + q.length; // non-overlapping scan
+  }
+  return ranges;
+}
+
+/**
+ * Steps a match cursor over `total` matches with wrap-around, used by
+ * Enter / Shift+Enter "next / previous search match" navigation.
+ * Returns -1 when there are no matches at all.
+ */
+export function stepMatchCursor(
+  cursor: number,
+  total: number,
+  direction: 1 | -1
+): number {
+  if (total <= 0) return -1;
+  // Sentinel -1 means "no current match": forward lands on the first, backward on the last.
+  if (cursor < 0) return direction === 1 ? 0 : total - 1;
+  return (cursor + direction + total) % total;
+}
+
 /**
  * Resolves the [start, end] window for NLE-style segment preview playback
  * (Enter on the selected subtitle line). Returns null when no line is

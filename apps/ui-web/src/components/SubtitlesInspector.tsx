@@ -14,15 +14,18 @@ import {
   SPOKEN_PII_CATEGORIES,
   computeThreeWayDiff,
   countFillersInText,
+  findSearchMatches,
   formatSegTime,
   mergeTranscriptSegments,
   resolveSpokenPii,
   splitTranscriptSegment,
+  stepMatchCursor,
   stripFillersText,
 } from "../domainExt";
 import { newUuid, sampleTranscript, useStudio } from "../state";
 import { spokenPiiOptionsFromSettings } from "../settings";
 import {
+  IconChevronDown,
   IconClipboard,
   IconClose,
   IconDuplicate,
@@ -258,6 +261,40 @@ const SegmentTimingEditor: Component<{
   );
 };
 
+/**
+ * Renders subtitle text with the active search query highlighted via <mark>,
+ * so filtered rows show *why* they matched. Non-matching text is untouched.
+ */
+const HighlightedText: Component<{ text: string; query: string }> = (props) => {
+  const parts = createMemo(() => {
+    const text = props.text;
+    const ranges = findSearchMatches(text, props.query);
+    if (ranges.length === 0) return [text];
+    const out: Array<string | { start: number; end: number }> = [];
+    let cursor = 0;
+    for (const r of ranges) {
+      if (r.start > cursor) out.push(text.slice(cursor, r.start));
+      out.push(r);
+      cursor = r.end;
+    }
+    if (cursor < text.length) out.push(text.slice(cursor));
+    return out;
+  });
+  return (
+    <>
+      <For each={parts()}>
+        {(part) =>
+          typeof part === "string" ? (
+            part
+          ) : (
+            <mark class="tc-search-hit">{props.text.slice(part.start, part.end)}</mark>
+          )
+        }
+      </For>
+    </>
+  );
+};
+
 export const SubtitlesInspector: Component = () => {
   const state = useStudio();
 
@@ -462,6 +499,31 @@ export const SubtitlesInspector: Component = () => {
     return map;
   });
 
+  // Search match navigation state (Enter / Shift+Enter or the stepper buttons).
+  const [matchIdx, setMatchIdx] = createSignal(-1);
+  createEffect(on(filterQ, () => setMatchIdx(-1)));
+
+  /** Selects + seeks to the next/previous filtered line containing the query. */
+  function jumpToMatch(direction: 1 | -1): void {
+    if (!filterQ()) return;
+    const ids = visibleSegmentIds();
+    const next = stepMatchCursor(matchIdx(), ids.length, direction);
+    if (next < 0) return;
+    setMatchIdx(next);
+    const id = ids[next];
+    if (!id) return;
+    const entry = segmentLookup().get(id);
+    if (!entry) return;
+    state.setSelectedSegmentId(id);
+    state.seekMs(entry.seg.start_ms);
+    requestAnimationFrame(() => {
+      const row = document.querySelector<HTMLElement>(
+        `.tc-row[data-seg-id="${CSS.escape(id)}"]`
+      );
+      row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+  }
+
   const visibleSegmentIds = createMemo(() => {
     const q = filterQ();
     const onlyPii = state.subOnlyPii();
@@ -559,7 +621,37 @@ export const SubtitlesInspector: Component = () => {
             onFocus={() => state.setEditingText(true)}
             onBlur={() => state.setEditingText(false)}
             onInput={(e) => state.setSubFilter(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || e.isComposing) return;
+              e.preventDefault();
+              jumpToMatch(e.shiftKey ? -1 : 1);
+            }}
           />
+          <Show when={filterQ().length > 0}>
+            <span class="tc-search-count tc-mono" aria-live="polite">
+              {matchIdx() >= 0 ? matchIdx() + 1 : "–"} / {visibleSegmentIds().length}
+            </span>
+            <button
+              class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+              aria-label="Jump to previous search match (Shift+Enter)"
+              title="Previous match (Shift+Enter)"
+              disabled={visibleSegmentIds().length === 0}
+              onClick={() => jumpToMatch(-1)}
+            >
+              <span class="tc-search-nav tc-search-nav--up">
+                <IconChevronDown />
+              </span>
+            </button>
+            <button
+              class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+              aria-label="Jump to next search match (Enter)"
+              title="Next match (Enter)"
+              disabled={visibleSegmentIds().length === 0}
+              onClick={() => jumpToMatch(1)}
+            >
+              <IconChevronDown />
+            </button>
+          </Show>
         </div>
 
         <button aria-label="Toggle inline 3-way ASR → LLM → User changes (D)"
@@ -720,7 +812,9 @@ export const SubtitlesInspector: Component = () => {
                       <span class="tc-row__time tc-mono">
                         {formatSegTime(seg().start_ms)}
                       </span>
-                      <span class="tc-row__text">{seg().text}</span>
+                      <span class="tc-row__text">
+                        <HighlightedText text={seg().text} query={filterQ()} />
+                      </span>
                       <div class="tc-row__dots">
                         <Show
                           when={isBeeped()}
