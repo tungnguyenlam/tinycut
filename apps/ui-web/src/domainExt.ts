@@ -1158,8 +1158,19 @@ export function renderExportLocal(
         `Style: Default,${font},${size},${hexToAssColor(s.primary_color)},${hexToAssColor(s.outline_color)},&H64000000,${s.bold ? -1 : 0},2,${Math.max(0, Math.min(1080, Math.round(s.margin_v)))}\n\n` +
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
       for (const seg of transcript.segments) {
-        const text = seg.text.trim().replace(/\n/g, "\\N");
-        const sp = seg.speaker ?? "";
+        const normalized = seg.text
+          .trim()
+          .replace(/\r\n/g, "\n")
+          .replace(/\r/g, "\n");
+        if (!normalized) continue;
+        // Escape ASS override braces and sanitize the speaker name so literal
+        // braces, commas, and newlines can't corrupt the Dialogue fields
+        // (parity with Rust `export_ass_with_style`).
+        const text = normalized
+          .replace(/\{/g, "\\{")
+          .replace(/\}/g, "\\}")
+          .replace(/\n/g, "\\N");
+        const sp = (seg.speaker ?? "").replace(/[,\r\n]/g, " ").trim();
         out += `Dialogue: 0,${formatAssTs(seg.start_ms)},${formatAssTs(seg.end_ms)},Default,${sp},0,0,0,,${text}\n`;
       }
       return out;

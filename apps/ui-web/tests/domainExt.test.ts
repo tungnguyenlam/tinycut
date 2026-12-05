@@ -410,6 +410,63 @@ test("renderExportLocal ass honors custom subtitle style", () => {
   assert.ok(styled.includes("-1,2,96"));
 });
 
+test("renderExportLocal ass escapes override braces, sanitizes speakers, skips empty lines", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 0,
+        end_ms: 2000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Use {braces} and <tags> literally",
+        speaker: "Host, Co-host\nX",
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 2000,
+        end_ms: 4000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "   ",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 4000,
+        end_ms: 6000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "first line\nsecond line",
+        speaker: "Guest",
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 6000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const ass = renderExportLocal(transcript as never, media as never, "ass");
+  const dialogues = ass
+    .split("\n")
+    .filter((line) => line.startsWith("Dialogue:"));
+  // Whitespace-only segments are skipped (parity with Rust export).
+  assert.equal(dialogues.length, 2);
+  // Literal override braces are escaped so players render them verbatim.
+  assert.ok(dialogues[0].includes("Use \\{braces\\} and <tags> literally"));
+  // Commas/newlines in the speaker cannot break the Dialogue field split.
+  assert.ok(dialogues[0].includes(",Default,Host  Co-host X,0,0,0,,"));
+  // Multi-line text uses ASS hard breaks.
+  assert.ok(dialogues[1].includes(",Guest,0,0,0,,first line\\Nsecond line"));
+});
+
 test("subtitleStyleBinding maps settings onto the Rust DTO", () => {
   const dto = subtitleStyleBinding({
     fontName: "Inter",
