@@ -33,6 +33,7 @@ import {
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
   frameToMs,
+  moveTranscriptSegment,
   resolveSegmentPreview,
   scrubPiiLocal,
 } from "./domainExt";
@@ -777,6 +778,31 @@ export function createStudioState() {
     notify("info", "Duplicated subtitle line — Ctrl/⌘+Z to undo");
   }
 
+  /**
+   * Moves a subtitle line up or down past its neighbour (Alt+↑ / Alt+↓ and the
+   * command palette). The line keeps its selection; the transcript stays sorted
+   * because the whole line swaps with the adjacent one.
+   */
+  function moveSegmentById(segmentId: string, direction: -1 | 1): void {
+    const result = moveTranscriptSegment(transcript(), segmentId, direction);
+    if (!result) {
+      notify(
+        "info",
+        direction === -1
+          ? "Already at the top of the subtitle list (Alt+↑ moves it up)"
+          : "Already at the bottom of the subtitle list (Alt+↓ moves it down)"
+      );
+      return;
+    }
+    pushUndo();
+    setTranscript(result.transcript);
+    setSelectedSegmentId(segmentId);
+    notify(
+      "info",
+      `Moved subtitle ${direction === -1 ? "up" : "down"} — Ctrl/⌘+Z to undo`
+    );
+  }
+
   function visionModelVersionForKind(kind: RedactionKind): string {
     switch (kind) {
       case "license_plate":
@@ -1399,6 +1425,7 @@ export function createStudioState() {
     // Subtitle segment actions
     deleteSegmentById,
     duplicateSegmentById,
+    moveSegmentById,
     copySelectedSegmentText,
 
     // Export Drawer

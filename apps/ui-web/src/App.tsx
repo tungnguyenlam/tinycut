@@ -462,6 +462,15 @@ const StudioWorkspace: Component = () => {
         }
         evt.preventDefault();
         state.deleteSegmentById(selId);
+      } else if (evt.altKey && (key === "ArrowUp" || key === "ArrowDown")) {
+        // Move the selected subtitle line past its neighbour (Alt+↑ / Alt+↓).
+        const selId = state.selectedSegmentId();
+        if (!selId) {
+          state.notify("info", "Select a subtitle line first (Alt+↑/↓ moves it)");
+          return;
+        }
+        evt.preventDefault();
+        state.moveSegmentById(selId, key === "ArrowUp" ? -1 : 1);
       } else if (key === "ArrowUp" || key === "ArrowDown") {
         const segs = state.transcript().segments;
         if (segs.length === 0) return;

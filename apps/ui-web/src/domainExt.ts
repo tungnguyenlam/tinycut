@@ -378,6 +378,44 @@ export function duplicateTranscriptSegment(
   };
 }
 
+export interface MoveSegmentResult {
+  transcript: Transcript;
+  /** The line that was moved, now sitting at its new position. */
+  moved: TranscriptSegment;
+  /** The id of the line that swapped places with the moved one. */
+  swappedWithId: string;
+}
+
+/**
+ * Moves a subtitle line up or down past its neighbour (Alt+↑ / Alt+↓ in the
+ * global shortcuts and the command palette). The whole line — text, timing,
+ * and word timestamps — swaps places with the adjacent one, so the transcript
+ * stays sorted by start time. Returns null when the line is already at the
+ * edge of the list or the id no longer exists.
+ */
+export function moveTranscriptSegment(
+  transcript: Transcript,
+  segmentId: string,
+  direction: -1 | 1
+): MoveSegmentResult | null {
+  if (direction !== -1 && direction !== 1) return null;
+  const at = transcript.segments.findIndex((s) => s.id === segmentId);
+  const neighbor = at + direction;
+  if (at < 0 || neighbor < 0 || neighbor >= transcript.segments.length) {
+    return null;
+  }
+  const nextList = [...transcript.segments];
+  const moved = nextList[at];
+  const neighborSeg = nextList[neighbor];
+  nextList[at] = neighborSeg;
+  nextList[neighbor] = moved;
+  return {
+    transcript: { ...transcript, segments: nextList },
+    moved,
+    swappedWithId: neighborSeg.id,
+  };
+}
+
 /**
  * Shifts a subtitle line's timing by `deltaMs` (the `,` / `.` nudge shortcuts),
  * moving start, end, and every word timing together so duration is preserved.

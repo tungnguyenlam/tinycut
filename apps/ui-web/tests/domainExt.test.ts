@@ -11,6 +11,7 @@ import {
   hexToAssColor,
   interpolateTrackAt,
   mergeTranscriptSegments,
+  moveTranscriptSegment,
   splitTranscriptSegment,
   prepareExportTranscript,
   remapTranscriptForCuts,
@@ -21,7 +22,7 @@ import {
   shiftTranscriptSegment,
   stepFrameSeek,
 } from "../src/domainExt.ts";
-import type { Transcript } from "../src/bindings.ts";
+import type { Transcript, TranscriptSegment } from "../src/bindings.ts";
 import {
   createDefaultStudioSettings,
   normalizeStudioSettings,
@@ -623,6 +624,53 @@ test("deleteTranscriptSegment removes a line and hands selection to the next or 
 
   // Unknown id is a no-op.
   assert.equal(deleteTranscriptSegment(only.transcript, "missing"), null);
+});
+
+test("moveTranscriptSegment swaps a line with its neighbour without mutating the source", () => {
+  const seg = (id: string, start: number): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: start + 1000,
+    raw_asr: `raw ${id}`,
+    llm_draft: null,
+    text: `text ${id}`,
+    speaker: "Host",
+    words: [{ start_ms: start, end_ms: start + 500, text: `w-${id}` }],
+  });
+  const tr = {
+    locale: "en-US",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: [seg("a", 0), seg("b", 1000), seg("c", 2000)],
+  };
+
+  // Move the middle line up: it swaps places with "a", whole line and timing included.
+  const up = moveTranscriptSegment(tr, "b", -1);
+  assert.ok(up);
+  assert.equal(up.moved.id, "b");
+  assert.equal(up.swappedWithId, "a");
+  assert.deepEqual(up.transcript.segments.map((s) => s.id), ["b", "a", "c"]);
+  assert.equal(up.transcript.segments[0].text, "text b");
+  assert.equal(up.transcript.segments[0].start_ms, 1000);
+  assert.equal(up.transcript.segments[0].words[0].text, "w-b");
+  assert.equal(up.transcript.locale, "en-US");
+
+  // Move a line back down past the same neighbour restores the original order.
+  const down = moveTranscriptSegment(up.transcript, "b", 1);
+  assert.ok(down);
+  assert.deepEqual(down.transcript.segments.map((s) => s.id), ["a", "b", "c"]);
+
+  // The source transcript is never mutated.
+  assert.deepEqual(tr.segments.map((s) => s.id), ["a", "b", "c"]);
+
+  // Top line cannot move up; bottom line cannot move down.
+  assert.equal(moveTranscriptSegment(tr, "a", -1), null);
+  assert.equal(moveTranscriptSegment(tr, "c", 1), null);
+
+  // Unknown ids and invalid directions are no-ops.
+  assert.equal(moveTranscriptSegment(tr, "missing", 1), null);
+  assert.equal(moveTranscriptSegment(tr, "b", 0 as unknown as -1 | 1), null);
+  assert.equal(moveTranscriptSegment(tr, "b", 2 as unknown as -1 | 1), null);
 });
 
 test("duplicateTranscriptSegment inserts a fresh-id copy directly below the source line", () => {

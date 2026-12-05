@@ -196,6 +196,32 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       run: () => nudgeSelectedSegment(state, 1),
     },
     {
+      id: "move-subtitle-up",
+      title: "Move selected subtitle up",
+      keywords: "move reorder swap up earlier line subtitle timeline",
+      section: "Edit",
+      hint: "Alt+↑",
+      run: () => {
+        state.closeOverlays();
+        const selId = state.selectedSegmentId();
+        if (selId) state.moveSegmentById(selId, -1);
+        else state.notify("info", "Select a subtitle line first");
+      },
+    },
+    {
+      id: "move-subtitle-down",
+      title: "Move selected subtitle down",
+      keywords: "move reorder swap down later line subtitle timeline",
+      section: "Edit",
+      hint: "Alt+↓",
+      run: () => {
+        state.closeOverlays();
+        const selId = state.selectedSegmentId();
+        if (selId) state.moveSegmentById(selId, 1);
+        else state.notify("info", "Select a subtitle line first");
+      },
+    },
+    {
       id: "undo",
       title: "Undo last edit",
       keywords: "revert rollback history",
