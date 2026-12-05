@@ -8,9 +8,14 @@ import {
   type Component,
 } from "solid-js";
 import { commands, isTauriRuntime } from "../bridge";
-import { resolveZoomReset, shiftTranscriptSegment } from "../domainExt";
+import {
+  mergeTranscriptSegments,
+  resolveZoomReset,
+  shiftTranscriptSegment,
+  splitTranscriptSegment,
+} from "../domainExt";
 import { useFocusTrap } from "../focus";
-import { useStudio, type StudioState } from "../state";
+import { newUuid, useStudio, type StudioState } from "../state";
 import { IconClose } from "./Icons";
 
 interface PaletteCommand {
@@ -75,6 +80,66 @@ function nudgeSelectedSegment(state: StudioState, dir: 1 | -1): void {
     "info",
     `Nudged subtitle ${dir > 0 ? "+" : "−"}1 frame — Ctrl/⌘+Z to undo`
   );
+}
+
+/** Splits the selected subtitle line at its word midpoint (palette command + S key). */
+function splitSelectedSegment(state: StudioState): void {
+  const segs = state.transcript().segments;
+  const selId = state.selectedSegmentId();
+  const idx = selId ? segs.findIndex((s) => s.id === selId) : -1;
+  const cur = idx >= 0 ? segs[idx] : undefined;
+  if (!cur) {
+    state.notify("info", "Select a subtitle line first (S splits it)");
+    return;
+  }
+  const parts = splitTranscriptSegment(cur, newUuid());
+  if (!parts) {
+    state.notify("info", "Need at least two words to split a subtitle");
+    return;
+  }
+  state.pushUndo();
+  state.setTranscript((tr) => {
+    const nextList = [...tr.segments];
+    const at = nextList.findIndex((s) => s.id === cur.id);
+    if (at < 0) return tr;
+    nextList[at] = parts.left;
+    nextList.splice(at + 1, 0, parts.right);
+    return { ...tr, segments: nextList };
+  });
+  state.setSelectedSegmentId(cur.id);
+  state.notify("info", "Split subtitle segment — Ctrl/⌘+Z to undo");
+}
+
+/** Merges the selected subtitle line with the one below it (palette command + X key). */
+function mergeSelectedSegment(state: StudioState): void {
+  const segs = state.transcript().segments;
+  const selId = state.selectedSegmentId();
+  const idx = selId ? segs.findIndex((s) => s.id === selId) : -1;
+  const cur = idx >= 0 ? segs[idx] : undefined;
+  const nxt = idx >= 0 ? segs[idx + 1] : undefined;
+  if (!cur || !nxt) {
+    state.notify(
+      "info",
+      "Select a subtitle line (with one below) to merge (X)"
+    );
+    return;
+  }
+  state.pushUndo();
+  if (state.beepedSegments().has(nxt.id)) {
+    const nextBeep = new Set(state.beepedSegments());
+    nextBeep.delete(nxt.id);
+    nextBeep.add(cur.id);
+    state.setBeepedSegments(nextBeep);
+  }
+  state.setTranscript((tr) => {
+    const nextList = [...tr.segments];
+    const at = nextList.findIndex((s) => s.id === cur.id);
+    const below = nextList[at + 1];
+    if (at < 0 || !below || below.id !== nxt.id) return tr;
+    nextList.splice(at, 2, mergeTranscriptSegments(cur, nxt));
+    return { ...tr, segments: nextList };
+  });
+  state.notify("info", "Merged with next segment — Ctrl/⌘+Z to undo");
 }
 
 function buildCommands(state: StudioState): PaletteCommand[] {
@@ -219,6 +284,28 @@ function buildCommands(state: StudioState): PaletteCommand[] {
         const selId = state.selectedSegmentId();
         if (selId) state.moveSegmentById(selId, 1);
         else state.notify("info", "Select a subtitle line first");
+      },
+    },
+    {
+      id: "split-subtitle",
+      title: "Split selected subtitle",
+      keywords: "split divide cut line caption subtitle word midpoint",
+      section: "Edit",
+      hint: "S",
+      run: () => {
+        state.closeOverlays();
+        splitSelectedSegment(state);
+      },
+    },
+    {
+      id: "merge-subtitle",
+      title: "Merge selected subtitle with next",
+      keywords: "merge join combine line caption subtitle next",
+      section: "Edit",
+      hint: "X",
+      run: () => {
+        state.closeOverlays();
+        mergeSelectedSegment(state);
       },
     },
     {
