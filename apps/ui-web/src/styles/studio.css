@@ -263,6 +263,12 @@ textarea:focus-visible {
   gap: var(--s2);
 }
 
+.tc-flex-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
 .tc-flex-between {
   display: flex;
   align-items: center;

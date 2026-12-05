@@ -492,6 +492,68 @@ export function shiftTranscriptSegment(
 }
 
 // ============================================================================
+// Global Subtitle Retime (sync-offset correction)
+// ============================================================================
+
+export interface ShiftAllResult {
+  /** The retimed transcript (the original is never mutated). */
+  transcript: Transcript;
+  /** The offset actually applied in ms — may be smaller than requested when clamped. */
+  appliedDeltaMs: number;
+  /** True when a negative shift was clamped so no line starts before t=0. */
+  clamped: boolean;
+}
+
+/**
+ * Shifts every subtitle line — start, end, and word timings — by the same
+ * offset, the classic fix for a globally drifted ASR pass (audio/video offset
+ * the editor corrects once for the whole transcript). Uniformity preserves
+ * durations, gaps, and order; no line is clamped individually, because that
+ * would collapse gaps between lines. Instead, a negative shift larger than the
+ * first line's start is reduced to exactly that start (flush against t=0), and
+ * `clamped` reports what happened. Returns null for a non-finite offset or an
+ * empty transcript.
+ */
+export function shiftAllTranscriptTimes(
+  transcript: Transcript,
+  deltaMs: number
+): ShiftAllResult | null {
+  if (!Number.isFinite(deltaMs)) return null;
+  if (transcript.segments.length === 0) return null;
+  if (deltaMs === 0) {
+    return { transcript: { ...transcript }, appliedDeltaMs: 0, clamped: false };
+  }
+  let appliedDeltaMs = deltaMs;
+  let clamped = false;
+  if (deltaMs < 0) {
+    let minStart = Infinity;
+    for (const seg of transcript.segments) {
+      if (seg.start_ms < minStart) minStart = seg.start_ms;
+    }
+    if (-deltaMs > minStart) {
+      appliedDeltaMs = -minStart;
+      clamped = true;
+    }
+  }
+  const segments = transcript.segments.map((seg) => {
+    const start = Math.max(0, seg.start_ms + appliedDeltaMs);
+    const applied = start - seg.start_ms;
+    const end = Math.max(start + 1, seg.end_ms + applied);
+    return {
+      ...seg,
+      start_ms: start,
+      end_ms: end,
+      words: seg.words.map((w) => ({
+        ...w,
+        start_ms: Math.max(0, w.start_ms + applied),
+        end_ms: Math.max(0, w.end_ms + applied),
+      })),
+    };
+  });
+  return { transcript: { ...transcript, segments }, appliedDeltaMs, clamped };
+}
+
+// ============================================================================
 // Consecutive Duplicate Subtitle Cleanup
 // ============================================================================
 

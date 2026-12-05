@@ -309,6 +309,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "retime-all-subtitles",
+      title: "Shift all subtitle timing…",
+      keywords: "retime shift sync offset drift av sync all subtitles timing adjust ms",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.setShowRetimeSheet(true);
+      },
+    },
+    {
       id: "dedupe-consecutive-subtitles",
       title: "Remove consecutive duplicate subtitle lines",
       keywords: "dedupe duplicate repeat stutter clean remove consecutive subtitle dups",

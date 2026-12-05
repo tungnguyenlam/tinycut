@@ -31,7 +31,7 @@ import { FileDropOverlay } from "./components/FileDropOverlay";
 import { GlossaryInspector } from "./components/GlossaryInspector";
 import { MediaInspector } from "./components/MediaInspector";
 import { NavRail } from "./components/NavRail";
-import { ShortcutsModal, StatusBar, ToastStack } from "./components/Overlays";
+import { RetimeSheet, ShortcutsModal, StatusBar, ToastStack } from "./components/Overlays";
 import { SettingsPage } from "./components/SettingsPage";
 import { ShieldInspector } from "./components/ShieldInspector";
 import { Stage } from "./components/Stage";
@@ -617,6 +617,7 @@ const StudioWorkspace: Component = () => {
           <StatusBar />
         </Show>
         <ExportDrawer />
+        <RetimeSheet />
         <ShortcutsModal />
         <CommandPalette />
         <ToastStack />

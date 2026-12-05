@@ -28,6 +28,7 @@ import {
   resolveZoomReset,
   resolveSpokenPii,
   scrubPiiLocal,
+  shiftAllTranscriptTimes,
   shiftTranscriptSegment,
   stepFrameSeek,
   stepMatchCursor,
@@ -1325,6 +1326,102 @@ test("shiftTranscriptSegment nudges line and word timings while preserving durat
   assert.deepEqual(same, seg);
   assert.notEqual(same.words, seg.words);
   assert.equal(seg.start_ms, 5_000);
+});
+
+test("shiftAllTranscriptTimes shifts every line uniformly and clamps at t=0", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "a",
+        start_ms: 2_000,
+        end_ms: 4_000,
+        raw_asr: "first line",
+        llm_draft: null,
+        text: "first line",
+        speaker: null,
+        words: [
+          { word: "first", start_ms: 2_000, end_ms: 2_900, confidence: 0.9 },
+          { word: "line", start_ms: 3_000, end_ms: 4_000, confidence: 0.8 },
+        ],
+      },
+      {
+        id: "b",
+        start_ms: 6_000,
+        end_ms: 9_000,
+        raw_asr: "second line here",
+        llm_draft: null,
+        text: "second line here",
+        speaker: null,
+        words: [
+          { word: "second", start_ms: 6_000, end_ms: 7_000, confidence: 0.9 },
+          { word: "line", start_ms: 7_000, end_ms: 8_000, confidence: 0.7 },
+          { word: "here", start_ms: 8_000, end_ms: 9_000, confidence: 0.6 },
+        ],
+      },
+    ],
+  } as Transcript;
+
+  // Positive shift moves every line, word, and gap by the same offset.
+  const later = shiftAllTranscriptTimes(transcript, 1_000);
+  assert.ok(later);
+  assert.equal(later.appliedDeltaMs, 1_000);
+  assert.equal(later.clamped, false);
+  const [la, lb] = later.transcript.segments;
+  assert.equal(la.start_ms, 3_000);
+  assert.equal(la.end_ms, 5_000);
+  assert.equal(lb.start_ms, 7_000);
+  assert.equal(lb.end_ms, 10_000);
+  assert.deepEqual(
+    la.words.map((w) => [w.start_ms, w.end_ms]),
+    [
+      [3_000, 3_900],
+      [4_000, 5_000],
+    ]
+  );
+  // Durations and inter-line gaps are preserved; text is untouched.
+  assert.equal(la.end_ms - la.start_ms, 2_000);
+  assert.equal(lb.start_ms - la.end_ms, 2_000);
+  assert.equal(la.text, "first line");
+  // The source transcript is never mutated.
+  assert.equal(transcript.segments[0].start_ms, 2_000);
+  assert.equal(transcript.segments[1].words[0].start_ms, 6_000);
+
+  // Negative shift within range applies exactly, no clamping.
+  const mild = shiftAllTranscriptTimes(transcript, -1_500);
+  assert.ok(mild);
+  assert.equal(mild.appliedDeltaMs, -1_500);
+  assert.equal(mild.clamped, false);
+  assert.equal(mild.transcript.segments[0].start_ms, 500);
+
+  // Negative shift beyond the first start clamps flush to t=0, uniformly.
+  const early = shiftAllTranscriptTimes(transcript, -5_000);
+  assert.ok(early);
+  assert.equal(early.appliedDeltaMs, -2_000);
+  assert.equal(early.clamped, true);
+  const [ea, eb] = early.transcript.segments;
+  assert.equal(ea.start_ms, 0);
+  assert.equal(ea.end_ms, 2_000);
+  assert.equal(eb.start_ms, 4_000);
+  assert.equal(eb.end_ms, 7_000);
+  assert.ok(
+    early.transcript.segments.every(
+      (s) => s.start_ms >= 0 && s.words.every((w) => w.start_ms >= 0 && w.end_ms >= 0)
+    )
+  );
+  assert.ok(eb.words.every((w) => w.end_ms > w.start_ms));
+
+  // Zero delta is a no-op copy; empty transcript or non-finite delta → null.
+  const same = shiftAllTranscriptTimes(transcript, 0);
+  assert.ok(same);
+  assert.equal(same.appliedDeltaMs, 0);
+  assert.equal(same.clamped, false);
+  assert.deepEqual(same.transcript.segments, transcript.segments);
+  assert.equal(
+    shiftAllTranscriptTimes({ ...transcript, segments: [] } as Transcript, 100),
+    null
+  );
+  assert.equal(shiftAllTranscriptTimes(transcript, NaN), null);
+  assert.equal(shiftAllTranscriptTimes(transcript, Infinity), null);
 });
 
 test("findSearchMatches reports case-insensitive non-overlapping match ranges", () => {

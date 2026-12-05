@@ -37,6 +37,7 @@ import {
   moveTranscriptSegment,
   resolveSegmentPreview,
   scrubPiiLocal,
+  shiftAllTranscriptTimes,
 } from "./domainExt";
 import {
   applyThemeToDocument,
@@ -275,6 +276,7 @@ export function createStudioState() {
   const [showViewMenu, setShowViewMenu] = createSignal<boolean>(false);
   const [showShortcutsModal, setShowShortcutsModal] = createSignal<boolean>(false);
   const [showCommandPalette, setShowCommandPalette] = createSignal<boolean>(false);
+  const [showRetimeSheet, setShowRetimeSheet] = createSignal<boolean>(false);
   const [editingText, setEditingText] = createSignal<boolean>(false);
 
   // Subtitles, Glossary & Smart Auto-Cut
@@ -817,6 +819,36 @@ export function createStudioState() {
   }
 
   /**
+   * Shifts every subtitle line's timing by one offset in a single undoable step
+   * — the "Retime all subtitles…" sheet from the command palette. Fixes a
+   * globally drifted ASR pass (sync offset) without retouching lines by hand.
+   * The offset is clamped so no line starts before t=0, and the toast reports
+   * the offset actually applied.
+   */
+  function shiftAllSubtitles(deltaMs: number): void {
+    const segs = transcript().segments;
+    if (segs.length === 0) {
+      notify("info", "No subtitle lines to retime yet");
+      return;
+    }
+    const result = shiftAllTranscriptTimes(transcript(), deltaMs);
+    if (!result || result.appliedDeltaMs === 0) {
+      notify("info", "Nothing to retime — enter a non-zero offset in ms");
+      return;
+    }
+    pushUndo();
+    setTranscript(result.transcript);
+    const applied = result.appliedDeltaMs;
+    const sign = applied > 0 ? "+" : "−";
+    notify(
+      result.clamped ? "warning" : "success",
+      `Shifted all ${segs.length} subtitle lines by ${sign}${Math.abs(applied)} ms${
+        result.clamped ? " (clamped at the start of the timeline)" : ""
+      } — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
    * Duplicates a subtitle line into a fresh copy directly below it (⌘D and the
    * inspector's Duplicate button). Undo-snapshotted; selection moves to the copy.
    */
@@ -1034,6 +1066,7 @@ export function createStudioState() {
     setShowViewMenu(false);
     setShowShortcutsModal(false);
     setShowCommandPalette(false);
+    setShowRetimeSheet(false);
   }
 
   function getAudioRedactionRanges(): AudioRedactRange[] {
@@ -1501,6 +1534,9 @@ export function createStudioState() {
     duplicateSegmentById,
     moveSegmentById,
     copySelectedSegmentText,
+    shiftAllSubtitles,
+    showRetimeSheet,
+    setShowRetimeSheet,
 
     // Export Drawer
     exportFormat,

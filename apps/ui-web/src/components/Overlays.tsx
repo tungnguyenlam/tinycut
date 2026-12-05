@@ -1,4 +1,4 @@
-import { For, Show, type Component } from "solid-js";
+import { For, Show, createSignal, type Component } from "solid-js";
 import { msToFrame } from "../domainExt";
 import { useFocusTrap } from "../focus";
 import { useStudio, type ToastSeverity } from "../state";
@@ -165,6 +165,118 @@ const SHORTCUTS: [string, string][] = [
   ["Undo / Redo", "⌘Z / ⌘⇧Z"],
   ["Close Sheet / Popover", "Esc"],
 ];
+
+/** Quick sync-offset presets for the "Retime all subtitles" sheet, in ms. */
+const RETIME_PRESETS_MS: number[] = [-500, -250, -100, 100, 250, 500];
+
+export const RetimeSheet: Component = () => {
+  const state = useStudio();
+  const trapFocus = useFocusTrap();
+  const [offsetMs, setOffsetMs] = createSignal<string>("");
+
+  const parsed = (): number | null => {
+    const raw = Number(offsetMs().trim());
+    if (!Number.isFinite(raw) || raw === 0 || !Number.isInteger(raw)) return null;
+    return raw;
+  };
+
+  const lineCount = (): number => state.transcript().segments.length;
+
+  const apply = (): void => {
+    const delta = parsed();
+    if (delta === null) return;
+    state.shiftAllSubtitles(delta);
+    setOffsetMs("");
+    state.setShowRetimeSheet(false);
+  };
+
+  return (
+    <Show when={state.showRetimeSheet()}>
+      <div
+        class="tc-backdrop"
+        onClick={() => state.setShowRetimeSheet(false)}
+      />
+      <div
+        class="tc-sheet tc-sheet--compact tc-glass-thick"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Retime all subtitles"
+        ref={trapFocus}
+      >
+        <div class="tc-sheet__head">
+          <div>
+            <div class="tc-sheet__title">Retime All Subtitles</div>
+            <div class="tc-sheet__sub">
+              Shift every line's timing by one offset to fix a globally drifted
+              transcript. No line starts before t=0. Ctrl/⌘+Z undoes it.
+            </div>
+          </div>
+          <button
+            class="tc-btn tc-btn--ghost tc-btn--icon"
+            aria-label="Close retime sheet"
+            onClick={() => state.setShowRetimeSheet(false)}
+          >
+            <IconClose />
+          </button>
+        </div>
+
+        <div class="tc-sheet__body">
+          <div class="tc-flex-row tc-gap-1">
+            <label class="tc-flex-col" for="tc-retime-offset">
+              <span>Offset (ms, negative = earlier)</span>
+              <input
+                id="tc-retime-offset"
+                class="tc-search-input"
+                type="number"
+                step="1"
+                placeholder="e.g. -250"
+                value={offsetMs()}
+                data-autofocus
+                onInput={(e) => setOffsetMs(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.isComposing) {
+                    e.preventDefault();
+                    apply();
+                  }
+                }}
+              />
+            </label>
+          </div>
+          <div class="tc-flex-row tc-gap-1" role="group" aria-label="Offset presets">
+            <For each={RETIME_PRESETS_MS}>
+              {(preset) => (
+                <button
+                  class="tc-btn tc-btn--ghost tc-btn--sm tc-mono"
+                  onClick={() => setOffsetMs(String(preset))}
+                >
+                  {preset > 0 ? `+${preset}` : preset}
+                </button>
+              )}
+            </For>
+          </div>
+          <div class="tc-flex-row tc-gap-1">
+            <button
+              class="tc-btn tc-btn--primary tc-btn--sm"
+              disabled={parsed() === null || lineCount() === 0}
+              onClick={apply}
+            >
+              Apply to {lineCount()} line{lineCount() === 1 ? "" : "s"}
+            </button>
+            <button
+              class="tc-btn tc-btn--ghost tc-btn--sm"
+              onClick={() => {
+                setOffsetMs("");
+                state.setShowRetimeSheet(false);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      </div>
+    </Show>
+  );
+};
 
 export const ShortcutsModal: Component = () => {
   const state = useStudio();
