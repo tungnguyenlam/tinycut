@@ -1339,6 +1339,42 @@ export function renderExportLocal(
       }
       return out;
     }
+    case "vtt": {
+      // WebVTT export (parity with Rust `export_webvtt`): WEBVTT header, then
+      // anonymous cues with `HH:MM:SS.mmm` timestamps; chronological order,
+      // empty cues skipped, zero-length ends bumped by 1 ms.
+      const cues = transcript.segments
+        .map((seg) => ({
+          start_ms: seg.start_ms,
+          end_ms: seg.end_ms,
+          text: seg.text
+            .replace(/\r\n?/g, "\n")
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l.length > 0)
+            .join("\n"),
+        }))
+        .filter((c) => c.text.length > 0)
+        .sort(
+          (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+        );
+      const fmtVttTs = (ms: number): string => {
+        const safe = Math.max(0, Math.floor(ms));
+        const h = Math.floor(safe / 3_600_000);
+        let rem = safe % 3_600_000;
+        const m = Math.floor(rem / 60_000);
+        rem %= 60_000;
+        const s = Math.floor(rem / 1_000);
+        const mi = rem % 1_000;
+        return `${pad2(h)}:${pad2(m)}:${pad2(s)}.${pad3(mi)}`;
+      };
+      let out = "WEBVTT\n\n";
+      for (const c of cues) {
+        const end = c.end_ms > c.start_ms ? c.end_ms : c.start_ms + 1;
+        out += `${fmtVttTs(c.start_ms)} --> ${fmtVttTs(end)}\n${c.text}\n\n`;
+      }
+      return out;
+    }
     default: {
       // SRT preview (parity with Rust `export_srt`): skip empty cues, emit in
       // chronological order, renumber sequentially, and bump zero-length

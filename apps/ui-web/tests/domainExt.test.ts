@@ -582,6 +582,71 @@ test("renderExportLocal txt emits timecoded chronological lines and skips empty 
   assert.equal(txt, "[00:00:00] Intro line here\n[00:00:01] Main line\n");
 });
 
+test("renderExportLocal vtt emits WEBVTT header, sorts cues, guards zero-length, skips empty", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 1250,
+        end_ms: 4500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Main line",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Intro\r\nline here",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 5000,
+        end_ms: 5000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Zero-length cue",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s4",
+        start_ms: 6000,
+        end_ms: 7000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "   \r\n ",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 7000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const vtt = renderExportLocal(transcript as never, media as never, "vtt");
+  // WEBVTT header, chronological order, dot-millisecond timestamps, empty
+  // cue skipped, zero-length end bumped by 1 ms, no SRT cue numbers.
+  assert.equal(
+    vtt,
+    "WEBVTT\n\n" +
+      "00:00:00.000 --> 00:00:01.000\nIntro\nline here\n\n" +
+      "00:00:01.250 --> 00:00:04.500\nMain line\n\n" +
+      "00:00:05.000 --> 00:00:05.001\nZero-length cue\n\n"
+  );
+});
+
 test("subtitleStyleBinding maps settings onto the Rust DTO", () => {
   const dto = subtitleStyleBinding({
     fontName: "Inter",

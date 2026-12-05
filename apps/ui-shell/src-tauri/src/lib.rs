@@ -16,7 +16,7 @@ use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
     export_plain_text,
     export_premiere_xml,
-    export_redaction_fcpxml, export_redaction_premiere_xml, export_srt,
+    export_redaction_fcpxml, export_redaction_premiere_xml, export_srt, export_webvtt,
     render_alpha_mask_frame_rgba,
 };
 use tinycut_gpu_compositor::{CompositorFrameTask, create_best_compositor};
@@ -573,6 +573,7 @@ fn export_subtitles(
                 "premiere_xml" => Ok(export_premiere_xml(&effective, &media)),
                 "edl" => Ok(export_edl(&effective, effective_fps)),
                 "txt" => Ok(export_plain_text(&effective)),
+                "vtt" => Ok(export_webvtt(&effective)),
                 other => Err(format!("unsupported export format: {other}")),
             }
         }

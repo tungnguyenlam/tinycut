@@ -235,6 +235,49 @@ pub fn export_srt(transcript: &Transcript) -> String {
     out
 }
 
+/// Formats a millisecond offset as a WebVTT timestamp (`HH:MM:SS.mmm`).
+fn format_vtt_timestamp(ms: u64) -> String {
+    format_srt_timestamp(ms).replace(',', ".")
+}
+
+/// Exports a `Transcript` to WebVTT (`.vtt`) format.
+///
+/// WebVTT is the caption format consumed by HTML5 `<track>` elements, YouTube
+/// caption uploads, and most web video players. Like [`export_srt`], cues are
+/// emitted in chronological order (stable by start time), empty cues are
+/// skipped, and zero-length cue ends are bumped by 1 ms so players keep them.
+/// Cue identifiers are omitted (WebVTT cues may be anonymous).
+pub fn export_webvtt(transcript: &Transcript) -> String {
+    let mut cues: Vec<(u64, u64, Vec<String>)> = Vec::new();
+    for seg in &transcript.segments {
+        let normalized = seg.text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<String> = normalized
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        cues.push((seg.start_ms, seg.end_ms, lines));
+    }
+    // `sort_by_key` is stable, so equal start times keep their original order.
+    cues.sort_by_key(|(start, end, _)| (*start, *end));
+
+    let mut out = String::from("WEBVTT\n\n");
+    for (start_ms, end_ms, lines) in cues.iter() {
+        let end_ms = (*end_ms).max(start_ms.saturating_add(1));
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_vtt_timestamp(*start_ms),
+            format_vtt_timestamp(end_ms),
+            lines.join("\n")
+        ));
+    }
+    out
+}
+
 /// Converts a `#RRGGBB` (or `#RGB`) hex string into ASS `&HAABBGGRR` colour format.
 /// Falls back to opaque black for malformed input.
 fn hex_color_to_ass(raw: &str) -> String {
@@ -979,6 +1022,59 @@ mod tests {
         assert!(srt.contains("2\n00:00:01,250 --> 00:00:04,500\n"));
         // Zero-length cue gets a 1 ms duration so players keep it.
         assert!(srt.contains("3\n00:00:05,000 --> 00:00:05,001\nZero-length cue\n"));
+    }
+
+    #[test]
+    fn exports_valid_webvtt() {
+        let vtt = export_webvtt(&sample_transcript());
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains(
+            "00:00:01.250 --> 00:00:04.500\nHôm nay mình trên tay con MacBook & Air.\n\n"
+        ));
+        // No SRT-style cue numbers in WebVTT output.
+        assert!(!vtt.contains("\n1\n00:"));
+    }
+
+    #[test]
+    fn webvtt_sorts_chronologically_and_guards_zero_length_cues() {
+        let mut tr = sample_transcript();
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            end_ms: 1_000,
+            raw_asr: "intro".into(),
+            llm_draft: None,
+            text: "Intro line".into(),
+            speaker: None,
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 5_000,
+            end_ms: 5_000,
+            raw_asr: "zero".into(),
+            llm_draft: None,
+            text: "Zero-length cue".into(),
+            speaker: None,
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 6_000,
+            end_ms: 7_000,
+            raw_asr: "blank".into(),
+            llm_draft: None,
+            text: "   \r\n ".into(),
+            speaker: None,
+            words: vec![],
+        });
+        let vtt = export_webvtt(&tr);
+        assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nIntro line\n\n"));
+        assert!(vtt.contains("00:00:01.250 --> 00:00:04.500\n"));
+        // Zero-length cue gets a 1 ms duration so players keep it.
+        assert!(vtt.contains("00:00:05.000 --> 00:00:05.001\nZero-length cue\n"));
+        // Empty cue is skipped entirely.
+        assert_eq!(vtt.matches("-->").count(), 3);
     }
 
     #[test]
