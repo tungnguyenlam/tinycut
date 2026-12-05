@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   adjustTrackFrameRange,
+  advancePlayheadMs,
   clampSeekMs,
   pageSeekMs,
   computeThreeWayDiff,
@@ -725,6 +726,26 @@ test("pageSeekMs drives PageUp/PageDown transport at 5% of duration", () => {
   // Explicit step overrides the 5% default but still respects the floor.
   assert.equal(pageSeekMs(5_000, 1, 600_000, 10_000), 15_000);
   assert.equal(pageSeekMs(5_000, 1, 600_000, 100), 6_000);
+});
+
+test("advancePlayheadMs parks at the end, or wraps seamlessly when looping", () => {
+  // Mid-timeline playback just advances by the delta.
+  assert.equal(advancePlayheadMs(10_000, 1_000, 60_000, false), 11_000);
+  assert.equal(advancePlayheadMs(10_000, 1_000, 60_000, true), 11_000);
+
+  // Landing exactly on the end parks (no loop) so the transport can stop.
+  assert.equal(advancePlayheadMs(59_000, 1_000, 60_000, false), 60_000);
+
+  // Overshooting the end wraps, keeping the remainder for a seamless loop.
+  assert.equal(advancePlayheadMs(59_500, 1_000, 60_000, true), 500);
+  assert.equal(advancePlayheadMs(58_000, 2_000, 60_000, true), 0);
+
+  // Negative deltas are ignored (playhead never rewinds via playback).
+  assert.equal(advancePlayheadMs(10_000, -5_000, 60_000, true), 10_000);
+
+  // Degenerate durations clamp to a 1ms timeline instead of dividing by zero.
+  assert.equal(advancePlayheadMs(0, 50, 0, true), 0);
+  assert.equal(advancePlayheadMs(0, 50, 0, false), 1);
 });
 
 test("deleteTranscriptSegment removes a line and hands selection to the next or previous line", () => {

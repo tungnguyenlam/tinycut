@@ -133,6 +133,7 @@ const SHORTCUTS: [string, string][] = [
   ["Command Palette", "⌘K"],
   ["Play / Pause", "Space"],
   ["Reverse / Pause / Forward", "J / K / L"],
+  ["Toggle Loop Playback", "R"],
   ["Prev / Next Subtitle", "↑ / ↓"],
   ["Move Subtitle Up / Down", "Alt+↑ / Alt+↓"],
   ["Preview Selected Subtitle", "Enter"],

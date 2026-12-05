@@ -244,6 +244,8 @@ export function createStudioState() {
   const [playbackRate, setPlaybackRate] = createSignal<number>(
     initialSettings.defaultPlaybackRate
   );
+  // Loop playback: wrap the playhead back to the start instead of stopping at the end.
+  const [loopPlayback, setLoopPlayback] = createSignal<boolean>(false);
   const [selectedSegmentId, setSelectedSegmentId] = createSignal<string | null>(firstSeg);
   // Non-null while an NLE-style "preview selected subtitle" run is armed:
   // playback auto-stops when the playhead reaches this timestamp. Any manual
@@ -1319,6 +1321,8 @@ export function createStudioState() {
     setPlaying,
     playbackRate,
     setPlaybackRate,
+    loopPlayback,
+    setLoopPlayback,
     selectedSegmentId,
     setSelectedSegmentId,
     selectedTrackId,

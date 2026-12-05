@@ -1277,6 +1277,11 @@ textarea:focus-visible {
   color: var(--stage-fg-1);
 }
 
+/* Loop (and other transport toggles) read their on-state from the accent color */
+.tc-transport__icon--active {
+  color: var(--accent);
+}
+
 .tc-transport__play {
   width: 30px;
   height: 30px;

@@ -268,6 +268,22 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "toggle-loop-playback",
+      title: "Toggle loop playback",
+      keywords: "loop repeat wrap seamless r playback timeline",
+      section: "Playback",
+      hint: "R",
+      run: () => {
+        state.closeOverlays();
+        const next = !state.loopPlayback();
+        state.setLoopPlayback(next);
+        state.notify(
+          "info",
+          next ? "Loop playback on" : "Loop playback off"
+        );
+      },
+    },
+    {
       id: "rewind-1s",
       title: "Jump back 1 second",
       keywords: "j rewind back earlier",

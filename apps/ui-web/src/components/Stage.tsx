@@ -27,6 +27,7 @@ import { DEMO_MEDIA_PATH, useStudio } from "../state";
 import {
   IconChevronDown,
   IconLock,
+  IconLoop,
   IconPause,
   IconPlay,
   IconSkipBack,
@@ -224,9 +225,14 @@ export const Stage: Component = () => {
     const src = activeVideoSrc();
     const playing = state.playing();
     const rate = state.playbackRate();
+    const loop = state.loopPlayback();
     if (!src || !videoEl) return;
 
     videoEl.playbackRate = rate;
+    // Native loop keeps real-video playback seamless across the timeline end.
+    if (videoEl.loop !== loop) {
+      videoEl.loop = loop;
+    }
     if (playing) {
       if (videoEl.paused) {
         void videoEl.play().catch((err: unknown) => {
@@ -1321,6 +1327,27 @@ export const Stage: Component = () => {
               <Show when={state.playing()} fallback={<IconPlay />}>
                 <IconPause />
               </Show>
+            </button>
+            <button aria-label="Toggle loop playback (R)"
+              class={
+                state.loopPlayback()
+                  ? "tc-transport__icon tc-transport__icon--active"
+                  : "tc-transport__icon"
+              }
+              aria-pressed={state.loopPlayback()}
+              title="Toggle loop playback (R)"
+              onClick={() => {
+                const next = !state.loopPlayback();
+                state.setLoopPlayback(next);
+                state.notify(
+                  "info",
+                  next
+                    ? "Loop playback on — playhead wraps at the end"
+                    : "Loop playback off"
+                );
+              }}
+            >
+              <IconLoop />
             </button>
             <button aria-label="Step forward 1 frame"
               class="tc-transport__icon"

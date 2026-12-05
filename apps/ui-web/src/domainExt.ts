@@ -94,6 +94,23 @@ export function pageSeekMs(
   return clampSeekMs(currentMs + direction * step, dur);
 }
 
+/**
+ * Advances the demo/preview playhead by `deltaMs`, honoring loop playback:
+ * without `loop` the playhead parks at the end; with `loop` it wraps around,
+ * keeping the overshoot so seamless loops do not lose a frame.
+ */
+export function advancePlayheadMs(
+  currentMs: number,
+  deltaMs: number,
+  durationMs: number,
+  loop: boolean
+): number {
+  const dur = Math.max(1, durationMs);
+  const next = Math.round(currentMs + Math.max(0, deltaMs));
+  if (next < dur) return next;
+  return loop ? next % dur : dur;
+}
+
 // ============================================================================
 // Aspect-Ratio-Aware Video Content Rect (object-fit: contain geometry)
 // ============================================================================

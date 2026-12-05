@@ -16,6 +16,7 @@ import {
   listenJobProgress,
 } from "./bridge";
 import {
+  advancePlayheadMs,
   clampSeekMs,
   mergeTranscriptSegments,
   pageSeekMs,
@@ -188,12 +189,22 @@ const StudioWorkspace: Component = () => {
         const segEnd = state.segmentPreviewEndMs();
         if (!state.videoReady()) {
           const rate = state.playbackRate();
-          let next = Math.round(state.currentMs() + dtMs * rate);
+          const loop = state.loopPlayback();
+          let next = advancePlayheadMs(
+            state.currentMs(),
+            dtMs * rate,
+            dur,
+            loop
+          );
           if (state.skipCutsOnPlayback()) {
             const skipTo = findCutSkipEnd(next);
             if (skipTo !== null) next = skipTo;
           }
           if (next >= dur) {
+            // A cut span can end exactly at the timeline end; wrap when looping.
+            next = loop ? next % dur : dur;
+          }
+          if (next >= dur && !loop) {
             state.setCurrentMs(dur);
             state.setPlaying(false);
           } else {
@@ -349,6 +360,17 @@ const StudioWorkspace: Component = () => {
       } else if (lower === "j") {
         state.setPlaying(false);
         state.seekMs(Math.max(0, state.currentMs() - 1_000));
+      } else if (lower === "r") {
+        // Toggle seamless loop playback (LOOP, R).
+        evt.preventDefault();
+        const nextLoop = !state.loopPlayback();
+        state.setLoopPlayback(nextLoop);
+        state.notify(
+          "info",
+          nextLoop
+            ? "Loop playback on (R) — playhead wraps at the end"
+            : "Loop playback off (R)"
+        );
       } else if (lower === "c") {
         // Copy the selected subtitle line text to the clipboard (COPY, C).
         evt.preventDefault();
