@@ -30,6 +30,7 @@ import {
 } from "./demoAnnotations";
 import {
   defaultLightweightModels,
+  deleteTranscriptSegment,
   frameToMs,
   scrubPiiLocal,
 } from "./domainExt";
@@ -670,6 +671,54 @@ export function createStudioState() {
     return true;
   }
 
+  /**
+   * Deletes a subtitle segment with full cleanup: undo snapshot, beep flags, spoken-PII
+   * overrides, opt-in label-correction feedback, and a toast. Shared by the inspector's
+   * delete button and the global Delete/Backspace keyboard shortcut.
+   */
+  function deleteSegmentById(segmentId: string): void {
+    const result = deleteTranscriptSegment(transcript(), segmentId);
+    if (!result) return;
+    pushUndo();
+    if (beepedSegments().has(segmentId)) {
+      const nextBeep = new Set(beepedSegments());
+      nextBeep.delete(segmentId);
+      setBeepedSegments(nextBeep);
+    }
+    setSpokenPiiOverrides((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, segmentId)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[segmentId];
+      return next;
+    });
+    setTranscript(result.transcript);
+    if (selectedSegmentId() === segmentId) {
+      setSelectedSegmentId(result.nextSelectedId);
+    }
+    const cur = result.deleted;
+    const markedFalse = subtitlesManualEdit() && cur.raw_asr.trim().length > 0;
+    if (cur.raw_asr.trim().length > 0) {
+      recordLabelCorrection({
+        feature: "subtitles",
+        correction: "false_label",
+        machine_label: "asr_segment",
+        user_label: null,
+        machine_text: cur.raw_asr,
+        machine_start_ms: cur.start_ms,
+        machine_end_ms: cur.end_ms,
+        model_version: transcript().asr_model_version,
+      });
+    }
+    notify(
+      "warning",
+      markedFalse
+        ? "Marked false subtitle & removed — Ctrl/⌘+Z to undo"
+        : "Deleted segment — Ctrl/⌘+Z to undo"
+    );
+  }
+
   function visionModelVersionForKind(kind: RedactionKind): string {
     switch (kind) {
       case "license_plate":
@@ -1288,6 +1337,9 @@ export function createStudioState() {
     recordLabelCorrection,
     visionModelVersionForKind,
     markTrackNotPii,
+
+    // Subtitle segment actions
+    deleteSegmentById,
 
     // Export Drawer
     exportFormat,

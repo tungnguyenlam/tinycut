@@ -877,53 +877,7 @@ export const SubtitlesInspector: Component = () => {
                           }
                           onClick={(e) => {
                             e.stopPropagation();
-                            const targetIdx = idx();
-                            const cur = seg();
-                            const deletedId = cur.id;
-                            const currentList = segments();
-                            const nextSelected =
-                              currentList[targetIdx + 1]?.id ??
-                              currentList[targetIdx - 1]?.id ??
-                              null;
-                            state.pushUndo();
-                            if (state.beepedSegments().has(deletedId)) {
-                              const nextBeep = new Set(state.beepedSegments());
-                              nextBeep.delete(deletedId);
-                              state.setBeepedSegments(nextBeep);
-                            }
-                            state.setSpokenPiiOverrides((prev) => {
-                              if (!Object.prototype.hasOwnProperty.call(prev, deletedId)) {
-                                return prev;
-                              }
-                              const next = { ...prev };
-                              delete next[deletedId];
-                              return next;
-                            });
-                            state.setTranscript((tr) => ({
-                              ...tr,
-                              segments: tr.segments.filter((s) => s.id !== deletedId),
-                            }));
-                            if (state.selectedSegmentId() === deletedId) {
-                              state.setSelectedSegmentId(nextSelected);
-                            }
-                            if (cur.raw_asr.trim().length > 0) {
-                              state.recordLabelCorrection({
-                                feature: "subtitles",
-                                correction: "false_label",
-                                machine_label: "asr_segment",
-                                user_label: null,
-                                machine_text: cur.raw_asr,
-                                machine_start_ms: cur.start_ms,
-                                machine_end_ms: cur.end_ms,
-                                model_version: state.transcript().asr_model_version,
-                              });
-                            }
-                            state.notify(
-                              "warning",
-                              state.subtitlesManualEdit() && cur.raw_asr.trim().length > 0
-                                ? "Marked false subtitle & removed — Ctrl/⌘+Z to undo"
-                                : "Deleted segment — Ctrl/⌘+Z to undo"
-                            );
+                            state.deleteSegmentById(seg().id);
                           }}
                         >
                           <IconClose />

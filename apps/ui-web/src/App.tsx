@@ -391,6 +391,16 @@ const StudioWorkspace: Component = () => {
           return { ...tr, segments: nextList };
         });
         state.notify("info", "Merged with next segment (X) — Ctrl/⌘+Z to undo");
+      } else if (key === "Delete" || key === "Backspace") {
+        // Delete the selected subtitle line (selection falls to the next line,
+        // so repeated Delete sweeps the timeline like an NLE).
+        const selId = state.selectedSegmentId();
+        if (!selId) {
+          state.notify("info", "Select a subtitle line first (Delete removes it)");
+          return;
+        }
+        evt.preventDefault();
+        state.deleteSegmentById(selId);
       } else if (key === "ArrowUp" || key === "ArrowDown") {
         const segs = state.transcript().segments;
         if (segs.length === 0) return;

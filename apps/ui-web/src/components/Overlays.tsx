@@ -139,6 +139,7 @@ const SHORTCUTS: [string, string][] = [
   ["Jump to Start / End", "Home / End"],
   ["Split Selected Subtitle", "S"],
   ["Merge Subtitle With Next", "X"],
+  ["Delete Selected Subtitle", "Del / ⌫"],
   ["Toggle Inline Diff", "D"],
   ["Toggle Blur Masks", "M"],
   ["Whitelist Selected Face", "W"],

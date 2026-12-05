@@ -312,6 +312,37 @@ export function mergeTranscriptSegments(
   };
 }
 
+export interface DeleteSegmentResult {
+  transcript: Transcript;
+  deleted: TranscriptSegment;
+  /** The segment to select next: the one after the deleted line, or the one before it. */
+  nextSelectedId: string | null;
+}
+
+/**
+ * Removes a subtitle line from the transcript (Delete key / inspector "Delete segment"
+ * button). Selection moves to the following line when one exists, otherwise to the
+ * previous line, so the user can keep pressing Delete to sweep the timeline.
+ */
+export function deleteTranscriptSegment(
+  transcript: Transcript,
+  segmentId: string
+): DeleteSegmentResult | null {
+  const at = transcript.segments.findIndex((s) => s.id === segmentId);
+  if (at < 0) return null;
+  const deleted = transcript.segments[at];
+  const nextSelectedId =
+    transcript.segments[at + 1]?.id ?? transcript.segments[at - 1]?.id ?? null;
+  return {
+    transcript: {
+      ...transcript,
+      segments: transcript.segments.filter((s) => s.id !== segmentId),
+    },
+    deleted,
+    nextSelectedId,
+  };
+}
+
 // ============================================================================
 // 3-Way Word Diff (Raw ASR -> LLM Draft -> User Final) + Glossary Candidates
 // ============================================================================

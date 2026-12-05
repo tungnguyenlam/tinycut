@@ -5,6 +5,7 @@ import {
   clampSeekMs,
   computeThreeWayDiff,
   computeVideoContentRect,
+  deleteTranscriptSegment,
   detectSpokenPii,
   hexToAssColor,
   interpolateTrackAt,
@@ -17,6 +18,7 @@ import {
   scrubPiiLocal,
   stepFrameSeek,
 } from "../src/domainExt.ts";
+import type { Transcript } from "../src/bindings.ts";
 import {
   createDefaultStudioSettings,
   normalizeStudioSettings,
@@ -581,4 +583,41 @@ test("clampSeekMs and stepFrameSeek drive NLE arrow-key transport", () => {
   // 29.97fps NTSC stays frame-accurate across a second.
   const ntsc30 = stepFrameSeek(0, 30, 29.97, 60_000);
   assert.ok(Math.abs(ntsc30 - 1_000.89) <= 5);
+});
+
+test("deleteTranscriptSegment removes a line and hands selection to the next or previous line", () => {
+  const seg = (id: string, start: number): Transcript =>
+    ({ id, start_ms: start, end_ms: start + 1000, raw_asr: `raw ${id}`, llm_draft: null, text: `text ${id}`, speaker: "Host", words: [] });
+  const tr = {
+    locale: "en-US",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: [seg("a", 0), seg("b", 1000), seg("c", 2000)],
+  };
+
+  // Middle line: next line becomes the selection, others and metadata untouched.
+  const mid = deleteTranscriptSegment(tr, "b");
+  assert.ok(mid);
+  assert.equal(mid.deleted.id, "b");
+  assert.equal(mid.nextSelectedId, "c");
+  assert.deepEqual(mid.transcript.segments.map((s) => s.id), ["a", "c"]);
+  assert.equal(mid.transcript.locale, "en-US");
+  assert.equal(mid.transcript.asr_model_version, "whisper-base-q5_1");
+  // The original transcript is not mutated.
+  assert.equal(tr.segments.length, 3);
+
+  // Last line: selection falls back to the previous line (sweeping sweeps upward).
+  const last = deleteTranscriptSegment(mid.transcript, "c");
+  assert.ok(last);
+  assert.equal(last.nextSelectedId, "a");
+  assert.deepEqual(last.transcript.segments.map((s) => s.id), ["a"]);
+
+  // Only line left: nothing to select after deletion.
+  const only = deleteTranscriptSegment(last.transcript, "a");
+  assert.ok(only);
+  assert.equal(only.nextSelectedId, null);
+  assert.deepEqual(only.transcript.segments, []);
+
+  // Unknown id is a no-op.
+  assert.equal(deleteTranscriptSegment(only.transcript, "missing"), null);
 });
