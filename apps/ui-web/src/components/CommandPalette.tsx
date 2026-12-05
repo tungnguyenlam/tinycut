@@ -8,7 +8,7 @@ import {
   type Component,
 } from "solid-js";
 import { commands, isTauriRuntime } from "../bridge";
-import { shiftTranscriptSegment } from "../domainExt";
+import { resolveZoomReset, shiftTranscriptSegment } from "../domainExt";
 import { useFocusTrap } from "../focus";
 import { useStudio, type StudioState } from "../state";
 import { IconClose } from "./Icons";
@@ -385,6 +385,19 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       run: () => {
         state.closeOverlays();
         state.setTimelineZoom(Math.max(32, state.timelineZoom() - 20));
+      },
+    },
+    {
+      id: "zoom-reset",
+      title: "Reset timeline zoom to default",
+      keywords: "zoom reset default fit 100 restore",
+      section: "View",
+      hint: "⌘0",
+      run: () => {
+        state.closeOverlays();
+        state.setTimelineZoom(
+          resolveZoomReset(state.settings().defaultTimelineZoom)
+        );
       },
     },
 

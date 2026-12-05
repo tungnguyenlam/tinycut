@@ -20,6 +20,7 @@ import {
   remapTranscriptForCuts,
   renderExportLocal,
   resolveSegmentPreview,
+  resolveZoomReset,
   resolveSpokenPii,
   scrubPiiLocal,
   shiftTranscriptSegment,
@@ -996,4 +997,17 @@ test("resolveSegmentPreview returns the selected line's window for Enter preview
   assert.equal(resolveSegmentPreview(segments, null), null);
   assert.equal(resolveSegmentPreview(segments, "gone"), null);
   assert.equal(resolveSegmentPreview([], "a"), null);
+});
+
+test("resolveZoomReset clamps the configured default zoom into the slider range", () => {
+  // Normal defaults pass through, rounded to whole px/s.
+  assert.equal(resolveZoomReset(36), 36);
+  assert.equal(resolveZoomReset(100.4), 100);
+  assert.equal(resolveZoomReset(100.6), 101);
+  // Out-of-range defaults are clamped to the zoom slider bounds.
+  assert.equal(resolveZoomReset(4), 32);
+  assert.equal(resolveZoomReset(9_999), 240);
+  // Unusable settings fall back to a sane 100 px/s.
+  assert.equal(resolveZoomReset(Number.NaN), 100);
+  assert.equal(resolveZoomReset(Number.POSITIVE_INFINITY), 100);
 });

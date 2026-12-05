@@ -20,6 +20,7 @@ import {
   clampSeekMs,
   mergeTranscriptSegments,
   pageSeekMs,
+  resolveZoomReset,
   shiftTranscriptSegment,
   splitTranscriptSegment,
   stepFrameSeek,
@@ -310,6 +311,16 @@ const StudioWorkspace: Component = () => {
         if (key === "-") {
           evt.preventDefault();
           state.setTimelineZoom(Math.max(32, state.timelineZoom() - 20));
+          return;
+        }
+        if (key === "0") {
+          // Reset timeline zoom back to the configured default (⌘0 / Ctrl+0).
+          evt.preventDefault();
+          state.closeOverlays();
+          state.setTimelineZoom(
+            resolveZoomReset(state.settings().defaultTimelineZoom)
+          );
+          state.notify("info", "Timeline zoom reset to default (⌘0)");
           return;
         }
         if (lower === "d") {

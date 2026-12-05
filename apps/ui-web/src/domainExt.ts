@@ -60,6 +60,21 @@ export function clampSeekMs(targetMs: number, durationMs: number): number {
   return Math.max(0, Math.min(dur, Math.round(targetMs)));
 }
 
+/** Timeline zoom slider bounds, in px per second (shared with SettingsPage). */
+export const TIMELINE_ZOOM_MIN = 32;
+export const TIMELINE_ZOOM_MAX = 240;
+
+/**
+ * Resolves the zoom target for the "reset zoom" action (⌘0 / Ctrl+0 and the
+ * palette command): clamps the configured default zoom back into the slider
+ * range, and falls back to a sane 100 px/s when the setting is unusable.
+ */
+export function resolveZoomReset(configuredDefault: number): number {
+  if (!Number.isFinite(configuredDefault)) return 100;
+  const rounded = Math.round(configuredDefault);
+  return Math.max(TIMELINE_ZOOM_MIN, Math.min(TIMELINE_ZOOM_MAX, rounded));
+}
+
 /**
  * Frame-accurate relative seek for ←/→ NLE transport shortcuts.
  * Snaps the current position to its frame boundary, moves `frames` frames

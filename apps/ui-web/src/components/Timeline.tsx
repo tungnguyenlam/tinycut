@@ -12,6 +12,7 @@ import {
   frameToMs,
   msToFrame,
   resolveSpokenPii,
+  resolveZoomReset,
   trackFrameBounds,
 } from "../domainExt";
 import { sampleSilences, useStudio } from "../state";
@@ -1163,6 +1164,18 @@ export const Timeline: Component = () => {
             }
           >
             <IconZoomIn />
+          </button>
+          <button
+            aria-label="Reset zoom to default (Ctrl/⌘+0)"
+            class="tc-btn tc-btn--ghost tc-btn--sm"
+            title="Reset zoom to default (Ctrl/⌘+0)"
+            onClick={() =>
+              state.setTimelineZoom(
+                resolveZoomReset(state.settings().defaultTimelineZoom)
+              )
+            }
+          >
+            Reset
           </button>
           <span class="tc-sep-v" />
           <button aria-label="Toggle frame-snapped scrubbing"
