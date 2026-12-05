@@ -1530,6 +1530,53 @@ export function renderExportLocal(
       });
       return out;
     }
+    case "json": {
+      // JSON export (parity with Rust `export_json`): pretty-printed
+      // `{version, locale, cues}` document; chronological order, empty cues
+      // skipped, zero-length ends bumped by 1 ms.
+      const cues = transcript.segments
+        .map((seg) => ({
+          start_ms: seg.start_ms,
+          end_ms: seg.end_ms,
+          speaker: (seg.speaker ?? "").trim(),
+          text: seg.text
+            .replace(/\r\n?/g, "\n")
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l.length > 0)
+            .join("\n"),
+        }))
+        .filter((c) => c.text.length > 0)
+        .sort(
+          (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+        );
+      const fmtJsonTs = (ms: number): string => {
+        const safe = Math.max(0, Math.floor(ms));
+        const h = Math.floor(safe / 3_600_000);
+        let rem = safe % 3_600_000;
+        const m = Math.floor(rem / 60_000);
+        rem %= 60_000;
+        const s = Math.floor(rem / 1_000);
+        return `${pad2(h)}:${pad2(m)}:${pad2(s)}.${pad3(rem % 1_000)}`;
+      };
+      const doc = {
+        version: 1,
+        locale: transcript.locale,
+        cues: cues.map((c, i) => {
+          const end = c.end_ms > c.start_ms ? c.end_ms : c.start_ms + 1;
+          return {
+            index: i + 1,
+            start_ms: c.start_ms,
+            end_ms: end,
+            start_timecode: fmtJsonTs(c.start_ms),
+            end_timecode: fmtJsonTs(end),
+            speaker: c.speaker,
+            text: c.text,
+          };
+        }),
+      };
+      return `${JSON.stringify(doc, null, 2)}\n`;
+    }
     default: {
       // SRT preview (parity with Rust `export_srt`): skip empty cues, emit in
       // chronological order, renumber sequentially, and bump zero-length

@@ -340,6 +340,67 @@ pub fn export_csv(transcript: &Transcript) -> String {
     out
 }
 
+/// Exports a `Transcript` to a machine-readable JSON document (`.json`).
+///
+/// Emits `{ "version": 1, "locale": …, "cues": [ … ] }` where each cue carries
+/// the same fields as [`export_csv`] rows: `index`, `start_ms`, `end_ms`,
+/// human-readable `start_timecode`/`end_timecode` (`HH:MM:SS.mmm`), trimmed
+/// `speaker`, and `text`. Like [`export_srt`], cues are emitted in
+/// chronological order (stable by start time), empty cues are skipped, and
+/// zero-length cue ends are bumped by 1 ms. Useful for pipeline scripting and
+/// for round-tripping subtitles into other tools.
+pub fn export_json(transcript: &Transcript) -> String {
+    let mut cues: Vec<(u64, u64, Vec<String>, String)> = Vec::new();
+    for seg in &transcript.segments {
+        let normalized = seg.text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<String> = normalized
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let speaker = seg
+            .speaker
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        cues.push((seg.start_ms, seg.end_ms, lines, speaker));
+    }
+    // `sort_by_key` is stable, so equal start times keep their original order.
+    cues.sort_by_key(|(start, end, _, _)| (*start, *end));
+
+    let cue_json: Vec<serde_json::Value> = cues
+        .iter()
+        .enumerate()
+        .map(|(cue_idx, (start_ms, end_ms, lines, speaker))| {
+            let end_ms = (*end_ms).max(start_ms.saturating_add(1));
+            serde_json::json!({
+                "index": cue_idx + 1,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "start_timecode": format_vtt_timestamp(*start_ms),
+                "end_timecode": format_vtt_timestamp(end_ms),
+                "speaker": speaker,
+                "text": lines.join("\n"),
+            })
+        })
+        .collect();
+
+    let doc = serde_json::json!({
+        "version": 1,
+        "locale": transcript.locale,
+        "cues": cue_json,
+    });
+    let mut out = serde_json::to_string_pretty(&doc)
+        .unwrap_or_else(|_| String::from("{\"version\":1,\"locale\":\"\",\"cues\":[]}"));
+    out.push('\n');
+    out
+}
+
 /// Converts a `#RRGGBB` (or `#RGB`) hex string into ASS `&HAABBGGRR` colour format.
 /// Falls back to opaque black for malformed input.
 fn hex_color_to_ass(raw: &str) -> String {
@@ -1213,6 +1274,79 @@ mod tests {
         tr.segments[0].text = "line one\nline two".into();
         let csv = export_csv(&tr);
         assert!(csv.ends_with("Host,\"line one\nline two\"\n"));
+    }
+
+    #[test]
+    fn exports_valid_json_with_version_locale_and_cues() {
+        let json = export_json(&sample_transcript());
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(value["version"], serde_json::json!(1));
+        assert_eq!(value["locale"], serde_json::json!("vi-VN"));
+        let cues = value["cues"].as_array().expect("cues array");
+        assert_eq!(cues.len(), 1);
+        assert_eq!(
+            cues[0],
+            serde_json::json!({
+                "index": 1,
+                "start_ms": 1250,
+                "end_ms": 4500,
+                "start_timecode": "00:00:01.250",
+                "end_timecode": "00:00:04.500",
+                "speaker": "Host",
+                "text": "Hôm nay mình trên tay con MacBook & Air.",
+            })
+        );
+        // Pretty-printed with a trailing newline for scripts & diffs.
+        assert!(json.ends_with("}\n"));
+    }
+
+    #[test]
+    fn json_sorts_chronologically_skips_empty_and_guards_zero_length() {
+        let mut tr = sample_transcript();
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            end_ms: 0,
+            raw_asr: "zero".into(),
+            llm_draft: None,
+            text: "Zero-length cue".into(),
+            speaker: Some("  ".into()),
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 6_000,
+            end_ms: 7_000,
+            raw_asr: "blank".into(),
+            llm_draft: None,
+            text: "   \r\n ".into(),
+            speaker: None,
+            words: vec![],
+        });
+        let json = export_json(&tr);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let cues = value["cues"].as_array().expect("cues array");
+        // Blank cue skipped; zero-length end bumped by 1 ms and speaker trimmed.
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0]["index"], serde_json::json!(1));
+        assert_eq!(cues[0]["start_ms"], serde_json::json!(0));
+        assert_eq!(cues[0]["end_ms"], serde_json::json!(1));
+        assert_eq!(cues[0]["speaker"], serde_json::json!(""));
+        assert_eq!(cues[0]["text"], serde_json::json!("Zero-length cue"));
+        assert_eq!(cues[1]["index"], serde_json::json!(2));
+        assert_eq!(cues[1]["start_ms"], serde_json::json!(1250));
+    }
+
+    #[test]
+    fn json_escapes_special_characters_in_text() {
+        let mut tr = sample_transcript();
+        tr.segments[0].text = "quotes \" and \\ and \nnewlines\nthird line".into();
+        let json = export_json(&tr);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(
+            value["cues"][0]["text"],
+            serde_json::json!("quotes \" and \\ and\nnewlines\nthird line")
+        );
     }
 
     #[test]

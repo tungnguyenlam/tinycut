@@ -16,7 +16,7 @@ use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
     export_plain_text,
     export_premiere_xml,
-    export_redaction_fcpxml, export_redaction_premiere_xml, export_csv, export_srt,
+    export_redaction_fcpxml, export_redaction_premiere_xml, export_csv, export_json, export_srt,
     export_webvtt,
     render_alpha_mask_frame_rgba,
 };
@@ -576,6 +576,7 @@ fn export_subtitles(
                 "txt" => Ok(export_plain_text(&effective)),
                 "vtt" => Ok(export_webvtt(&effective)),
                 "csv" => Ok(export_csv(&effective)),
+                "json" => Ok(export_json(&effective)),
                 other => Err(format!("unsupported export format: {other}")),
             }
         }

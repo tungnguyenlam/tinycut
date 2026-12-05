@@ -15,7 +15,7 @@ Fast, local-first AI tricks for creators — clean subtitles, smart cuts, and vi
 - `crates/ai-audio` — Consolidated 2-runtime local audio pipeline: ASR (`whisper-rs` GGML), Silero-VAD (`ort` ONNX), extensible `SubtitleFixer` trait + deterministic English & multilingual glossary fixer, and Personal Glossary prompt builder.
 - `crates/vision-shield` — Streaming ONNX Runtime (`ort`) detectors (`YuNet`, `SFace`, `RT-DETRv2`, `PP-OCR`), pure-Rust QR (`rqrr`), Creator Face Whitelist similarity, and Zero-Leak padding (`+10%` box, `±3` frames).
 - `crates/gpu-compositor` — Cross-platform `wgpu` blur / pixelate / mask shaders with persistent buffer reuse and deterministic CPU fallback.
-- `crates/export-engine` — SRT, WebVTT, ASS, FCPXML, Premiere XML, DaVinci EDL, plain-text transcript, spreadsheet-friendly CSV, and Alpha Mask exporters.
+- `crates/export-engine` — SRT, WebVTT, ASS, FCPXML, Premiere XML, DaVinci EDL, plain-text transcript, spreadsheet-friendly CSV, machine-readable JSON, and Alpha Mask exporters.
 - `crates/local-store` — Local SQLite persistence for projects, Personal Glossary, face whitelists, and offline opt-in queue.
 - `crates/sync-client` — Auditable on-device PII scrubber, NDA privacy lock guard, and feature-gated (`cloud-boost`, `telemetry`) HTTP client for any compatible `/v1` server (point `TINYCUT_API_BASE_URL` at any endpoint, or compile with `--no-default-features` for an air-gapped build).
 - `apps/ui-web/` — SolidJS + Vite + TypeScript Studio frontend with auto-generated `tauri-specta` bindings, 60fps `<canvas>` redaction overlay, real waveform timeline, and IME-safe subtitle editing.

@@ -3,7 +3,7 @@ import type { SpokenPiiDetectOptions } from "./domainExt";
 
 export type StageHudMode = "hover" | "always" | "hidden";
 export type StudioTheme = "light" | "dark";
-export type ExportFormat = "srt" | "ass" | "fcpxml" | "premiere_xml" | "edl" | "txt" | "vtt" | "csv";
+export type ExportFormat = "srt" | "ass" | "fcpxml" | "premiere_xml" | "edl" | "txt" | "vtt" | "csv" | "json";
 
 /** Creator-configurable subtitle typography persisted with Studio settings. */
 export interface SubtitleStyleSettings {
@@ -69,6 +69,12 @@ export const EXPORT_FORMATS: ExportFormatInfo[] = [
     label: "CSV",
     hint: "Spreadsheet rows for data & QA analysis",
     extension: "csv",
+  },
+  {
+    id: "json",
+    label: "JSON",
+    hint: "Machine-readable cues for scripts & pipelines",
+    extension: "json",
   },
 ];
 
@@ -353,7 +359,8 @@ function asExportFormat(v: unknown, fallback: ExportFormat): ExportFormat {
     v === "edl" ||
     v === "txt" ||
     v === "vtt" ||
-    v === "csv"
+    v === "csv" ||
+    v === "json"
     ? v
     : fallback;
 }

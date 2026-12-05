@@ -775,6 +775,100 @@ test("renderExportLocal csv emits BOM, header, sorted RFC 4180 rows, guards zero
   );
 });
 
+test("renderExportLocal json emits versioned cues, sorts chronologically, guards zero-length", () => {
+  const transcript = {
+    locale: "en-US",
+    segments: [
+      {
+        id: "s1",
+        start_ms: 1250,
+        end_ms: 4500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Main \"quoted\" line",
+        speaker: " Host ",
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Intro\r\nline",
+        speaker: "  ",
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 5000,
+        end_ms: 5000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Zero-length cue",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s4",
+        start_ms: 6000,
+        end_ms: 7000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "   \r\n ",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 7000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const json = renderExportLocal(transcript as never, media as never, "json");
+  // Parity with Rust `export_json`: pretty-printed, trailing newline,
+  // chronological order, empty cue skipped, zero-length end bumped by 1 ms,
+  // speaker trimmed, embedded newlines collapsed to LF.
+  const expected = {
+    version: 1,
+    locale: "en-US",
+    cues: [
+      {
+        index: 1,
+        start_ms: 0,
+        end_ms: 1000,
+        start_timecode: "00:00:00.000",
+        end_timecode: "00:00:01.000",
+        speaker: "",
+        text: "Intro\nline",
+      },
+      {
+        index: 2,
+        start_ms: 1250,
+        end_ms: 4500,
+        start_timecode: "00:00:01.250",
+        end_timecode: "00:00:04.500",
+        speaker: "Host",
+        text: "Main \"quoted\" line",
+      },
+      {
+        index: 3,
+        start_ms: 5000,
+        end_ms: 5001,
+        start_timecode: "00:00:05.000",
+        end_timecode: "00:00:05.001",
+        speaker: "",
+        text: "Zero-length cue",
+      },
+    ],
+  };
+  assert.equal(json, `${JSON.stringify(expected, null, 2)}\n`);
+});
+
 test("subtitleStyleBinding maps settings onto the Rust DTO", () => {
   const dto = subtitleStyleBinding({
     fontName: "Inter",
