@@ -18,6 +18,7 @@ import {
 import {
   clampSeekMs,
   mergeTranscriptSegments,
+  pageSeekMs,
   shiftTranscriptSegment,
   splitTranscriptSegment,
   stepFrameSeek,
@@ -501,6 +502,13 @@ const StudioWorkspace: Component = () => {
           ? stepFrameSeek(state.currentMs(), dir, fps, dur)
           : clampSeekMs(state.currentMs() + dir * 1_000, dur);
         state.seekMs(target);
+      } else if (key === "PageUp" || key === "PageDown") {
+        // NLE page transport: jump ±5% of the timeline duration.
+        evt.preventDefault();
+        const dur = Math.max(1, state.project().media.duration_ms);
+        state.seekMs(
+          pageSeekMs(state.currentMs(), key === "PageDown" ? 1 : -1, dur)
+        );
       } else if (key === "Home" || key === "End") {
         // Jump to the start / end of the timeline.
         evt.preventDefault();

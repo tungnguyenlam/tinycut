@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   adjustTrackFrameRange,
   clampSeekMs,
+  pageSeekMs,
   computeThreeWayDiff,
   computeVideoContentRect,
   deleteTranscriptSegment,
@@ -706,6 +707,24 @@ test("clampSeekMs and stepFrameSeek drive NLE arrow-key transport", () => {
   // 29.97fps NTSC stays frame-accurate across a second.
   const ntsc30 = stepFrameSeek(0, 30, 29.97, 60_000);
   assert.ok(Math.abs(ntsc30 - 1_000.89) <= 5);
+});
+
+test("pageSeekMs drives PageUp/PageDown transport at 5% of duration", () => {
+  // Default step is 5% of the timeline duration (60s clip -> 3s page).
+  assert.equal(pageSeekMs(10_000, 1, 60_000), 13_000);
+  assert.equal(pageSeekMs(10_000, -1, 60_000), 7_000);
+
+  // Clamps at both ends of the timeline.
+  assert.equal(pageSeekMs(60_000, 1, 60_000), 60_000);
+  assert.equal(pageSeekMs(1_000, -1, 60_000), 0);
+
+  // 1s floor keeps tiny clips steppable (5% of 2s would be only 100ms).
+  assert.equal(pageSeekMs(500, 1, 2_000), 1_500);
+  assert.equal(pageSeekMs(300, -1, 2_000), 0);
+
+  // Explicit step overrides the 5% default but still respects the floor.
+  assert.equal(pageSeekMs(5_000, 1, 600_000, 10_000), 15_000);
+  assert.equal(pageSeekMs(5_000, 1, 600_000, 100), 6_000);
 });
 
 test("deleteTranscriptSegment removes a line and hands selection to the next or previous line", () => {

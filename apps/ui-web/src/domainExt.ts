@@ -78,6 +78,22 @@ export function stepFrameSeek(
   return clampSeekMs(frameToMs(next, fps), durationMs);
 }
 
+/**
+ * Page transport seek for the PageUp / PageDown NLE shortcuts.
+ * Moves the playhead by `stepMs` (default: 5% of the timeline duration, with
+ * a 1s floor so tiny clips still step), then clamps to the playable range.
+ */
+export function pageSeekMs(
+  currentMs: number,
+  direction: 1 | -1,
+  durationMs: number,
+  stepMs?: number
+): number {
+  const dur = Math.max(1, durationMs);
+  const step = Math.max(1_000, Math.round(stepMs ?? dur / 20));
+  return clampSeekMs(currentMs + direction * step, dur);
+}
+
 // ============================================================================
 // Aspect-Ratio-Aware Video Content Rect (object-fit: contain geometry)
 // ============================================================================
