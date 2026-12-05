@@ -35,6 +35,7 @@ import {
   duplicateTranscriptSegment,
   frameToMs,
   moveTranscriptSegment,
+  resolveOverlappingSubtitles,
   resolveSegmentPreview,
   scrubPiiLocal,
   shiftAllTranscriptTimes,
@@ -819,6 +820,29 @@ export function createStudioState() {
   }
 
   /**
+   * Trims subtitle cues that overlap in time in a single undoable step — the
+   * inspector's "Overlaps" button and the command palette. Each earlier cue
+   * that spills into the next one gets its end pulled back to the next cue's
+   * start (keeping a short readable floor when room allows), so every player
+   * and export renderer agrees on what is on screen. Later cues, text, and
+   * selection are untouched.
+   */
+  function resolveSubtitleOverlaps(): void {
+    const result = resolveOverlappingSubtitles(transcript().segments);
+    if (result.overlapCount === 0) {
+      notify("info", "No overlapping subtitle timings found");
+      return;
+    }
+    pushUndo();
+    setTranscript((tr) => ({ ...tr, segments: result.segments }));
+    const n = result.overlapCount;
+    notify(
+      "success",
+      `Trimmed ${n} overlapping subtitle cue${n === 1 ? "" : "s"} — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
    * Shifts every subtitle line's timing by one offset in a single undoable step
    * — the "Retime all subtitles…" sheet from the command palette. Fixes a
    * globally drifted ASR pass (sync offset) without retouching lines by hand.
@@ -1531,6 +1555,7 @@ export function createStudioState() {
     // Subtitle segment actions
     deleteSegmentById,
     dedupeSubtitleSegments,
+    resolveSubtitleOverlaps,
     duplicateSegmentById,
     moveSegmentById,
     copySelectedSegmentText,

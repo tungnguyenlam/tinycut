@@ -16,6 +16,7 @@ import {
   computeThreeWayDiff,
   countConsecutiveDuplicateLines,
   countFillersInText,
+  countOverlappingSubtitles,
   findSearchMatches,
   formatSegTime,
   mergeTranscriptSegments,
@@ -313,6 +314,8 @@ export const SubtitlesInspector: Component = () => {
   });
   // Consecutive identical lines (ASR stutter takes) the "Dups" button would clean.
   const dupCount = createMemo(() => countConsecutiveDuplicateLines(segments()));
+  // Cues whose time windows collide (a player would double-render or drop lines).
+  const overlapCount = createMemo(() => countOverlappingSubtitles(segments()));
   const piiOpts = createMemo(() => spokenPiiOptionsFromSettings(state.settings()));
   const piiCount = createMemo(
     () =>
@@ -693,6 +696,16 @@ export const SubtitlesInspector: Component = () => {
             onClick={onDedupeConsecutive}
           >
             Dups ({dupCount()})
+          </button>
+        </Show>
+
+        <Show when={overlapCount() > 0}>
+          <button aria-label="Trim overlapping subtitle timings in one undoable step"
+            class="tc-filter-btn tc-filter-btn--warn"
+            title="Some subtitle cues overlap in time — trim the earlier cue back to the next cue's start in one undoable step"
+            onClick={() => state.resolveSubtitleOverlaps()}
+          >
+            Overlaps ({overlapCount()})
           </button>
         </Show>
 

@@ -329,6 +329,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "fix-subtitle-overlaps",
+      title: "Fix overlapping subtitle timings",
+      keywords: "overlap overlapping collision conflict trim clamp retime subtitle cues timings fix",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.resolveSubtitleOverlaps();
+      },
+    },
+    {
       id: "undo",
       title: "Undo last edit",
       keywords: "revert rollback history",

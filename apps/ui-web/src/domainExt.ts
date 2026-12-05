@@ -699,6 +699,99 @@ export function resolveCpsTooFast(
 }
 
 // ============================================================================
+// Subtitle Overlap Detection + One-Click Timing Resolution
+// ============================================================================
+
+export interface OverlappingSubtitlePair {
+  /** Cue whose end spills into the next one (the cue that gets trimmed). */
+  earlierId: string;
+  /** Cue whose start the earlier cue spills over. */
+  laterId: string;
+}
+
+export interface ResolveOverlapsResult {
+  /** All segments, chronological scan order preserved, overlaps trimmed. */
+  segments: TranscriptSegment[];
+  /** Ids of segments whose `end_ms` changed, in input order. */
+  trimmedIds: string[];
+  /** How many overlapping cue pairs were detected (badge count). */
+  overlapCount: number;
+}
+
+/**
+ * Chronologically sorts cues by `(start_ms, end_ms)` and lists every adjacent
+ * pair where the earlier cue's window `[start_ms, end_ms)` spills past the
+ * later cue's start — the classic ASR/manual-edit overlap that makes players
+ * double-render or drop lines. Ids are reported for the spill-over cue so the
+ * UI can point at exactly which lines collide.
+ */
+export function findOverlappingSubtitlePairs(
+  segments: TranscriptSegment[]
+): OverlappingSubtitlePair[] {
+  const ordered = [...segments].sort(
+    (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+  );
+  const pairs: OverlappingSubtitlePair[] = [];
+  for (let i = 0; i + 1 < ordered.length; i++) {
+    const cur = ordered[i];
+    const next = ordered[i + 1];
+    if (next && next.start_ms < cur.end_ms) {
+      pairs.push({ earlierId: cur.id, laterId: next.id });
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Counts how many subtitle cues overlap in time — powers the inspector's
+ * "Overlaps (n)" toolbar badge. See `findOverlappingSubtitlePairs`.
+ */
+export function countOverlappingSubtitles(
+  segments: TranscriptSegment[]
+): number {
+  return findOverlappingSubtitlePairs(segments).length;
+}
+
+/**
+ * Resolves overlapping subtitle timings in one undoable step: every earlier
+ * cue that spills into a later cue gets its `end_ms` trimmed flush to the
+ * later cue's start, so the transcript becomes strictly non-overlapping and
+ * every player/renderer agrees on what is on screen. Later cues, text, and
+ * ids are never touched, the input array is not mutated, and segments come
+ * back in their original input order.
+ */
+export function resolveOverlappingSubtitles(
+  segments: TranscriptSegment[]
+): ResolveOverlapsResult {
+  const ordered = [...segments].sort(
+    (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+  );
+  const trimmedEnds = new Map<string, number>();
+  let overlapCount = 0;
+  for (let i = 0; i + 1 < ordered.length; i++) {
+    const cur = ordered[i];
+    const next = ordered[i + 1];
+    if (!cur || !next || next.start_ms >= cur.end_ms) continue;
+    overlapCount++;
+    const currentEnd = trimmedEnds.get(cur.id) ?? cur.end_ms;
+    // Trim flush to the next cue's start so no overlap can survive.
+    trimmedEnds.set(cur.id, Math.min(currentEnd, next.start_ms));
+  }
+  const result: TranscriptSegment[] = [];
+  const trimmedIds: string[] = [];
+  for (const seg of segments) {
+    const newEnd = trimmedEnds.get(seg.id);
+    if (newEnd !== undefined && newEnd !== seg.end_ms) {
+      trimmedIds.push(seg.id);
+      result.push({ ...seg, end_ms: newEnd });
+    } else {
+      result.push(seg);
+    }
+  }
+  return { segments: result, trimmedIds, overlapCount };
+}
+
+// ============================================================================
 // Subtitle Search: Match Ranges + Next/Prev Match Navigation
 // ============================================================================
 

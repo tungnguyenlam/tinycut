@@ -10,7 +10,9 @@ import {
   computeThreeWayDiff,
   computeVideoContentRect,
   countConsecutiveDuplicateLines,
+  countOverlappingSubtitles,
   dedupeTranscriptSegments,
+  findOverlappingSubtitlePairs,
   deleteTranscriptSegment,
   detectSpokenPii,
   duplicateTranscriptSegment,
@@ -25,6 +27,7 @@ import {
   remapTranscriptForCuts,
   resolveCpsTooFast,
   renderExportLocal,
+  resolveOverlappingSubtitles,
   resolveSegmentPreview,
   resolveZoomReset,
   resolveSpokenPii,
@@ -1139,6 +1142,94 @@ test("dedupeTranscriptSegments removes consecutive duplicates but keeps distinct
   const empty = dedupeTranscriptSegments([]);
   assert.deepEqual(empty.segments, []);
   assert.deepEqual(empty.removedIds, []);
+});
+
+test("overlap detection and resolveOverlappingSubtitles trim earlier cues without touching later ones", () => {
+  const seg = (id: string, start: number, end: number): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: `raw ${id}`,
+    llm_draft: null,
+    text: `line ${id}`,
+    speaker: null,
+    words: [],
+  });
+
+  // a spills 500ms into b; b is fine. Out-of-order input still detects it.
+  const segments = [
+    seg("b", 2000, 3500),
+    seg("a", 0, 2500),
+    seg("c", 3500, 4000), // touches b's end exactly -> not an overlap
+  ];
+  assert.deepEqual(findOverlappingSubtitlePairs(segments), [
+    { earlierId: "a", laterId: "b" },
+  ]);
+  assert.equal(countOverlappingSubtitles(segments), 1);
+
+  const result = resolveOverlappingSubtitles(segments);
+  assert.equal(result.overlapCount, 1);
+  assert.deepEqual(result.trimmedIds, ["a"]);
+  // a's end trimmed to b's start; b and c untouched; input order preserved.
+  assert.deepEqual(
+    result.segments.map((s) => [s.id, s.start_ms, s.end_ms]),
+    [
+      ["b", 2000, 3500],
+      ["a", 0, 2000],
+      ["c", 3500, 4000],
+    ]
+  );
+  assert.equal(countOverlappingSubtitles(result.segments), 0);
+
+  // Source array and objects are never mutated.
+  assert.equal(segments[1]?.end_ms, 2500);
+
+  // Short spill trims flush to the next cue's start, same as a long one.
+  const tight = resolveOverlappingSubtitles([
+    seg("x", 0, 1050),
+    seg("y", 1000, 2000),
+  ]);
+  assert.equal(tight.overlapCount, 1);
+  assert.equal(tight.segments[0]?.end_ms, 1000);
+  assert.equal(countOverlappingSubtitles(tight.segments), 0);
+
+  const roomy = resolveOverlappingSubtitles([
+    seg("p", 0, 5000),
+    seg("q", 3000, 4000),
+  ]);
+  assert.equal(roomy.segments[0]?.end_ms, 3000);
+
+  // Overlapping chains: each earlier cue trims to the next start, leaving the
+  // transcript strictly non-overlapping.
+  const chain = resolveOverlappingSubtitles([
+    seg("c1", 0, 5000),
+    seg("c2", 4000, 6000),
+    seg("c3", 5500, 7000),
+  ]);
+  assert.equal(chain.overlapCount, 2);
+  assert.deepEqual(chain.trimmedIds, ["c1", "c2"]);
+  assert.equal(countOverlappingSubtitles(chain.segments), 0);
+
+  // Identical start times: the later-listed cue collapses onto the first one's
+  // start instead of disappearing, and nothing overlaps afterwards.
+  const tie = resolveOverlappingSubtitles([
+    seg("t1", 1000, 2000),
+    seg("t2", 1000, 1800),
+  ]);
+  assert.equal(tie.overlapCount, 1);
+  assert.equal(countOverlappingSubtitles(tie.segments), 0);
+
+  // Clean transcripts and empty input are safe no-ops.
+  const clean = resolveOverlappingSubtitles([
+    seg("s1", 0, 1000),
+    seg("s2", 1000, 2000),
+  ]);
+  assert.equal(clean.overlapCount, 0);
+  assert.deepEqual(clean.trimmedIds, []);
+  assert.deepEqual(clean.segments.map((s) => s.id), ["s1", "s2"]);
+  const empty = resolveOverlappingSubtitles([]);
+  assert.deepEqual(empty.segments, []);
+  assert.equal(empty.overlapCount, 0);
 });
 
 test("deleteTranscriptSegment removes a line and hands selection to the next or previous line", () => {
