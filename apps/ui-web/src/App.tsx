@@ -371,6 +371,18 @@ const StudioWorkspace: Component = () => {
             ? "Loop playback on (R) — playhead wraps at the end"
             : "Loop playback off (R)"
         );
+      } else if (lower === "v") {
+        // Toggle preview audio mute (MUTE, V) — independent of the Spoken
+        // PII auto-mute at beeped segments.
+        evt.preventDefault();
+        const nextMuted = !state.previewMuted();
+        state.setPreviewMuted(nextMuted);
+        state.notify(
+          "info",
+          nextMuted
+            ? "Preview audio muted (V)"
+            : "Preview audio on (V)"
+        );
       } else if (lower === "c") {
         // Copy the selected subtitle line text to the clipboard (COPY, C).
         evt.preventDefault();

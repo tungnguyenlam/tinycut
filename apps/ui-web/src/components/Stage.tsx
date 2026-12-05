@@ -34,6 +34,8 @@ import {
   IconSliders,
   IconStepBack,
   IconStepForward,
+  IconVolume,
+  IconVolumeOff,
 } from "./Icons";
 
 interface RenderedTrackHit {
@@ -264,10 +266,13 @@ export const Stage: Component = () => {
     }
   });
 
-  // Live preview muting during armed Spoken PII Auto-Beep / Mute segments
+  // Live preview muting: manual mute (V / transport button) plus the armed
+  // Spoken PII Auto-Beep / Mute segments.
   createEffect(() => {
     const src = activeVideoSrc();
-    const muted = state.settings().muteAudioOnBeepPreview && isActiveBeeped();
+    const muted =
+      state.previewMuted() ||
+      (state.settings().muteAudioOnBeepPreview && isActiveBeeped());
     if (!src || !videoEl) return;
     if (videoEl.muted !== muted) {
       videoEl.muted = muted;
@@ -1370,6 +1375,29 @@ export const Stage: Component = () => {
           </div>
 
           <div class="tc-transport__group tc-transport__group--end">
+            <button aria-label={state.previewMuted() ? "Unmute preview audio (V)" : "Mute preview audio (V)"}
+              class={
+                state.previewMuted()
+                  ? "tc-transport__icon tc-transport__icon--active"
+                  : "tc-transport__icon"
+              }
+              aria-pressed={state.previewMuted()}
+              title={state.previewMuted() ? "Unmute preview audio (V)" : "Mute preview audio (V)"}
+              onClick={() => {
+                const next = !state.previewMuted();
+                state.setPreviewMuted(next);
+                state.notify(
+                  "info",
+                  next
+                    ? "Preview audio muted (V)"
+                    : "Preview audio on (V)"
+                );
+              }}
+            >
+              <Show when={state.previewMuted()} fallback={<IconVolume />}>
+                <IconVolumeOff />
+              </Show>
+            </button>
             <button aria-label="Cycle playback speed (J / K / L)"
               class="tc-transport__rate tc-mono"
               title="Cycle playback speed (J / K / L)"

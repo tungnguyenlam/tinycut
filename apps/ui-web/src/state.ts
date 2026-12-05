@@ -246,6 +246,9 @@ export function createStudioState() {
   );
   // Loop playback: wrap the playhead back to the start instead of stopping at the end.
   const [loopPlayback, setLoopPlayback] = createSignal<boolean>(false);
+  // Manual preview mute (V key / transport button), independent of the
+  // Spoken PII auto-mute that fires at beeped segments.
+  const [previewMuted, setPreviewMuted] = createSignal<boolean>(false);
   const [selectedSegmentId, setSelectedSegmentId] = createSignal<string | null>(firstSeg);
   // Non-null while an NLE-style "preview selected subtitle" run is armed:
   // playback auto-stops when the playhead reaches this timestamp. Any manual
@@ -1323,6 +1326,8 @@ export function createStudioState() {
     setPlaybackRate,
     loopPlayback,
     setLoopPlayback,
+    previewMuted,
+    setPreviewMuted,
     selectedSegmentId,
     setSelectedSegmentId,
     selectedTrackId,

@@ -284,6 +284,22 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "toggle-preview-mute",
+      title: "Mute / unmute preview audio",
+      keywords: "mute unmute volume audio sound silent v playback preview",
+      section: "Playback",
+      hint: "V",
+      run: () => {
+        state.closeOverlays();
+        const next = !state.previewMuted();
+        state.setPreviewMuted(next);
+        state.notify(
+          "info",
+          next ? "Preview audio muted" : "Preview audio on"
+        );
+      },
+    },
+    {
       id: "rewind-1s",
       title: "Jump back 1 second",
       keywords: "j rewind back earlier",
