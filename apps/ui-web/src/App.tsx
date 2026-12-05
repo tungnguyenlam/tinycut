@@ -328,6 +328,10 @@ const StudioWorkspace: Component = () => {
       } else if (lower === "j") {
         state.setPlaying(false);
         state.seekMs(Math.max(0, state.currentMs() - 1_000));
+      } else if (lower === "c") {
+        // Copy the selected subtitle line text to the clipboard (COPY, C).
+        evt.preventDefault();
+        void state.copySelectedSegmentText();
       } else if (lower === "d") {
         state.setShowDiffs(!state.showDiffs());
       } else if (lower === "m") {

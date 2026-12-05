@@ -38,6 +38,7 @@ import {
 import {
   applyThemeToDocument,
   commands,
+  copyToClipboard,
   detectInitialIsLight,
   isTauriRuntime,
   loadWebStudioSettings,
@@ -724,6 +725,24 @@ export function createStudioState() {
    * Duplicates a subtitle line into a fresh copy directly below it (⌘D and the
    * inspector's Duplicate button). Undo-snapshotted; selection moves to the copy.
    */
+  // NLE-style clipboard copy for the selected subtitle line (keyboard `C`, palette, row button).
+  async function copySelectedSegmentText(): Promise<void> {
+    const selId = selectedSegmentId();
+    const seg = selId
+      ? transcript().segments.find((s) => s.id === selId)
+      : undefined;
+    if (!seg) {
+      notify("info", "Select a subtitle line first (C copies it)");
+      return;
+    }
+    try {
+      await copyToClipboard(seg.text);
+      notify("success", "Copied subtitle line to clipboard");
+    } catch (e) {
+      notify("error", `Copy failed: ${String(e)}`);
+    }
+  }
+
   function duplicateSegmentById(segmentId: string): void {
     const result = duplicateTranscriptSegment(transcript(), segmentId, newUuid());
     if (!result) return;
@@ -1355,6 +1374,7 @@ export function createStudioState() {
     // Subtitle segment actions
     deleteSegmentById,
     duplicateSegmentById,
+    copySelectedSegmentText,
 
     // Export Drawer
     exportFormat,

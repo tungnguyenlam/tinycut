@@ -141,6 +141,7 @@ const SHORTCUTS: [string, string][] = [
   ["Merge Subtitle With Next", "X"],
   ["Delete Selected Subtitle", "Del / ⌫"],
   ["Duplicate Selected Subtitle", "Ctrl/⌘+D"],
+  ["Copy Selected Subtitle Text", "C"],
   ["Toggle Inline Diff", "D"],
   ["Toggle Blur Masks", "M"],
   ["Whitelist Selected Face", "W"],

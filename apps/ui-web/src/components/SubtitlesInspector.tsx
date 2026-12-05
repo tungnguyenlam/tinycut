@@ -23,6 +23,7 @@ import {
 import { newUuid, sampleTranscript, useStudio } from "../state";
 import { spokenPiiOptionsFromSettings } from "../settings";
 import {
+  IconClipboard,
   IconClose,
   IconDuplicate,
   IconEdit,
@@ -760,6 +761,19 @@ export const SubtitlesInspector: Component = () => {
                       </div>
 
                       <div class="tc-row__actions">
+                        <button
+                          class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                          aria-label="Copy subtitle text to clipboard (C)"
+                          title="Copy subtitle text to clipboard (C)"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            state.setSelectedSegmentId(seg().id);
+                            void state.copySelectedSegmentText();
+                          }}
+                        >
+                          <IconClipboard />
+                        </button>
+
                         <button
                           class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
                           title="Duplicate segment (Ctrl/⌘+D)"

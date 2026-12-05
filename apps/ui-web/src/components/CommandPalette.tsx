@@ -144,6 +144,17 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "copy-subtitle-text",
+      title: "Copy selected subtitle text",
+      keywords: "clipboard copy caption line text subtitle",
+      section: "Edit",
+      hint: "C",
+      run: () => {
+        state.closeOverlays();
+        void state.copySelectedSegmentText();
+      },
+    },
+    {
       id: "undo",
       title: "Undo last edit",
       keywords: "revert rollback history",
