@@ -1246,14 +1246,15 @@ function formatSrtTs(ms: number): string {
   return `${pad2(h)}:${pad2(m)}:${pad2(s)},${pad3(mi)}`;
 }
 
-function formatAssTs(ms: number): string {
-  const safe = Math.max(0, Math.floor(ms));
-  const h = Math.floor(safe / 3_600_000);
-  let rem = safe % 3_600_000;
-  const m = Math.floor(rem / 60_000);
-  rem %= 60_000;
-  const s = Math.floor(rem / 1_000);
-  const cs = Math.floor((rem % 1_000) / 10);
+function formatAssTsFromCs(totalCs: number): string {
+  // ASS timestamps have 1/100-second resolution (the format's native unit).
+  const safe = Math.max(0, Math.floor(totalCs));
+  const h = Math.floor(safe / 360_000);
+  let rem = safe % 360_000;
+  const m = Math.floor(rem / 6_000);
+  rem %= 6_000;
+  const s = Math.floor(rem / 100);
+  const cs = rem % 100;
   return `${h}:${pad2(m)}:${pad2(s)}.${pad2(cs)}`;
 }
 
@@ -1357,21 +1358,32 @@ export function renderExportLocal(
         "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Alignment, MarginV\n" +
         `Style: Default,${font},${size},${hexToAssColor(s.primary_color)},${hexToAssColor(s.outline_color)},&H64000000,${s.bold ? -1 : 0},2,${Math.max(0, Math.min(1080, Math.round(s.margin_v)))}\n\n` +
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
-      for (const seg of transcript.segments) {
-        const normalized = seg.text
-          .trim()
-          .replace(/\r\n/g, "\n")
-          .replace(/\r/g, "\n");
-        if (!normalized) continue;
+      // Parity with Rust `export_ass_with_style`: dialogue events are emitted
+      // in chronological order (stable by start time), empty cues skipped, and
+      // the end is kept strictly past the start in ASS's 1/100-second
+      // resolution so players never see a zero-length event.
+      const cues = transcript.segments
+        .map((seg) => ({
+          start_ms: seg.start_ms,
+          end_ms: seg.end_ms,
+          speaker: (seg.speaker ?? "").replace(/[\r\n,]/g, " ").trim(),
+          text: seg.text
+            .trim()
+            .replace(/\r\n/g, "\n")
+            .replace(/\r/g, "\n"),
+        }))
+        .filter((c) => c.text.length > 0)
+        .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+      for (const c of cues) {
         // Escape ASS override braces and sanitize the speaker name so literal
-        // braces, commas, and newlines can't corrupt the Dialogue fields
-        // (parity with Rust `export_ass_with_style`).
-        const text = normalized
+        // braces, commas, and newlines can't corrupt the Dialogue fields.
+        const text = c.text
           .replace(/\{/g, "\\{")
           .replace(/\}/g, "\\}")
           .replace(/\n/g, "\\N");
-        const sp = (seg.speaker ?? "").replace(/[,\r\n]/g, " ").trim();
-        out += `Dialogue: 0,${formatAssTs(seg.start_ms)},${formatAssTs(seg.end_ms)},Default,${sp},0,0,0,,${text}\n`;
+        const startCs = Math.floor(Math.max(0, c.start_ms) / 10);
+        const endCs = Math.max(Math.floor(Math.max(0, c.end_ms) / 10), startCs + 1);
+        out += `Dialogue: 0,${formatAssTsFromCs(startCs)},${formatAssTsFromCs(endCs)},Default,${c.speaker},0,0,0,,${text}\n`;
       }
       return out;
     }

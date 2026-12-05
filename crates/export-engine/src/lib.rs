@@ -14,13 +14,15 @@ fn format_srt_timestamp(ms: u64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02},{millis:03}")
 }
 
-fn format_ass_timestamp(ms: u64) -> String {
-    let hours = ms / 3_600_000;
-    let rem = ms % 3_600_000;
-    let minutes = rem / 60_000;
-    let rem = rem % 60_000;
-    let seconds = rem / 1_000;
-    let centis = (rem % 1_000) / 10;
+/// Formats a 1/100-second offset as an ASS timestamp (`H:MM:SS.cc`), the
+/// native time resolution of Advanced SubStation Alpha events.
+fn format_ass_timestamp_cs(total_cs: u64) -> String {
+    let hours = total_cs / 360_000;
+    let rem = total_cs % 360_000;
+    let minutes = rem / 6_000;
+    let rem = rem % 6_000;
+    let seconds = rem / 100;
+    let centis = rem % 100;
     format!("{hours}:{minutes:02}:{seconds:02}.{centis:02}")
 }
 
@@ -364,6 +366,11 @@ pub fn export_ass(transcript: &Transcript) -> String {
 /// Exports a `Transcript` to Advanced SubStation Alpha (`.ass`) format using a
 /// creator-configurable [`SubtitleStyle`]. Invalid style values are sanitized
 /// (clamped sizes, fallback colors) instead of failing the export.
+///
+/// Like [`export_srt`], dialogue events are emitted in chronological order
+/// (stable by start time). ASS timestamps have 1/100-second resolution, so a
+/// cue whose end truncates to (or before) its start centisecond gets its end
+/// bumped by 1 centisecond; players otherwise drop zero-length events.
 pub fn export_ass_with_style(transcript: &Transcript, style: &SubtitleStyle) -> String {
     let style = style.sanitized();
     let primary = hex_color_to_ass(&style.primary_color);
@@ -392,6 +399,7 @@ pub fn export_ass_with_style(transcript: &Transcript, style: &SubtitleStyle) -> 
         margin_v = style.margin_v,
     ));
 
+    let mut cues: Vec<(u64, u64, String, String)> = Vec::new();
     for seg in &transcript.segments {
         let normalized = seg.text.trim().replace("\r\n", "\n").replace('\r', "\n");
         if normalized.is_empty() {
@@ -409,10 +417,18 @@ pub fn export_ass_with_style(transcript: &Transcript, style: &SubtitleStyle) -> 
             .replace([',', '\r', '\n'], " ")
             .trim()
             .to_string();
+        cues.push((seg.start_ms, seg.end_ms, speaker, text));
+    }
+    // `sort_by_key` is stable, so equal start times keep their original order.
+    cues.sort_by_key(|(start, end, _, _)| (*start, *end));
+    for (start_ms, end_ms, speaker, text) in &cues {
+        let start_cs = start_ms / 10;
+        // Keep the end strictly past the start in centisecond resolution.
+        let end_cs = (*end_ms / 10).max(start_cs + 1);
         out.push_str(&format!(
             "Dialogue: 0,{},{},Default,{},0,0,0,,{}\n",
-            format_ass_timestamp(seg.start_ms),
-            format_ass_timestamp(seg.end_ms),
+            format_ass_timestamp_cs(start_cs),
+            format_ass_timestamp_cs(end_cs),
             speaker,
             text
         ));
@@ -1294,6 +1310,45 @@ mod tests {
         // Font falls back to Inter, size clamps, colors fall back, metrics clamp.
         assert!(ass.contains("Style: Default,Inter,288,&H00FFFFFF,&H000000FF,&H00000000"));
         assert!(ass.contains(",0,0,0,100,100,0,0,1,16,16,2,40,40,1080,1"));
+    }
+
+    #[test]
+    fn ass_sorts_chronologically_and_guards_zero_length_cues() {
+        let mut tr = sample_transcript();
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            end_ms: 1_000,
+            raw_asr: "intro".into(),
+            llm_draft: None,
+            text: "Intro line".into(),
+            speaker: None,
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 5_000,
+            // Less than one centisecond of duration: truncation alone would
+            // produce an invisible zero-length event.
+            end_ms: 5_005,
+            raw_asr: "zero".into(),
+            llm_draft: None,
+            text: "Zero-length cue".into(),
+            speaker: None,
+            words: vec![],
+        });
+        let ass = export_ass(&tr);
+        let events: Vec<&str> = ass.lines().filter(|l| l.starts_with("Dialogue:")).collect();
+        assert_eq!(events.len(), 3);
+        // Chronological order regardless of input order.
+        assert!(events[0].starts_with(
+            "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Intro line"
+        ));
+        assert!(events[1].starts_with("Dialogue: 0,0:00:01.25,0:00:04.50,Default,Host,0,0,0,,"));
+        // End bumped to start + 1 centisecond so the cue is never zero-length.
+        assert!(events[2].starts_with(
+            "Dialogue: 0,0:00:05.00,0:00:05.01,Default,,0,0,0,,Zero-length cue"
+        ));
     }
 
     #[test]

@@ -477,6 +477,63 @@ test("renderExportLocal ass escapes override braces, sanitizes speakers, skips e
   assert.ok(dialogues[1].includes(",Guest,0,0,0,,first line\\Nsecond line"));
 });
 
+test("renderExportLocal ass sorts chronologically and guards zero-length cues", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 5000,
+        // Less than one centisecond long: truncation alone would yield a
+        // zero-length event that players silently drop.
+        end_ms: 5005,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Zero-length cue",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Intro line",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 1250,
+        end_ms: 4500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Main line",
+        speaker: "Host",
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 6000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const ass = renderExportLocal(transcript as never, media as never, "ass");
+  const dialogues = ass
+    .split("\n")
+    .filter((line) => line.startsWith("Dialogue:"));
+  assert.equal(dialogues.length, 3);
+  // Chronological order regardless of input order.
+  assert.ok(dialogues[0].startsWith("Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Intro line"));
+  assert.ok(dialogues[1].startsWith("Dialogue: 0,0:00:01.25,0:00:04.50,Default,Host,0,0,0,,Main line"));
+  // End bumped to start + 1 centisecond so the cue is never zero-length.
+  assert.ok(dialogues[2].startsWith("Dialogue: 0,0:00:05.00,0:00:05.01,Default,,0,0,0,,Zero-length cue"));
+});
+
 test("renderExportLocal srt sorts chronologically, renumbers, and guards zero-length cues", () => {
   const transcript = {
     segments: [
