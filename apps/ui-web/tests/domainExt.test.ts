@@ -17,6 +17,7 @@ import {
   renderExportLocal,
   resolveSpokenPii,
   scrubPiiLocal,
+  shiftTranscriptSegment,
   stepFrameSeek,
 } from "../src/domainExt.ts";
 import type { Transcript } from "../src/bindings.ts";
@@ -681,4 +682,49 @@ test("duplicateTranscriptSegment inserts a fresh-id copy directly below the sour
 
   // Unknown id is a no-op.
   assert.equal(duplicateTranscriptSegment(lastDup.transcript, "missing", "x"), null);
+});
+
+test("shiftTranscriptSegment nudges line and word timings while preserving duration", () => {
+  const seg = {
+    id: "s1",
+    start_ms: 5_000,
+    end_ms: 7_000,
+    raw_asr: "hello world",
+    llm_draft: null,
+    text: "hello world",
+    speaker: "Host",
+    words: [
+      { word: "hello", start_ms: 5_000, end_ms: 5_800, confidence: 0.9 },
+      { word: "world", start_ms: 6_000, end_ms: 7_000, confidence: 0.8 },
+    ],
+  };
+
+  // Positive nudge moves start, end, and every word later by the same delta.
+  const later = shiftTranscriptSegment(seg, 100);
+  assert.equal(later.start_ms, 5_100);
+  assert.equal(later.end_ms, 7_100);
+  assert.equal(later.end_ms - later.start_ms, seg.end_ms - seg.start_ms);
+  assert.deepEqual(
+    later.words.map((w) => [w.start_ms, w.end_ms]),
+    [
+      [5_100, 5_900],
+      [6_100, 7_100],
+    ]
+  );
+  // Text and speaker are untouched.
+  assert.equal(later.text, "hello world");
+  assert.equal(later.speaker, "Host");
+
+  // Negative nudge stops at t=0 instead of pushing into negative time.
+  const earlier = shiftTranscriptSegment(seg, -6_000);
+  assert.equal(earlier.start_ms, 0);
+  assert.equal(earlier.end_ms, 2_000);
+  assert.equal(earlier.words[0].start_ms, 0);
+  assert.ok(earlier.words.every((w) => w.start_ms >= 0 && w.end_ms >= 0));
+
+  // Zero delta returns an equal copy without mutating the source.
+  const same = shiftTranscriptSegment(seg, 0);
+  assert.deepEqual(same, seg);
+  assert.notEqual(same.words, seg.words);
+  assert.equal(seg.start_ms, 5_000);
 });

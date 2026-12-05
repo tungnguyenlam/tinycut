@@ -378,6 +378,33 @@ export function duplicateTranscriptSegment(
   };
 }
 
+/**
+ * Shifts a subtitle line's timing by `deltaMs` (the `,` / `.` nudge shortcuts),
+ * moving start, end, and every word timing together so duration is preserved.
+ * The line never crosses t=0: when the shift would push `start_ms` negative, the
+ * line is clamped flush against the start of the timeline instead.
+ */
+export function shiftTranscriptSegment(
+  seg: TranscriptSegment,
+  deltaMs: number
+): TranscriptSegment {
+  if (deltaMs === 0) return { ...seg, words: seg.words.map((w) => ({ ...w })) };
+  const rawStart = seg.start_ms + deltaMs;
+  const start = Math.max(0, rawStart);
+  const applied = start - seg.start_ms;
+  const end = Math.max(start + 1, seg.end_ms + applied);
+  return {
+    ...seg,
+    start_ms: start,
+    end_ms: end,
+    words: seg.words.map((w) => ({
+      ...w,
+      start_ms: Math.max(0, w.start_ms + applied),
+      end_ms: Math.max(0, w.end_ms + applied),
+    })),
+  };
+}
+
 // ============================================================================
 // 3-Way Word Diff (Raw ASR -> LLM Draft -> User Final) + Glossary Candidates
 // ============================================================================

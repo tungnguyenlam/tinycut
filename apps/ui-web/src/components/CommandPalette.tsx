@@ -8,6 +8,7 @@ import {
   type Component,
 } from "solid-js";
 import { commands, isTauriRuntime } from "../bridge";
+import { shiftTranscriptSegment } from "../domainExt";
 import { useFocusTrap } from "../focus";
 import { useStudio, type StudioState } from "../state";
 import { IconClose } from "./Icons";
@@ -50,6 +51,30 @@ function triggerOpenMedia(state: StudioState): void {
     if (file) void state.openBrowserMediaFile(file);
   });
   input.click();
+}
+
+/** Nudges the selected subtitle line by `dir` frames (palette commands + `,` / `.` keys). */
+function nudgeSelectedSegment(state: StudioState, dir: 1 | -1): void {
+  const selId = state.selectedSegmentId();
+  if (!selId) {
+    state.notify("info", "Select a subtitle line first (, / . nudges it)");
+    return;
+  }
+  const fps = Math.max(1, state.project().media.fps);
+  const frameMs = Math.max(1, Math.round(1000 / fps));
+  state.closeOverlays();
+  state.pushUndo();
+  state.setTranscript((tr) => {
+    const nextList = [...tr.segments];
+    const at = nextList.findIndex((s) => s.id === selId);
+    if (at < 0) return tr;
+    nextList[at] = shiftTranscriptSegment(nextList[at], dir * frameMs);
+    return { ...tr, segments: nextList };
+  });
+  state.notify(
+    "info",
+    `Nudged subtitle ${dir > 0 ? "+" : "−"}1 frame — Ctrl/⌘+Z to undo`
+  );
 }
 
 function buildCommands(state: StudioState): PaletteCommand[] {
@@ -153,6 +178,22 @@ function buildCommands(state: StudioState): PaletteCommand[] {
         state.closeOverlays();
         void state.copySelectedSegmentText();
       },
+    },
+    {
+      id: "nudge-subtitle-earlier",
+      title: "Nudge selected subtitle earlier (1 frame)",
+      keywords: "nudge retime shift earlier left timing sync subtitle",
+      section: "Edit",
+      hint: ",",
+      run: () => nudgeSelectedSegment(state, -1),
+    },
+    {
+      id: "nudge-subtitle-later",
+      title: "Nudge selected subtitle later (1 frame)",
+      keywords: "nudge retime shift later right timing sync subtitle",
+      section: "Edit",
+      hint: ".",
+      run: () => nudgeSelectedSegment(state, 1),
     },
     {
       id: "undo",

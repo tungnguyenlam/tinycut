@@ -18,6 +18,7 @@ import {
 import {
   clampSeekMs,
   mergeTranscriptSegments,
+  shiftTranscriptSegment,
   splitTranscriptSegment,
   stepFrameSeek,
 } from "./domainExt";
@@ -406,6 +407,32 @@ const StudioWorkspace: Component = () => {
           return { ...tr, segments: nextList };
         });
         state.notify("info", "Merged with next segment (X) — Ctrl/⌘+Z to undo");
+      } else if (evt.code === "Comma" || evt.code === "Period") {
+        // Nudge the selected subtitle line's timing: ∓1 frame by default,
+        // ∓1 second with Shift held (NLE-style retiming).
+        const selId = state.selectedSegmentId();
+        if (!selId) {
+          state.notify("info", "Select a subtitle line first (, / . nudges it)");
+          return;
+        }
+        evt.preventDefault();
+        const dir = evt.code === "Period" ? 1 : -1;
+        const fps = Math.max(1, state.project().media.fps);
+        const frameMs = 1000 / fps;
+        const stepMs = evt.shiftKey ? 1_000 : Math.max(1, Math.round(frameMs));
+        const delta = dir * stepMs;
+        state.pushUndo();
+        state.setTranscript((tr) => {
+          const nextList = [...tr.segments];
+          const at = nextList.findIndex((s) => s.id === selId);
+          if (at < 0) return tr;
+          nextList[at] = shiftTranscriptSegment(nextList[at], delta);
+          return { ...tr, segments: nextList };
+        });
+        state.notify(
+          "info",
+          `Nudged subtitle ${dir > 0 ? "+" : "−"}${evt.shiftKey ? "1s" : "1 frame"} (, / .) — Ctrl/⌘+Z to undo`
+        );
       } else if (key === "Delete" || key === "Backspace") {
         // Delete the selected subtitle line (selection falls to the next line,
         // so repeated Delete sweeps the timeline like an NLE).

@@ -140,6 +140,8 @@ const SHORTCUTS: [string, string][] = [
   ["Split Selected Subtitle", "S"],
   ["Merge Subtitle With Next", "X"],
   ["Delete Selected Subtitle", "Del / ⌫"],
+  ["Nudge Subtitle ∓1 Frame", ", / ."],
+  ["Nudge Subtitle ∓1s", "⇧, / ⇧."],
   ["Duplicate Selected Subtitle", "Ctrl/⌘+D"],
   ["Copy Selected Subtitle Text", "C"],
   ["Toggle Inline Diff", "D"],
