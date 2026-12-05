@@ -309,6 +309,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "dedupe-consecutive-subtitles",
+      title: "Remove consecutive duplicate subtitle lines",
+      keywords: "dedupe duplicate repeat stutter clean remove consecutive subtitle dups",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.dedupeSubtitleSegments();
+      },
+    },
+    {
       id: "undo",
       title: "Undo last edit",
       keywords: "revert rollback history",

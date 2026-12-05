@@ -7,6 +7,8 @@ import {
   pageSeekMs,
   computeThreeWayDiff,
   computeVideoContentRect,
+  countConsecutiveDuplicateLines,
+  dedupeTranscriptSegments,
   deleteTranscriptSegment,
   detectSpokenPii,
   duplicateTranscriptSegment,
@@ -862,6 +864,58 @@ test("advancePlayheadMs parks at the end, or wraps seamlessly when looping", () 
   // Degenerate durations clamp to a 1ms timeline instead of dividing by zero.
   assert.equal(advancePlayheadMs(0, 50, 0, true), 0);
   assert.equal(advancePlayheadMs(0, 50, 0, false), 1);
+});
+
+test("dedupeTranscriptSegments removes consecutive duplicates but keeps distinct and non-adjacent repeats", () => {
+  const seg = (id: string, start: number, text: string): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: start + 1000,
+    raw_asr: `raw ${id}`,
+    llm_draft: null,
+    text,
+    speaker: "Host",
+    words: [],
+  });
+  const segments = [
+    seg("a", 0, "welcome back"),
+    seg("b", 1000, "  WELCOME   back  "), // case/whitespace-insensitive match -> dup
+    seg("c", 2000, "yeah."),
+    seg("d", 3000, "yeah."), // ASR stutter repeat
+    seg("e", 4000, "yeah."), // ...and again back-to-back
+    seg("f", 5000, "   "), // blank placeholder row survives
+    seg("g", 6000, "yeah."), // non-adjacent refrain stays (blank baseline reset)
+  ];
+
+  const result = dedupeTranscriptSegments(segments);
+  assert.deepEqual(result.removedIds, ["b", "d", "e"]);
+  assert.deepEqual(result.segments.map((s) => s.id), ["a", "c", "f", "g"]);
+  assert.equal(countConsecutiveDuplicateLines(segments), 3);
+  assert.equal(countConsecutiveDuplicateLines(result.segments), 0);
+
+  // The source array is never mutated.
+  assert.equal(segments.length, 7);
+
+  // Punctuation still distinguishes lines: only whitespace/case fold together.
+  const punct = dedupeTranscriptSegments([
+    seg("a", 0, "stop!"),
+    seg("b", 1000, "stop"),
+  ]);
+  assert.deepEqual(punct.removedIds, []);
+
+  // A run of three identical lines keeps exactly the first occurrence.
+  const triple = dedupeTranscriptSegments([
+    seg("a", 0, "ok"),
+    seg("b", 1000, "ok"),
+    seg("c", 2000, "ok"),
+  ]);
+  assert.deepEqual(triple.segments.map((s) => s.id), ["a"]);
+  assert.deepEqual(triple.removedIds, ["b", "c"]);
+
+  // Empty input is a safe no-op.
+  const empty = dedupeTranscriptSegments([]);
+  assert.deepEqual(empty.segments, []);
+  assert.deepEqual(empty.removedIds, []);
 });
 
 test("deleteTranscriptSegment removes a line and hands selection to the next or previous line", () => {

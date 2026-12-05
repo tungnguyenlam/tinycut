@@ -30,6 +30,7 @@ import {
 } from "./demoAnnotations";
 import {
   defaultLightweightModels,
+  dedupeTranscriptSegments,
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
   frameToMs,
@@ -753,6 +754,69 @@ export function createStudioState() {
   }
 
   /**
+   * Removes consecutive duplicate subtitle lines (ASR stutter takes) in one
+   * undoable step — the inspector's "Dups" button and the command palette. The
+   * first occurrence of each repeated line is kept; beep flags and spoken-PII
+   * overrides on removed lines are cleaned up, and the selection falls to the
+   * nearest surviving neighbour line.
+   */
+  function dedupeSubtitleSegments(): void {
+    const segs = transcript().segments;
+    const result = dedupeTranscriptSegments(segs);
+    if (result.removedIds.length === 0) {
+      notify("info", "No consecutive duplicate subtitle lines found");
+      return;
+    }
+    const removed = new Set(result.removedIds);
+    pushUndo();
+    if (beepedSegments().size > 0) {
+      setBeepedSegments(
+        new Set([...beepedSegments()].filter((id) => !removed.has(id)))
+      );
+    }
+    setSpokenPiiOverrides((prev) => {
+      const next: typeof prev = {};
+      let changed = false;
+      for (const [key, value] of Object.entries(prev)) {
+        if (removed.has(key)) {
+          changed = true;
+          continue;
+        }
+        next[key] = value;
+      }
+      return changed ? next : prev;
+    });
+    setTranscript((tr) => ({ ...tr, segments: result.segments }));
+    const selId = selectedSegmentId();
+    if (selId && removed.has(selId)) {
+      const at = segs.findIndex((s) => s.id === selId);
+      let nextSel: string | null = null;
+      for (let i = at + 1; i < segs.length; i++) {
+        const id = segs[i].id;
+        if (!removed.has(id)) {
+          nextSel = id;
+          break;
+        }
+      }
+      if (!nextSel) {
+        for (let i = at - 1; i >= 0; i--) {
+          const id = segs[i].id;
+          if (!removed.has(id)) {
+            nextSel = id;
+            break;
+          }
+        }
+      }
+      setSelectedSegmentId(nextSel);
+    }
+    const n = result.removedIds.length;
+    notify(
+      "success",
+      `Removed ${n} consecutive duplicate subtitle line${n === 1 ? "" : "s"} — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
    * Duplicates a subtitle line into a fresh copy directly below it (⌘D and the
    * inspector's Duplicate button). Undo-snapshotted; selection moves to the copy.
    */
@@ -1433,6 +1497,7 @@ export function createStudioState() {
 
     // Subtitle segment actions
     deleteSegmentById,
+    dedupeSubtitleSegments,
     duplicateSegmentById,
     moveSegmentById,
     copySelectedSegmentText,

@@ -492,6 +492,65 @@ export function shiftTranscriptSegment(
 }
 
 // ============================================================================
+// Consecutive Duplicate Subtitle Cleanup
+// ============================================================================
+
+export interface DedupeSegmentsResult {
+  /** The cleaned segment list (original array never mutated). */
+  segments: TranscriptSegment[];
+  /** Ids of the duplicate lines that were removed, in timeline order. */
+  removedIds: string[];
+}
+
+/**
+ * Normalizes a subtitle line for duplicate comparison: trimmed, case-folded,
+ * and with runs of whitespace collapsed, so "Hello  world." and "hello world"
+ * style near-duplicates from ASR stutter are compared fairly.
+ */
+export function normalizeSubtitleText(text: string): string {
+  return text.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * Removes subtitle lines whose normalized text repeats the previous kept line
+ * (ASR stutter such as back-to-back "yeah. yeah." takes). The first occurrence
+ * of a repeated line is always kept; only later consecutive duplicates go.
+ * Empty/whitespace-only lines are never removed, never match each other, and
+ * break the duplicate chain, so manual placeholder rows survive cleanup and a
+ * blank gap between two repeats keeps both. Identical lines that are NOT
+ * adjacent are left alone — they may be intentional refrains.
+ */
+export function dedupeTranscriptSegments(
+  segments: TranscriptSegment[]
+): DedupeSegmentsResult {
+  const kept: TranscriptSegment[] = [];
+  const removedIds: string[] = [];
+  let lastKeptNorm: string | null = null;
+  for (const seg of segments) {
+    const norm = normalizeSubtitleText(seg.text);
+    if (norm.length > 0 && lastKeptNorm !== null && norm === lastKeptNorm) {
+      removedIds.push(seg.id);
+      continue;
+    }
+    kept.push(seg);
+    // Any kept line resets the baseline; blank lines clear it so a blank gap
+    // between two repeats keeps both lines instead of silently merging them.
+    lastKeptNorm = norm.length > 0 ? norm : null;
+  }
+  return { segments: kept, removedIds };
+}
+
+/**
+ * Counts how many consecutive duplicate lines `dedupeTranscriptSegments`
+ * would remove — powers the inspector's "Dups (n)" toolbar badge.
+ */
+export function countConsecutiveDuplicateLines(
+  segments: TranscriptSegment[]
+): number {
+  return dedupeTranscriptSegments(segments).removedIds.length;
+}
+
+// ============================================================================
 // Subtitle Search: Match Ranges + Next/Prev Match Navigation
 // ============================================================================
 

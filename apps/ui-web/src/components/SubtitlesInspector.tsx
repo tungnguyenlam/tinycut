@@ -13,6 +13,7 @@ import { commands, isTauriRuntime } from "../bridge";
 import {
   SPOKEN_PII_CATEGORIES,
   computeThreeWayDiff,
+  countConsecutiveDuplicateLines,
   countFillersInText,
   findSearchMatches,
   formatSegTime,
@@ -308,6 +309,8 @@ export const SubtitlesInspector: Component = () => {
     if (!state.settings().enableFillerDetection) return 0;
     return segments().reduce((acc, s) => acc + countFillersInText(s.text), 0);
   });
+  // Consecutive identical lines (ASR stutter takes) the "Dups" button would clean.
+  const dupCount = createMemo(() => countConsecutiveDuplicateLines(segments()));
   const piiOpts = createMemo(() => spokenPiiOptionsFromSettings(state.settings()));
   const piiCount = createMemo(
     () =>
@@ -485,6 +488,10 @@ export const SubtitlesInspector: Component = () => {
       })),
     }));
     state.notify("success", `Cleaned ${count} filler word(s)`);
+  }
+
+  function onDedupeConsecutive(): void {
+    state.dedupeSubtitleSegments();
   }
 
   // Key <For> strictly by primitive segment IDs so reactive text edits NEVER unmount
@@ -674,6 +681,16 @@ export const SubtitlesInspector: Component = () => {
             onClick={onCleanAllFillers}
           >
             Fillers ({totalFillers()})
+          </button>
+        </Show>
+
+        <Show when={dupCount() > 0}>
+          <button aria-label="Remove consecutive duplicate subtitle lines in one undoable step"
+            class="tc-filter-btn"
+            title="Remove consecutive duplicate subtitle lines (ASR stutter takes) in one undoable step"
+            onClick={onDedupeConsecutive}
+          >
+            Dups ({dupCount()})
           </button>
         </Show>
 
