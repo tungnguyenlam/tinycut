@@ -1546,6 +1546,20 @@ textarea:focus-visible {
 .tc-dot-ind--wl    { background: var(--trk-wl); }
 .tc-dot-ind--muted { background: var(--fg-3); }
 
+/* Reading-speed badge: amber chip shown when a subtitle line exceeds the
+   recommended ~17 chars/sec so it is too fast to read comfortably. */
+.tc-cps-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: var(--r-full);
+  background: var(--warning-tint);
+  color: var(--warning);
+  white-space: nowrap;
+  cursor: default;
+}
+
 /* In-Place Expanded Active Row */
 .tc-row__editor {
   display: flex;

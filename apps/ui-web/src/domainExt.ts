@@ -551,6 +551,50 @@ export function countConsecutiveDuplicateLines(
 }
 
 // ============================================================================
+// Subtitle Readability: Characters-Per-Second (CPS) Assessment
+// ============================================================================
+
+/**
+ * Recommended maximum reading speed for subtitle lines, in characters per
+ * second — the widely used ~17 cps guideline (Netflix timapped-text style).
+ * Lines above it are flagged in the inspector so creators can retime or
+ * reword before exporting.
+ */
+export const RECOMMENDED_MAX_CPS = 17;
+
+/**
+ * Reading speed of one subtitle line in characters per second. Whitespace is
+ * collapsed (a run counts as one character) and the text trimmed, matching
+ * how viewers actually read the line. Returns 0 for empty/whitespace text or
+ * degenerate timing (`end_ms <= start_ms`) so the badge never shows on blank
+ * placeholder rows or malformed cues.
+ */
+export function computeSubtitleCps(
+  text: string,
+  startMs: number,
+  endMs: number
+): number {
+  const readable = text.trim().replace(/\s+/g, " ");
+  const durationSec = (endMs - startMs) / 1000;
+  if (readable.length === 0 || durationSec <= 0) return 0;
+  return readable.length / durationSec;
+}
+
+/**
+ * Resolves the inspector's "too fast to read" badge for one subtitle line:
+ * true when its CPS strictly exceeds `thresholdCps` (default the recommended
+ * 17 cps) and the line actually has readable text on a valid time window.
+ */
+export function resolveCpsTooFast(
+  text: string,
+  startMs: number,
+  endMs: number,
+  thresholdCps: number = RECOMMENDED_MAX_CPS
+): boolean {
+  return computeSubtitleCps(text, startMs, endMs) > thresholdCps;
+}
+
+// ============================================================================
 // Subtitle Search: Match Ranges + Next/Prev Match Navigation
 // ============================================================================
 

@@ -5,6 +5,7 @@ import {
   advancePlayheadMs,
   clampSeekMs,
   pageSeekMs,
+  computeSubtitleCps,
   computeThreeWayDiff,
   computeVideoContentRect,
   countConsecutiveDuplicateLines,
@@ -19,7 +20,9 @@ import {
   moveTranscriptSegment,
   splitTranscriptSegment,
   prepareExportTranscript,
+  RECOMMENDED_MAX_CPS,
   remapTranscriptForCuts,
+  resolveCpsTooFast,
   renderExportLocal,
   resolveSegmentPreview,
   resolveZoomReset,
@@ -1164,6 +1167,34 @@ test("resolveSegmentPreview returns the selected line's window for Enter preview
   assert.equal(resolveSegmentPreview(segments, null), null);
   assert.equal(resolveSegmentPreview(segments, "gone"), null);
   assert.equal(resolveSegmentPreview([], "a"), null);
+});
+
+test("computeSubtitleCps and resolveCpsTooFast assess reading speed per line", () => {
+  // 30 chars over 2 s = 15 cps → comfortable.
+  assert.equal(computeSubtitleCps("a".repeat(30), 0, 2_000), 15);
+  // Whitespace runs collapse to one char and surrounding whitespace trims.
+  // "ab cd" (5 chars) over 1 s = 5 cps.
+  assert.equal(computeSubtitleCps("  ab\n\tcd  ", 1_000, 2_000), 5);
+  // Empty/whitespace-only text never rates.
+  assert.equal(computeSubtitleCps("", 0, 1_000), 0);
+  assert.equal(computeSubtitleCps("   ", 0, 1_000), 0);
+  // Degenerate timing (zero or negative duration) never rates.
+  assert.equal(computeSubtitleCps("hello", 1_000, 1_000), 0);
+  assert.equal(computeSubtitleCps("hello", 2_000, 1_000), 0);
+
+  // The badge threshold follows the recommended ~17 cps guideline: 60 chars
+  // over 3 s = 20 cps is too fast; 50 chars over 3 s ≈ 16.7 cps is fine.
+  assert.equal(RECOMMENDED_MAX_CPS, 17);
+  assert.equal(resolveCpsTooFast("a".repeat(60), 0, 3_000), true);
+  assert.equal(resolveCpsTooFast("a".repeat(50), 0, 3_000), false);
+  // Blank lines and zero-length cues are never flagged.
+  assert.equal(resolveCpsTooFast("", 0, 1_000), false);
+  assert.equal(resolveCpsTooFast("a".repeat(60), 500, 500), false);
+  // Exactly at the threshold is not "too fast" (strictly greater only).
+  assert.equal(resolveCpsTooFast("a".repeat(17), 0, 1_000), false);
+  assert.equal(resolveCpsTooFast("a".repeat(18), 0, 1_000), true);
+  // Custom thresholds are honored (CJK-style stricter 10 cps).
+  assert.equal(resolveCpsTooFast("a".repeat(12), 0, 1_000, 10), true);
 });
 
 test("resolveZoomReset clamps the configured default zoom into the slider range", () => {

@@ -12,12 +12,14 @@ import type { TranscriptSegment } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import {
   SPOKEN_PII_CATEGORIES,
+  computeSubtitleCps,
   computeThreeWayDiff,
   countConsecutiveDuplicateLines,
   countFillersInText,
   findSearchMatches,
   formatSegTime,
   mergeTranscriptSegments,
+  RECOMMENDED_MAX_CPS,
   resolveSpokenPii,
   splitTranscriptSegment,
   stepMatchCursor,
@@ -804,6 +806,12 @@ export const SubtitlesInspector: Component = () => {
               seg().raw_asr.trim() !== seg().text.trim();
             const canMerge = () => idx() + 1 < segments().length;
 
+            // Reading-speed badge: flag lines faster than the ~17 cps guideline.
+            const cps = createMemo(() =>
+              computeSubtitleCps(seg().text, seg().start_ms, seg().end_ms)
+            );
+            const tooFast = createMemo(() => cps() > RECOMMENDED_MAX_CPS);
+
             const diffResult = createMemo(() => {
               if (!isExpanded()) return { tokens: [], candidates: [] };
               return computeThreeWayDiff(
@@ -833,6 +841,14 @@ export const SubtitlesInspector: Component = () => {
                         <HighlightedText text={seg().text} query={filterQ()} />
                       </span>
                       <div class="tc-row__dots">
+                        <Show when={tooFast()}>
+                          <span
+                            class="tc-cps-badge tc-mono"
+                            title={`Reading speed ${Math.round(cps())} cps — above the recommended ${RECOMMENDED_MAX_CPS} cps. Consider retiming or rewording this line.`}
+                          >
+                            {Math.round(cps())} cps
+                          </span>
+                        </Show>
                         <Show
                           when={isBeeped()}
                           fallback={
@@ -868,6 +884,14 @@ export const SubtitlesInspector: Component = () => {
                         </span>
                         <Show when={seg().speaker}>
                           {(sp) => <span class="tc-muted">· {sp()}</span>}
+                        </Show>
+                        <Show when={tooFast()}>
+                          <span
+                            class="tc-cps-badge tc-mono"
+                            title={`Reading speed ${Math.round(cps())} cps — above the recommended ${RECOMMENDED_MAX_CPS} cps. Nudge timing with , / . or reword to fix.`}
+                          >
+                            {Math.round(cps())} cps
+                          </span>
                         </Show>
                       </div>
 
