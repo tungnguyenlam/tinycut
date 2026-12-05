@@ -8,11 +8,13 @@ import type {
 } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import {
+  computeFollowScrollLeft,
   formatSegTime,
   frameToMs,
   msToFrame,
   resolveSpokenPii,
   resolveZoomReset,
+  TIMELINE_HEADER_WIDTH_PX,
   trackFrameBounds,
 } from "../domainExt";
 import { sampleSilences, useStudio } from "../state";
@@ -465,6 +467,29 @@ export const Timeline: Component = () => {
   const contentWidthPx = () => Math.max(600, durMs() * pxPerMs());
   const playheadPx = () =>
     Math.max(0, Math.min(contentWidthPx(), state.currentMs() * pxPerMs()));
+
+  // Playhead follow: while playing, keep the playhead inside the visible scroll
+  // band of the timeline body so long playback never scrolls off-screen. A
+  // recent manual wheel/zoom on the body suspends following briefly so the user
+  // can freely inspect other parts of the timeline mid-playback.
+  let lastManualScrollAt = 0;
+  createEffect(() => {
+    if (!state.playing()) return;
+    // Reactive reads: re-evaluate on every playhead tick, zoom change, and
+    // play/pause toggle.
+    state.currentMs();
+    state.timelineZoom();
+    const body = bodyEl;
+    if (!body) return;
+    if (Date.now() - lastManualScrollAt < 1_500) return;
+    const contentX = TIMELINE_HEADER_WIDTH_PX + playheadPx();
+    const next = computeFollowScrollLeft(
+      body.scrollLeft,
+      body.clientWidth,
+      contentX
+    );
+    if (next !== null) body.scrollLeft = next;
+  });
 
   const silences = createMemo(() => {
     const segs = state.transcript().segments;
@@ -1463,6 +1488,8 @@ export const Timeline: Component = () => {
         ref={bodyEl}
         class="tc-tl-body"
         onWheel={(e) => {
+          // Any manual wheel interaction (scroll or zoom) suspends follow.
+          lastManualScrollAt = Date.now();
           if (!(e.ctrlKey || e.metaKey || e.altKey)) return;
           e.preventDefault();
           const prevZoom = state.timelineZoom();

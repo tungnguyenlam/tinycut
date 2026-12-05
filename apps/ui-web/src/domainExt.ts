@@ -126,6 +126,48 @@ export function advancePlayheadMs(
   return loop ? next % dur : dur;
 }
 
+/**
+ * Width (px) of the timeline's sticky-left track header column, which overlaps
+ * the start of the visible scroll band (mirrors `.tc-tl-headers` in CSS).
+ */
+export const TIMELINE_HEADER_WIDTH_PX = 156;
+
+/**
+ * Playhead-follow scrolling for the timeline body during playback.
+ *
+ * `contentX` is the playhead's x position in scroll-content coordinates
+ * (timeline pixels measured from the start of the sticky header column).
+ * The playhead is comfortable while it sits inside the visible band
+ * `[scrollLeft + leftInsetPx, scrollLeft + clientWidth - rightMarginPx]`.
+ *
+ * - Playhead scrolled off the left edge (under the sticky headers): realign
+ *   exactly so it reappears just past the headers.
+ * - Playhead approaching/past the right edge: scroll forward in one larger
+ *   step (~60% of the unobstructed width) so long playback does not stutter.
+ *
+ * Returns `null` when no scroll is needed, otherwise the next `scrollLeft`
+ * (always clamped to >= 0).
+ */
+export function computeFollowScrollLeft(
+  scrollLeft: number,
+  clientWidth: number,
+  contentX: number,
+  leftInsetPx: number = TIMELINE_HEADER_WIDTH_PX,
+  rightMarginPx: number = 80
+): number | null {
+  if (!Number.isFinite(clientWidth) || clientWidth <= leftInsetPx + 1) return null;
+  if (!Number.isFinite(scrollLeft) || !Number.isFinite(contentX)) return null;
+  const margin = Math.max(0, Math.min(rightMarginPx, clientWidth - leftInsetPx - 1));
+  let next = scrollLeft;
+  if (contentX < scrollLeft + leftInsetPx) {
+    next = contentX - leftInsetPx;
+  } else if (contentX > scrollLeft + clientWidth - margin) {
+    next = scrollLeft + Math.max(margin, Math.round((clientWidth - leftInsetPx) * 0.6));
+  }
+  next = Math.max(0, next);
+  return Math.abs(next - scrollLeft) < 0.5 ? null : next;
+}
+
 // ============================================================================
 // Aspect-Ratio-Aware Video Content Rect (object-fit: contain geometry)
 // ============================================================================

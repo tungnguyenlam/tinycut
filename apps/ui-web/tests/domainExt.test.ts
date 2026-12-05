@@ -5,6 +5,7 @@ import {
   advancePlayheadMs,
   clampSeekMs,
   pageSeekMs,
+  computeFollowScrollLeft,
   computeSubtitleCps,
   computeThreeWayDiff,
   computeVideoContentRect,
@@ -32,6 +33,7 @@ import {
   shiftTranscriptSegment,
   stepFrameSeek,
   stepMatchCursor,
+  TIMELINE_HEADER_WIDTH_PX,
 } from "../src/domainExt.ts";
 import type { Transcript, TranscriptSegment } from "../src/bindings.ts";
 import {
@@ -1522,4 +1524,46 @@ test("resolveZoomReset clamps the configured default zoom into the slider range"
   // Unusable settings fall back to a sane 100 px/s.
   assert.equal(resolveZoomReset(Number.NaN), 100);
   assert.equal(resolveZoomReset(Number.POSITIVE_INFINITY), 100);
+});
+
+test("computeFollowScrollLeft keeps the playhead in the visible band during playback", () => {
+  const header = TIMELINE_HEADER_WIDTH_PX; // 156
+  const clientWidth = 800;
+
+  // Playhead comfortably inside the band: no scroll needed.
+  assert.equal(
+    computeFollowScrollLeft(0, clientWidth, header + 300),
+    null
+  );
+  // Playhead exactly at the right margin boundary is still comfortable.
+  assert.equal(
+    computeFollowScrollLeft(0, clientWidth, clientWidth - 80),
+    null
+  );
+
+  // Playhead crossing the right edge scrolls forward one ~60% step,
+  // never less than the right margin.
+  const stepped = computeFollowScrollLeft(
+    0,
+    clientWidth,
+    clientWidth - 80 + 1
+  );
+  assert.equal(stepped, Math.round((clientWidth - header) * 0.6));
+  assert.ok(stepped !== null && stepped >= 80);
+
+  // Realignment when the playhead is scrolled off under the headers keeps it
+  // just visible, and clamps at 0 for content near the timeline start.
+  assert.equal(computeFollowScrollLeft(500, clientWidth, header + 100), 100);
+  assert.equal(computeFollowScrollLeft(500, clientWidth, 20), 0);
+
+  // Degenerate viewports (collapsed / hidden timeline) never scroll.
+  assert.equal(computeFollowScrollLeft(0, 120, 500), null);
+  assert.equal(computeFollowScrollLeft(0, Number.NaN, 500), null);
+  assert.equal(computeFollowScrollLeft(Number.NaN, clientWidth, 500), null);
+
+  // A custom right margin widens the band: 600px is comfortable by default
+  // (boundary 720) but scrolls once the margin pushes the boundary to 560.
+  assert.equal(computeFollowScrollLeft(0, clientWidth, 600), null);
+  const wideMargin = computeFollowScrollLeft(0, clientWidth, 600, header, 240);
+  assert.ok(wideMargin !== null && wideMargin > 0);
 });
