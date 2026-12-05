@@ -206,7 +206,7 @@ export const MediaInspector: Component = () => {
         </div>
         <div class="tc-flex-row tc-gap-1">
           <Show when={isTauriRuntime()}>
-            <button
+            <button aria-label="Reset to built-in TinyCut demo workspace"
               class="tc-btn tc-btn--ghost tc-btn--sm"
               title="Reset to built-in TinyCut demo workspace"
               onClick={() => state.loadDemo()}
@@ -383,7 +383,7 @@ export const MediaInspector: Component = () => {
                           </button>
                         }
                       >
-                        <button
+                        <button aria-label="Remove cached model file"
                           class="tc-btn tc-btn--ghost tc-btn--sm"
                           disabled={busy()}
                           title="Remove cached model file"
@@ -474,7 +474,7 @@ export const MediaInspector: Component = () => {
                       {showFeedbackAudit() ? "Hide" : "Inspect"}
                     </button>
                   </Show>
-                  <button
+                  <button aria-label="Erase all locally queued opt-in feedback"
                     class="tc-btn tc-btn--ghost tc-btn--sm"
                     disabled={state.pendingFeedbackCount() === 0}
                     title="Erase all locally queued opt-in feedback"

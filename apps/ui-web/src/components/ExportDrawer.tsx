@@ -162,6 +162,7 @@ export const ExportDrawer: Component = () => {
     <div class="tc-stepper">
       <button
         class="tc-stepper__btn"
+        aria-label="Decrease value"
         onClick={() => props.onChange(Math.max(props.min, props.value - (props.step ?? 1)))}
       >
         −
@@ -172,6 +173,7 @@ export const ExportDrawer: Component = () => {
       </span>
       <button
         class="tc-stepper__btn"
+        aria-label="Increase value"
         onClick={() => props.onChange(Math.min(props.max, props.value + (props.step ?? 1)))}
       >
         +
@@ -601,6 +603,7 @@ export const ExportDrawer: Component = () => {
                 <div class="tc-stepper">
                   <button
                     class="tc-stepper__btn"
+                    aria-label="Decrease line wrap width"
                     onClick={() =>
                       state.setExportMaxChars(
                         Math.max(24, state.exportMaxChars() - 4)
@@ -614,6 +617,7 @@ export const ExportDrawer: Component = () => {
                   </span>
                   <button
                     class="tc-stepper__btn"
+                    aria-label="Increase line wrap width"
                     onClick={() =>
                       state.setExportMaxChars(
                         Math.min(80, state.exportMaxChars() + 4)

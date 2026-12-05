@@ -1131,7 +1131,7 @@ export const Timeline: Component = () => {
       {/* Slim NLE Timeline Toolbar */}
       <div class="tc-tl-topbar">
         <div class="tc-tl-topbar__group">
-          <button
+          <button aria-label="Zoom out (Ctrl/⌘+-)"
             class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
             title="Zoom out (Ctrl/⌘+-)"
             onClick={() =>
@@ -1155,7 +1155,7 @@ export const Timeline: Component = () => {
               }
             }}
           />
-          <button
+          <button aria-label="Zoom in (Ctrl/⌘++)"
             class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
             title="Zoom in (Ctrl/⌘++)"
             onClick={() =>
@@ -1165,7 +1165,7 @@ export const Timeline: Component = () => {
             <IconZoomIn />
           </button>
           <span class="tc-sep-v" />
-          <button
+          <button aria-label="Toggle frame-snapped scrubbing"
             class={
               state.timelineSnap()
                 ? "tc-btn tc-btn--sm tc-btn--active"
@@ -1202,7 +1202,7 @@ export const Timeline: Component = () => {
         </div>
 
         <div class="tc-tl-topbar__group">
-          <button
+          <button aria-label="Toggle Manual Edit Mode for Smart Auto-Cut: add missed silence/take cuts, resize bounds, or dismiss false cuts"
             class={
               state.autoCutManualEdit()
                 ? "tc-btn tc-btn--sm tc-btn--active"

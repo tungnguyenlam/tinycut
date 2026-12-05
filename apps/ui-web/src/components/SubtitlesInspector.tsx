@@ -486,7 +486,7 @@ export const SubtitlesInspector: Component = () => {
           <span class="tc-insp-header__count tc-mono">{segments().length}</span>
         </div>
         <div class="tc-flex-row tc-gap-1">
-          <button
+          <button aria-label="Toggle Manual Edit Mode to add missing subtitles/PII or dismiss false machine labels"
             class={
               state.subtitlesManualEdit()
                 ? "tc-btn tc-btn--sm tc-btn--active"
@@ -501,7 +501,7 @@ export const SubtitlesInspector: Component = () => {
             <IconEdit />
             Manual
           </button>
-          <button
+          <button aria-label="Insert new subtitle segment at current playhead"
             class="tc-btn tc-btn--ghost tc-btn--sm"
             disabled={busy()}
             title="Insert new subtitle segment at current playhead"
@@ -510,7 +510,7 @@ export const SubtitlesInspector: Component = () => {
             <IconPlus />
             Add
           </button>
-          <button
+          <button aria-label="Run local Qwen2.5 + Glossary subtitle polish"
             class="tc-btn tc-btn--ghost tc-btn--sm"
             disabled={busy() || segments().length === 0}
             title="Run local Qwen2.5 + Glossary subtitle polish"
@@ -560,7 +560,7 @@ export const SubtitlesInspector: Component = () => {
           />
         </div>
 
-        <button
+        <button aria-label="Toggle inline 3-way ASR → LLM → User changes (D)"
           class={
             state.showDiffs()
               ? "tc-filter-btn tc-filter-btn--active"
@@ -574,7 +574,7 @@ export const SubtitlesInspector: Component = () => {
         </button>
 
         <Show when={totalFillers() > 0}>
-          <button
+          <button aria-label="Strip speech fillers in one undoable step"
             class="tc-filter-btn"
             title="Strip speech fillers in one undoable step"
             onClick={onCleanAllFillers}
@@ -584,7 +584,7 @@ export const SubtitlesInspector: Component = () => {
         </Show>
 
         <Show when={piiCount() > 0}>
-          <button
+          <button aria-label="Filter to segments with spoken PII"
             class={
               state.subOnlyPii()
                 ? "tc-filter-btn tc-filter-btn--active"
@@ -599,7 +599,7 @@ export const SubtitlesInspector: Component = () => {
         </Show>
 
         <Show when={piiCount() > 0 || state.beepedSegments().size > 0}>
-          <button
+          <button aria-label="Toggle Spoken PII audio redaction mode for export: 1 kHz censor beep vs silent mute"
             class={
               state.audioRedactMode() === "mute"
                 ? "tc-filter-btn tc-filter-btn--active"
