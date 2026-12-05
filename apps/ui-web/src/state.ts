@@ -31,6 +31,7 @@ import {
 import {
   defaultLightweightModels,
   deleteTranscriptSegment,
+  duplicateTranscriptSegment,
   frameToMs,
   scrubPiiLocal,
 } from "./domainExt";
@@ -719,6 +720,19 @@ export function createStudioState() {
     );
   }
 
+  /**
+   * Duplicates a subtitle line into a fresh copy directly below it (⌘D and the
+   * inspector's Duplicate button). Undo-snapshotted; selection moves to the copy.
+   */
+  function duplicateSegmentById(segmentId: string): void {
+    const result = duplicateTranscriptSegment(transcript(), segmentId, newUuid());
+    if (!result) return;
+    pushUndo();
+    setTranscript(result.transcript);
+    setSelectedSegmentId(result.newSelectedId);
+    notify("info", "Duplicated subtitle line — Ctrl/⌘+Z to undo");
+  }
+
   function visionModelVersionForKind(kind: RedactionKind): string {
     switch (kind) {
       case "license_plate":
@@ -1340,6 +1354,7 @@ export function createStudioState() {
 
     // Subtitle segment actions
     deleteSegmentById,
+    duplicateSegmentById,
 
     // Export Drawer
     exportFormat,

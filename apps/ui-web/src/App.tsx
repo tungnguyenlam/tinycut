@@ -292,6 +292,17 @@ const StudioWorkspace: Component = () => {
           state.setTimelineZoom(Math.max(32, state.timelineZoom() - 20));
           return;
         }
+        if (lower === "d") {
+          // Duplicate the selected subtitle line into a copy below it.
+          evt.preventDefault();
+          const selId = state.selectedSegmentId();
+          if (!selId) {
+            state.notify("info", "Select a subtitle line first (Ctrl/⌘+D duplicates it)");
+            return;
+          }
+          state.duplicateSegmentById(selId);
+          return;
+        }
         if (lower === "z" && !editing) {
           evt.preventDefault();
           if (evt.shiftKey) state.redo();

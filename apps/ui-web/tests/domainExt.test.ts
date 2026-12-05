@@ -7,6 +7,7 @@ import {
   computeVideoContentRect,
   deleteTranscriptSegment,
   detectSpokenPii,
+  duplicateTranscriptSegment,
   hexToAssColor,
   interpolateTrackAt,
   mergeTranscriptSegments,
@@ -620,4 +621,64 @@ test("deleteTranscriptSegment removes a line and hands selection to the next or 
 
   // Unknown id is a no-op.
   assert.equal(deleteTranscriptSegment(only.transcript, "missing"), null);
+});
+
+test("duplicateTranscriptSegment inserts a fresh-id copy directly below the source line", () => {
+  const seg = (id: string, start: number): Transcript =>
+    ({
+      id,
+      start_ms: start,
+      end_ms: start + 1000,
+      raw_asr: `raw ${id}`,
+      llm_draft: null,
+      text: `text ${id}`,
+      speaker: "Host",
+      words: [
+        { word: `word-${id}`, start_ms: start, end_ms: start + 500, confidence: 0.9 },
+      ],
+    });
+  const tr = {
+    locale: "en-US",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: [seg("a", 0), seg("b", 1000), seg("c", 2000)],
+  };
+
+  // Duplicate the middle line: the copy lands right after it and is selected.
+  const result = duplicateTranscriptSegment(tr, "b", "copy-1");
+  assert.ok(result);
+  assert.equal(result.newSelectedId, "copy-1");
+  assert.deepEqual(result.transcript.segments.map((s) => s.id), [
+    "a",
+    "b",
+    "copy-1",
+    "c",
+  ]);
+  const copy = result.transcript.segments[2];
+  assert.equal(copy.id, "copy-1");
+  assert.equal(copy.text, "text b");
+  assert.equal(copy.raw_asr, "raw b");
+  assert.equal(copy.speaker, "Host");
+  assert.equal(copy.start_ms, 1000);
+  assert.equal(copy.end_ms, 2000);
+  // Word timings are deep-copied, not shared with the source line.
+  assert.deepEqual(copy.words, tr.segments[1].words);
+  assert.notEqual(copy.words, tr.segments[1].words);
+  assert.notEqual(copy.words[0], tr.segments[1].words[0]);
+  // The source transcript is not mutated.
+  assert.equal(tr.segments.length, 3);
+
+  // Duplicating the last line keeps the transcript ordered.
+  const lastDup = duplicateTranscriptSegment(result.transcript, "c", "copy-2");
+  assert.ok(lastDup);
+  assert.deepEqual(lastDup.transcript.segments.map((s) => s.id), [
+    "a",
+    "b",
+    "copy-1",
+    "c",
+    "copy-2",
+  ]);
+
+  // Unknown id is a no-op.
+  assert.equal(duplicateTranscriptSegment(lastDup.transcript, "missing", "x"), null);
 });

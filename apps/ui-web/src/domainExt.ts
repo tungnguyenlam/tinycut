@@ -343,6 +343,41 @@ export function deleteTranscriptSegment(
   };
 }
 
+export interface DuplicateSegmentResult {
+  transcript: Transcript;
+  duplicated: TranscriptSegment;
+  /** The id of the freshly inserted copy, selected right after duplication. */
+  newSelectedId: string;
+}
+
+/**
+ * Inserts a copy of a subtitle line directly below the original (⌘D in the
+ * global shortcuts and the inspector's Duplicate button). The copy gets a
+ * brand-new id and deep-copied word timings; text, raw ASR, LLM draft, and
+ * speaker are carried over verbatim.
+ */
+export function duplicateTranscriptSegment(
+  transcript: Transcript,
+  segmentId: string,
+  newId: string
+): DuplicateSegmentResult | null {
+  const at = transcript.segments.findIndex((s) => s.id === segmentId);
+  if (at < 0) return null;
+  const src = transcript.segments[at];
+  const copy: TranscriptSegment = {
+    ...src,
+    id: newId,
+    words: src.words.map((w) => ({ ...w })),
+  };
+  const nextList = [...transcript.segments];
+  nextList.splice(at + 1, 0, copy);
+  return {
+    transcript: { ...transcript, segments: nextList },
+    duplicated: copy,
+    newSelectedId: newId,
+  };
+}
+
 // ============================================================================
 // 3-Way Word Diff (Raw ASR -> LLM Draft -> User Final) + Glossary Candidates
 // ============================================================================
