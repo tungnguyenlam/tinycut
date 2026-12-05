@@ -1212,9 +1212,28 @@ export function renderExportLocal(
       return out;
     }
     default: {
+      // SRT preview (parity with Rust `export_srt`): skip empty cues, emit in
+      // chronological order, renumber sequentially, and bump zero-length
+      // cue ends by 1 ms so players and validators keep them.
+      const cues = transcript.segments
+        .map((seg) => ({
+          start_ms: seg.start_ms,
+          end_ms: seg.end_ms,
+          text: seg.text
+            .replace(/\r\n?/g, "\n")
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l.length > 0)
+            .join("\n"),
+        }))
+        .filter((c) => c.text.length > 0)
+        .sort(
+          (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+        );
       let out = "";
-      transcript.segments.forEach((seg, i) => {
-        out += `${i + 1}\n${formatSrtTs(seg.start_ms)} --> ${formatSrtTs(seg.end_ms)}\n${seg.text.trim()}\n\n`;
+      cues.forEach((c, i) => {
+        const end = c.end_ms > c.start_ms ? c.end_ms : c.start_ms + 1;
+        out += `${i + 1}\n${formatSrtTs(c.start_ms)} --> ${formatSrtTs(end)}\n${c.text}\n\n`;
       });
       return out;
     }

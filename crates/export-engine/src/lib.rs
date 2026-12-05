@@ -197,25 +197,38 @@ fn escape_xml(input: &str) -> String {
 }
 
 /// Exports a `Transcript` to standard SubRip (`.srt`) format.
+///
+/// Cues are emitted in chronological order (stable by start time) and are
+/// renumbered sequentially, since SRT consumers expect ascending, gap-free
+/// numbering. Cues whose end does not pass their start get their end bumped
+/// by 1 ms, avoiding the degenerate zero-length cues that many players and
+/// validators (VLC, ffmpeg, YouTube) silently drop or reject.
 pub fn export_srt(transcript: &Transcript) -> String {
-    let mut out = String::new();
-    let mut cue_idx = 0usize;
+    let mut cues: Vec<(u64, u64, Vec<String>)> = Vec::new();
     for seg in &transcript.segments {
         let normalized = seg.text.replace("\r\n", "\n").replace('\r', "\n");
-        let lines: Vec<&str> = normalized
+        let lines: Vec<String> = normalized
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
+            .map(str::to_string)
             .collect();
         if lines.is_empty() {
             continue;
         }
-        cue_idx += 1;
+        cues.push((seg.start_ms, seg.end_ms, lines));
+    }
+    // `sort_by_key` is stable, so equal start times keep their original order.
+    cues.sort_by_key(|(start, end, _)| (*start, *end));
+
+    let mut out = String::new();
+    for (cue_idx, (start_ms, end_ms, lines)) in cues.iter().enumerate() {
+        let end_ms = (*end_ms).max(start_ms.saturating_add(1));
         out.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
-            cue_idx,
-            format_srt_timestamp(seg.start_ms),
-            format_srt_timestamp(seg.end_ms),
+            cue_idx + 1,
+            format_srt_timestamp(*start_ms),
+            format_srt_timestamp(end_ms),
             lines.join("\n")
         ));
     }
@@ -898,6 +911,54 @@ mod tests {
         assert!(srt.contains(
             "1\n00:00:01,250 --> 00:00:04,500\nHôm nay mình trên tay con MacBook & Air."
         ));
+    }
+
+    #[test]
+    fn srt_exports_chronologically_sorted_and_renumbered() {
+        let mut tr = sample_transcript();
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            end_ms: 1_000,
+            raw_asr: "intro".into(),
+            llm_draft: None,
+            text: "Intro line".into(),
+            speaker: None,
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 5_000,
+            end_ms: 5_000,
+            raw_asr: "zero".into(),
+            llm_draft: None,
+            text: "Zero-length cue".into(),
+            speaker: None,
+            words: vec![],
+        });
+        let srt = export_srt(&tr);
+        // Chronological order regardless of input order, numbered 1..3.
+        assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:01,000\nIntro line\n\n"));
+        assert!(srt.contains("2\n00:00:01,250 --> 00:00:04,500\n"));
+        // Zero-length cue gets a 1 ms duration so players keep it.
+        assert!(srt.contains("3\n00:00:05,000 --> 00:00:05,001\nZero-length cue\n"));
+    }
+
+    #[test]
+    fn srt_skips_empty_text_cues() {
+        let mut tr = sample_transcript();
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 5_000,
+            end_ms: 6_000,
+            raw_asr: "blank".into(),
+            llm_draft: None,
+            text: "  \n \r\n ".into(),
+            speaker: None,
+            words: vec![],
+        });
+        let srt = export_srt(&tr);
+        assert_eq!(srt.matches("-->").count(), 1);
     }
 
     #[test]

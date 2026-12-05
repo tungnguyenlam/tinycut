@@ -467,6 +467,68 @@ test("renderExportLocal ass escapes override braces, sanitizes speakers, skips e
   assert.ok(dialogues[1].includes(",Guest,0,0,0,,first line\\Nsecond line"));
 });
 
+test("renderExportLocal srt sorts chronologically, renumbers, and guards zero-length cues", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 5000,
+        end_ms: 5000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Zero-length cue",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Intro line",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 1250,
+        end_ms: 4500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "  \n \r\n ",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s4",
+        start_ms: 1250,
+        end_ms: 4500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Main line",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 6000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const srt = renderExportLocal(transcript as never, media as never, "srt");
+  // Empty cue skipped, chronological order, sequential numbering.
+  assert.ok(srt.startsWith("1\n00:00:00,000 --> 00:00:01,000\nIntro line\n\n"));
+  assert.ok(srt.includes("2\n00:00:01,250 --> 00:00:04,500\nMain line\n"));
+  // Zero-length cue gets a 1 ms duration so players keep it.
+  assert.ok(srt.includes("3\n00:00:05,000 --> 00:00:05,001\nZero-length cue\n"));
+  assert.equal(srt.split("-->").length - 1, 3);
+});
+
 test("subtitleStyleBinding maps settings onto the Rust DTO", () => {
   const dto = subtitleStyleBinding({
     fontName: "Inter",
