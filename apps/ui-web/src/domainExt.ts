@@ -405,6 +405,21 @@ export function shiftTranscriptSegment(
   };
 }
 
+/**
+ * Resolves the [start, end] window for NLE-style segment preview playback
+ * (Enter on the selected subtitle line). Returns null when no line is
+ * selected or the id no longer exists in the transcript.
+ */
+export function resolveSegmentPreview(
+  segments: Array<{ id: string; start_ms: number; end_ms: number }>,
+  segmentId: string | null
+): { startMs: number; endMs: number } | null {
+  if (!segmentId) return null;
+  const seg = segments.find((s) => s.id === segmentId);
+  if (!seg) return null;
+  return { startMs: seg.start_ms, endMs: seg.end_ms };
+}
+
 // ============================================================================
 // 3-Way Word Diff (Raw ASR -> LLM Draft -> User Final) + Glossary Candidates
 // ============================================================================

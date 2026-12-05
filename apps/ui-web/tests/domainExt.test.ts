@@ -15,6 +15,7 @@ import {
   prepareExportTranscript,
   remapTranscriptForCuts,
   renderExportLocal,
+  resolveSegmentPreview,
   resolveSpokenPii,
   scrubPiiLocal,
   shiftTranscriptSegment,
@@ -727,4 +728,21 @@ test("shiftTranscriptSegment nudges line and word timings while preserving durat
   assert.deepEqual(same, seg);
   assert.notEqual(same.words, seg.words);
   assert.equal(seg.start_ms, 5_000);
+});
+
+test("resolveSegmentPreview returns the selected line's window for Enter preview playback", () => {
+  const segments = [
+    { id: "a", start_ms: 1_000, end_ms: 2_500 },
+    { id: "b", start_ms: 3_000, end_ms: 4_200 },
+  ];
+
+  // Selected line resolves to its exact preview window.
+  assert.deepEqual(resolveSegmentPreview(segments, "b"), {
+    startMs: 3_000,
+    endMs: 4_200,
+  });
+  // No selection and a stale id (line deleted) both arm nothing.
+  assert.equal(resolveSegmentPreview(segments, null), null);
+  assert.equal(resolveSegmentPreview(segments, "gone"), null);
+  assert.equal(resolveSegmentPreview([], "a"), null);
 });

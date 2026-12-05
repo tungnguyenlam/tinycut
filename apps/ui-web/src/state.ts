@@ -33,6 +33,7 @@ import {
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
   frameToMs,
+  resolveSegmentPreview,
   scrubPiiLocal,
 } from "./domainExt";
 import {
@@ -243,6 +244,10 @@ export function createStudioState() {
     initialSettings.defaultPlaybackRate
   );
   const [selectedSegmentId, setSelectedSegmentId] = createSignal<string | null>(firstSeg);
+  // Non-null while an NLE-style "preview selected subtitle" run is armed:
+  // playback auto-stops when the playhead reaches this timestamp. Any manual
+  // seek (seekMs) disarms it.
+  const [segmentPreviewEndMs, setSegmentPreviewEndMs] = createSignal<number | null>(null);
   const [selectedTrackId, setSelectedTrackId] = createSignal<number | null>(
     demoTracks[0]?.track_id ?? null
   );
@@ -528,6 +533,26 @@ export function createStudioState() {
     const dur = Math.max(1, project().media.duration_ms);
     setCurrentMs(Math.max(0, Math.min(dur, Math.round(ms))));
     setSeekNonce((n) => n + 1);
+    // A manual seek means the user took over — drop any armed segment preview.
+    setSegmentPreviewEndMs(null);
+  }
+
+  /**
+   * NLE-style segment preview (Enter): seek to the selected subtitle line's
+   * start, play, and auto-stop exactly at its end. No-op toast when nothing
+   * is selected.
+   */
+  function playSelectedSegment(): void {
+    const segId = selectedSegmentId();
+    const window = resolveSegmentPreview(transcript().segments, segId);
+    if (!window) {
+      notify("info", "Select a subtitle line first (Enter previews it)");
+      return;
+    }
+    seekMs(window.startMs); // seekMs disarms any stale bound…
+    setSegmentPreviewEndMs(window.endMs); // …so arm the new one after it
+    setSegmentPreviewEndMs(window.endMs);
+    setPlaying(true);
   }
 
   function togglePlay(): void {
@@ -1418,6 +1443,9 @@ export function createStudioState() {
     // Actions
     seekMs,
     togglePlay,
+    segmentPreviewEndMs,
+    setSegmentPreviewEndMs,
+    playSelectedSegment,
     toggleTheme,
     toggleFaceWhitelist,
     removeWhitelistedFace,

@@ -231,6 +231,17 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "preview-selected-subtitle",
+      title: "Preview selected subtitle",
+      keywords: "play segment line enter preview caption playback check sync",
+      section: "Playback",
+      hint: "Enter",
+      run: () => {
+        state.closeOverlays();
+        state.playSelectedSegment();
+      },
+    },
+    {
       id: "rewind-1s",
       title: "Jump back 1 second",
       keywords: "j rewind back earlier",

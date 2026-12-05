@@ -183,6 +183,8 @@ const StudioWorkspace: Component = () => {
 
       if (state.playing()) {
         const dur = Math.max(1, state.project().media.duration_ms);
+        // NLE-style segment preview (Enter): auto-stop at the armed line end.
+        const segEnd = state.segmentPreviewEndMs();
         if (!state.videoReady()) {
           const rate = state.playbackRate();
           let next = Math.round(state.currentMs() + dtMs * rate);
@@ -208,6 +210,11 @@ const StudioWorkspace: Component = () => {
           } else {
             lastCutSkipTarget = -1;
           }
+        }
+        if (segEnd !== null && state.playing() && state.currentMs() >= segEnd) {
+          state.setCurrentMs(segEnd);
+          state.setPlaying(false);
+          state.setSegmentPreviewEndMs(null);
         }
       } else {
         lastCutSkipTarget = -1;
@@ -317,6 +324,18 @@ const StudioWorkspace: Component = () => {
       if (key === " ") {
         evt.preventDefault();
         state.togglePlay();
+      } else if (key === "Enter") {
+        // Enter previews the selected subtitle line: play start → end.
+        // Let native activation win when a button/link/select has focus.
+        const tgt = evt.target;
+        if (
+          tgt instanceof HTMLElement &&
+          tgt.closest("button, a, select, [role='button']")
+        ) {
+          return;
+        }
+        evt.preventDefault();
+        state.playSelectedSegment();
       } else if (lower === "k") {
         state.setPlaying(false);
         state.setPlaybackRate(1.0);
