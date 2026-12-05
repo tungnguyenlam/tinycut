@@ -978,7 +978,7 @@ export const Stage: Component = () => {
             </Show>
             <Show when={state.drawingMaskKind()}>
               {(drawKind) => (
-                <button
+                <button aria-label="Click or press Esc to exit manual mask draw mode"
                   class="tc-hud-chip tc-hud-chip--btn"
                   title="Click or press Esc to exit manual mask draw mode"
                   onClick={() => state.setDrawingMaskKind(null)}
@@ -990,7 +990,7 @@ export const Stage: Component = () => {
           </div>
 
           <div class="tc-stage-hud__group">
-            <button
+            <button aria-label="Viewer overlay options"
               class="tc-hud-chip tc-hud-chip--btn"
               title="Viewer overlay options"
               onClick={() => {
@@ -1296,14 +1296,14 @@ export const Stage: Component = () => {
         {/* Floating Liquid Glass Transport Capsule */}
         <div class="tc-transport">
           <div class="tc-transport__group">
-            <button
+            <button aria-label="Jump to start"
               class="tc-transport__icon"
               title="Jump to start"
               onClick={() => state.seekMs(0)}
             >
               <IconSkipBack />
             </button>
-            <button
+            <button aria-label="Step back 1 frame"
               class="tc-transport__icon"
               title="Step back 1 frame"
               onClick={() => {
@@ -1313,7 +1313,7 @@ export const Stage: Component = () => {
             >
               <IconStepBack />
             </button>
-            <button
+            <button aria-label="Play / Pause (Space)"
               class="tc-transport__play"
               title="Play / Pause (Space)"
               onClick={() => state.togglePlay()}
@@ -1322,7 +1322,7 @@ export const Stage: Component = () => {
                 <IconPause />
               </Show>
             </button>
-            <button
+            <button aria-label="Step forward 1 frame"
               class="tc-transport__icon"
               title="Step forward 1 frame"
               onClick={() => {
@@ -1343,7 +1343,7 @@ export const Stage: Component = () => {
           </div>
 
           <div class="tc-transport__group tc-transport__group--end">
-            <button
+            <button aria-label="Cycle playback speed (J / K / L)"
               class="tc-transport__rate tc-mono"
               title="Cycle playback speed (J / K / L)"
               onClick={() => {

@@ -139,7 +139,7 @@ export const GlossaryInspector: Component = () => {
             {state.glossary().length}
           </span>
         </div>
-        <button
+        <button aria-label="Toggle Manual Edit Mode to fix existing glossary mappings or remove false terms"
           class={
             state.glossaryManualEdit()
               ? "tc-btn tc-btn--sm tc-btn--active"
@@ -277,7 +277,7 @@ export const GlossaryInspector: Component = () => {
                             ×{entry.hit_count}
                           </span>
                           <Show when={state.glossaryManualEdit()}>
-                            <button
+                            <button aria-label="Edit glossary mapping"
                               class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
                               title="Edit glossary mapping"
                               onClick={() => {

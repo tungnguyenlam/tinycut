@@ -65,7 +65,7 @@ export const StudioBar: Component = () => {
             <span>TinyCut</span>
           </div>
           <div class="tc-sep-v" />
-          <button
+          <button aria-label="Switch project or import media"
             class="tc-proj-trigger"
             title="Switch project or import media"
             onClick={() => {
@@ -95,7 +95,7 @@ export const StudioBar: Component = () => {
 
         {/* Right Floating Liquid Glass Capsule */}
         <div class="tc-capsule tc-glass">
-          <button
+          <button aria-label="Inference & Privacy Posture"
             class="tc-privacy-btn"
             title="Inference & Privacy Posture"
             onClick={() => {
@@ -131,7 +131,7 @@ export const StudioBar: Component = () => {
 
           <div class="tc-sep-v" />
 
-          <button
+          <button aria-label="Undo (Ctrl/⌘+Z)"
             class="tc-btn tc-btn--ghost tc-btn--icon"
             disabled={state.undoStack().length === 0}
             title="Undo (Ctrl/⌘+Z)"
@@ -139,7 +139,7 @@ export const StudioBar: Component = () => {
           >
             <IconUndo />
           </button>
-          <button
+          <button aria-label="Redo (Ctrl/⌘+Shift+Z)"
             class="tc-btn tc-btn--ghost tc-btn--icon"
             disabled={state.redoStack().length === 0}
             title="Redo (Ctrl/⌘+Shift+Z)"
@@ -164,7 +164,7 @@ export const StudioBar: Component = () => {
 
           <div class="tc-sep-v" />
 
-          <button
+          <button aria-label="Export Subtitles & Video (Ctrl/⌘+E)"
             class="tc-btn tc-btn--primary"
             title="Export Subtitles & Video (Ctrl/⌘+E)"
             onClick={() => {

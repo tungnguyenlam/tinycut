@@ -131,7 +131,7 @@ const TrackTimingEditor: Component<{
         </label>
       </div>
       <div class="tc-flex-row tc-gap-1" style={{ "flex-wrap": "wrap" }}>
-        <button
+        <button aria-label="Set track start to current playhead"
           class="tc-btn tc-btn--ghost tc-btn--sm"
           title="Set track start to current playhead"
           onClick={() => {
@@ -141,7 +141,7 @@ const TrackTimingEditor: Component<{
         >
           In @ Playhead
         </button>
-        <button
+        <button aria-label="Set track end to current playhead"
           class="tc-btn tc-btn--ghost tc-btn--sm"
           title="Set track end to current playhead"
           onClick={() => {
@@ -151,7 +151,7 @@ const TrackTimingEditor: Component<{
         >
           Out @ Playhead
         </button>
-        <button
+        <button aria-label="Pin an explicit keyframe at the current playhead"
           class="tc-btn tc-btn--ghost tc-btn--sm"
           title="Pin an explicit keyframe at the current playhead"
           onClick={() => props.onPinKeyframe()}
@@ -254,7 +254,7 @@ export const ShieldInspector: Component = () => {
           <span class="tc-insp-header__count tc-mono">{tracks().length}</span>
         </div>
         <div class="tc-flex-row tc-gap-1">
-          <button
+          <button aria-label="Toggle Manual Edit Mode to draw missed masks, relabel classes, adjust frame spans, or mark false positives"
             class={
               state.shieldManualEdit()
                 ? "tc-btn tc-btn--sm tc-btn--active"
@@ -447,6 +447,7 @@ export const ShieldInspector: Component = () => {
                 <div class="tc-stepper">
                   <button
                     class="tc-stepper__btn"
+                    aria-label="Decrease spatial box margin"
                     onClick={() =>
                       updateShieldCfg((c) => ({
                         ...c,
@@ -464,6 +465,7 @@ export const ShieldInspector: Component = () => {
                   </span>
                   <button
                     class="tc-stepper__btn"
+                    aria-label="Increase spatial box margin"
                     onClick={() =>
                       updateShieldCfg((c) => ({
                         ...c,
@@ -484,6 +486,7 @@ export const ShieldInspector: Component = () => {
                 <div class="tc-stepper">
                   <button
                     class="tc-stepper__btn"
+                    aria-label="Decrease temporal lead / trail frames"
                     onClick={() =>
                       updateShieldCfg((c) => ({
                         ...c,
@@ -501,6 +504,7 @@ export const ShieldInspector: Component = () => {
                   </span>
                   <button
                     class="tc-stepper__btn"
+                    aria-label="Increase temporal lead / trail frames"
                     onClick={() =>
                       updateShieldCfg((c) => ({
                         ...c,
