@@ -32,6 +32,7 @@ import {
   defaultLightweightModels,
   capitalizeTranscriptSegments,
   collectUnarmedSpokenPii,
+  collectArmedSpokenPii,
   countFillersInText,
   dedupeTranscriptSegments,
   deleteTranscriptSegment,
@@ -1125,6 +1126,35 @@ export function createStudioState() {
   }
 
   /**
+   * Disarms the audio censorship marker on every spoken-PII line that is still
+   * armed — the one-click complement of "Beep all" for the inspector chip and
+   * the command palette. Deliberate manual beeps on lines that no longer speak
+   * PII stay armed; a single `B` press re-arms any of them. One undoable step.
+   */
+  function disarmAllSpokenPii(): void {
+    const armed = collectArmedSpokenPii(
+      transcript().segments,
+      spokenPiiOverrides(),
+      Array.from(beepedSegments()),
+      spokenPiiOptionsFromSettings(settings())
+    );
+    if (armed.length === 0) {
+      notify("info", "No spoken PII lines are armed for audio redaction");
+      return;
+    }
+    pushUndo();
+    const next = new Set(beepedSegments());
+    for (const id of armed) next.delete(id);
+    setBeepedSegments(next);
+    notify(
+      "success",
+      `Disarmed audio ${audioRedactMode()} censorship on ${armed.length} spoken PII ${
+        armed.length === 1 ? "line" : "lines"
+      } — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
    * Moves a subtitle line up or down past its neighbour (Alt+↑ / Alt+↓ and the
    * command palette). The line keeps its selection; the transcript stays sorted
    * because the whole line swaps with the adjacent one.
@@ -1801,6 +1831,7 @@ export function createStudioState() {
     toggleBeepForSegment,
     toggleBeepForSelectedSegment,
     armAllSpokenPii,
+    disarmAllSpokenPii,
     moveSegmentById,
     copySelectedSegmentText,
     focusSubtitleFilter,

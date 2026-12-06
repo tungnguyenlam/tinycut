@@ -13,6 +13,7 @@ import { commands, isTauriRuntime } from "../bridge";
 import {
   SPOKEN_PII_CATEGORIES,
   collectUnarmedSpokenPii,
+  collectArmedSpokenPii,
   computeSubtitleCps,
   computeThreeWayDiff,
   countConsecutiveDuplicateLines,
@@ -401,6 +402,16 @@ export const SubtitlesInspector: Component = () => {
   const unarmedPiiCount = createMemo(
     () =>
       collectUnarmedSpokenPii(
+        segments(),
+        state.spokenPiiOverrides(),
+        Array.from(state.beepedSegments()),
+        piiOpts()
+      ).length
+  );
+  // Sensitive lines already armed — the "Disarm all" one-click reversal of Beep-all.
+  const armedPiiCount = createMemo(
+    () =>
+      collectArmedSpokenPii(
         segments(),
         state.spokenPiiOverrides(),
         Array.from(state.beepedSegments()),
@@ -896,6 +907,18 @@ export const SubtitlesInspector: Component = () => {
             onClick={() => state.armAllSpokenPii()}
           >
             {state.audioRedactMode() === "beep" ? "Beep all" : "Mute all"} ({unarmedPiiCount()})
+          </button>
+        </Show>
+
+        <Show when={armedPiiCount() > 0}>
+          <button aria-label="Disarm audio redaction on every armed spoken PII line in one undoable step"
+            class="tc-filter-btn"
+            title={`Remove the ${
+              state.audioRedactMode() === "beep" ? "1 kHz beep" : "silent mute"
+            } censorship from every spoken PII line still armed, in one undoable step`}
+            onClick={() => state.disarmAllSpokenPii()}
+          >
+            Disarm all ({armedPiiCount()})
           </button>
         </Show>
       </div>

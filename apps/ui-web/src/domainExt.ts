@@ -1801,6 +1801,33 @@ export function collectUnarmedSpokenPii(
 }
 
 /**
+ * Lists the subtitle lines that are armed for audio redaction AND still speak
+ * PII aloud (machine-detected or manually flagged, never dismissed false
+ * positives), in transcript order — the exact mirror of
+ * `collectUnarmedSpokenPii`. It feeds the one-click "Disarm all" affordance in
+ * the Subtitles inspector and command palette so a "Beep all" sweep can be
+ * reversed in a single undoable step, while deliberate manual beeps on lines
+ * that no longer speak PII stay armed.
+ */
+export function collectArmedSpokenPii(
+  segments: readonly TranscriptSegment[],
+  overrides: Record<string, string | null>,
+  beepedIds: readonly string[],
+  options?: SpokenPiiDetectOptions
+): string[] {
+  const armed = new Set(beepedIds);
+  const pending: string[] = [];
+  for (const seg of segments) {
+    if (!armed.has(seg.id)) continue;
+    if (resolveSpokenPii(seg.id, seg.text, overrides, options).kind === null) {
+      continue;
+    }
+    pending.push(seg.id);
+  }
+  return pending;
+}
+
+/**
  * Client-side mirror of `tinycut_sync_client::scrub_pii` used for browser preview mode
  * and UI transparency previews. Rust backend always runs `scrub_pii` independently.
  */
