@@ -736,6 +736,73 @@ export function shiftTranscriptSegment(
 }
 
 // ============================================================================
+// Timeline Clip Drag-to-Retime (pointer drag on a timeline subtitle clip)
+// ============================================================================
+
+/** Pixels of pointer travel before a press on a timeline clip counts as a drag
+ *  instead of a click-to-select, so tiny hand tremor never retimes a cue. */
+export const SUBTITLE_CLIP_DRAG_THRESHOLD_PX = 4;
+
+export interface DragTranscriptSegmentResult {
+  /** The retimed segment (the source segment is never mutated). */
+  segment: TranscriptSegment;
+  /** Offset actually applied in ms — smaller than requested when clamped. */
+  appliedDeltaMs: number;
+  /** True when the drag stopped early at t=0 or at the end of the media. */
+  clamped: boolean;
+  /** False when the cue could not move at all (zero delta or no room left). */
+  changed: boolean;
+}
+
+/**
+ * Slides a subtitle cue along the timeline by `deltaMs` while dragging its clip
+ * on the timeline — start, end, and every word timing move together, so the cue
+ * keeps its duration and its reading speed. The cue is stopped at t=0 and at the
+ * end of the media (`durationMs`), so a clip can never be dragged off either end
+ * of the timeline; `appliedDeltaMs` / `clamped` report what actually happened so
+ * the drag can tell the editor it hit the edge. Overlaps with neighbouring cues
+ * are deliberately allowed — the inspector's "Dups/Overlap" fix trims those in
+ * one undoable step. Returns the segment untouched for a non-finite delta.
+ */
+export function dragTranscriptSegment(
+  seg: TranscriptSegment,
+  deltaMs: number,
+  durationMs: number
+): DragTranscriptSegmentResult {
+  if (!Number.isFinite(deltaMs) || deltaMs === 0) {
+    return {
+      segment: { ...seg, words: seg.words.map((w) => ({ ...w })) },
+      appliedDeltaMs: 0,
+      clamped: false,
+      changed: false,
+    };
+  }
+  const spanMs = Math.max(1, Math.floor(seg.end_ms - seg.start_ms));
+  const duration = Number.isFinite(durationMs) ? Math.floor(durationMs) : 0;
+  // A cue longer than the media (or a zero-length timeline) pins to t=0 instead
+  // of being allowed a negative start.
+  const latestStart = duration > 0 ? Math.max(0, duration - spanMs) : 0;
+  const rawStart = seg.start_ms + deltaMs;
+  const start = Math.max(0, Math.min(rawStart, latestStart));
+  const clamped = start !== rawStart;
+  const appliedDeltaMs = start - seg.start_ms;
+  if (appliedDeltaMs === 0) {
+    return {
+      segment: { ...seg, words: seg.words.map((w) => ({ ...w })) },
+      appliedDeltaMs: 0,
+      clamped,
+      changed: false,
+    };
+  }
+  return {
+    segment: shiftTranscriptSegment(seg, appliedDeltaMs),
+    appliedDeltaMs,
+    clamped,
+    changed: true,
+  };
+}
+
+// ============================================================================
 // Subtitle Edge Trim at Playhead (`[` / `]` shortcuts)
 // ============================================================================
 

@@ -5,15 +5,18 @@ import type {
   RedactionKind,
   RedactionTrack,
   Transcript,
+  TranscriptSegment,
 } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import {
   computeFollowScrollLeft,
+  dragTranscriptSegment,
   formatSegTime,
   frameToMs,
   msToFrame,
   resolveSpokenPii,
   resolveZoomReset,
+  SUBTITLE_CLIP_DRAG_THRESHOLD_PX,
   TIMELINE_HEADER_WIDTH_PX,
   trackFrameBounds,
 } from "../domainExt";
@@ -276,6 +279,24 @@ function computeRedactionLaneLayout(
   return { packed, rowCount, clusters };
 }
 
+/** In-flight drag-to-retime of one timeline subtitle clip. */
+interface SubClipDragState {
+  pointerId: number;
+  segmentId: string;
+  /** Client X where the press landed, so the offset stays absolute. */
+  startClientX: number;
+  /** The cue exactly as it was when the drag began (never re-read mid-drag). */
+  origSeg: TranscriptSegment;
+  /** False until the pointer travels past the click threshold. */
+  active: boolean;
+  /** Set once the first real retime landed, so undo captures the pre-drag state. */
+  undoPushed: boolean;
+  /** Offset actually applied after clamping to the timeline edges. */
+  appliedDeltaMs: number;
+  /** True when the drag stopped at t=0 or at the end of the media. */
+  clamped: boolean;
+}
+
 export const Timeline: Component = () => {
   const state = useStudio();
   let sectionEl: HTMLElement | undefined;
@@ -325,6 +346,17 @@ export const Timeline: Component = () => {
     origEnd: number;
     undoPushed: boolean;
   } | null = null;
+
+  // Drag-to-retime of a timeline subtitle clip: the press is armed here and only
+  // becomes a drag after `SUBTITLE_CLIP_DRAG_THRESHOLD_PX` of travel, so a plain
+  // click still selects the cue. Pointer capture lives on the (stable) subtitle
+  // lane rather than the clip, because each live retime replaces the clip's DOM
+  // node — the same trick the cut-span resize uses on the audio lane.
+  let subClipDrag: SubClipDragState | null = null;
+  const [draggingSegmentId, setDraggingSegmentId] = createSignal<string | null>(
+    null
+  );
+  let suppressClipClick = false;
 
   const selectedCut = createMemo(() => {
     const idx = state.selectedCutIndex();
@@ -554,6 +586,109 @@ export const Timeline: Component = () => {
     botPts.reverse();
     return `M ${topPts.join(" L ")} L ${botPts.join(" L ")} Z`;
   });
+
+  /**
+   * Arms a drag-to-retime on a subtitle clip. Nothing moves until the pointer
+   * travels past the click threshold, so clicking a cue keeps selecting it.
+   */
+  function beginSubClipDrag(e: PointerEvent, segmentId: string): void {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    const seg = state.transcript().segments.find((s) => s.id === segmentId);
+    if (!seg) return;
+    suppressClipClick = false;
+    subClipDrag = {
+      pointerId: e.pointerId,
+      segmentId,
+      startClientX: e.clientX,
+      origSeg: seg,
+      active: false,
+      undoPushed: false,
+      appliedDeltaMs: 0,
+      clamped: false,
+    };
+  }
+
+  function moveSubClipDrag(e: PointerEvent): void {
+    const drag = subClipDrag;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dxPx = e.clientX - drag.startClientX;
+    if (!drag.active) {
+      if (Math.abs(dxPx) < SUBTITLE_CLIP_DRAG_THRESHOLD_PX) return;
+      drag.active = true;
+      state.setSelectedSegmentId(drag.segmentId);
+      setDraggingSegmentId(drag.segmentId);
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    }
+    e.stopPropagation();
+    e.preventDefault();
+    // Always retime from the segment as it was when the drag started, so
+    // successive pointer moves stay absolute instead of compounding.
+    const rawDeltaMs = dxPx / pxPerMs();
+    const frameMs = 1000 / Math.max(1, fps());
+    const deltaMs = state.timelineSnap()
+      ? Math.round(rawDeltaMs / frameMs) * frameMs
+      : Math.round(rawDeltaMs);
+    const result = dragTranscriptSegment(drag.origSeg, deltaMs, durMs());
+    drag.appliedDeltaMs = result.appliedDeltaMs;
+    drag.clamped = result.clamped;
+    if (!result.changed) return;
+    // Undo is pushed on the first frame that really moves the cue, so a drag
+    // that only bumps into a timeline edge costs no history step.
+    if (!drag.undoPushed) {
+      state.pushUndo();
+      drag.undoPushed = true;
+    }
+    state.setTranscript((tr) => ({
+      ...tr,
+      segments: tr.segments.map((s) =>
+        s.id === drag.segmentId ? result.segment : s
+      ),
+    }));
+  }
+
+  function endSubClipDrag(e: PointerEvent): void {
+    const drag = subClipDrag;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const target = e.currentTarget as HTMLElement;
+    if (drag.active) {
+      suppressClipClick = true;
+      e.stopPropagation();
+      if (target.hasPointerCapture?.(e.pointerId)) {
+        target.releasePointerCapture(e.pointerId);
+      }
+      if (drag.appliedDeltaMs === 0) {
+        state.notify(
+          "info",
+          "That subtitle clip is already pinned to the edge of the timeline"
+        );
+      } else {
+        const seg = draggedSegment(drag);
+        const sign = drag.appliedDeltaMs > 0 ? "+" : "−";
+        state.notify(
+          "success",
+          `Retimed subtitle to ${formatSegTime(seg.start_ms)} → ${formatSegTime(
+            seg.end_ms
+          )} (${sign}${Math.abs(Math.round(drag.appliedDeltaMs))} ms)${
+            drag.clamped ? " — stopped at the timeline edge" : ""
+          } — Ctrl/⌘+Z to undo`
+        );
+      }
+    }
+    subClipDrag = null;
+    setDraggingSegmentId(null);
+  }
+
+  function cancelSubClipDrag(): void {
+    subClipDrag = null;
+    setDraggingSegmentId(null);
+  }
+
+  /** The dragged cue as it sits after the last live drag frame. */
+  function draggedSegment(drag: SubClipDragState): TranscriptSegment {
+    const live = state.transcript().segments.find((s) => s.id === drag.segmentId);
+    return live ?? drag.origSeg;
+  }
 
   function scrubAtClientX(clientX: number): void {
     if (!canvasEl) return;
@@ -1609,7 +1744,13 @@ export const Timeline: Component = () => {
 
             {/* 2. Subtitle Lane */}
             <Show when={state.settings().showTimelineSubtitlesLane}>
-              <div class="tc-tl-lane tc-tl-lane--sub">
+              <div
+                class="tc-tl-lane tc-tl-lane--sub"
+                onPointerMove={moveSubClipDrag}
+                onPointerUp={endSubClipDrag}
+                onPointerCancel={cancelSubClipDrag}
+                onLostPointerCapture={cancelSubClipDrag}
+              >
                 <For each={state.transcript().segments}>
                   {(seg) => {
                     const left = () => seg.start_ms * pxPerMs();
@@ -1619,21 +1760,33 @@ export const Timeline: Component = () => {
                       state.selectedSegmentId() === seg.id ||
                       (state.currentMs() >= seg.start_ms &&
                         state.currentMs() <= seg.end_ms);
+                    const isDragging = () => draggingSegmentId() === seg.id;
                     return (
                       <div
-                        class={
-                          isActive()
-                            ? "tc-tl-sub-clip tc-tl-sub-clip--active"
-                            : "tc-tl-sub-clip"
-                        }
+                        class={[
+                          "tc-tl-sub-clip",
+                          isActive() ? "tc-tl-sub-clip--active" : "",
+                          isDragging() ? "tc-tl-sub-clip--dragging" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
                         style={{
                           left: `${left().toFixed(1)}px`,
                           width: `${width().toFixed(1)}px`,
                         }}
-                        title={seg.text}
-                        onPointerDown={(e) => e.stopPropagation()}
+                        title={`${seg.text}\n${formatSegTime(seg.start_ms)} → ${formatSegTime(
+                          seg.end_ms
+                        )} · drag to retime, click to select`}
+                        aria-label={`Subtitle cue ${formatSegTime(seg.start_ms)} to ${formatSegTime(
+                          seg.end_ms
+                        )}: ${seg.text}. Drag to retime, click to select.`}
+                        onPointerDown={(e) => beginSubClipDrag(e, seg.id)}
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (suppressClipClick) {
+                            suppressClipClick = false;
+                            return;
+                          }
                           state.setSelectedSegmentId(seg.id);
                           state.seekMs(seg.start_ms);
                           state.setMode("subtitles");

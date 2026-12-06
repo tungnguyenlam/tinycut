@@ -20,6 +20,7 @@ import {
   capitalizeTranscriptSegments,
   countCapitalizableLines,
   dedupeTranscriptSegments,
+  dragTranscriptSegment,
   findOverlappingSubtitlePairs,
   deleteTranscriptSegment,
   detectSpokenPii,
@@ -58,6 +59,7 @@ import {
   trimTranscriptSegmentEdge,
   MAX_FILE_TITLE_CHARS,
   MIN_SUBTITLE_TRIM_DURATION_MS,
+  SUBTITLE_CLIP_DRAG_THRESHOLD_PX,
   TIMELINE_HEADER_WIDTH_PX,
   toggleSpokenPiiMarker,
   wrapSubtitleLine,
@@ -1933,6 +1935,102 @@ test("shiftTranscriptSegment nudges line and word timings while preserving durat
   assert.deepEqual(same, seg);
   assert.notEqual(same.words, seg.words);
   assert.equal(seg.start_ms, 5_000);
+});
+
+test("dragTranscriptSegment slides a timeline clip without stretching or overlapping itself", () => {
+  const seg = {
+    id: "s1",
+    start_ms: 5_000,
+    end_ms: 7_000,
+    raw_asr: "hello world",
+    llm_draft: null,
+    text: "hello world",
+    speaker: "Host",
+    words: [
+      { word: "hello", start_ms: 5_000, end_ms: 5_800, confidence: 0.9 },
+      { word: "world", start_ms: 6_000, end_ms: 7_000, confidence: 0.8 },
+    ],
+  };
+  const duration = 20_000;
+
+  // Dragging right moves start, end, and every word together: the cue keeps its
+  // 2s duration (and therefore its reading speed) instead of being stretched.
+  const right = dragTranscriptSegment(seg, 1_500, duration);
+  assert.equal(right.changed, true);
+  assert.equal(right.clamped, false);
+  assert.equal(right.appliedDeltaMs, 1_500);
+  assert.equal(right.segment.start_ms, 6_500);
+  assert.equal(right.segment.end_ms, 8_500);
+  assert.deepEqual(
+    right.segment.words.map((w) => [w.start_ms, w.end_ms]),
+    [
+      [6_500, 7_300],
+      [7_500, 8_500],
+    ]
+  );
+  // Text, speaker, and raw ASR ride along untouched.
+  assert.equal(right.segment.text, "hello world");
+  assert.equal(right.segment.speaker, "Host");
+  assert.equal(right.segment.raw_asr, "hello world");
+
+  // Dragging left stops flush against t=0 and reports the reduced offset.
+  const left = dragTranscriptSegment(seg, -9_000, duration);
+  assert.equal(left.changed, true);
+  assert.equal(left.clamped, true);
+  assert.equal(left.appliedDeltaMs, -5_000);
+  assert.equal(left.segment.start_ms, 0);
+  assert.equal(left.segment.end_ms, 2_000);
+  assert.ok(left.segment.words.every((w) => w.start_ms >= 0));
+
+  // A cue dragged past the end of the media pins its tail to the media end, so
+  // no caption can ever hang off the end of the video.
+  const late = dragTranscriptSegment(seg, 50_000, duration);
+  assert.equal(late.clamped, true);
+  assert.equal(late.segment.end_ms, duration);
+  assert.equal(late.segment.start_ms, duration - 2_000);
+  assert.equal(late.appliedDeltaMs, 13_000);
+
+  // A cue already pinned at both ends (or longer than the media) cannot move.
+  const pinned = dragTranscriptSegment(
+    { ...seg, start_ms: 0, end_ms: 2_000 },
+    -500,
+    duration
+  );
+  assert.equal(pinned.changed, false);
+  assert.equal(pinned.appliedDeltaMs, 0);
+  assert.equal(pinned.segment.start_ms, 0);
+  const oversized = dragTranscriptSegment(
+    { ...seg, start_ms: 3_000, end_ms: 30_000 },
+    5_000,
+    duration
+  );
+  // A cue longer than the media has no room to slide right, so it is stopped at
+  // t=0 and keeps its (already over-long) duration.
+  assert.equal(oversized.clamped, true);
+  assert.equal(oversized.appliedDeltaMs, -3_000);
+  assert.equal(oversized.segment.start_ms, 0);
+  assert.equal(oversized.segment.end_ms, 27_000);
+
+  // A zero or non-finite delta (a click that never became a drag, a NaN from a
+  // zero-width timeline) is a no-op that still hands back a detached copy.
+  for (const delta of [0, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const still = dragTranscriptSegment(seg, delta, duration);
+    assert.equal(still.changed, false);
+    assert.equal(still.appliedDeltaMs, 0);
+    assert.deepEqual(still.segment, seg);
+    assert.notEqual(still.segment.words, seg.words);
+  }
+
+  // The source segment is never mutated by the drag.
+  assert.equal(seg.start_ms, 5_000);
+  assert.equal(seg.end_ms, 7_000);
+  assert.equal(seg.words[0].start_ms, 5_000);
+
+  // The click threshold stays small enough to feel instant, yet big enough that
+  // hand tremor on a press never retimes a cue.
+  assert.ok(
+    SUBTITLE_CLIP_DRAG_THRESHOLD_PX > 0 && SUBTITLE_CLIP_DRAG_THRESHOLD_PX <= 8
+  );
 });
 
 test("trimTranscriptSegmentEdge trims subtitle in/out points to the playhead", () => {
