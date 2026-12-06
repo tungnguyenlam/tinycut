@@ -1075,23 +1075,46 @@ export function createStudioState() {
    * shorter than the minimum cue length.
    */
   function insertSubtitleCueAtPlayhead(): void {
+    insertSubtitleCueAtTime(currentMs(), "playhead");
+  }
+
+  /**
+   * Same insertion as {@link insertSubtitleCueAtPlayhead}, but at an explicit
+   * timeline position — the double-click on the timeline's subtitle lane
+   * (`source: "timeline"`) drops the new line exactly where the creator clicked
+   * instead of at the current playhead.
+   */
+  function insertSubtitleCueAtTime(
+    ms: number,
+    source: "playhead" | "timeline" = "playhead"
+  ): void {
     if (mode() !== "subtitles") {
       setMode("subtitles");
     }
-    const result = insertSubtitleCueAtMs(transcript(), currentMs(), newUuid());
+    const result = insertSubtitleCueAtMs(transcript(), ms, newUuid());
     if (!result) {
       notify(
         "warning",
-        "No room for a new subtitle line at the playhead — move it into a gap between lines (I inserts one)"
+        source === "timeline"
+          ? "No room for a new subtitle line there — double-click a wider gap between lines"
+          : "No room for a new subtitle line at the playhead — move it into a gap between lines (I inserts one)"
       );
       return;
     }
     pushUndo();
     setTranscript(result.transcript);
     setSelectedSegmentId(result.newSelectedId);
+    // A lane double-click parks the playhead on the fresh cue, so the next `[`
+    // / `]` / `,` / `.` trim or nudge edits the line that was just created.
+    // The `I` key keeps the playhead exactly where the user left it.
+    if (source === "timeline") {
+      setCurrentMs(result.inserted.start_ms);
+    }
     notify(
       "success",
-      `New subtitle line at ${(result.inserted.start_ms / 1000).toFixed(1)}s — type the missed words (I) — Ctrl/⌘+Z to undo`
+      `New subtitle line at ${(result.inserted.start_ms / 1000).toFixed(1)}s — type the missed words${
+        source === "timeline" ? "" : " (I)"
+      } — Ctrl/⌘+Z to undo`
     );
   }
 
@@ -1862,6 +1885,7 @@ export function createStudioState() {
     capitalizeSubtitleLines,
     duplicateSegmentById,
     insertSubtitleCueAtPlayhead,
+    insertSubtitleCueAtTime,
     toggleBeepForSegment,
     toggleBeepForSelectedSegment,
     armAllSpokenPii,

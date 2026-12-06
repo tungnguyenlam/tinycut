@@ -733,6 +733,58 @@ export function insertSubtitleCueAtMs(
   };
 }
 
+/** The only mouse button that may drop a new cue on the timeline lane. */
+export const TIMELINE_INSERT_PRIMARY_BUTTON = 0;
+
+export interface TimelineInsertClickInput {
+  /** `MouseEvent.button` — 0 is the primary (left) button. */
+  button: number;
+  /** True when the double-click landed on an existing timeline cue chip. */
+  onCueChip: boolean;
+  /** Timeline time under the cursor in ms (already snapped/clamped by the caller). */
+  clickMs: number;
+  /** Total media duration in ms. */
+  durationMs: number;
+}
+
+/**
+ * Why a timeline double-click did *not* create a new subtitle line.
+ * - `ignore-cue-chip`: the cue chip owns the click (it selects/retimes itself).
+ * - `ignore-button`: middle/right button belongs to pan or context menus.
+ * - `ignore-out-of-range`: no usable timeline position (NaN, negative, past end).
+ */
+export type TimelineInsertClickDecision =
+  | "insert"
+  | "ignore-cue-chip"
+  | "ignore-button"
+  | "ignore-out-of-range";
+
+/**
+ * Decides whether a double-click on the timeline's subtitle lane should drop a
+ * brand-new cue right there — the pointer analogue of the `I` key, for the gap
+ * the creator is actually looking at.
+ *
+ * Rules: only the primary button, never a double-click that landed on an
+ * existing cue chip (that cue keeps its select/retime behaviour), and only at a
+ * finite time inside `[0, durationMs]`.
+ */
+export function resolveTimelineInsertClick(
+  input: TimelineInsertClickInput
+): TimelineInsertClickDecision {
+  if (input.button !== TIMELINE_INSERT_PRIMARY_BUTTON) return "ignore-button";
+  if (input.onCueChip) return "ignore-cue-chip";
+  const { clickMs, durationMs } = input;
+  if (
+    !Number.isFinite(clickMs) ||
+    clickMs < 0 ||
+    !Number.isFinite(durationMs) ||
+    clickMs > durationMs
+  ) {
+    return "ignore-out-of-range";
+  }
+  return "insert";
+}
+
 export interface MoveSegmentResult {
   transcript: Transcript;
   /** The line that was moved, now sitting at its new position. */

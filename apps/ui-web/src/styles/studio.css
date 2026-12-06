@@ -2084,7 +2084,9 @@ textarea:focus-visible {
   background: var(--bg-sunken-alt);
 }
 
-.tc-tl-lane--sub { height: 40px; }
+/* Empty lane space is a drop target for a new cue (double-click adds one);
+   cue chips keep their own grab cursor below. */
+.tc-tl-lane--sub { height: 40px; cursor: copy; }
 .tc-tl-lane--wav { height: 48px; }
 .tc-tl-lane--red { height: 32px; }
 

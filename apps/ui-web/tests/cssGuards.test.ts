@@ -105,3 +105,37 @@ test("timeline reveals the playhead after a discrete seek", () => {
     "seek reveal must not fight an in-progress drag scrub",
   );
 });
+test("timeline subtitle lane offers a discoverable double-click insert affordance", () => {
+  // Regression guard: dropping a new cue used to require scrubbing the playhead
+  // first and then pressing `I`. The lane now takes a double-click at the
+  // clicked position, but only on empty space — a double-click on a cue chip
+  // must stay the chip's own select/retime gesture.
+  const lane = rules.find((rule) => rule.selector === ".tc-tl-lane--sub");
+  assert.ok(lane, "missing .tc-tl-lane--sub rule");
+  assert.equal(
+    lane.decls.get("cursor"),
+    "copy",
+    "empty subtitle-lane space must signal that a double-click adds a cue",
+  );
+
+  assert.match(
+    timelineSrc,
+    /onDblClick=\{onSubtitleLaneDblClick\}/,
+    "subtitle lane must handle double-clicks",
+  );
+  assert.match(
+    timelineSrc,
+    /target\?\.closest\("\.tc-tl-sub-clip"\)/,
+    "double-click insert must ignore cue chips",
+  );
+  assert.match(
+    timelineSrc,
+    /state\.insertSubtitleCueAtTime\(\s*clickMs,\s*"timeline"\s*\)/,
+    "double-click insert must create the cue at the clicked time",
+  );
+  assert.match(
+    timelineSrc,
+    /title="Double-click an empty spot to add a subtitle line here"/,
+    "subtitle lane must document the double-click gesture",
+  );
+});

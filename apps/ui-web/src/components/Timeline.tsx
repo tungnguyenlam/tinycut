@@ -16,6 +16,7 @@ import {
   frameToMs,
   msToFrame,
   resolveSpokenPii,
+  resolveTimelineInsertClick,
   resolveZoomReset,
   SUBTITLE_CLIP_DRAG_THRESHOLD_PX,
   TIMELINE_HEADER_WIDTH_PX,
@@ -669,6 +670,26 @@ export const Timeline: Component = () => {
         s.id === drag.segmentId ? result.segment : s
       ),
     }));
+  }
+
+  /**
+   * Double-clicking empty space on the subtitle lane drops a new cue right
+   * there — the pointer analogue of the `I` key, aimed at the gap the creator
+   * is looking at instead of wherever the playhead happens to be. Cue chips
+   * keep their own click-to-select / drag-to-retime behaviour.
+   */
+  function onSubtitleLaneDblClick(e: MouseEvent): void {
+    const clickMs = clientXToTimelineMs(e.clientX);
+    const target = e.target as HTMLElement | null;
+    const decision = resolveTimelineInsertClick({
+      button: e.button,
+      onCueChip: target?.closest(".tc-tl-sub-clip") != null,
+      clickMs,
+      durationMs: durMs(),
+    });
+    if (decision !== "insert") return;
+    e.preventDefault();
+    state.insertSubtitleCueAtTime(clickMs, "timeline");
   }
 
   function endSubClipDrag(e: PointerEvent): void {
@@ -1778,10 +1799,12 @@ export const Timeline: Component = () => {
             <Show when={state.settings().showTimelineSubtitlesLane}>
               <div
                 class="tc-tl-lane tc-tl-lane--sub"
+                title="Double-click an empty spot to add a subtitle line here"
                 onPointerMove={moveSubClipDrag}
                 onPointerUp={endSubClipDrag}
                 onPointerCancel={cancelSubClipDrag}
                 onLostPointerCapture={cancelSubClipDrag}
+                onDblClick={onSubtitleLaneDblClick}
               >
                 <For each={state.transcript().segments}>
                   {(seg) => {

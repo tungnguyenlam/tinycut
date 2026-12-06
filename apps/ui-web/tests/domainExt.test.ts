@@ -49,6 +49,7 @@ import {
   resolveOverlappingSubtitles,
   resolveTooFastSubtitleDurations,
   resolveSegmentPreview,
+  resolveTimelineInsertClick,
   resolveZoomToFit,
   resolveZoomReset,
   resolveSpokenPii,
@@ -63,6 +64,7 @@ import {
   MIN_SUBTITLE_TRIM_DURATION_MS,
   SUBTITLE_CLIP_DRAG_THRESHOLD_PX,
   TIMELINE_HEADER_WIDTH_PX,
+  TIMELINE_INSERT_PRIMARY_BUTTON,
   toggleSpokenPiiMarker,
   wrapSubtitleLine,
 } from "../src/domainExt.ts";
@@ -1909,6 +1911,68 @@ test("insertSubtitleCueAtMs places an empty cue in gaps, after cues, and clamps 
     "new-8",
     "c",
   ]);
+});
+
+test("resolveTimelineInsertClick only takes a primary double-click on empty lane space", () => {
+  const base = {
+    button: TIMELINE_INSERT_PRIMARY_BUTTON,
+    onCueChip: false,
+    clickMs: 2_400,
+    durationMs: 10_000,
+  };
+
+  // Left double-click on empty lane space drops a cue at the clicked time.
+  assert.equal(resolveTimelineInsertClick(base), "insert");
+  // t=0 and the very end of the media are both valid drop points.
+  assert.equal(
+    resolveTimelineInsertClick({ ...base, clickMs: 0 }),
+    "insert"
+  );
+  assert.equal(
+    resolveTimelineInsertClick({ ...base, clickMs: 10_000 }),
+    "insert"
+  );
+
+  // A double-click that landed on a cue chip belongs to that cue (it selects
+  // and drags), so no new line is created underneath it.
+  assert.equal(
+    resolveTimelineInsertClick({ ...base, onCueChip: true }),
+    "ignore-cue-chip"
+  );
+
+  // Middle / right buttons keep their native pan & context-menu behaviour.
+  assert.equal(
+    resolveTimelineInsertClick({ ...base, button: 1 }),
+    "ignore-button"
+  );
+  assert.equal(
+    resolveTimelineInsertClick({ ...base, button: 2 }),
+    "ignore-button"
+  );
+  // The button check wins over everything else, chip or not.
+  assert.equal(
+    resolveTimelineInsertClick({ ...base, button: 2, onCueChip: true }),
+    "ignore-button"
+  );
+
+  // Positions outside the media (or nonsense from a zero-width canvas) are
+  // refused instead of clamping a cue to a bogus time.
+  assert.equal(
+    resolveTimelineInsertClick({ ...base, clickMs: 10_001 }),
+    "ignore-out-of-range"
+  );
+  assert.equal(
+    resolveTimelineInsertClick({ ...base, clickMs: -1 }),
+    "ignore-out-of-range"
+  );
+  assert.equal(
+    resolveTimelineInsertClick({ ...base, clickMs: Number.NaN }),
+    "ignore-out-of-range"
+  );
+  assert.equal(
+    resolveTimelineInsertClick({ ...base, durationMs: 0, clickMs: 0 }),
+    "insert"
+  );
 });
 
 test("shiftTranscriptSegment nudges line and word timings while preserving duration", () => {
