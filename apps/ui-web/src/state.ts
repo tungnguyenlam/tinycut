@@ -30,6 +30,7 @@ import {
 } from "./demoAnnotations";
 import {
   defaultLightweightModels,
+  capitalizeTranscriptSegments,
   dedupeTranscriptSegments,
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
@@ -820,6 +821,29 @@ export function createStudioState() {
   }
 
   /**
+   * Capitalizes the first letter of every subtitle line in a single undoable
+   * step — the inspector's "Capitalize" button and the command palette. ASR
+   * passes often emit lowercase-first text; this fixes the common "starts
+   * with a lowercase letter" case without touching proper nouns, acronyms, or
+   * anything mid-line. Lines with no changeable letter are left with object
+   * identity intact.
+   */
+  function capitalizeSubtitleLines(): void {
+    const result = capitalizeTranscriptSegments(transcript().segments);
+    if (result.changedIds.length === 0) {
+      notify("info", "Every subtitle line already starts capitalized");
+      return;
+    }
+    pushUndo();
+    setTranscript((tr) => ({ ...tr, segments: result.segments }));
+    const n = result.changedIds.length;
+    notify(
+      "success",
+      `Capitalized ${n} subtitle line${n === 1 ? "" : "s"} — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
    * Trims subtitle cues that overlap in time in a single undoable step — the
    * inspector's "Overlaps" button and the command palette. Each earlier cue
    * that spills into the next one gets its end pulled back to the next cue's
@@ -1556,6 +1580,7 @@ export function createStudioState() {
     deleteSegmentById,
     dedupeSubtitleSegments,
     resolveSubtitleOverlaps,
+    capitalizeSubtitleLines,
     duplicateSegmentById,
     moveSegmentById,
     copySelectedSegmentText,

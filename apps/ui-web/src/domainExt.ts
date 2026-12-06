@@ -655,6 +655,80 @@ export function countConsecutiveDuplicateLines(
 }
 
 // ============================================================================
+// One-Click Case Cleanup: Capitalize Subtitle Lines
+// ============================================================================
+
+/**
+ * Capitalizes the first ASCII letter of a subtitle line, leaving everything
+ * else untouched. Leading quotes, dashes, and bracketed cues (`"hello…`,
+ * `— hello…`, `[music]`) get their first real letter capitalized too, while
+ * lines that already start with a capital letter, that open with a digit or
+ * number unit (`1080p footage`, `5k clip`), or that contain no ASCII letter
+ * at all (CJK, emoji) are returned unchanged, and camelCase brand spellings
+ * (`iPhone`, `eBay`) are recognized and preserved. Mid-line proper nouns and
+ * acronyms are never touched — only the very first letter is adjusted, so the
+ * pass is always safe on hand-edited text.
+ */
+export function capitalizeLineText(text: string): string {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch >= "a" && ch <= "z") {
+      // camelCase acronym spelling (iPhone, eBay): the second letter
+      // being uppercase marks a brand name — leave the line alone.
+      const next = text[i + 1];
+      if (next >= "A" && next <= "Z") return text;
+      return text.slice(0, i) + ch.toUpperCase() + text.slice(i + 1);
+    }
+    if (ch >= "A" && ch <= "Z") {
+      return text; // already capitalized
+    }
+    if (ch >= "0" && ch <= "9") {
+      return text; // number/measure first (1080p, 5k) — not a sentence start
+    }
+  }
+  return text; // no ASCII letter at all
+}
+
+export interface CapitalizeSegmentsResult {
+  segments: TranscriptSegment[];
+  /** Ids of the lines whose text actually changed, in timeline order. */
+  changedIds: string[];
+}
+
+/**
+ * Returns a transcript with every subtitle line's first letter capitalized,
+ * reporting which lines changed. Untouched lines keep object identity so
+ * downstream memos (and open textareas) don't churn. The source array is
+ * never mutated.
+ */
+export function capitalizeTranscriptSegments(
+  segments: TranscriptSegment[]
+): CapitalizeSegmentsResult {
+  const out: TranscriptSegment[] = [];
+  const changedIds: string[] = [];
+  for (const seg of segments) {
+    const next = capitalizeLineText(seg.text);
+    if (next !== seg.text) {
+      changedIds.push(seg.id);
+      out.push({ ...seg, text: next });
+    } else {
+      out.push(seg);
+    }
+  }
+  return { segments: out, changedIds };
+}
+
+/**
+ * Counts how many lines `capitalizeTranscriptSegments` would change — powers
+ * the inspector's "Capitalize (n)" toolbar badge.
+ */
+export function countCapitalizableLines(
+  segments: TranscriptSegment[]
+): number {
+  return capitalizeTranscriptSegments(segments).changedIds.length;
+}
+
+// ============================================================================
 // Subtitle Readability: Characters-Per-Second (CPS) Assessment
 // ============================================================================
 

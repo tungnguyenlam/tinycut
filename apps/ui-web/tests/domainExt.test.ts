@@ -11,6 +11,9 @@ import {
   computeVideoContentRect,
   countConsecutiveDuplicateLines,
   countOverlappingSubtitles,
+  capitalizeLineText,
+  capitalizeTranscriptSegments,
+  countCapitalizableLines,
   dedupeTranscriptSegments,
   findOverlappingSubtitlePairs,
   deleteTranscriptSegment,
@@ -1142,6 +1145,72 @@ test("dedupeTranscriptSegments removes consecutive duplicates but keeps distinct
   const empty = dedupeTranscriptSegments([]);
   assert.deepEqual(empty.segments, []);
   assert.deepEqual(empty.removedIds, []);
+});
+
+test("capitalizeLineText capitalizes only the first ASCII letter, safely", () => {
+  // Plain lowercase line.
+  assert.equal(capitalizeLineText("welcome back"), "Welcome back");
+  // Already capitalized: untouched, including mid-line lowercase words.
+  assert.equal(capitalizeLineText("Hello world"), "Hello world");
+  assert.equal(capitalizeLineText("iPhone is great"), "iPhone is great");
+  assert.equal(capitalizeLineText("eBay listings"), "eBay listings");
+  // camelCase guard only looks at the very first two letters.
+  assert.equal(capitalizeLineText("icloud sync"), "Icloud sync");
+  // Leading quotes / dashes / brackets still hit the first real letter.
+  assert.equal(capitalizeLineText('"hello there"'), '"Hello there"');
+  assert.equal(capitalizeLineText("— hello there"), "— Hello there");
+  assert.equal(capitalizeLineText("[music] plays"), "[Music] plays");
+  // ALL-CAPS lines are already capitalized.
+  assert.equal(capitalizeLineText("SUBTITLES"), "SUBTITLES");
+  // Non-ASCII / digit / empty lines are never touched.
+  assert.equal(capitalizeLineText("1080p footage"), "1080p footage");
+  assert.equal(capitalizeLineText("5k clip"), "5k clip");
+  assert.equal(capitalizeLineText(""), "");
+  assert.equal(capitalizeLineText("..."), "...");
+  // Mid-line and proper nouns are untouched by design.
+  assert.equal(capitalizeLineText("i met john in hanoi"), "I met john in hanoi");
+});
+
+test("capitalizeTranscriptSegments rewrites only lowercase-first lines and reports them", () => {
+  const seg = (id: string, start: number, text: string): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: start + 1000,
+    raw_asr: `raw ${id}`,
+    llm_draft: null,
+    text,
+    speaker: "Host",
+    words: [],
+  });
+  const segments = [
+    seg("a", 0, "welcome back"),
+    seg("b", 1000, "Welcome back again"), // already fine
+    seg("c", 2000, '"quoted line"'),
+    seg("d", 3000, "   "), // blank placeholder row survives untouched
+    seg("e", 4000, "日本語の字幕"), // non-ASCII untouched
+  ];
+
+  const result = capitalizeTranscriptSegments(segments);
+  assert.deepEqual(result.changedIds, ["a", "c"]);
+  assert.deepEqual(
+    result.segments.map((s) => s.text),
+    ["Welcome back", "Welcome back again", '"Quoted line"', "   ", "日本語の字幕"]
+  );
+  assert.equal(countCapitalizableLines(segments), 2);
+  assert.equal(countCapitalizableLines(result.segments), 0);
+
+  // Unchanged lines keep object identity so memos/textareas don't churn.
+  assert.equal(result.segments[1], segments[1]);
+  assert.equal(result.segments[3], segments[3]);
+  assert.equal(result.segments[4], segments[4]);
+  // Changed lines are new objects; the source array is never mutated.
+  assert.notEqual(result.segments[0], segments[0]);
+  assert.equal(segments[0].text, "welcome back");
+
+  // Empty input is a safe no-op.
+  const empty = capitalizeTranscriptSegments([]);
+  assert.deepEqual(empty.segments, []);
+  assert.deepEqual(empty.changedIds, []);
 });
 
 test("overlap detection and resolveOverlappingSubtitles trim earlier cues without touching later ones", () => {

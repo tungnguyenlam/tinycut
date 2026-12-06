@@ -339,6 +339,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "capitalize-subtitle-lines",
+      title: "Capitalize first letter of subtitle lines",
+      keywords: "capitalize capitalisation uppercase lower case letter asr clean fix sentence start",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.capitalizeSubtitleLines();
+      },
+    },
+    {
       id: "undo",
       title: "Undo last edit",
       keywords: "revert rollback history",

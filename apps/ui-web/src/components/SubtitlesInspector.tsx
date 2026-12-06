@@ -16,6 +16,7 @@ import {
   computeThreeWayDiff,
   countConsecutiveDuplicateLines,
   countFillersInText,
+  countCapitalizableLines,
   countOverlappingSubtitles,
   findSearchMatches,
   formatSegTime,
@@ -314,6 +315,7 @@ export const SubtitlesInspector: Component = () => {
   });
   // Consecutive identical lines (ASR stutter takes) the "Dups" button would clean.
   const dupCount = createMemo(() => countConsecutiveDuplicateLines(segments()));
+  const capCount = createMemo(() => countCapitalizableLines(segments()));
   // Cues whose time windows collide (a player would double-render or drop lines).
   const overlapCount = createMemo(() => countOverlappingSubtitles(segments()));
   const piiOpts = createMemo(() => spokenPiiOptionsFromSettings(state.settings()));
@@ -696,6 +698,16 @@ export const SubtitlesInspector: Component = () => {
             onClick={onDedupeConsecutive}
           >
             Dups ({dupCount()})
+          </button>
+        </Show>
+
+        <Show when={capCount() > 0}>
+          <button aria-label="Capitalize the first letter of subtitle lines in one undoable step"
+            class="tc-filter-btn"
+            title="Some lines start with a lowercase letter (common after ASR) — capitalize the first letter of each line in one undoable step"
+            onClick={() => state.capitalizeSubtitleLines()}
+          >
+            Capitalize ({capCount()})
           </button>
         </Show>
 
