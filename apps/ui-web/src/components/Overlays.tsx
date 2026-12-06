@@ -136,6 +136,7 @@ const SHORTCUTS: [string, string][] = [
   ["Toggle Loop Playback", "R"],
   ["Mute / Unmute Preview Audio", "V"],
   ["Prev / Next Subtitle", "↑ / ↓"],
+  ["Switch Inspector Panel", "1 / 2 / 3 / 4"],
   ["Move Subtitle Up / Down", "Alt+↑ / Alt+↓"],
   ["Preview Selected Subtitle", "Enter"],
   ["Seek Back / Forward 1s", "← / →"],

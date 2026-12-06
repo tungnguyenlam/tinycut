@@ -368,6 +368,20 @@ const StudioWorkspace: Component = () => {
         }
         evt.preventDefault();
         state.playSelectedSegment();
+      } else if (key === "1" || key === "2" || key === "3" || key === "4") {
+        // NLE-style inspector panel switching: 1 Subtitles, 2 Privacy Shield,
+        // 3 Personal Glossary, 4 Media library.
+        evt.preventDefault();
+        const panel =
+          key === "1"
+            ? "subtitles"
+            : key === "2"
+              ? "shield"
+              : key === "3"
+                ? "glossary"
+                : "media";
+        state.closeOverlays();
+        state.setMode(panel);
       } else if (lower === "k") {
         state.setPlaying(false);
         state.setPlaybackRate(1.0);

@@ -187,6 +187,7 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       title: "Go to Subtitles editor",
       keywords: "transcript captions srt text diff",
       section: "Go to",
+      hint: "1",
       run: gotoMode("subtitles"),
     },
     {
@@ -194,6 +195,7 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       title: "Go to Privacy Shield",
       keywords: "blur redact plates faces pii privacy vision",
       section: "Go to",
+      hint: "2",
       run: gotoMode("shield"),
     },
     {
@@ -201,6 +203,7 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       title: "Go to Personal Glossary",
       keywords: "terms corrections vocabulary hotwords",
       section: "Go to",
+      hint: "3",
       run: gotoMode("glossary"),
     },
     {
@@ -208,6 +211,7 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       title: "Go to Media library",
       keywords: "recent projects library media inspector",
       section: "Go to",
+      hint: "4",
       run: gotoMode("media"),
     },
     {
