@@ -27,8 +27,10 @@ import {
 import { DEMO_MEDIA_PATH, useStudio } from "../state";
 import {
   IconChevronDown,
+  IconExpand,
   IconLock,
   IconLoop,
+  IconMinimize,
   IconPause,
   IconPlay,
   IconSkipBack,
@@ -159,11 +161,26 @@ export const Stage: Component = () => {
   let videoEl: HTMLVideoElement | undefined;
   let canvasEl: HTMLCanvasElement | undefined;
   let viewportEl: HTMLDivElement | undefined;
+  let stageAreaEl: HTMLDivElement | undefined;
   let pixelateOffscreen: HTMLCanvasElement | undefined;
   let lastHits: RenderedTrackHit[] = [];
   let dragState: CanvasDragState | null = null;
   const [canvasCursor, setCanvasCursor] = createSignal<string>("pointer");
   const [videoLoadError, setVideoLoadError] = createSignal<boolean>(false);
+  // Fullscreen cinema preview (F key / transport button / Esc to exit).
+  const [isFullscreen, setIsFullscreen] = createSignal<boolean>(false);
+
+  const toggleStageFullscreen = (): void => {
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined);
+      return;
+    }
+    if (stageAreaEl) {
+      void stageAreaEl.requestFullscreen().catch(() => {
+        setIsFullscreen(document.fullscreenElement === stageAreaEl);
+      });
+    }
+  };
   const [viewportDims, setViewportDims] = createSignal<{ w: number; h: number }>({
     w: 16,
     h: 9,
@@ -585,9 +602,46 @@ export const Stage: Component = () => {
     });
     if (viewportEl) ro.observe(viewportEl);
 
+    // Keep the fullscreen icon in sync with the browser's fullscreen state
+    // (covers Esc-to-exit, which bypasses the toggle).
+    const onFullscreenChange = (): void => {
+      setIsFullscreen(document.fullscreenElement === stageAreaEl);
+    };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+
+    // Single-key F toggles the fullscreen cinema preview, honouring the same
+    // guards as the global NLE shortcuts (IME composition, text editing, and
+    // the "single-key shortcuts" setting). The global ⌘F search shortcut is
+    // unaffected because it always carries a modifier.
+    const isTextEditableElement = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        el.isContentEditable
+      );
+    };
+    const onFullscreenKey = (evt: KeyboardEvent): void => {
+      if (evt.isComposing || evt.keyCode === 229) return;
+      if (evt.key.toLowerCase() !== "f" || evt.ctrlKey || evt.metaKey || evt.altKey) {
+        return;
+      }
+      if (isTextEditableElement(evt.target) || isTextEditableElement(document.activeElement)) {
+        return;
+      }
+      if (!state.settings().enableSingleKeyShortcuts) return;
+      evt.preventDefault();
+      toggleStageFullscreen();
+    };
+    document.addEventListener("keydown", onFullscreenKey);
+
     onCleanup(() => {
       window.cancelAnimationFrame(rafId);
       ro.disconnect();
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("keydown", onFullscreenKey);
     });
   });
 
@@ -964,7 +1018,7 @@ export const Stage: Component = () => {
 
   return (
     <section class="tc-stage-wrap">
-      <div class="tc-stage-canvas-area">
+      <div class="tc-stage-canvas-area" ref={stageAreaEl}>
         {/* Hover-revealed Minimal Stage HUD */}
         <Show
           when={
@@ -1426,6 +1480,20 @@ export const Stage: Component = () => {
             >
               <Show when={state.previewMuted()} fallback={<IconVolume />}>
                 <IconVolumeOff />
+              </Show>
+            </button>
+            <button aria-label={isFullscreen() ? "Exit fullscreen preview (F)" : "Fullscreen preview (F)"}
+              class={
+                isFullscreen()
+                  ? "tc-transport__icon tc-transport__icon--active"
+                  : "tc-transport__icon"
+              }
+              aria-pressed={isFullscreen()}
+              title={isFullscreen() ? "Exit fullscreen preview (F / Esc)" : "Fullscreen preview (F)"}
+              onClick={() => toggleStageFullscreen()}
+            >
+              <Show when={isFullscreen()} fallback={<IconExpand />}>
+                <IconMinimize />
               </Show>
             </button>
             <button aria-label="Cycle playback speed (J / K / L)"

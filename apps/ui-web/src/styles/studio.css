@@ -857,6 +857,17 @@ textarea:focus-visible {
   overflow: hidden;
 }
 
+/* Fullscreen cinema preview (F key / transport button): black surround, tighter
+   apron, and the 16:9 frame expands to fill the screen height. */
+.tc-stage-canvas-area:fullscreen {
+  padding: 12px 12px 64px 12px;
+  background: #05060a;
+}
+.tc-stage-canvas-area:fullscreen .tc-stage-viewport {
+  max-width: calc((100vh - 76px) * 16 / 9);
+  max-height: calc(100vh - 76px);
+}
+
 .tc-stage-viewport {
   position: relative;
   width: 100%;
