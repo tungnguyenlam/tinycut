@@ -2226,9 +2226,10 @@ export function renderExportLocal(
       return out;
     }
     case "vtt": {
-      // WebVTT export (parity with Rust `export_webvtt`): WEBVTT header, then
-      // anonymous cues with `HH:MM:SS.mmm` timestamps; chronological order,
-      // empty cues skipped, zero-length ends bumped by 1 ms.
+      // WebVTT export (parity with Rust `export_webvtt`): WEBVTT header with
+      // an optional `language:` annotation when the transcript carries a safe
+      // BCP-47 locale, then anonymous cues with `HH:MM:SS.mmm` timestamps;
+      // chronological order, empty cues skipped, zero-length ends bumped by 1 ms.
       const cues = transcript.segments
         .map((seg) => ({
           start_ms: seg.start_ms,
@@ -2254,7 +2255,15 @@ export function renderExportLocal(
         const mi = rem % 1_000;
         return `${pad2(h)}:${pad2(m)}:${pad2(s)}.${pad3(mi)}`;
       };
-      let out = "WEBVTT\n\n";
+      // Safe BCP-47 tag check mirrors Rust `is_safe_vtt_language`: 2-3 letter
+      // primary language plus alphanumeric subtags, so arbitrary metadata can
+      // never corrupt the header line.
+      const locale = (transcript.locale ?? "").trim();
+      const safeLocale =
+        locale.length > 0 &&
+        locale.length <= 16 &&
+        /^([A-Za-z]{2,3})(-[A-Za-z0-9]+)*$/.test(locale);
+      let out = safeLocale ? `WEBVTT\nlanguage:${locale}\n\n` : "WEBVTT\n\n";
       for (const c of cues) {
         const end = c.end_ms > c.start_ms ? c.end_ms : c.start_ms + 1;
         out += `${fmtVttTs(c.start_ms)} --> ${fmtVttTs(end)}\n${c.text}\n\n`;

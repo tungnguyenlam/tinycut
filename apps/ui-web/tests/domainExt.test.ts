@@ -758,6 +758,47 @@ test("renderExportLocal vtt emits WEBVTT header, sorts cues, guards zero-length,
   );
 });
 
+test("renderExportLocal vtt emits language header for safe BCP-47 locales only", () => {
+  const base = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Hello",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 1000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const render = (locale?: string): string =>
+    renderExportLocal(
+      { ...base, locale } as never,
+      media as never,
+      "vtt"
+    );
+  // Well-formed regional locale -> `language:` header annotation.
+  assert.ok(render("en-US").startsWith("WEBVTT\nlanguage:en-US\n\n"));
+  assert.ok(render("vi-VN").startsWith("WEBVTT\nlanguage:vi-VN\n\n"));
+  // Missing/empty/unsafe locales fall back to a plain WEBVTT header so the
+  // header line can never be corrupted by arbitrary metadata.
+  assert.ok(render().startsWith("WEBVTT\n\n"));
+  assert.ok(render("").startsWith("WEBVTT\n\n"));
+  assert.ok(render("e").startsWith("WEBVTT\n\n"));
+  assert.ok(render("-US").startsWith("WEBVTT\n\n"));
+  assert.ok(render("en\nINJECT: yes").startsWith("WEBVTT\n\n"));
+});
+
 test("renderExportLocal csv emits BOM, header, sorted RFC 4180 rows, guards zero-length", () => {
   const transcript = {
     segments: [

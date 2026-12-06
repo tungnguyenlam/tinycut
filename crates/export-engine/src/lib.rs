@@ -242,13 +242,36 @@ fn format_vtt_timestamp(ms: u64) -> String {
     format_srt_timestamp(ms).replace(',', ".")
 }
 
+/// Returns true when `locale` is a conservative BCP-47 tag safe to embed in a
+/// WebVTT `language:` header line (letters/digits and hyphens only, e.g.
+/// `en-US`, `vi-VN`, `pt-BR`). Anything else is rejected so the header can
+/// never be corrupted by arbitrary transcript metadata.
+fn is_safe_vtt_language(locale: &str) -> bool {
+    let bytes = locale.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 {
+        return false;
+    }
+    // Shape: <2-3 letter language> followed by zero or more subtags such as
+    // `-US`, `-Latn`, or `-001`. Enforced structurally instead of a regex.
+    locale
+        .split('-')
+        .enumerate()
+        .all(|(i, part)| match i {
+            0 => part.len() >= 2 && part.len() <= 3 && part.chars().all(|c| c.is_ascii_alphabetic()),
+            _ => !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric()),
+        })
+}
+
 /// Exports a `Transcript` to WebVTT (`.vtt`) format.
 ///
 /// WebVTT is the caption format consumed by HTML5 `<track>` elements, YouTube
 /// caption uploads, and most web video players. Like [`export_srt`], cues are
 /// emitted in chronological order (stable by start time), empty cues are
 /// skipped, and zero-length cue ends are bumped by 1 ms so players keep them.
-/// Cue identifiers are omitted (WebVTT cues may be anonymous).
+/// Cue identifiers are omitted (WebVTT cues may be anonymous). When the
+/// transcript carries a safe BCP-47 `locale`, a `language:` header annotation
+/// is emitted so players and caption uploaders can label and auto-select the
+/// track.
 pub fn export_webvtt(transcript: &Transcript) -> String {
     let mut cues: Vec<(u64, u64, Vec<String>)> = Vec::new();
     for seg in &transcript.segments {
@@ -267,7 +290,11 @@ pub fn export_webvtt(transcript: &Transcript) -> String {
     // `sort_by_key` is stable, so equal start times keep their original order.
     cues.sort_by_key(|(start, end, _)| (*start, *end));
 
-    let mut out = String::from("WEBVTT\n\n");
+    let mut out = if is_safe_vtt_language(&transcript.locale) {
+        format!("WEBVTT\nlanguage:{}\n\n", transcript.locale)
+    } else {
+        String::from("WEBVTT\n\n")
+    };
     for (start_ms, end_ms, lines) in cues.iter() {
         let end_ms = (*end_ms).max(start_ms.saturating_add(1));
         out.push_str(&format!(
@@ -1164,12 +1191,31 @@ mod tests {
     #[test]
     fn exports_valid_webvtt() {
         let vtt = export_webvtt(&sample_transcript());
-        assert!(vtt.starts_with("WEBVTT\n\n"));
+        // Safe BCP-47 locale becomes a `language:` header annotation.
+        assert!(vtt.starts_with("WEBVTT\nlanguage:vi-VN\n\n"));
         assert!(vtt.contains(
             "00:00:01.250 --> 00:00:04.500\nHôm nay mình trên tay con MacBook & Air.\n\n"
         ));
         // No SRT-style cue numbers in WebVTT output.
         assert!(!vtt.contains("\n1\n00:"));
+    }
+
+    #[test]
+    fn webvtt_language_header_falls_back_for_unsafe_locales() {
+        let mut tr = sample_transcript();
+        // Empty locale -> plain WEBVTT header.
+        tr.locale = String::new();
+        assert!(export_webvtt(&tr).starts_with("WEBVTT\n\n"));
+        // Arbitrary metadata must never corrupt the header line.
+        tr.locale = "en\nINJECT: yes".into();
+        assert!(export_webvtt(&tr).starts_with("WEBVTT\n\n"));
+        tr.locale = "-US".into();
+        assert!(export_webvtt(&tr).starts_with("WEBVTT\n\n"));
+        tr.locale = "e".into();
+        assert!(export_webvtt(&tr).starts_with("WEBVTT\n\n"));
+        // Well-formed regional locales pass through.
+        tr.locale = "pt-BR".into();
+        assert!(export_webvtt(&tr).starts_with("WEBVTT\nlanguage:pt-BR\n\n"));
     }
 
     #[test]
@@ -1206,7 +1252,9 @@ mod tests {
             words: vec![],
         });
         let vtt = export_webvtt(&tr);
-        assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nIntro line\n\n"));
+        assert!(vtt.starts_with(
+            "WEBVTT\nlanguage:vi-VN\n\n00:00:00.000 --> 00:00:01.000\nIntro line\n\n"
+        ));
         assert!(vtt.contains("00:00:01.250 --> 00:00:04.500\n"));
         // Zero-length cue gets a 1 ms duration so players keep it.
         assert!(vtt.contains("00:00:05.000 --> 00:00:05.001\nZero-length cue\n"));
