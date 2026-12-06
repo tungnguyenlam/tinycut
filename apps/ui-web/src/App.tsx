@@ -414,6 +414,13 @@ const StudioWorkspace: Component = () => {
                 : "media";
         state.closeOverlays();
         state.setMode(panel);
+      } else if (key === "0") {
+        // Fit the whole timeline into the viewport (ZOOM FIT, 0) — the
+        // keyboard sibling of ⌘0 (reset to the configured default zoom).
+        evt.preventDefault();
+        if (!state.fitTimelineToView()) {
+          state.notify("info", "Open an editor with the timeline to fit it (0)");
+        }
       } else if (lower === "k") {
         state.setPlaying(false);
         state.setPlaybackRate(1.0);

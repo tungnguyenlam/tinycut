@@ -619,7 +619,7 @@ function buildCommands(state: StudioState): PaletteCommand[] {
     {
       id: "zoom-reset",
       title: "Reset timeline zoom to default",
-      keywords: "zoom reset default fit 100 restore",
+      keywords: "zoom reset default 100 restore",
       section: "View",
       hint: "⌘0",
       run: () => {
@@ -627,6 +627,17 @@ function buildCommands(state: StudioState): PaletteCommand[] {
         state.setTimelineZoom(
           resolveZoomReset(state.settings().defaultTimelineZoom)
         );
+      },
+    },
+    {
+      id: "zoom-fit",
+      title: "Fit timeline to view",
+      keywords: "zoom fit whole entire timeline viewport screen",
+      section: "View",
+      hint: "0",
+      run: () => {
+        state.closeOverlays();
+        state.fitTimelineToView();
       },
     },
 

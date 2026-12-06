@@ -1337,6 +1337,14 @@ export const Timeline: Component = () => {
           >
             Reset
           </button>
+          <button
+            aria-label="Fit whole timeline to view (0)"
+            class="tc-btn tc-btn--ghost tc-btn--sm"
+            title="Fit whole timeline to view (0)"
+            onClick={() => state.fitTimelineToView()}
+          >
+            Fit
+          </button>
           <span class="tc-sep-v" />
           <button aria-label="Toggle frame-snapped scrubbing"
             class={

@@ -46,8 +46,10 @@ import {
   stripFillersText,
   toggleSpokenPiiMarker,
   resolveSegmentPreview,
+  resolveZoomToFit,
   scrubPiiLocal,
   shiftAllTranscriptTimes,
+  TIMELINE_HEADER_WIDTH_PX,
 } from "./domainExt";
 import {
   applyThemeToDocument,
@@ -1009,6 +1011,37 @@ export function createStudioState() {
    * to the Subtitles editor when needed, then focus the filter box and select its
    * contents so a fresh query replaces the old one in one keystroke.
    */
+  /**
+   * "Fit timeline to view": pick the zoom at which the whole media duration
+   * spans the timeline viewport (the toolbar's Fit button, single-key `0`,
+   * and the palette command all route here). The playhead is kept visible
+   * after the rescale, mirroring the playback follow behavior. Returns false
+   * when no timeline is on screen (e.g. the settings page).
+   */
+  function fitTimelineToView(): boolean {
+    const body = document.querySelector(".tc-tl-body");
+    if (!(body instanceof HTMLElement)) return false;
+    const zoom = resolveZoomToFit({
+      viewportWidthPx: body.clientWidth,
+      headerWidthPx: TIMELINE_HEADER_WIDTH_PX,
+      durationMs: Math.max(1, project().media.duration_ms),
+    });
+    setTimelineZoom(zoom);
+    // Wait one frame so the narrower/wider canvas is laid out before reading
+    // scrollLeft, then keep the playhead out from under the sticky headers.
+    requestAnimationFrame(() => {
+      const contentX =
+        TIMELINE_HEADER_WIDTH_PX + currentMs() * (zoom / 1000);
+      const leftInset = Math.min(TIMELINE_HEADER_WIDTH_PX, body.clientWidth);
+      const target =
+        contentX < leftInset || contentX > body.scrollLeft + body.clientWidth
+          ? Math.max(0, contentX - leftInset)
+          : body.scrollLeft;
+      body.scrollLeft = target;
+    });
+    return true;
+  }
+
   function focusSubtitleFilter(): void {
     if (mode() !== "subtitles") {
       setMode("subtitles");
@@ -1787,6 +1820,7 @@ export function createStudioState() {
     setTimelineZoom,
     timelineSnap,
     setTimelineSnap,
+    fitTimelineToView,
 
     // Privacy Shield
     shieldCfg,

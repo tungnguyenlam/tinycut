@@ -94,6 +94,31 @@ export function resolveZoomReset(configuredDefault: number): number {
   return Math.max(TIMELINE_ZOOM_MIN, Math.min(TIMELINE_ZOOM_MAX, rounded));
 }
 
+/**
+ * Resolves the zoom target for the "fit timeline to view" action: the px/s
+ * value at which the full media duration spans the timeline viewport width,
+ * minus the fixed sticky track-header gutter, clamped back into the slider
+ * range. Returns the minimum zoom when the viewport or duration is
+ * unusable, so long videos simply stay at the widest possible zoom-out.
+ */
+export function resolveZoomToFit(input: {
+  viewportWidthPx: number;
+  headerWidthPx: number;
+  durationMs: number;
+}): number {
+  const usablePx = input.viewportWidthPx - input.headerWidthPx;
+  if (
+    !Number.isFinite(usablePx) ||
+    usablePx <= 0 ||
+    !Number.isFinite(input.durationMs) ||
+    input.durationMs <= 0
+  ) {
+    return TIMELINE_ZOOM_MIN;
+  }
+  const rounded = Math.round((usablePx * 1000) / input.durationMs);
+  return Math.max(TIMELINE_ZOOM_MIN, Math.min(TIMELINE_ZOOM_MAX, rounded));
+}
+
 /** What a single Escape press should do, in priority order. */
 export type EscapeStep =
   | "close-overlay"

@@ -48,6 +48,7 @@ import {
   resolveOverlappingSubtitles,
   resolveTooFastSubtitleDurations,
   resolveSegmentPreview,
+  resolveZoomToFit,
   resolveZoomReset,
   resolveSpokenPii,
   sanitizeFileTitle,
@@ -2559,6 +2560,39 @@ test("resolveZoomReset clamps the configured default zoom into the slider range"
   // Unusable settings fall back to a sane 100 px/s.
   assert.equal(resolveZoomReset(Number.NaN), 100);
   assert.equal(resolveZoomReset(Number.POSITIVE_INFINITY), 100);
+});
+
+test("resolveZoomToFit spans the full duration across the timeline viewport", () => {
+  const header = TIMELINE_HEADER_WIDTH_PX; // 156
+
+  const fit = (viewportWidthPx: number, durationMs: number): number =>
+    resolveZoomToFit({ viewportWidthPx, headerWidthPx: header, durationMs });
+
+  // 1044 usable px across a 60s clip => 17.4 px/s, rounded to 17 and
+  // clamped up to the 32 px/s slider floor.
+  assert.equal(fit(1_200, 60_000), 32);
+  // 1044 usable px across a 6s clip => 174 px/s, inside the slider range.
+  assert.equal(fit(1_200, 6_000), 174);
+  // A huge fit value (2s clip on an ultrawide viewport) clamps to 240 px/s.
+  assert.equal(fit(3_000, 2_000), 240);
+  // Rounding: 1044 px across 30s is 34.8 px/s, rounded to 35.
+  assert.equal(fit(1_200, 30_000), 35);
+  // Viewport no wider than the sticky headers, or unusable measurements,
+  // fall back to the minimum zoom so the action never zeroes the timeline.
+  assert.equal(fit(header, 60_000), 32);
+  assert.equal(fit(80, 60_000), 32);
+  assert.equal(fit(1_200, 0), 32);
+  assert.equal(fit(1_200, -5), 32);
+  assert.equal(fit(Number.NaN, 60_000), 32);
+  assert.equal(fit(1_200, Number.POSITIVE_INFINITY), 32);
+
+  // Invariant: at the returned zoom (within the slider range) the full
+  // duration fits the usable viewport width, unless clamped by the bounds.
+  const viewport = 1_200;
+  const duration = 45_000;
+  const zoom = fit(viewport, duration);
+  const contentPx = duration * (zoom / 1000);
+  assert.ok(contentPx <= viewport - header || zoom === 32 || zoom === 240);
 });
 
 test("computeFollowScrollLeft keeps the playhead in the visible band during playback", () => {

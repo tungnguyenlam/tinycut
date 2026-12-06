@@ -163,6 +163,7 @@ const SHORTCUTS: [string, string][] = [
   ["Mark Track Not PII", "N"],
   ["Timeline Zoom In / Out", "⌘+ / ⌘−"],
   ["Reset Timeline Zoom to Default", "⌘0"],
+  ["Fit Timeline to View", "0"],
   ["Switch Light / Dark", "⌘⇧L"],
   ["Save workspace to SQLite", "Ctrl/⌘+S"],
   ["Export", "⌘E"],
