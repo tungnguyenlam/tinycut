@@ -12,6 +12,7 @@ import {
   countConsecutiveDuplicateLines,
   countLongSubtitleLines,
   countOverlappingSubtitles,
+  computePlannedCueDurationMs,
   countTooFastSubtitles,
   capitalizeLineText,
   capitalizeTranscriptSegments,
@@ -35,6 +36,7 @@ import {
   RECOMMENDED_MAX_LINE_CHARS,
   remapTranscriptForCuts,
   resolveCpsTooFast,
+  resizeSegmentToReadingSpeed,
   resolveLineTooLong,
   renderExportLocal,
   resolveLongSubtitleLines,
@@ -2052,6 +2054,83 @@ test("countTooFastSubtitles and resolveTooFastSubtitleDurations extend fast line
   assert.deepEqual(empty.segments, []);
   assert.deepEqual(empty.extendedIds, []);
   assert.equal(empty.tooFastCount, 0);
+});
+
+test("computePlannedCueDurationMs sizes new cues to their planned reading speed", () => {
+  // Empty/blank plans keep the classic default duration (clamped to the floor).
+  assert.equal(computePlannedCueDurationMs(""), DEFAULT_INSERT_CUE_DURATION_MS);
+  assert.equal(computePlannedCueDurationMs("   \n "), DEFAULT_INSERT_CUE_DURATION_MS);
+
+  // 38 readable chars (whitespace runs collapsed) at ~17 cps:
+  // ceil(38 / 17 * 1000) + 350 hold = 2880 ms.
+  assert.equal(
+    computePlannedCueDurationMs("the quick brown fox jumps over the lazy dog"),
+    2_880
+  );
+  // Whitespace collapsing keeps the plan honest for multi-line drafts.
+  assert.equal(
+    computePlannedCueDurationMs("hello  world\n\nagain"), // 17 chars collapsed
+    Math.ceil((17 / 17) * 1000) + 350
+  );
+  // Tiny plans still get the minimum cue duration, never less ("hi" reads at
+  // 468 ms, well under the 100 ms floor — the floor only guards micro-cues).
+  assert.equal(computePlannedCueDurationMs("hi"), 468);
+  assert.equal(
+    computePlannedCueDurationMs("a"),
+    Math.max(MIN_SUBTITLE_TRIM_DURATION_MS, Math.ceil(1000 / 17) + 350)
+  );
+  // Long plans are capped so typing a paragraph doesn't reserve a huge gap.
+  assert.equal(computePlannedCueDurationMs("a".repeat(500)), 6_000);
+});
+
+test("resizeSegmentToReadingSpeed stretches a retimed cue toward comfortable reading", () => {
+  const seg = (id: string, start: number, end: number, text: string): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: `raw ${id}`,
+    llm_draft: null,
+    text,
+    speaker: null,
+    words: [],
+  });
+
+  // 38 chars at 17 cps → target end = start + ceil(38/17*1000) + 350 = start + 2880.
+  // The cue currently ends at 1500 (too fast), so it grows to 3880.
+  const fast = resizeSegmentToReadingSpeed(
+    seg("a", 1_000, 1_500, "the quick brown fox jumps over the lazy dog"),
+    10_000
+  );
+  assert.notEqual(fast, null);
+  assert.equal(fast?.newEndMs, 3_880); // 1000 + ceil(38/17*1000) + 350
+  assert.equal(fast?.segment.end_ms, 3_880);
+  assert.equal(fast?.segment.start_ms, 1_000);
+  // The input segment is never mutated.
+  assert.equal(seg("a", 1_000, 1_500, "x").end_ms, 1_500);
+
+  // Never shortens: a cue already at/after the reading-speed end is a no-op.
+  assert.equal(
+    resizeSegmentToReadingSpeed(
+      seg("b", 0, 5_000, "short line"),
+      10_000
+    ),
+    null
+  );
+
+  // Capped at maxEndMs (next cue's start) so no overlap can appear, and the
+  // cap only applies when it is still an extension.
+  const capped = resizeSegmentToReadingSpeed(
+    seg("c", 0, 500, "the quick brown fox jumps over the lazy dog"),
+    1_800
+  );
+  assert.equal(capped?.newEndMs, 1_800);
+  assert.equal(
+    resizeSegmentToReadingSpeed(seg("d", 0, 2_880, "the quick brown fox jumps over the lazy dog"), 1_800),
+    null
+  );
+
+  // Blank text has nothing to size against.
+  assert.equal(resizeSegmentToReadingSpeed(seg("e", 0, 500, "  \n "), 10_000), null);
 });
 
 test("countLongSubtitleLines and resolveLongSubtitleLines re-wrap over-long lines at word boundaries", () => {

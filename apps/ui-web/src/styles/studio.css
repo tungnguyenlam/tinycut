@@ -2921,6 +2921,17 @@ textarea:focus-visible {
   font-size: var(--t-xs);
 }
 
+/* Reading-speed "fit end to text" suggestion shown after a manual retime. */
+.tc-cps-suggest {
+  grid-column: 1 / -1;
+  justify-self: start;
+  height: auto;
+  padding: 2px 8px;
+  font-size: var(--t-xs);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
 /* Native Select (Locale Selector) */
 .tc-select {
   height: var(--h-sm);

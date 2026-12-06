@@ -23,6 +23,7 @@ import {
   findSearchMatches,
   formatSegTime,
   mergeTranscriptSegments,
+  resizeSegmentToReadingSpeed,
   RECOMMENDED_MAX_CPS,
   RECOMMENDED_MAX_LINE_CHARS,
   resolveSpokenPii,
@@ -115,6 +116,8 @@ const ImeSafeTextarea: Component<{
 const SegmentTimingEditor: Component<{
   segment: TranscriptSegment;
   durationMs: number;
+  /** Next cue's start (ms) so suggestions never spill into it; undefined = last cue. */
+  nextStartMs?: number;
   onFocusField: () => void;
   onBlurField: () => void;
   onCommitTiming: (startMs: number, endMs: number) => void;
@@ -129,9 +132,31 @@ const SegmentTimingEditor: Component<{
   const [speakerDraft, setSpeakerDraft] = createSignal(
     props.segment.speaker ?? ""
   );
+  // Reading-speed suggestion shown after the user retimes the cue by hand:
+  // "fit to text" stretches (never shortens) the cue to read comfortably at
+  // the ~17 cps guideline, capped at the next cue's start / media duration.
+  const [suggestEndMs, setSuggestEndMs] = createSignal<number | null>(null);
+  const suggestion = createMemo(() => {
+    const target = suggestEndMs();
+    if (target === null || target <= props.segment.end_ms) return null;
+    return target;
+  });
   let editingStart = false;
   let editingEnd = false;
   let editingSpeaker = false;
+
+  // External cue changes (undo/redo, one-click fix, split) keep the drafts in
+  // sync via the per-field effects above; a pending suggestion survives when it
+  // still fits the new timings and clears once it no longer would extend.
+  createEffect(
+    on(
+      () => `${props.segment.start_ms}:${props.segment.end_ms}:${props.segment.text}`,
+      () => {
+        const target = suggestEndMs();
+        if (target !== null && target <= props.segment.end_ms) setSuggestEndMs(null);
+      }
+    )
+  );
 
   createEffect(() => {
     const s = (props.segment.start_ms / 1000).toFixed(2);
@@ -152,6 +177,27 @@ const SegmentTimingEditor: Component<{
     const sSec = Number.parseFloat(startDraft().trim());
     const eSec = Number.parseFloat(endDraft().trim());
     const maxDur = Math.max(100, props.durationMs);
+
+    // Manual retime accepted (or attempted): evaluate the reading-speed fit
+    // for the committed start so the user can stretch the cue with one click.
+    if (Number.isFinite(sSec) && sSec >= 0) {
+      const startMs = Math.max(0, Math.min(maxDur, Math.round(sSec * 1000)));
+      const room = Math.min(
+        maxDur,
+        (props.nextStartMs ?? Number.POSITIVE_INFINITY) - 1
+      );
+      const fit = resizeSegmentToReadingSpeed(
+        {
+          ...props.segment,
+          start_ms: startMs,
+          end_ms: props.segment.end_ms,
+        },
+        room
+      );
+      setSuggestEndMs(fit ? fit.newEndMs : null);
+    } else {
+      setSuggestEndMs(null);
+    }
 
     if (!Number.isFinite(sSec) || !Number.isFinite(eSec) || sSec < 0 || eSec <= 0) {
       setStartDraft((props.segment.start_ms / 1000).toFixed(2));
@@ -265,6 +311,21 @@ const SegmentTimingEditor: Component<{
           }}
         />
       </label>
+      <Show when={suggestion() !== null}>
+        <button
+          class="tc-btn tc-btn--ghost tc-btn--sm tc-cps-suggest"
+          title="Stretch the cue to read comfortably at the recommended reading speed (never shorter, never past the next cue)."
+          onClick={(e) => {
+            e.stopPropagation();
+            const target = suggestion();
+            if (target === null) return;
+            setSuggestEndMs(null);
+            props.onCommitTiming(props.segment.start_ms, target);
+          }}
+        >
+          ⚡ Fit end to text → {formatSegTime(suggestion() ?? 0)}
+        </button>
+      </Show>
     </div>
   );
 };
@@ -1143,6 +1204,11 @@ export const SubtitlesInspector: Component = () => {
                     <SegmentTimingEditor
                       segment={seg()}
                       durationMs={state.project().media.duration_ms}
+                      nextStartMs={
+                        state.transcript().segments
+                          .filter((s) => s.start_ms > seg().start_ms)
+                          .sort((a, b) => a.start_ms - b.start_ms)[0]?.start_ms
+                      }
                       onFocusField={() => {
                         state.setEditingText(true);
                         state.setSelectedSegmentId(seg().id);

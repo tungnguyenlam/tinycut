@@ -1173,6 +1173,61 @@ export function resolveTooFastSubtitleDurations(
 }
 
 // ============================================================================
+// New-Cue Sizing: Reading-Speed-Aware Default Duration for Inserted Cues
+// ============================================================================
+
+/**
+ * Picks the default duration (ms) for a brand-new inserted subtitle cue based
+ * on what the user is about to type (`plannedText`): long enough to read at
+ * the recommended ~17 cps (with a small trailing hold), never shorter than the
+ * minimum cue duration, and capped so typing more than a few words doesn't
+ * reserve a huge gap the user then has to retime away.
+ *
+ * Empty/blank plans fall back to `defaultDurationMs` (the classic 2 s gap).
+ */
+export function computePlannedCueDurationMs(
+  plannedText: string,
+  defaultDurationMs: number = DEFAULT_INSERT_CUE_DURATION_MS
+): number {
+  const readable = plannedText.trim().replace(/\s+/g, " ").length;
+  if (readable === 0) return Math.max(MIN_SUBTITLE_TRIM_DURATION_MS, Math.floor(defaultDurationMs));
+  // ~350 ms trailing hold so the line doesn't flash off the instant speech ends.
+  const readingMs = Math.ceil((readable / RECOMMENDED_MAX_CPS) * 1000) + 350;
+  const clamped = Math.min(Math.max(readingMs, MIN_SUBTITLE_TRIM_DURATION_MS), 6_000);
+  return Math.round(clamped);
+}
+
+/**
+ * Resizes one existing cue to match what its text reads at — the inverse of
+ * `computePlannedCueDurationMs`, so a re-typed line is offered the same
+ * reading-speed duration the insert flow would have given it.
+ *
+ * The cue is never shortened (that could cut speech mid-word); instead it is
+ * stretched, capped at `maxEndMs` (typically the next cue's start) so no new
+ * overlap appears. Returns `null` when there is nothing to do — no change,
+ * blank text, or no room to grow — so callers can skip the undo step.
+ */
+export function resizeSegmentToReadingSpeed(
+  segment: TranscriptSegment,
+  maxEndMs: number
+): { segment: TranscriptSegment; newEndMs: number } | null {
+  const readable = segment.text.trim().replace(/\s+/g, " ").length;
+  if (readable === 0) return null;
+  const targetEnd =
+    segment.start_ms +
+    Math.min(
+      Math.max(
+        Math.ceil((readable / RECOMMENDED_MAX_CPS) * 1000) + 350,
+        MIN_SUBTITLE_TRIM_DURATION_MS
+      ),
+      6_000
+    );
+  const capped = Math.min(targetEnd, maxEndMs);
+  if (capped <= segment.end_ms) return null;
+  return { segment: { ...segment, end_ms: capped }, newEndMs: capped };
+}
+
+// ============================================================================
 // Long Lines: Over-Length Detection + One-Click Word Re-Wrap
 // ============================================================================
 
