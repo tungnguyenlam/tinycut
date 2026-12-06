@@ -17,12 +17,14 @@ import {
   countConsecutiveDuplicateLines,
   countFillersInText,
   countCapitalizableLines,
+  countLongSubtitleLines,
   countOverlappingSubtitles,
   countTooFastSubtitles,
   findSearchMatches,
   formatSegTime,
   mergeTranscriptSegments,
   RECOMMENDED_MAX_CPS,
+  RECOMMENDED_MAX_LINE_CHARS,
   resolveSpokenPii,
   splitTranscriptSegment,
   stepMatchCursor,
@@ -322,6 +324,8 @@ export const SubtitlesInspector: Component = () => {
   const overlapCount = createMemo(() => countOverlappingSubtitles(segments()));
   // Cues that flash by faster than the recommended comfortable reading speed.
   const tooFastCount = createMemo(() => countTooFastSubtitles(segments()));
+  // Cues with lines longer than the recommended caption width (~42 chars).
+  const longCount = createMemo(() => countLongSubtitleLines(segments()));
   const piiOpts = createMemo(() => spokenPiiOptionsFromSettings(state.settings()));
   const piiCount = createMemo(
     () =>
@@ -770,6 +774,16 @@ export const SubtitlesInspector: Component = () => {
             onClick={() => state.fixTooFastSubtitleDurations()}
           >
             Fast ({tooFastCount()})
+          </button>
+        </Show>
+
+        <Show when={longCount() > 0}>
+          <button aria-label="Re-wrap over-long subtitle lines at word boundaries in one undoable step"
+            class="tc-filter-btn tc-filter-btn--warn"
+            title={`Some subtitle lines are longer than ${RECOMMENDED_MAX_LINE_CHARS} characters per line — re-wrap each over-long line at word boundaries so it never runs off-screen in one undoable step`}
+            onClick={() => state.fixLongSubtitleLines()}
+          >
+            Long ({longCount()})
           </button>
         </Show>
 

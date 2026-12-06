@@ -381,6 +381,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "wrap-long-subtitle-lines",
+      title: "Re-wrap over-long subtitle lines",
+      keywords: "long line wrap rewrap width chars characters 42 overflow caption fix subtitle",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.fixLongSubtitleLines();
+      },
+    },
+    {
       id: "capitalize-subtitle-lines",
       title: "Capitalize first letter of subtitle lines",
       keywords: "capitalize capitalisation uppercase lower case letter asr clean fix sentence start",

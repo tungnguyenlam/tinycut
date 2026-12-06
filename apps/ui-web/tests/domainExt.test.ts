@@ -10,6 +10,7 @@ import {
   computeThreeWayDiff,
   computeVideoContentRect,
   countConsecutiveDuplicateLines,
+  countLongSubtitleLines,
   countOverlappingSubtitles,
   countTooFastSubtitles,
   capitalizeLineText,
@@ -30,9 +31,12 @@ import {
   splitTranscriptSegmentAtMs,
   prepareExportTranscript,
   RECOMMENDED_MAX_CPS,
+  RECOMMENDED_MAX_LINE_CHARS,
   remapTranscriptForCuts,
   resolveCpsTooFast,
+  resolveLineTooLong,
   renderExportLocal,
+  resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
   resolveTooFastSubtitleDurations,
   resolveSegmentPreview,
@@ -47,6 +51,7 @@ import {
   MIN_SUBTITLE_TRIM_DURATION_MS,
   TIMELINE_HEADER_WIDTH_PX,
   toggleSpokenPiiMarker,
+  wrapSubtitleLine,
 } from "../src/domainExt.ts";
 import type { Transcript, TranscriptSegment } from "../src/bindings.ts";
 import {
@@ -2031,6 +2036,83 @@ test("countTooFastSubtitles and resolveTooFastSubtitleDurations extend fast line
   assert.deepEqual(empty.segments, []);
   assert.deepEqual(empty.extendedIds, []);
   assert.equal(empty.tooFastCount, 0);
+});
+
+test("countLongSubtitleLines and resolveLongSubtitleLines re-wrap over-long lines at word boundaries", () => {
+  const seg = (id: string, start: number, end: number, text: string): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: `raw ${id}`,
+    llm_draft: null,
+    text,
+    speaker: null,
+    words: [],
+  });
+
+  // The guideline is the ~42 chars-per-line broadcast caption standard.
+  assert.equal(RECOMMENDED_MAX_LINE_CHARS, 42);
+
+  // wrapSubtitleLine: short lines pass through trimmed; long lines pack
+  // greedily at word boundaries; single-word overflow stays untouched.
+  assert.equal(wrapSubtitleLine("  short line  "), "short line");
+  assert.equal(wrapSubtitleLine("a".repeat(42)), "a".repeat(42));
+  assert.equal(wrapSubtitleLine("a".repeat(43)), "a".repeat(43));
+  const wrapped = wrapSubtitleLine("alpha bravo " + "c".repeat(30) + " delta echo");
+  assert.equal(wrapped.includes("\n"), true);
+  for (const line of wrapped.split("\n")) {
+    // Every wrapped line fits, except a single unsplittable long word.
+    const words = line.split(" ");
+    assert.ok(line.length <= RECOMMENDED_MAX_LINE_CHARS || words.length === 1);
+  }
+
+  // Detection: only lines that are both over-long AND breakable at a space.
+  const longText = "the quick brown fox " + "x".repeat(30) + " jumps over the lazy dog again";
+  const segments = [
+    seg("ok", 0, 2_000, "all good here"),
+    seg("long", 2_000, 5_000, longText),
+    seg("url", 5_000, 7_000, "see https://" + "e".repeat(50) + ".dev for details"),
+    seg("multi", 7_000, 9_000, "a".repeat(25) + " " + "b".repeat(30)),
+  ];
+  assert.equal(countLongSubtitleLines(segments), 3);
+  assert.equal(resolveLineTooLong(longText), true);
+  // A long line whose overflow word can't break still counts when another
+  // breakable line exists; a cue of only one giant word never counts.
+  assert.equal(resolveLineTooLong("a".repeat(100)), false);
+  assert.equal(resolveLineTooLong("line one\n" + "b".repeat(60)), false);
+
+  const result = resolveLongSubtitleLines(segments);
+  assert.equal(result.longCount, 3);
+  assert.deepEqual(result.rewrappedIds, ["long", "url", "multi"]);
+  // Timings, ids, and untouched cues keep object identity; input is not mutated.
+  assert.equal(result.segments[0], segments[0]);
+  assert.equal(segments[1]?.text, longText);
+  const longSeg = result.segments[1];
+  assert.ok(longSeg);
+  assert.equal(longSeg.end_ms, 5_000);
+  for (const line of longSeg.text.split("\n")) {
+    assert.ok(line.length <= RECOMMENDED_MAX_LINE_CHARS || line.split(" ").length === 1);
+  }
+  // The URL cue's unbreakable word gets its own line; every line the fix
+  // produced either fits the guideline or is a single unsplittable word, so
+  // re-counting after the fix flags nothing.
+  assert.deepEqual(result.segments.map((s) => s.id), ["ok", "long", "url", "multi"]);
+  assert.equal(countLongSubtitleLines(result.segments), 0);
+  const urlSeg = result.segments[2];
+  assert.ok(urlSeg);
+  assert.ok(urlSeg.text.split("\n").some((line) => line.startsWith("https://")));
+  // Re-running the fix on already-wrapped text is a no-op.
+  const again = resolveLongSubtitleLines([
+    seg("w1", 0, 1_000, wrapSubtitleLine(longText)),
+  ]);
+  assert.equal(again.longCount, 0);
+  assert.deepEqual(again.rewrappedIds, []);
+
+  // Empty input is a safe no-op.
+  const empty = resolveLongSubtitleLines([]);
+  assert.deepEqual(empty.segments, []);
+  assert.deepEqual(empty.rewrappedIds, []);
+  assert.equal(empty.longCount, 0);
 });
 
 test("resolveZoomReset clamps the configured default zoom into the slider range", () => {

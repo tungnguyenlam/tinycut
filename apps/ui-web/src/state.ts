@@ -37,6 +37,7 @@ import {
   frameToMs,
   insertSubtitleCueAtMs,
   moveTranscriptSegment,
+  resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
   resolveTooFastSubtitleDurations,
   toggleSpokenPiiMarker,
@@ -897,6 +898,28 @@ export function createStudioState() {
   }
 
   /**
+   * Re-wraps subtitle lines longer than the recommended ~42 characters per
+   * line in a single undoable step — the inspector's "Long" button and the
+   * command palette. Each over-long line is packed at word boundaries into
+   * multiple display lines so it never runs off-screen or wraps badly in
+   * players. Timings, ids, and selection are untouched.
+   */
+  function fixLongSubtitleLines(): void {
+    const result = resolveLongSubtitleLines(transcript().segments);
+    if (result.rewrappedIds.length === 0) {
+      notify("info", "Every subtitle line already fits the caption width");
+      return;
+    }
+    pushUndo();
+    setTranscript((tr) => ({ ...tr, segments: result.segments }));
+    const n = result.rewrappedIds.length;
+    notify(
+      "success",
+      `Re-wrapped ${n} over-long subtitle line${n === 1 ? "" : "s"} at word boundaries — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
    * Shifts every subtitle line's timing by one offset in a single undoable step
    * — the "Retime all subtitles…" sheet from the command palette. Fixes a
    * globally drifted ASR pass (sync offset) without retouching lines by hand.
@@ -1692,6 +1715,7 @@ export function createStudioState() {
     dedupeSubtitleSegments,
     resolveSubtitleOverlaps,
     fixTooFastSubtitleDurations,
+    fixLongSubtitleLines,
     capitalizeSubtitleLines,
     duplicateSegmentById,
     insertSubtitleCueAtPlayhead,

@@ -1154,6 +1154,123 @@ export function resolveTooFastSubtitleDurations(
 }
 
 // ============================================================================
+// Long Lines: Over-Length Detection + One-Click Word Re-Wrap
+// ============================================================================
+
+/**
+ * Recommended maximum characters per subtitle line — the widely used ~42
+ * characters-per-line broadcast caption guideline. Lines above it wrap badly
+ * (or run off-screen) in players, so the inspector flags them for a one-click
+ * word-boundary re-wrap.
+ */
+export const RECOMMENDED_MAX_LINE_CHARS = 42;
+
+export interface ResolveLongLinesResult {
+  /** All segments, original input order preserved, long lines re-wrapped. */
+  segments: TranscriptSegment[];
+  /** Ids of segments whose `text` changed, in input order. */
+  rewrappedIds: string[];
+  /** How many cues had over-long wrappable lines before the fix (badge count). */
+  longCount: number;
+}
+
+/**
+ * True when a cue has a physical line longer than `maxChars` that contains at
+ * least one whitespace — meaning it can actually be re-wrapped at a word
+ * boundary. An over-long line with no space (a URL or long identifier) is
+ * left alone, so the badge never promises a fix that can't happen.
+ */
+export function resolveLineTooLong(
+  text: string,
+  maxChars: number = RECOMMENDED_MAX_LINE_CHARS
+): boolean {
+  return text.split("\n").some((line) => {
+    const trimmed = line.trim();
+    return trimmed.length > maxChars && trimmed.includes(" ");
+  });
+}
+
+/**
+ * Word-wraps one subtitle line to `maxChars` characters: words are packed
+ * greedily up to the limit and joined with a single "\n" between wrapped
+ * chunks. Lines already within the limit are returned trimmed but unchanged,
+ * and a single over-long word (no space to break at) is returned as-is.
+ */
+export function wrapSubtitleLine(
+  line: string,
+  maxChars: number = RECOMMENDED_MAX_LINE_CHARS
+): string {
+  const trimmed = line.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const words = trimmed.split(/\s+/);
+  if (words.length < 2) return trimmed;
+  const outLines: string[] = [];
+  let current = words[0] ?? "";
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i];
+    if (!w) continue;
+    if (current.length + 1 + w.length <= maxChars) {
+      current = `${current} ${w}`;
+    } else {
+      outLines.push(current);
+      current = w;
+    }
+  }
+  outLines.push(current);
+  return outLines.join("\n");
+}
+
+/**
+ * Counts subtitle cues with an over-long wrappable line — powers the
+ * inspector's "Long" toolbar badge. See `resolveLineTooLong`.
+ */
+export function countLongSubtitleLines(
+  segments: TranscriptSegment[],
+  maxChars: number = RECOMMENDED_MAX_LINE_CHARS
+): number {
+  return segments.reduce(
+    (acc, seg) => acc + (resolveLineTooLong(seg.text, maxChars) ? 1 : 0),
+    0
+  );
+}
+
+/**
+ * Re-wraps over-long subtitle lines in one undoable step: every physical line
+ * longer than `maxChars` that has a space to break at is packed greedily into
+ * multiple lines at word boundaries. Timings, ids, and every other cue are
+ * never touched, the input array is not mutated, and segments come back in
+ * their original input order.
+ */
+export function resolveLongSubtitleLines(
+  segments: TranscriptSegment[],
+  maxChars: number = RECOMMENDED_MAX_LINE_CHARS
+): ResolveLongLinesResult {
+  const result: TranscriptSegment[] = [];
+  const rewrappedIds: string[] = [];
+  let longCount = 0;
+  for (const seg of segments) {
+    if (!resolveLineTooLong(seg.text, maxChars)) {
+      result.push(seg);
+      continue;
+    }
+    longCount++;
+    const newText = seg.text
+      .split("\n")
+      .map((line) => wrapSubtitleLine(line, maxChars))
+      .join("\n");
+    if (newText === seg.text) {
+      // Nothing breakable changed the text — don't inflate the badge or churn.
+      longCount--;
+      result.push(seg);
+      continue;
+    }
+    rewrappedIds.push(seg.id);
+    result.push({ ...seg, text: newText });
+  }
+  return { segments: result, rewrappedIds, longCount };
+}
+
+// ============================================================================
 // Subtitle Search: Match Ranges + Next/Prev Match Navigation
 // ============================================================================
 
