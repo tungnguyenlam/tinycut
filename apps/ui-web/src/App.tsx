@@ -290,6 +290,13 @@ const StudioWorkspace: Component = () => {
           state.setMode("media");
           return;
         }
+        if (lower === "f") {
+          // Browser-style find: jump to the subtitle filter box (⌘F / Ctrl+F).
+          evt.preventDefault();
+          state.closeOverlays();
+          state.focusSubtitleFilter();
+          return;
+        }
         if (key === ",") {
           evt.preventDefault();
           state.closeOverlays();

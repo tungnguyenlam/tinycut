@@ -629,8 +629,10 @@ export const SubtitlesInspector: Component = () => {
             <IconSearch />
           </span>
           <input
+            id="subtitle-filter-input"
             class="tc-search-input"
             placeholder="Filter subtitles…"
+            aria-label="Filter subtitles"
             value={state.subFilter()}
             onFocus={() => state.setEditingText(true)}
             onBlur={() => state.setEditingText(false)}

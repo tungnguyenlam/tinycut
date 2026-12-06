@@ -918,6 +918,26 @@ export function createStudioState() {
     }
   }
 
+  /**
+   * Browser-style search affordance for the subtitle filter (⌘F / Ctrl+F): switch
+   * to the Subtitles editor when needed, then focus the filter box and select its
+   * contents so a fresh query replaces the old one in one keystroke.
+   */
+  function focusSubtitleFilter(): void {
+    if (mode() !== "subtitles") {
+      setMode("subtitles");
+    }
+    // Wait one frame so Solid has flushed a possible mode switch into the DOM
+    // before querying for the inspector's search input.
+    requestAnimationFrame(() => {
+      const el = document.getElementById("subtitle-filter-input");
+      if (el instanceof HTMLInputElement) {
+        el.focus();
+        el.select();
+      }
+    });
+  }
+
   function duplicateSegmentById(segmentId: string): void {
     const result = duplicateTranscriptSegment(transcript(), segmentId, newUuid());
     if (!result) return;
@@ -1584,6 +1604,7 @@ export function createStudioState() {
     duplicateSegmentById,
     moveSegmentById,
     copySelectedSegmentText,
+    focusSubtitleFilter,
     shiftAllSubtitles,
     showRetimeSheet,
     setShowRetimeSheet,
