@@ -2113,9 +2113,14 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   overflow: hidden;
+  cursor: pointer;
+}
+
+.tc-tl-sub-clip__text {
+  min-width: 0;
+  overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  cursor: pointer;
 }
 
 .tc-tl-sub-clip--active {

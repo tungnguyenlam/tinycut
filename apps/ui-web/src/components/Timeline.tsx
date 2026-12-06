@@ -1639,7 +1639,10 @@ export const Timeline: Component = () => {
                           state.setMode("subtitles");
                         }}
                       >
-                        {seg.text}
+                        {/* Ellipsis lives on the inner span: `text-overflow` is ignored
+                            on the flex clip container itself, so narrow cues used to be
+                            sliced mid-word with no truncation cue. */}
+                        <span class="tc-tl-sub-clip__text">{seg.text}</span>
                       </div>
                     );
                   }}

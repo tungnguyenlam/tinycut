@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+// Static guards for CSS/JSX rendering artifacts that have no DOM test harness.
+// Each test names one artifact class we have already shipped once and must not
+// reintroduce.
+const studioCss = readFileSync(
+  new URL("../src/styles/studio.css", import.meta.url),
+  "utf8",
+);
+const timelineSrc = readFileSync(
+  new URL("../src/components/Timeline.tsx", import.meta.url),
+  "utf8",
+);
+
+interface CssRule {
+  selector: string;
+  decls: Map<string, string>;
+}
+
+/** Flat CSS rule parser: good enough for the hand-written studio stylesheet. */
+function parseRules(source: string): CssRule[] {
+  const withoutComments = source.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules: CssRule[] = [];
+  const pattern = /([^{}]+)\{([^{}]*)\}/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(withoutComments)) !== null) {
+    const selector = match[1].trim().replace(/\s+/g, " ");
+    // Skip at-rule preludes such as `@media …` / `@supports …`.
+    if (selector.startsWith("@")) continue;
+    const decls = new Map<string, string>();
+    for (const decl of match[2].split(";")) {
+      const idx = decl.indexOf(":");
+      if (idx < 0) continue;
+      decls.set(decl.slice(0, idx).trim(), decl.slice(idx + 1).trim());
+    }
+    rules.push({ selector, decls });
+  }
+  return rules;
+}
+
+const rules = parseRules(studioCss);
+
+test("no CSS rule hides text overflow inside a flex or grid container", () => {
+  // `text-overflow: ellipsis` is ignored on flex/grid containers: the anonymous
+  // flex item is sliced mid-word with no truncation cue at all. Truncation has
+  // to live on a block-level child (see `.tc-tl-sub-clip__text`).
+  const offenders = rules
+    .filter((rule) => {
+      const display = rule.decls.get("display") ?? "";
+      const isFlexOrGrid =
+        display === "flex" ||
+        display === "inline-flex" ||
+        display === "grid" ||
+        display === "inline-grid";
+      return isFlexOrGrid && rule.decls.get("text-overflow") === "ellipsis";
+    })
+    .map((rule) => rule.selector);
+
+  assert.deepEqual(
+    offenders,
+    [],
+    `text-overflow: ellipsis has no effect on flex/grid containers: ${offenders.join(", ")}`,
+  );
+});
+
+test("timeline subtitle cue labels truncate with a visible ellipsis", () => {
+  // Regression guard: narrow cues used to render "I was talk" instead of
+  // "I was talk…" because the label text sat directly in a flex container.
+  const label = rules.find((rule) => rule.selector === ".tc-tl-sub-clip__text");
+  assert.ok(label, "missing .tc-tl-sub-clip__text truncation rule");
+  assert.equal(label.decls.get("display") ?? "block", "block");
+  assert.equal(label.decls.get("min-width"), "0");
+  assert.equal(label.decls.get("overflow"), "hidden");
+  assert.equal(label.decls.get("white-space"), "nowrap");
+  assert.equal(label.decls.get("text-overflow"), "ellipsis");
+
+  assert.match(
+    timelineSrc,
+    /<span class="tc-tl-sub-clip__text">\{seg\.text\}<\/span>/,
+    "timeline cue text must be wrapped in the truncating span",
+  );
+});
