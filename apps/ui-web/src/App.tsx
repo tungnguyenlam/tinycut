@@ -410,6 +410,11 @@ const StudioWorkspace: Component = () => {
         // Copy the selected subtitle line text to the clipboard (COPY, C).
         evt.preventDefault();
         void state.copySelectedSegmentText();
+      } else if (lower === "i") {
+        // Insert a brand-new subtitle cue at the playhead (INSERT, I) for
+        // phrases the ASR pass missed entirely.
+        evt.preventDefault();
+        state.insertSubtitleCueAtPlayhead();
       } else if (lower === "d") {
         state.setShowDiffs(!state.showDiffs());
       } else if (lower === "m") {

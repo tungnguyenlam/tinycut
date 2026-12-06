@@ -468,6 +468,86 @@ export function duplicateTranscriptSegment(
   };
 }
 
+export interface InsertCueResult {
+  transcript: Transcript;
+  /** The freshly created, still-empty cue. */
+  inserted: TranscriptSegment;
+  /** The id of the fresh cue — selection moves to it so the user can type. */
+  newSelectedId: string;
+}
+
+/** Default duration for a hand-inserted subtitle cue, before clamping. */
+export const DEFAULT_INSERT_CUE_DURATION_MS = 2_000;
+
+/**
+ * Inserts a brand-new (empty) subtitle cue at the playhead — the "I" key and
+ * the command palette's "Insert New Subtitle Line". ASR sometimes drops a
+ * phrase entirely, and split/duplicate can't recover words that were never
+ * transcribed, so this creates a fresh cue the user can type into.
+ *
+ * Placement rules (the transcript must stay overlap-free):
+ * - When the playhead sits in a gap between cues, the new cue starts there and
+ *   is clamped so it never crosses the following cue's start.
+ * - When the playhead sits *inside* a cue, the new cue is placed directly after
+ *   that cue (at its end), so no existing line is ever overlapped.
+ * - When appending after the last cue, the cue keeps the default duration.
+ *
+ * Returns `null` when the available room is shorter than
+ * `MIN_SUBTITLE_TRIM_DURATION_MS` — the caller should tell the user there is
+ * no space for a new line at the playhead.
+ */
+export function insertSubtitleCueAtMs(
+  transcript: Transcript,
+  playheadMs: number,
+  newId: string,
+  defaultDurationMs: number = DEFAULT_INSERT_CUE_DURATION_MS
+): InsertCueResult | null {
+  const segs = transcript.segments;
+  const ms = Math.max(0, Math.floor(playheadMs));
+
+  // First cue that starts strictly after the playhead = insertion boundary.
+  let insertAt = segs.length;
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i].start_ms > ms) {
+      insertAt = i;
+      break;
+    }
+  }
+
+  // If the playhead is inside the cue just before the boundary, start the new
+  // cue at that cue's end instead of overlapping it.
+  let start = ms;
+  const prev = insertAt > 0 ? segs[insertAt - 1] : undefined;
+  if (prev && ms < prev.end_ms) {
+    start = prev.end_ms;
+  }
+
+  // Clamp against the following cue (or keep the default duration when there
+  // is none, i.e. appending after the last line).
+  const next = segs[insertAt];
+  let end = start + Math.max(1, Math.floor(defaultDurationMs));
+  if (next) end = Math.min(end, next.start_ms);
+  if (end - start < MIN_SUBTITLE_TRIM_DURATION_MS) return null;
+
+  const inserted: TranscriptSegment = {
+    id: newId,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: "",
+    llm_draft: null,
+    text: "",
+    speaker: null,
+    words: [],
+  };
+  const nextList = [...segs];
+  nextList.splice(insertAt, 0, inserted);
+  return {
+    transcript: { ...transcript, segments: nextList },
+    inserted,
+    newSelectedId: newId,
+  };
+}
+
 export interface MoveSegmentResult {
   transcript: Transcript;
   /** The line that was moved, now sitting at its new position. */

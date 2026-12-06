@@ -22,6 +22,7 @@ import {
   duplicateTranscriptSegment,
   findSearchMatches,
   hexToAssColor,
+  insertSubtitleCueAtMs,
   interpolateTrackAt,
   mergeTranscriptSegments,
   moveTranscriptSegment,
@@ -53,6 +54,7 @@ import {
   spokenPiiOptionsFromSettings,
   subtitleStyleBinding,
 } from "../src/settings.ts";
+import { DEFAULT_INSERT_CUE_DURATION_MS } from "../src/domainExt.ts";
 
 test("computeVideoContentRect maps 16:9, 9:16 vertical, 4:3, and 21:9 accurately", () => {
   // Exact 16:9 fit fills container
@@ -1472,6 +1474,103 @@ test("duplicateTranscriptSegment inserts a fresh-id copy directly below the sour
 
   // Unknown id is a no-op.
   assert.equal(duplicateTranscriptSegment(lastDup.transcript, "missing", "x"), null);
+});
+
+test("insertSubtitleCueAtMs places an empty cue in gaps, after cues, and clamps to room", () => {
+  const seg = (id: string, start: number, end: number): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: `raw ${id}`,
+    llm_draft: null,
+    text: `text ${id}`,
+    speaker: null,
+    words: [],
+  });
+  // Gap between a [0,1000] and b [3000,4000]; b ends 1000ms before c starts.
+  const tr = {
+    locale: "en-US",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: [seg("a", 0, 1_000), seg("b", 3_000, 4_000), seg("c", 5_000, 6_000)],
+  };
+
+  // Playhead inside a gap: the cue starts at the playhead with the default
+  // duration (clamped by nothing, since the gap is wider than 2s).
+  const inGap = insertSubtitleCueAtMs(tr, 2_000, "new-1");
+  assert.ok(inGap);
+  assert.deepEqual(inGap.transcript.segments.map((s) => s.id), [
+    "a",
+    "new-1",
+    "b",
+    "c",
+  ]);
+  assert.equal(inGap.inserted.start_ms, 2_000);
+  // The default 2s duration is clamped to b's start (3000) since the gap is
+  // only 1s wide from the playhead.
+  assert.equal(inGap.inserted.end_ms, 3_000);
+  assert.equal(inGap.inserted.text, "");
+  assert.equal(inGap.inserted.raw_asr, "");
+  assert.deepEqual(inGap.inserted.words, []);
+  assert.equal(inGap.newSelectedId, "new-1");
+  // The source transcript is not mutated.
+  assert.equal(tr.segments.length, 3);
+
+  // Playhead inside an existing cue: the new cue is placed after that cue so
+  // nothing overlaps (a ends at 1000, b starts at 3000 → 2s room exactly).
+  const inside = insertSubtitleCueAtMs(tr, 500, "new-2");
+  assert.ok(inside);
+  assert.equal(inside.inserted.start_ms, 1_000);
+  assert.equal(inside.inserted.end_ms, 3_000);
+  assert.deepEqual(inside.transcript.segments.map((s) => s.id), [
+    "a",
+    "new-2",
+    "b",
+    "c",
+  ]);
+
+  // Playhead after the last cue: appended with the default duration.
+  const afterEnd = insertSubtitleCueAtMs(tr, 9_000, "new-3");
+  assert.ok(afterEnd);
+  assert.deepEqual(afterEnd.transcript.segments.map((s) => s.id), [
+    "a",
+    "b",
+    "c",
+    "new-3",
+  ]);
+  // Nothing follows, so the full default duration is kept.
+  assert.equal(afterEnd.inserted.end_ms, 9_000 + DEFAULT_INSERT_CUE_DURATION_MS);
+
+  // Tight gap: clamped to the next cue's start when still above the minimum,
+  // and rejected below it so no zero-length or overlapping cue is ever made.
+  const tight = insertSubtitleCueAtMs(tr, 2_850, "new-4");
+  assert.ok(tight);
+  assert.equal(tight.inserted.start_ms, 2_850);
+  assert.equal(tight.inserted.end_ms, 3_000);
+  // A default duration shorter than the minimum cue length is rejected.
+  assert.equal(
+    insertSubtitleCueAtMs(tr, 2_000, "new-5", MIN_SUBTITLE_TRIM_DURATION_MS - 1),
+    null
+  );
+  assert.equal(
+    insertSubtitleCueAtMs(tr, 4_950, "new-6", 5_000 - MIN_SUBTITLE_TRIM_DURATION_MS),
+    null
+  );
+
+  // Exactly at a cue's start counts as "inside" that cue: the new line would
+  // land after b with only 1 ms before c starts, below the minimum → rejected.
+  const atStart = insertSubtitleCueAtMs(tr, 3_000, "new-7", 1);
+  assert.equal(atStart, null);
+  // …but with room to spare it slots in after the containing cue.
+  const atStartOk = insertSubtitleCueAtMs(tr, 3_000, "new-8");
+  assert.ok(atStartOk);
+  assert.equal(atStartOk.inserted.start_ms, 4_000);
+  assert.deepEqual(atStartOk.transcript.segments.map((s) => s.id), [
+    "a",
+    "b",
+    "new-8",
+    "c",
+  ]);
 });
 
 test("shiftTranscriptSegment nudges line and word timings while preserving duration", () => {

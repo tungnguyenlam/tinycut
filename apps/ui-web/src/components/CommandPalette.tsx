@@ -320,6 +320,17 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "insert-subtitle-line",
+      title: "Insert new subtitle line at playhead",
+      keywords: "insert add new create blank empty cue line subtitle missed asr transcribe type words",
+      section: "Edit",
+      hint: "I",
+      run: () => {
+        state.closeOverlays();
+        state.insertSubtitleCueAtPlayhead();
+      },
+    },
+    {
       id: "retime-all-subtitles",
       title: "Shift all subtitle timing…",
       keywords: "retime shift sync offset drift av sync all subtitles timing adjust ms",

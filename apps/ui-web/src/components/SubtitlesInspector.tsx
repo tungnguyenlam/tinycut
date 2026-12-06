@@ -673,6 +673,14 @@ export const SubtitlesInspector: Component = () => {
           </Show>
         </div>
 
+        <button aria-label="Insert a new subtitle line at the playhead (I)"
+          class="tc-btn tc-btn--sm tc-btn--icon"
+          title="Insert a new subtitle line at the playhead (I) — for phrases the ASR missed"
+          onClick={() => state.insertSubtitleCueAtPlayhead()}
+        >
+          <IconPlus />
+        </button>
+
         <button aria-label="Toggle inline 3-way ASR → LLM → User changes (D)"
           class={
             state.showDiffs()

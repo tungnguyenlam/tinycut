@@ -35,6 +35,7 @@ import {
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
   frameToMs,
+  insertSubtitleCueAtMs,
   moveTranscriptSegment,
   resolveOverlappingSubtitles,
   resolveTooFastSubtitleDurations,
@@ -977,6 +978,35 @@ export function createStudioState() {
   }
 
   /**
+   * Creates a brand-new subtitle cue at the playhead (`I` key and the command
+   * palette). Catches phrases ASR missed entirely, which split/duplicate can't
+   * recover. Undo-snapshotted; selection lands on the empty cue so the user can
+   * type the missing words right away. When the playhead sits inside an existing
+   * line the new cue is placed after it, and insertion fails when the room is
+   * shorter than the minimum cue length.
+   */
+  function insertSubtitleCueAtPlayhead(): void {
+    if (mode() !== "subtitles") {
+      setMode("subtitles");
+    }
+    const result = insertSubtitleCueAtMs(transcript(), currentMs(), newUuid());
+    if (!result) {
+      notify(
+        "warning",
+        "No room for a new subtitle line at the playhead — move it into a gap between lines (I inserts one)"
+      );
+      return;
+    }
+    pushUndo();
+    setTranscript(result.transcript);
+    setSelectedSegmentId(result.newSelectedId);
+    notify(
+      "success",
+      `New subtitle line at ${(result.inserted.start_ms / 1000).toFixed(1)}s — type the missed words (I) — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
    * Toggles the spoken-PII audio censorship marker (beep/mute at export) on a
    * segment (B key, palette, inspector button). Undo-snapshotted so the armed
    * redaction can be reverted with Ctrl/⌘+Z.
@@ -1664,6 +1694,7 @@ export function createStudioState() {
     fixTooFastSubtitleDurations,
     capitalizeSubtitleLines,
     duplicateSegmentById,
+    insertSubtitleCueAtPlayhead,
     toggleBeepForSegment,
     toggleBeepForSelectedSegment,
     moveSegmentById,

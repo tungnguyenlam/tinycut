@@ -145,6 +145,7 @@ const SHORTCUTS: [string, string][] = [
   ["Split Selected Subtitle", "S"],
   ["Merge Subtitle With Next", "X"],
   ["Delete Selected Subtitle", "Del / ⌫"],
+  ["Insert New Subtitle Line", "I"],
   ["Nudge Subtitle ∓1 Frame", ", / ."],
   ["Nudge Subtitle ∓1s", "⇧, / ⇧."],
   ["Trim Subtitle In / Out to Playhead", "[ / ]"],
