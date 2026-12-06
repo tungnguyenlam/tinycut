@@ -20,6 +20,7 @@ import {
   clampSeekMs,
   mergeTranscriptSegments,
   pageSeekMs,
+  resolveEscapeStep,
   resolveZoomReset,
   shiftTranscriptSegment,
   splitTranscriptSegment,
@@ -262,8 +263,21 @@ const StudioWorkspace: Component = () => {
         isTextEditableElement(document.activeElement);
 
       if (key === "Escape") {
+        const hadOpenOverlay = state.closeOverlays();
+        const wasDrawingMask = state.drawingMaskKind() !== null;
         state.setDrawingMaskKind(null);
-        state.closeOverlays();
+        // NLE-style deselect: when no sheet/palette/menu claimed the key and
+        // the user is not typing, Escape releases the subtitle selection so
+        // single-key actions (S/X/B/C/D…) can't land on a stale line.
+        const step = resolveEscapeStep({
+          overlayOpen: hadOpenOverlay,
+          drawingMaskActive: wasDrawingMask,
+          editing,
+          hasSelection: state.selectedSegmentId() !== null,
+        });
+        if (step === "clear-selection") {
+          state.setSelectedSegmentId(null);
+        }
         return;
       }
 

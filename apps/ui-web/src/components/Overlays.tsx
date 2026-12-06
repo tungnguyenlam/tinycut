@@ -170,6 +170,7 @@ const SHORTCUTS: [string, string][] = [
   ["Open Settings", "⌘,"],
   ["Keyboard Shortcuts", "?"],
   ["Undo / Redo", "⌘Z / ⌘⇧Z"],
+  ["Deselect Subtitle Line", "Esc"],
   ["Close Sheet / Popover", "Esc"],
 ];
 

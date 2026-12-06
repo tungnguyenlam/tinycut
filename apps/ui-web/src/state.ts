@@ -1304,7 +1304,21 @@ export function createStudioState() {
     applyThemeToDocument(next === "light", true);
   }
 
-  function closeOverlays(): void {
+  /**
+   * Closes every sheet, palette, and menu overlay. Returns whether at least
+   * one was open, so the global Escape handler can tell an overlay-absorbed
+   * Esc from one that should fall through to the next dismiss step (the
+   * NLE-style deselect of the current subtitle line).
+   */
+  function closeOverlays(): boolean {
+    const wasOpen =
+      showExportDrawer() ||
+      showProjectMenu() ||
+      showPrivacyMenu() ||
+      showViewMenu() ||
+      showShortcutsModal() ||
+      showCommandPalette() ||
+      showRetimeSheet();
     setShowExportDrawer(false);
     setShowProjectMenu(false);
     setShowPrivacyMenu(false);
@@ -1312,6 +1326,7 @@ export function createStudioState() {
     setShowShortcutsModal(false);
     setShowCommandPalette(false);
     setShowRetimeSheet(false);
+    return wasOpen;
   }
 
   function getAudioRedactionRanges(): AudioRedactRange[] {

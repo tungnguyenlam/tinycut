@@ -37,6 +37,7 @@ import {
   RECOMMENDED_MAX_LINE_CHARS,
   remapTranscriptForCuts,
   resolveCpsTooFast,
+  resolveEscapeStep,
   resizeSegmentToReadingSpeed,
   resolveLineTooLong,
   renderExportLocal,
@@ -2388,4 +2389,45 @@ test("computeFollowScrollLeft keeps the playhead in the visible band during play
   assert.equal(computeFollowScrollLeft(0, clientWidth, 600), null);
   const wideMargin = computeFollowScrollLeft(0, clientWidth, 600, header, 240);
   assert.ok(wideMargin !== null && wideMargin > 0);
+});
+
+test("resolveEscapeStep prioritizes overlays, drawing, and typing over deselect", () => {
+  const idle = {
+    overlayOpen: false,
+    drawingMaskActive: false,
+    editing: false,
+    hasSelection: true,
+  };
+
+  // An open sheet/palette/menu absorbs the Escape press first, even when a
+  // line is selected or mask drawing is active.
+  assert.equal(
+    resolveEscapeStep({ ...idle, overlayOpen: true, drawingMaskActive: true }),
+    "close-overlay"
+  );
+
+  // With no overlay, an active mask-drawing flow cancels the drag instead of
+  // releasing the selection.
+  assert.equal(
+    resolveEscapeStep({ ...idle, drawingMaskActive: true }),
+    "cancel-drawing"
+  );
+
+  // While typing in a field the key belongs to the field (blur/cancel), never
+  // to the selection.
+  assert.equal(resolveEscapeStep({ ...idle, editing: true }), "ignore");
+  assert.equal(
+    resolveEscapeStep({ ...idle, editing: true, drawingMaskActive: true }),
+    "cancel-drawing"
+  );
+
+  // Only a fully idle Escape with a selected line clears the selection (the
+  // NLE-style deselect).
+  assert.equal(resolveEscapeStep(idle), "clear-selection");
+
+  // A fully idle Escape with nothing selected is a no-op.
+  assert.equal(
+    resolveEscapeStep({ ...idle, hasSelection: false }),
+    "ignore"
+  );
 });

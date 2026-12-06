@@ -94,6 +94,34 @@ export function resolveZoomReset(configuredDefault: number): number {
   return Math.max(TIMELINE_ZOOM_MIN, Math.min(TIMELINE_ZOOM_MAX, rounded));
 }
 
+/** What a single Escape press should do, in priority order. */
+export type EscapeStep =
+  | "close-overlay"
+  | "cancel-drawing"
+  | "clear-selection"
+  | "ignore";
+
+/**
+ * Resolves the effect of one Escape press in the studio, so the global
+ * handler never guesses: an open sheet/palette/menu absorbs it, an active
+ * mask-drawing flow cancels instead, typing in a field is left to the field
+ * (blur/cancel), and only when nothing else claims the key does it release
+ * the current subtitle selection — the NLE-style "deselect" that keeps
+ * single-key actions (S/X/B/C/D…) from landing on a stale line.
+ */
+export function resolveEscapeStep(input: {
+  overlayOpen: boolean;
+  drawingMaskActive: boolean;
+  editing: boolean;
+  hasSelection: boolean;
+}): EscapeStep {
+  if (input.overlayOpen) return "close-overlay";
+  if (input.drawingMaskActive) return "cancel-drawing";
+  if (input.editing) return "ignore";
+  if (input.hasSelection) return "clear-selection";
+  return "ignore";
+}
+
 /**
  * Frame-accurate relative seek for ←/→ NLE transport shortcuts.
  * Snaps the current position to its frame boundary, moves `frames` frames
