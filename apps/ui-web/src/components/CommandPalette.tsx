@@ -13,6 +13,7 @@ import {
   resolveZoomReset,
   shiftTranscriptSegment,
   splitTranscriptSegment,
+  splitTranscriptSegmentAtMs,
 } from "../domainExt";
 import { useFocusTrap } from "../focus";
 import { newUuid, useStudio, type StudioState } from "../state";
@@ -82,7 +83,10 @@ function nudgeSelectedSegment(state: StudioState, dir: 1 | -1): void {
   );
 }
 
-/** Splits the selected subtitle line at its word midpoint (palette command + S key). */
+/**
+ * Splits the selected subtitle at the playhead when it lands inside the cue, else at its
+ * word midpoint (palette command + S key).
+ */
 function splitSelectedSegment(state: StudioState): void {
   const segs = state.transcript().segments;
   const selId = state.selectedSegmentId();
@@ -92,7 +96,8 @@ function splitSelectedSegment(state: StudioState): void {
     state.notify("info", "Select a subtitle line first (S splits it)");
     return;
   }
-  const parts = splitTranscriptSegment(cur, newUuid());
+  const atPlayhead = splitTranscriptSegmentAtMs(cur, newUuid(), state.currentMs());
+  const parts = atPlayhead ?? splitTranscriptSegment(cur, newUuid());
   if (!parts) {
     state.notify("info", "Need at least two words to split a subtitle");
     return;
@@ -107,7 +112,12 @@ function splitSelectedSegment(state: StudioState): void {
     return { ...tr, segments: nextList };
   });
   state.setSelectedSegmentId(cur.id);
-  state.notify("info", "Split subtitle segment — Ctrl/⌘+Z to undo");
+  state.notify(
+    "info",
+    atPlayhead
+      ? "Split subtitle at playhead — Ctrl/⌘+Z to undo"
+      : "Split subtitle segment — Ctrl/⌘+Z to undo"
+  );
 }
 
 /** Merges the selected subtitle line with the one below it (palette command + X key). */

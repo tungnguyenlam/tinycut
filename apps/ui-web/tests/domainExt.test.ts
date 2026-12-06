@@ -27,6 +27,7 @@ import {
   mergeTranscriptSegments,
   moveTranscriptSegment,
   splitTranscriptSegment,
+  splitTranscriptSegmentAtMs,
   prepareExportTranscript,
   RECOMMENDED_MAX_CPS,
   remapTranscriptForCuts,
@@ -983,6 +984,76 @@ test("splitTranscriptSegment halves text, raw ASR, word timings, and duration at
     splitTranscriptSegment({ ...seg, text: "", raw_asr: "" }, "x"),
     null
   );
+});
+
+test("splitTranscriptSegmentAtMs cuts on the word boundary after the playhead", () => {
+  const seg = {
+    id: "seg-1",
+    start_ms: 1000,
+    end_ms: 3000,
+    raw_asr: "clawed code is fun",
+    llm_draft: "Claude Code is fun",
+    text: "Claude Code is super fun",
+    speaker: "Host",
+    words: [
+      { word: "Claude", start_ms: 1000, end_ms: 1400, confidence: 0.9 },
+      { word: "Code", start_ms: 1400, end_ms: 1800, confidence: 0.9 },
+      { word: "is", start_ms: 1800, end_ms: 2100, confidence: 0.8 },
+      { word: "super", start_ms: 2100, end_ms: 2500, confidence: 0.8 },
+      { word: "fun", start_ms: 2500, end_ms: 3000, confidence: 0.9 },
+    ],
+  };
+
+  // Playhead mid-way through "is": the cut lands on "super" (2100 ms), so the left
+  // half keeps everything spoken before the playhead.
+  const parts = splitTranscriptSegmentAtMs(seg, "seg-2", 1950);
+  assert.ok(parts);
+  assert.equal(parts.left.text, "Claude Code is");
+  assert.equal(parts.right.text, "super fun");
+  assert.equal(parts.left.end_ms, 2100);
+  assert.equal(parts.right.start_ms, 2100);
+  assert.equal(parts.right.id, "seg-2");
+  assert.equal(parts.right.llm_draft, null);
+  assert.deepEqual(
+    parts.left.words.map((w) => w.word),
+    ["Claude", "Code", "is"]
+  );
+  assert.deepEqual(
+    parts.right.words.map((w) => w.word),
+    ["super", "fun"]
+  );
+  // Raw ASR splits on the same word index even though it has fewer words.
+  assert.equal(parts.left.raw_asr, "clawed code is");
+  assert.equal(parts.right.raw_asr, "fun");
+
+  // Rejected: playhead outside the cue, or the boundary would leave a side empty.
+  assert.equal(splitTranscriptSegmentAtMs(seg, "x", 1000), null);
+  assert.equal(splitTranscriptSegmentAtMs(seg, "x", 3000), null);
+  assert.equal(splitTranscriptSegmentAtMs(seg, "x", 900), null);
+  // All words already started (tail gap) and only the first word precedes it:
+  // no strictly interior boundary → null so the caller can fall back to midpoint.
+  assert.equal(splitTranscriptSegmentAtMs(seg, "x", 2600), null);
+  // Earliest interior boundary: playhead inside the first word cuts right after it.
+  const early = splitTranscriptSegmentAtMs(seg, "x", 1200);
+  assert.ok(early);
+  assert.equal(early.left.text, "Claude");
+  assert.equal(early.right.text, "Code is super fun");
+  assert.equal(early.left.end_ms, 1400);
+  // Single-word lines and lines without word timings cannot be playhead-split.
+  assert.equal(
+    splitTranscriptSegmentAtMs(
+      { ...seg, text: "Hello", raw_asr: "hello", words: [] },
+      "x",
+      2000
+    ),
+    null
+  );
+  assert.equal(
+    splitTranscriptSegmentAtMs({ ...seg, words: [] }, "x", 2000),
+    null
+  );
+  // Non-finite playhead times are rejected.
+  assert.equal(splitTranscriptSegmentAtMs(seg, "x", Number.NaN), null);
 });
 
 test("mergeTranscriptSegments joins text, raw ASR, timings, and LLM draft semantics", () => {

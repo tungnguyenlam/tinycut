@@ -380,6 +380,57 @@ export function splitTranscriptSegment(
 }
 
 /**
+ * NLE-style "split at playhead": cuts a subtitle cue at the word boundary closest to the
+ * playhead. The cue must strictly contain the playhead, and the split lands on the first
+ * word starting at-or-after it, so words to the left of the playhead stay on the left.
+ * Returns `null` (fall back to the midpoint split) when the playhead is outside the cue,
+ * the line has fewer than two words, there is no usable word timing, or the chosen
+ * boundary is not strictly interior — so callers can always try this before
+ * [`splitTranscriptSegment`].
+ */
+export function splitTranscriptSegmentAtMs(
+  seg: TranscriptSegment,
+  rightId: string,
+  splitMs: number
+): SplitSegmentResult | null {
+  if (!Number.isFinite(splitMs)) return null;
+  if (splitMs <= seg.start_ms || splitMs >= seg.end_ms) return null;
+  const words = seg.text.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 2) return null;
+  if (seg.words.length < 2) return null;
+  // Words to the left of the playhead stay left; the cut lands on the next word's start.
+  const cutIndex = seg.words.filter((w) => w.start_ms < splitMs).length;
+  if (cutIndex < 1 || cutIndex > Math.min(seg.words.length, words.length) - 1) return null;
+  const cutMs = seg.words[cutIndex].start_ms;
+  if (cutMs <= seg.start_ms || cutMs >= seg.end_ms) return null;
+  const rawWords = seg.raw_asr.trim().split(/\s+/).filter(Boolean);
+  const rawCut = Math.min(Math.max(cutIndex, 1), rawWords.length - 1);
+  const leftRaw = rawWords.length >= 2 ? rawWords.slice(0, rawCut).join(" ") : seg.raw_asr;
+  const rightRaw = rawWords.length >= 2 ? rawWords.slice(rawCut).join(" ") : "";
+  const leftTextWords = words.slice(0, cutIndex);
+  const rightTextWords = words.slice(cutIndex);
+  return {
+    left: {
+      ...seg,
+      end_ms: cutMs,
+      raw_asr: leftRaw,
+      text: leftTextWords.join(" "),
+      words: seg.words.filter((w) => w.start_ms < cutMs),
+    },
+    right: {
+      id: rightId,
+      start_ms: cutMs,
+      end_ms: seg.end_ms,
+      raw_asr: rightRaw,
+      llm_draft: null,
+      text: rightTextWords.join(" "),
+      speaker: seg.speaker,
+      words: seg.words.filter((w) => w.start_ms >= cutMs),
+    },
+  };
+}
+
+/**
  * Merges `next` into `cur`, mirroring the inspector's Merge button: the merged line keeps
  * `cur`'s id and speaker, spans to `next.end_ms`, joins text/raw-ASR/word timings, and
  * only preserves an LLM draft when one of the two lines has one.

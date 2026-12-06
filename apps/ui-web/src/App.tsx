@@ -23,6 +23,7 @@ import {
   resolveZoomReset,
   shiftTranscriptSegment,
   splitTranscriptSegment,
+  splitTranscriptSegmentAtMs,
   stepFrameSeek,
   trimTranscriptSegmentEdge,
 } from "./domainExt";
@@ -434,7 +435,8 @@ const StudioWorkspace: Component = () => {
           state.markTrackNotPii(tid);
         }
       } else if (lower === "s") {
-        // Split the selected subtitle line at its word midpoint (SPLIT, S).
+        // Split the selected subtitle at the playhead when it lands inside the cue
+        // (NLE-style), otherwise at its word midpoint (SPLIT, S).
         const segs = state.transcript().segments;
         const selId = state.selectedSegmentId();
         const idx = selId ? segs.findIndex((s) => s.id === selId) : -1;
@@ -443,7 +445,12 @@ const StudioWorkspace: Component = () => {
           state.notify("info", "Select a subtitle line first (S splits it)");
           return;
         }
-        const parts = splitTranscriptSegment(cur, newUuid());
+        const atPlayhead = splitTranscriptSegmentAtMs(
+          cur,
+          newUuid(),
+          state.currentMs()
+        );
+        const parts = atPlayhead ?? splitTranscriptSegment(cur, newUuid());
         if (!parts) {
           state.notify("info", "Need at least two words to split a subtitle");
           return;
@@ -458,7 +465,12 @@ const StudioWorkspace: Component = () => {
           return { ...tr, segments: nextList };
         });
         state.setSelectedSegmentId(cur.id);
-        state.notify("info", "Split subtitle segment (S) — Ctrl/⌘+Z to undo");
+        state.notify(
+          "info",
+          atPlayhead
+            ? "Split subtitle at playhead (S) — Ctrl/⌘+Z to undo"
+            : "Split subtitle segment (S) — Ctrl/⌘+Z to undo"
+        );
       } else if (lower === "x") {
         // Merge the selected subtitle line with the one below it (MERGE, X).
         const segs = state.transcript().segments;

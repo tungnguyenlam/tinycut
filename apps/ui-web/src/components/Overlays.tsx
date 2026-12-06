@@ -142,7 +142,7 @@ const SHORTCUTS: [string, string][] = [
   ["Step One Frame", "⇧← / ⇧→"],
   ["Seek ±5% of Timeline", "PgUp / PgDn"],
   ["Jump to Start / End", "Home / End"],
-  ["Split Selected Subtitle", "S"],
+  ["Split Subtitle at Playhead / Midpoint", "S"],
   ["Merge Subtitle With Next", "X"],
   ["Delete Selected Subtitle", "Del / ⌫"],
   ["Insert New Subtitle Line", "I"],
