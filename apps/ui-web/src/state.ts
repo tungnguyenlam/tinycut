@@ -31,6 +31,7 @@ import {
 import {
   defaultLightweightModels,
   capitalizeTranscriptSegments,
+  collectUnarmedSpokenPii,
   countFillersInText,
   dedupeTranscriptSegments,
   deleteTranscriptSegment,
@@ -64,6 +65,7 @@ import {
   createDefaultStudioSettings,
   getExportFormatInfo,
   normalizeStudioSettings,
+  spokenPiiOptionsFromSettings,
   type ExportFormat,
   type ExportFormatInfo,
   type StudioSettings,
@@ -1092,6 +1094,37 @@ export function createStudioState() {
   }
 
   /**
+   * Arms the audio censorship marker (beep or silent mute at export) on every
+   * subtitle line that still speaks PII aloud but is not armed yet — the one-click
+   * "Beep all" chip and the command palette. Detection can flag sensitive lines
+   * long after transcription (a detector enabled in Settings, a missed line marked
+   * by hand), and pressing `B` row by row does not scale; this arms the whole
+   * transcript in a single undoable step and leaves already-armed lines untouched.
+   */
+  function armAllSpokenPii(): void {
+    const pending = collectUnarmedSpokenPii(
+      transcript().segments,
+      spokenPiiOverrides(),
+      Array.from(beepedSegments()),
+      spokenPiiOptionsFromSettings(settings())
+    );
+    if (pending.length === 0) {
+      notify("info", "Every spoken PII line is already armed for redaction");
+      return;
+    }
+    pushUndo();
+    const armed = new Set(beepedSegments());
+    for (const id of pending) armed.add(id);
+    setBeepedSegments(armed);
+    notify(
+      "success",
+      `Armed audio ${audioRedactMode()} censorship on ${pending.length} spoken PII ${
+        pending.length === 1 ? "line" : "lines"
+      } — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
    * Moves a subtitle line up or down past its neighbour (Alt+↑ / Alt+↓ and the
    * command palette). The line keeps its selection; the transcript stays sorted
    * because the whole line swaps with the adjacent one.
@@ -1752,6 +1785,7 @@ export function createStudioState() {
     insertSubtitleCueAtPlayhead,
     toggleBeepForSegment,
     toggleBeepForSelectedSegment,
+    armAllSpokenPii,
     moveSegmentById,
     copySelectedSegmentText,
     focusSubtitleFilter,

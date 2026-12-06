@@ -270,6 +270,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "arm-all-spoken-pii",
+      title: "Arm audio redaction on all spoken PII lines",
+      keywords: "beep all mute all censor redact pii spoken audio bleep every line privacy arm one click",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.armAllSpokenPii();
+      },
+    },
+    {
       id: "nudge-subtitle-earlier",
       title: "Nudge selected subtitle earlier (1 frame)",
       keywords: "nudge retime shift earlier left timing sync subtitle",

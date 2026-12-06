@@ -12,6 +12,7 @@ import type { TranscriptSegment } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import {
   SPOKEN_PII_CATEGORIES,
+  collectUnarmedSpokenPii,
   computeSubtitleCps,
   computeThreeWayDiff,
   countConsecutiveDuplicateLines,
@@ -394,6 +395,16 @@ export const SubtitlesInspector: Component = () => {
         (s) =>
           resolveSpokenPii(s.id, s.text, state.spokenPiiOverrides(), piiOpts())
             .kind !== null
+      ).length
+  );
+  // Sensitive lines still speaking aloud — the "Beep all" one-click redaction.
+  const unarmedPiiCount = createMemo(
+    () =>
+      collectUnarmedSpokenPii(
+        segments(),
+        state.spokenPiiOverrides(),
+        Array.from(state.beepedSegments()),
+        piiOpts()
       ).length
   );
   const [newPiiCategory, setNewPiiCategory] = createSignal<string>(
@@ -873,6 +884,18 @@ export const SubtitlesInspector: Component = () => {
             }}
           >
             {state.audioRedactMode() === "beep" ? "Beep 1kHz" : "Mute"}
+          </button>
+        </Show>
+
+        <Show when={unarmedPiiCount() > 0}>
+          <button aria-label="Arm audio redaction on every subtitle line that still speaks PII in one undoable step"
+            class="tc-filter-btn tc-filter-btn--warn"
+            title={`Some spoken PII lines still play the real audio — arm the ${
+              state.audioRedactMode() === "beep" ? "1 kHz beep" : "silent mute"
+            } censorship on all of them at once in one undoable step`}
+            onClick={() => state.armAllSpokenPii()}
+          >
+            {state.audioRedactMode() === "beep" ? "Beep all" : "Mute all"} ({unarmedPiiCount()})
           </button>
         </Show>
       </div>

@@ -1744,6 +1744,35 @@ export function toggleSpokenPiiMarker(
 }
 
 /**
+ * Lists the subtitle lines that still speak PII aloud: every segment carrying a
+ * Spoken PII label (machine detected or manually flagged) whose audio redaction
+ * is not armed yet, in transcript order. Detection surfaces sensitive lines long
+ * after transcription (a detector flipped on in Settings, a missed line flagged
+ * by hand), and arming them one `B` press per row does not scale — this feeds the
+ * one-click "Beep all" affordance in the Subtitles inspector and command palette.
+ *
+ * Dismissed false positives (`override === null`) never appear, and the returned
+ * array is always a fresh copy: the caller owns the merge into its armed set.
+ */
+export function collectUnarmedSpokenPii(
+  segments: readonly TranscriptSegment[],
+  overrides: Record<string, string | null>,
+  beepedIds: readonly string[],
+  options?: SpokenPiiDetectOptions
+): string[] {
+  const armed = new Set(beepedIds);
+  const pending: string[] = [];
+  for (const seg of segments) {
+    if (armed.has(seg.id)) continue;
+    if (resolveSpokenPii(seg.id, seg.text, overrides, options).kind === null) {
+      continue;
+    }
+    pending.push(seg.id);
+  }
+  return pending;
+}
+
+/**
  * Client-side mirror of `tinycut_sync_client::scrub_pii` used for browser preview mode
  * and UI transparency previews. Rust backend always runs `scrub_pii` independently.
  */

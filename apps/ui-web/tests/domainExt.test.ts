@@ -5,6 +5,7 @@ import {
   advancePlayheadMs,
   clampSeekMs,
   pageSeekMs,
+  collectUnarmedSpokenPii,
   computeFollowScrollLeft,
   computeSubtitleCps,
   computeThreeWayDiff,
@@ -304,6 +305,59 @@ test("toggleSpokenPiiMarker arms and disarms the censorship marker per segment",
   const input = ["seg-a"];
   toggleSpokenPiiMarker(input, "seg-b");
   assert.deepEqual(input, ["seg-a"]);
+});
+
+test("collectUnarmedSpokenPii lists only the sensitive lines still playing real audio", () => {
+  const seg = (id: string, text: string): TranscriptSegment => ({
+    id,
+    start_ms: 0,
+    end_ms: 1000,
+    raw_asr: text,
+    llm_draft: null,
+    text,
+    speaker: null,
+    words: [],
+  });
+  const segments = [
+    seg("a", "Call me at 0901 234 567"),
+    seg("b", "gửi mail alice@tinycut.dev"),
+    seg("c", "Meet me at 742 Evergreen Terrace"),
+    seg("d", "and the price is 12 dong"),
+  ];
+
+  // Nothing armed yet: only machine-detected lines are pending, in transcript order.
+  assert.deepEqual(collectUnarmedSpokenPii(segments, {}, []), ["a", "b"]);
+
+  // Already-armed lines drop out, so the pending count shrinks as the user works.
+  assert.deepEqual(collectUnarmedSpokenPii(segments, {}, ["a"]), ["b"]);
+  assert.deepEqual(collectUnarmedSpokenPii(segments, {}, ["a", "b"]), []);
+  assert.deepEqual(collectUnarmedSpokenPii(segments, {}, ["a", "a"]), ["b"]);
+
+  // Dismissing a false positive removes the line; a manual flag adds a missed one.
+  assert.deepEqual(collectUnarmedSpokenPii(segments, { a: null }, []), ["b"]);
+  assert.deepEqual(
+    collectUnarmedSpokenPii(segments, { c: "Address / Name" }, []),
+    ["a", "b", "c"]
+  );
+
+  // Detector settings are honoured: an off detector hides its line, but a manual
+  // flag on that same line still counts.
+  assert.deepEqual(
+    collectUnarmedSpokenPii(segments, {}, [], { email: false }),
+    ["a"]
+  );
+  assert.deepEqual(
+    collectUnarmedSpokenPii(segments, { b: "Email" }, [], { email: false }),
+    ["a", "b"]
+  );
+
+  // The armed input list is never mutated.
+  const armed = ["a"];
+  collectUnarmedSpokenPii(segments, {}, armed);
+  assert.deepEqual(armed, ["a"]);
+
+  // An empty transcript is a no-op.
+  assert.deepEqual(collectUnarmedSpokenPii([], {}, []), []);
 });
 
 test("scrubPiiLocal redacts emails, URLs, API keys, and spaced phone numbers", () => {
