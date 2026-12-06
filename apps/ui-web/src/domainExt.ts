@@ -2079,6 +2079,33 @@ export function prepareExportTranscript(
   };
 }
 
+/** Characters that Windows, macOS, and Linux filesystems treat as unsafe inside a filename. */
+const FILENAME_UNSAFE_RE = /[\\/:*?"<>|\u0000-\u001f]/g;
+
+/** Longest title segment kept when sanitizing an export filename (bytes on disk allow ~255 per segment). */
+export const MAX_FILE_TITLE_CHARS = 100;
+
+/**
+ * Sanitizes a project title for use inside export filenames (subtitles, redacted video,
+ * alpha mask, smart cut). Replaces OS-reserved characters and control characters with
+ * `-`, collapses runs of dashes (including whitespace-flanked ones), trims leading/trailing
+ * dots, spaces, and dashes, caps the length, and falls back to `untitled` when nothing
+ * survives — so titles like `vlog: day 1/2 "final"` never break save paths or downloads.
+ */
+export function sanitizeFileTitle(title: string): string {
+  const cleaned = title
+    .replace(FILENAME_UNSAFE_RE, "-")
+    .replace(/\s*-\s*/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[\s.\-]+/, "")
+    .replace(/[\s.\-]+$/, "");
+  const capped =
+    cleaned.length > MAX_FILE_TITLE_CHARS
+      ? cleaned.slice(0, MAX_FILE_TITLE_CHARS).replace(/[\s.\-]+$/, "")
+      : cleaned;
+  return capped.length > 0 ? capped : "untitled";
+}
+
 /** Converts `#RRGGBB` / `#RGB` to ASS `&HAABBGGRR`, falling back to opaque black. */
 export function hexToAssColor(raw: string): string {
   const hex = raw

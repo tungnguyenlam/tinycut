@@ -16,6 +16,7 @@ import {
   prepareExportTranscript,
   remapTranscriptForCuts,
   renderExportLocal,
+  sanitizeFileTitle,
 } from "../domainExt";
 import { useFocusTrap } from "../focus";
 import {
@@ -50,17 +51,19 @@ export const ExportDrawer: Component = () => {
 
   const fmtInfo = () => getExportFormatInfo(state.exportFormat());
   const baseDir = () => defaultOutputDir(state.project().media.path, state.isDemoMedia());
+  // Sanitize the title so reserved characters (`/`, `:`, quotes…) never break save paths or downloads.
+  const fileTitle = () => sanitizeFileTitle(state.project().title);
   const [savePath, setSavePath] = createSignal(
-    joinDir(baseDir(), `${state.project().title}.${fmtInfo().extension}`)
+    joinDir(baseDir(), `${fileTitle()}.${fmtInfo().extension}`)
   );
   const [videoOutPath, setVideoOutPath] = createSignal(
-    joinDir(baseDir(), `${state.project().title}_redacted.mp4`)
+    joinDir(baseDir(), `${fileTitle()}_redacted.mp4`)
   );
   const [alphaOutPath, setAlphaOutPath] = createSignal(
-    joinDir(baseDir(), `${state.project().title}_mask_alpha.mov`)
+    joinDir(baseDir(), `${fileTitle()}_mask_alpha.mov`)
   );
   const [smartCutOutPath, setSmartCutOutPath] = createSignal(
-    joinDir(baseDir(), `${state.project().title}_smartcut.mp4`)
+    joinDir(baseDir(), `${fileTitle()}_smartcut.mp4`)
   );
   const [exportingVideo, setExportingVideo] = createSignal(false);
   const [exportingAlpha, setExportingAlpha] = createSignal(false);
@@ -73,7 +76,7 @@ export const ExportDrawer: Component = () => {
     if (key !== lastSubKey) {
       lastSubKey = key;
       setSavePath(
-        joinDir(baseDir(), `${state.project().title}.${fmtInfo().extension}`)
+        joinDir(baseDir(), `${fileTitle()}.${fmtInfo().extension}`)
       );
     }
   });
@@ -85,7 +88,7 @@ export const ExportDrawer: Component = () => {
     if (pid !== lastProjId) {
       lastProjId = pid;
       const dir = baseDir();
-      const title = state.project().title;
+      const title = fileTitle();
       setVideoOutPath(joinDir(dir, `${title}_redacted.mp4`));
       setAlphaOutPath(joinDir(dir, `${title}_mask_alpha.mov`));
       setSmartCutOutPath(joinDir(dir, `${title}_smartcut.mp4`));
@@ -223,7 +226,7 @@ export const ExportDrawer: Component = () => {
 
   async function onSave(): Promise<void> {
     const targetPath = savePath().trim();
-    const fname = `${state.project().title}.${fmtInfo().extension}`;
+    const fname = `${fileTitle()}.${fmtInfo().extension}`;
     const fallbackText = previewText();
     const cutsToApply =
       state.exportApplyCuts() && hasEnabledCuts() ? state.cutSpans() : null;
@@ -789,7 +792,7 @@ export const ExportDrawer: Component = () => {
                   class="tc-btn"
                   onClick={() =>
                     void onPickSave(
-                      `${state.project().title}.${fmtInfo().extension}`,
+                      `${fileTitle()}.${fmtInfo().extension}`,
                       fmtInfo().extension,
                       setSavePath
                     )
@@ -864,7 +867,7 @@ export const ExportDrawer: Component = () => {
                       class="tc-btn"
                       onClick={() =>
                         void onPickSave(
-                          `${state.project().title}_redacted.mp4`,
+                          `${fileTitle()}_redacted.mp4`,
                           "mp4",
                           setVideoOutPath
                         )
@@ -940,7 +943,7 @@ export const ExportDrawer: Component = () => {
                       class="tc-btn"
                       onClick={() =>
                         void onPickSave(
-                          `${state.project().title}_mask_alpha.mov`,
+                          `${fileTitle()}_mask_alpha.mov`,
                           "mov",
                           setAlphaOutPath
                         )
@@ -994,7 +997,7 @@ export const ExportDrawer: Component = () => {
                         class="tc-btn"
                         onClick={() =>
                           void onPickSave(
-                            `${state.project().title}_smartcut.mp4`,
+                            `${fileTitle()}_smartcut.mp4`,
                             "mp4",
                             setSmartCutOutPath
                           )

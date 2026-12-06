@@ -45,12 +45,14 @@ import {
   resolveSegmentPreview,
   resolveZoomReset,
   resolveSpokenPii,
+  sanitizeFileTitle,
   scrubPiiLocal,
   shiftAllTranscriptTimes,
   shiftTranscriptSegment,
   stepFrameSeek,
   stepMatchCursor,
   trimTranscriptSegmentEdge,
+  MAX_FILE_TITLE_CHARS,
   MIN_SUBTITLE_TRIM_DURATION_MS,
   TIMELINE_HEADER_WIDTH_PX,
   toggleSpokenPiiMarker,
@@ -410,6 +412,34 @@ test("normalizeStudioSettings clamps numeric bounds, validates enums, and preser
   assert.equal(piiOpts.enabled, true);
   assert.equal(piiOpts.phone, false);
   assert.equal(piiOpts.email, true);
+});
+
+test("sanitizeFileTitle neutralizes reserved filename characters and pathological titles", () => {
+  // Passes ordinary titles through untouched.
+  assert.equal(sanitizeFileTitle("My Vlog Ep 3"), "My Vlog Ep 3");
+  assert.equal(sanitizeFileTitle("e2e-test_final"), "e2e-test_final");
+  // Windows/macOS reserved characters and control characters become dashes.
+  assert.equal(
+    sanitizeFileTitle('vlog: day 1/2 "final" <cut|*?>'),
+    "vlog-day 1-2-final-cut"
+  );
+  assert.equal(sanitizeFileTitle("tab\there\u0000nul"), "tab-here-nul");
+  // Backslashes (Windows paths) are replaced, not treated as separators.
+  assert.equal(sanitizeFileTitle("C:\\Users\\me\\video"), "C-Users-me-video");
+  // Surrounding dots, spaces, and dashes are trimmed; dash runs collapse.
+  assert.equal(sanitizeFileTitle("  ...weird name... "), "weird name");
+  assert.equal(sanitizeFileTitle("--a - - b--"), "a-b");
+  // Titles that sanitize to nothing fall back to a safe default.
+  assert.equal(sanitizeFileTitle("///"), "untitled");
+  assert.equal(sanitizeFileTitle("   "), "untitled");
+  assert.equal(sanitizeFileTitle(""), "untitled");
+  assert.equal(sanitizeFileTitle(":*?"), "untitled");
+  // Overlong titles are capped without leaving a trailing dash or space.
+  const long = sanitizeFileTitle(`${"x".repeat(MAX_FILE_TITLE_CHARS + 40)} tail`);
+  assert.equal(long.length, MAX_FILE_TITLE_CHARS);
+  assert.ok(!/[-. ]$/.test(long));
+  // Capping never strips the whole title down to the fallback.
+  assert.ok(long.startsWith("xxx"));
 });
 
 test("hexToAssColor converts RGB(A) hex into ASS BGR format with fallback", () => {
