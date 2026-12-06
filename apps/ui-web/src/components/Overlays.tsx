@@ -147,6 +147,7 @@ const SHORTCUTS: [string, string][] = [
   ["Delete Selected Subtitle", "Del / ⌫"],
   ["Nudge Subtitle ∓1 Frame", ", / ."],
   ["Nudge Subtitle ∓1s", "⇧, / ⇧."],
+  ["Trim Subtitle In / Out to Playhead", "[ / ]"],
   ["Duplicate Selected Subtitle", "Ctrl/⌘+D"],
   ["Copy Selected Subtitle Text", "C"],
   ["Beep / Censor Selected Subtitle", "B"],

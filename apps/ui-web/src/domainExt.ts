@@ -534,6 +534,82 @@ export function shiftTranscriptSegment(
 }
 
 // ============================================================================
+// Subtitle Edge Trim at Playhead (`[` / `]` shortcuts)
+// ============================================================================
+
+/** Which edge of a subtitle cue the playhead trims (`[` = in, `]` = out). */
+export type SubtitleTrimEdge = "in" | "out";
+
+export interface TrimSubtitleToPlayheadResult {
+  /** The trimmed segment (the original is never mutated). */
+  segment: TranscriptSegment;
+  /** False when the edge already sits at the playhead (or is pinned there). */
+  changed: boolean;
+  /** True when the playhead overshot and the trim stopped at the minimum cue length. */
+  clamped: boolean;
+}
+
+/**
+ * Minimum cue duration kept after an edge trim, so `[` / `]` can never collapse
+ * a subtitle line to zero (or negative) length.
+ */
+export const MIN_SUBTITLE_TRIM_DURATION_MS = 100;
+
+/**
+ * Trims the selected edge of a subtitle line to the playhead — the classic NLE
+ * "Set In / Set Out" move: park the playhead where the speech starts and press
+ * `[` to pull the cue's in-point onto it (or `]` at the spoken end for the
+ * out-point). The playhead never overshoots `minDurationMs` from the opposite
+ * edge (`clamped` reports that), and word timings are re-clamped inside the
+ * new cue window so downstream reading-speed and beep logic stay consistent.
+ */
+export function trimTranscriptSegmentEdge(
+  seg: TranscriptSegment,
+  playheadMs: number,
+  edge: SubtitleTrimEdge,
+  minDurationMs: number = MIN_SUBTITLE_TRIM_DURATION_MS
+): TrimSubtitleToPlayheadResult {
+  const minMs = Math.max(1, Math.floor(minDurationMs));
+  const ms = Math.max(0, Math.floor(playheadMs));
+  let start = seg.start_ms;
+  let end = seg.end_ms;
+  let clamped = false;
+  if (edge === "in") {
+    const floorMs = seg.end_ms - minMs;
+    clamped = ms > floorMs;
+    start = Math.max(0, Math.min(ms, floorMs));
+  } else {
+    const ceilMs = seg.start_ms + minMs;
+    clamped = ms < ceilMs;
+    end = Math.max(ceilMs, ms);
+  }
+  const nextStart = start;
+  const nextEnd = Math.max(nextStart + 1, end);
+  const changed = nextStart !== seg.start_ms || nextEnd !== seg.end_ms;
+  const clampWord = (v: number): number =>
+    Math.min(nextEnd, Math.max(nextStart, v));
+  return {
+    segment: changed
+      ? {
+          ...seg,
+          start_ms: nextStart,
+          end_ms: nextEnd,
+          words: seg.words.map((w) => {
+            const wStart = clampWord(w.start_ms);
+            return {
+              ...w,
+              start_ms: wStart,
+              end_ms: Math.max(wStart, clampWord(w.end_ms)),
+            };
+          }),
+        }
+      : { ...seg },
+    changed,
+    clamped,
+  };
+}
+
+// ============================================================================
 // Global Subtitle Retime (sync-offset correction)
 // ============================================================================
 

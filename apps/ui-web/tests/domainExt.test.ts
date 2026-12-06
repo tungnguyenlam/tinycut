@@ -39,6 +39,8 @@ import {
   shiftTranscriptSegment,
   stepFrameSeek,
   stepMatchCursor,
+  trimTranscriptSegmentEdge,
+  MIN_SUBTITLE_TRIM_DURATION_MS,
   TIMELINE_HEADER_WIDTH_PX,
   toggleSpokenPiiMarker,
 } from "../src/domainExt.ts";
@@ -1513,6 +1515,80 @@ test("shiftTranscriptSegment nudges line and word timings while preserving durat
   assert.deepEqual(same, seg);
   assert.notEqual(same.words, seg.words);
   assert.equal(seg.start_ms, 5_000);
+});
+
+test("trimTranscriptSegmentEdge trims subtitle in/out points to the playhead", () => {
+  const seg = {
+    id: "s1",
+    start_ms: 5_000,
+    end_ms: 7_000,
+    raw_asr: "hello world",
+    llm_draft: null,
+    text: "hello world",
+    speaker: "Host",
+    words: [
+      { word: "hello", start_ms: 5_000, end_ms: 5_800, confidence: 0.9 },
+      { word: "world", start_ms: 6_000, end_ms: 7_000, confidence: 0.8 },
+    ],
+  };
+
+  // `[` pulls the in-point onto the playhead; word timings clamp inside the cue.
+  const trimmedIn = trimTranscriptSegmentEdge(seg, 5_400, "in");
+  assert.equal(trimmedIn.changed, true);
+  assert.equal(trimmedIn.clamped, false);
+  assert.equal(trimmedIn.segment.start_ms, 5_400);
+  assert.equal(trimmedIn.segment.end_ms, 7_000);
+  assert.deepEqual(
+    trimmedIn.segment.words.map((w) => [w.start_ms, w.end_ms]),
+    [
+      [5_400, 5_800],
+      [6_000, 7_000],
+    ]
+  );
+
+  // `]` pushes the out-point onto the playhead.
+  const trimmedOut = trimTranscriptSegmentEdge(seg, 6_300, "out");
+  assert.equal(trimmedOut.changed, true);
+  assert.equal(trimmedOut.segment.end_ms, 6_300);
+  assert.equal(trimmedOut.segment.start_ms, 5_000);
+  // The trailing word is cut back inside the new cue window.
+  assert.deepEqual(
+    trimmedOut.segment.words.map((w) => [w.start_ms, w.end_ms]),
+    [
+      [5_000, 5_800],
+      [6_000, 6_300],
+    ]
+  );
+
+  // Trimming onto the exact current edge is a no-op (not reported as changed).
+  const noop = trimTranscriptSegmentEdge(seg, 5_000, "in");
+  assert.equal(noop.changed, false);
+  assert.equal(noop.segment.start_ms, 5_000);
+
+  // The playhead can never collapse the cue below the minimum duration.
+  const overshootIn = trimTranscriptSegmentEdge(seg, 6_980, "in");
+  assert.equal(overshootIn.changed, true);
+  assert.equal(overshootIn.clamped, true);
+  assert.equal(
+    overshootIn.segment.start_ms,
+    seg.end_ms - MIN_SUBTITLE_TRIM_DURATION_MS
+  );
+  const overshootOut = trimTranscriptSegmentEdge(seg, 5_010, "out");
+  assert.equal(overshootOut.clamped, true);
+  assert.equal(
+    overshootOut.segment.end_ms,
+    seg.start_ms + MIN_SUBTITLE_TRIM_DURATION_MS
+  );
+
+  // A tiny cue stays non-zero-length even when the floor would go negative.
+  const tiny = { ...seg, start_ms: 0, end_ms: 50 };
+  const tinyTrim = trimTranscriptSegmentEdge(tiny, 0, "in");
+  assert.equal(tinyTrim.segment.start_ms, 0);
+  assert.ok(tinyTrim.segment.end_ms >= tinyTrim.segment.start_ms + 1);
+
+  // The source segment is never mutated.
+  assert.equal(seg.start_ms, 5_000);
+  assert.equal(seg.end_ms, 7_000);
 });
 
 test("shiftAllTranscriptTimes shifts every line uniformly and clamps at t=0", () => {

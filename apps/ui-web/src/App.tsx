@@ -24,6 +24,7 @@ import {
   shiftTranscriptSegment,
   splitTranscriptSegment,
   stepFrameSeek,
+  trimTranscriptSegmentEdge,
 } from "./domainExt";
 import { CommandPalette } from "./components/CommandPalette";
 import { ExportDrawer } from "./components/ExportDrawer";
@@ -483,6 +484,50 @@ const StudioWorkspace: Component = () => {
           return { ...tr, segments: nextList };
         });
         state.notify("info", "Merged with next segment (X) — Ctrl/⌘+Z to undo");
+      } else if (key === "[" || key === "]") {
+        // NLE-style edge trim: `[` sets the cue in-point and `]` sets the
+        // out-point at the playhead (Set In / Set Out for subtitle lines).
+        const selId = state.selectedSegmentId();
+        if (!selId) {
+          state.notify("info", "Select a subtitle line first ([ / ] trims it at the playhead)");
+          return;
+        }
+        const segs = state.transcript().segments;
+        const idx = segs.findIndex((s) => s.id === selId);
+        const cur = idx >= 0 ? segs[idx] : undefined;
+        if (!cur) {
+          state.notify("info", "Select a subtitle line first ([ / ] trims it at the playhead)");
+          return;
+        }
+        evt.preventDefault();
+        const edge = key === "[" ? "in" : "out";
+        const dur = Math.max(1, state.project().media.duration_ms);
+        const result = trimTranscriptSegmentEdge(
+          cur,
+          clampSeekMs(state.currentMs(), dur),
+          edge
+        );
+        if (!result.changed) {
+          state.notify(
+            "info",
+            edge === "in"
+              ? `In-point is already at the playhead (min cue length keeps it pinned)`
+              : `Out-point is already at the playhead (min cue length keeps it pinned)`
+          );
+          return;
+        }
+        state.pushUndo();
+        state.setTranscript((tr) => {
+          const nextList = [...tr.segments];
+          const at = nextList.findIndex((s) => s.id === cur.id);
+          if (at < 0) return tr;
+          nextList[at] = result.segment;
+          return { ...tr, segments: nextList };
+        });
+        state.notify(
+          "info",
+          `Set subtitle ${edge === "in" ? "in" : "out"}-point to playhead (${key})${result.clamped ? " (clamped to min cue length)" : ""} — Ctrl/⌘+Z to undo`
+        );
       } else if (evt.code === "Comma" || evt.code === "Period") {
         // Nudge the selected subtitle line's timing: ∓1 frame by default,
         // ∓1 second with Shift held (NLE-style retiming).
