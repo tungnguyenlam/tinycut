@@ -2587,7 +2587,9 @@ export function renderExportLocal(
     case "json": {
       // JSON export (parity with Rust `export_json`): pretty-printed
       // `{version, locale, cues}` document; chronological order, empty cues
-      // skipped, zero-length ends bumped by 1 ms.
+      // skipped, zero-length ends bumped by 1 ms. Each cue also carries its
+      // ASR word-level timestamps verbatim (`words`, empty when none), so
+      // pipelines can round-trip word timings without re-running ASR.
       const cues = transcript.segments
         .map((seg) => ({
           start_ms: seg.start_ms,
@@ -2599,6 +2601,12 @@ export function renderExportLocal(
             .map((l) => l.trim())
             .filter((l) => l.length > 0)
             .join("\n"),
+          words: (seg.words ?? []).map((w) => ({
+            word: w.word,
+            start_ms: w.start_ms,
+            end_ms: w.end_ms,
+            confidence: w.confidence,
+          })),
         }))
         .filter((c) => c.text.length > 0)
         .sort(
@@ -2626,6 +2634,7 @@ export function renderExportLocal(
             end_timecode: fmtJsonTs(end),
             speaker: c.speaker,
             text: c.text,
+            words: c.words,
           };
         }),
       };

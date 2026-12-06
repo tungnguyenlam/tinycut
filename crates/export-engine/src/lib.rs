@@ -1,7 +1,7 @@
 use std::path::Path;
 use tinycut_core_domain::{
     BlurStyle, MediaRef, NormalizedBox, RedactionKeyframe, RedactionKind, RedactionTrack,
-    ShieldConfig, SubtitleStyle, Transcript,
+    ShieldConfig, SubtitleStyle, Transcript, WordTiming,
 };
 
 fn format_srt_timestamp(ms: u64) -> String {
@@ -372,12 +372,15 @@ pub fn export_csv(transcript: &Transcript) -> String {
 /// Emits `{ "version": 1, "locale": …, "cues": [ … ] }` where each cue carries
 /// the same fields as [`export_csv`] rows: `index`, `start_ms`, `end_ms`,
 /// human-readable `start_timecode`/`end_timecode` (`HH:MM:SS.mmm`), trimmed
-/// `speaker`, and `text`. Like [`export_srt`], cues are emitted in
+/// `speaker`, `text`, plus a `words` array of the cue's ASR word-level
+/// timestamps (`word`, `start_ms`, `end_ms`, `confidence`, verbatim; empty
+/// when the backend produced none). Like [`export_srt`], cues are emitted in
 /// chronological order (stable by start time), empty cues are skipped, and
 /// zero-length cue ends are bumped by 1 ms. Useful for pipeline scripting and
 /// for round-tripping subtitles into other tools.
 pub fn export_json(transcript: &Transcript) -> String {
-    let mut cues: Vec<(u64, u64, Vec<String>, String)> = Vec::new();
+    type JsonCue = (u64, u64, Vec<String>, String, Vec<WordTiming>);
+    let mut cues: Vec<JsonCue> = Vec::new();
     for seg in &transcript.segments {
         let normalized = seg.text.replace("\r\n", "\n").replace('\r', "\n");
         let lines: Vec<String> = normalized
@@ -395,15 +398,21 @@ pub fn export_json(transcript: &Transcript) -> String {
             .map(str::trim)
             .unwrap_or_default()
             .to_string();
-        cues.push((seg.start_ms, seg.end_ms, lines, speaker));
+        cues.push((
+            seg.start_ms,
+            seg.end_ms,
+            lines,
+            speaker,
+            seg.words.clone(),
+        ));
     }
     // `sort_by_key` is stable, so equal start times keep their original order.
-    cues.sort_by_key(|(start, end, _, _)| (*start, *end));
+    cues.sort_by_key(|(start, end, _, _, _)| (*start, *end));
 
     let cue_json: Vec<serde_json::Value> = cues
         .iter()
         .enumerate()
-        .map(|(cue_idx, (start_ms, end_ms, lines, speaker))| {
+        .map(|(cue_idx, (start_ms, end_ms, lines, speaker, words))| {
             let end_ms = (*end_ms).max(start_ms.saturating_add(1));
             serde_json::json!({
                 "index": cue_idx + 1,
@@ -413,6 +422,15 @@ pub fn export_json(transcript: &Transcript) -> String {
                 "end_timecode": format_vtt_timestamp(end_ms),
                 "speaker": speaker,
                 "text": lines.join("\n"),
+                "words": words
+                    .iter()
+                    .map(|w| serde_json::json!({
+                        "word": w.word,
+                        "start_ms": w.start_ms,
+                        "end_ms": w.end_ms,
+                        "confidence": w.confidence,
+                    }))
+                    .collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -1342,10 +1360,50 @@ mod tests {
                 "end_timecode": "00:00:04.500",
                 "speaker": "Host",
                 "text": "Hôm nay mình trên tay con MacBook & Air.",
+                "words": [],
             })
         );
         // Pretty-printed with a trailing newline for scripts & diffs.
         assert!(json.ends_with("}\n"));
+    }
+
+    #[test]
+    fn json_export_carries_word_level_timestamps() {
+        let mut tr = sample_transcript();
+        tr.segments[0].words = vec![
+            WordTiming {
+                word: "Hôm".into(),
+                start_ms: 1_250,
+                end_ms: 1_500,
+                confidence: 0.98,
+            },
+            WordTiming {
+                word: "nay".into(),
+                start_ms: 1_500,
+                end_ms: 1_750,
+                confidence: 0.95,
+            },
+        ];
+        let json = export_json(&tr);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let words = value["cues"][0]["words"]
+            .as_array()
+            .expect("words array");
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0]["word"], serde_json::json!("Hôm"));
+        assert_eq!(words[0]["start_ms"], serde_json::json!(1250));
+        assert_eq!(words[0]["end_ms"], serde_json::json!(1500));
+        // `confidence` is an f32: compare numerically with a tolerance since
+        // the printed decimal may re-parse one ulp away from the f32 cast.
+        let confidence = words[0]["confidence"].as_f64().expect("confidence");
+        assert!((confidence - f64::from(0.98_f32)).abs() < 1e-6);
+        assert_eq!(words[1]["word"], serde_json::json!("nay"));
+        // A cue whose backend produced no word timings still gets an empty
+        // array so consumers can rely on the key always being present.
+        tr.segments[0].words = vec![];
+        let json = export_json(&tr);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(value["cues"][0]["words"], serde_json::json!([]));
     }
 
     #[test]

@@ -1061,7 +1061,11 @@ test("renderExportLocal json emits versioned cues, sorts chronologically, guards
         llm_draft: null,
         text: "Main \"quoted\" line",
         speaker: " Host ",
-        words: [],
+        words: [
+          { word: "Main", start_ms: 1250, end_ms: 1600, confidence: 0.99 },
+          { word: "\"quoted\"", start_ms: 1600, end_ms: 2100, confidence: 0.97 },
+          { word: "line", start_ms: 2100, end_ms: 2500, confidence: 0.95 },
+        ],
       },
       {
         id: "s2",
@@ -1106,7 +1110,8 @@ test("renderExportLocal json emits versioned cues, sorts chronologically, guards
   const json = renderExportLocal(transcript as never, media as never, "json");
   // Parity with Rust `export_json`: pretty-printed, trailing newline,
   // chronological order, empty cue skipped, zero-length end bumped by 1 ms,
-  // speaker trimmed, embedded newlines collapsed to LF.
+  // speaker trimmed, embedded newlines collapsed to LF, and word-level
+  // timestamps passed through verbatim (empty array when the cue has none).
   const expected = {
     version: 1,
     locale: "en-US",
@@ -1119,6 +1124,7 @@ test("renderExportLocal json emits versioned cues, sorts chronologically, guards
         end_timecode: "00:00:01.000",
         speaker: "",
         text: "Intro\nline",
+        words: [],
       },
       {
         index: 2,
@@ -1128,6 +1134,16 @@ test("renderExportLocal json emits versioned cues, sorts chronologically, guards
         end_timecode: "00:00:04.500",
         speaker: "Host",
         text: "Main \"quoted\" line",
+        words: [
+          { word: "Main", start_ms: 1250, end_ms: 1600, confidence: 0.99 },
+          {
+            word: "\"quoted\"",
+            start_ms: 1600,
+            end_ms: 2100,
+            confidence: 0.97,
+          },
+          { word: "line", start_ms: 2100, end_ms: 2500, confidence: 0.95 },
+        ],
       },
       {
         index: 3,
@@ -1137,6 +1153,7 @@ test("renderExportLocal json emits versioned cues, sorts chronologically, guards
         end_timecode: "00:00:05.001",
         speaker: "",
         text: "Zero-length cue",
+        words: [],
       },
     ],
   };
