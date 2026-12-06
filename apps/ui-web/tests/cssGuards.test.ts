@@ -82,3 +82,26 @@ test("timeline subtitle cue labels truncate with a visible ellipsis", () => {
     "timeline cue text must be wrapped in the truncating span",
   );
 });
+
+test("timeline reveals the playhead after a discrete seek", () => {
+  // Regression guard: playback follow only runs while `state.playing()`, so a
+  // paused seek (clicking a cue or subtitle row, arrow-key transport, a palette
+  // jump) used to leave the playhead scrolled off-screen under the headers.
+  // The reveal must be keyed off `seekNonce` — the signal `seekMs` bumps — and
+  // must stay suppressed while the canvas is being drag-scrubbed.
+  assert.match(
+    timelineSrc,
+    /computeSeekRevealScrollLeft\(\s*body\.scrollLeft,\s*body\.clientWidth,\s*contentX,?\s*\)/,
+    "timeline must resolve the seek reveal against the scroll body",
+  );
+  assert.match(
+    timelineSrc,
+    /state\.seekNonce\(\)/,
+    "timeline must react to seekNonce so paused seeks reveal the playhead",
+  );
+  assert.match(
+    timelineSrc,
+    /if \(dragging\) return;/,
+    "seek reveal must not fight an in-progress drag scrub",
+  );
+});

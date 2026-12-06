@@ -264,6 +264,44 @@ export function computeFollowScrollLeft(
   return Math.abs(next - scrollLeft) < 0.5 ? null : next;
 }
 
+/**
+ * One-shot "reveal the playhead" scrolling for a discrete seek.
+ *
+ * `computeFollowScrollLeft` eases the viewport forward in ~60% strides so long
+ * playback never stutters, which is the wrong shape for a jump: clicking a cue
+ * ten minutes in should not crawl across the timeline. This resolves the scroll
+ * in a single step — the minimum movement that brings `contentX` back inside
+ * the visible band `[scrollLeft + leftInsetPx, scrollLeft + clientWidth - rightMarginPx]`:
+ *
+ * - Playhead already inside the band: `null` (no scroll, no jitter).
+ * - Scrolled off the left (under the sticky headers): align just past them.
+ * - Past the right edge: align to the right-margin boundary.
+ *
+ * Returns `null` when no scroll is needed, otherwise the next `scrollLeft`
+ * (always clamped to >= 0).
+ */
+export function computeSeekRevealScrollLeft(
+  scrollLeft: number,
+  clientWidth: number,
+  contentX: number,
+  leftInsetPx: number = TIMELINE_HEADER_WIDTH_PX,
+  rightMarginPx: number = 80
+): number | null {
+  if (!Number.isFinite(clientWidth) || clientWidth <= leftInsetPx + 1) return null;
+  if (!Number.isFinite(scrollLeft) || !Number.isFinite(contentX)) return null;
+  const margin = Math.max(0, Math.min(rightMarginPx, clientWidth - leftInsetPx - 1));
+  const bandStart = scrollLeft + leftInsetPx;
+  const bandEnd = scrollLeft + clientWidth - margin;
+  let next = scrollLeft;
+  if (contentX < bandStart) {
+    next = contentX - leftInsetPx;
+  } else if (contentX > bandEnd) {
+    next = contentX - (clientWidth - margin);
+  }
+  next = Math.max(0, next);
+  return Math.abs(next - scrollLeft) < 0.5 ? null : next;
+}
+
 // ============================================================================
 // Aspect-Ratio-Aware Video Content Rect (object-fit: contain geometry)
 // ============================================================================

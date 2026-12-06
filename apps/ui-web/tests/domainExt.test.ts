@@ -8,6 +8,7 @@ import {
   collectUnarmedSpokenPii,
   collectArmedSpokenPii,
   computeFollowScrollLeft,
+  computeSeekRevealScrollLeft,
   computeSubtitleCps,
   computeThreeWayDiff,
   computeVideoContentRect,
@@ -2635,6 +2636,50 @@ test("computeFollowScrollLeft keeps the playhead in the visible band during play
   assert.equal(computeFollowScrollLeft(0, clientWidth, 600), null);
   const wideMargin = computeFollowScrollLeft(0, clientWidth, 600, header, 240);
   assert.ok(wideMargin !== null && wideMargin > 0);
+});
+
+test("computeSeekRevealScrollLeft jumps a discrete seek straight to the playhead", () => {
+  const header = TIMELINE_HEADER_WIDTH_PX; // 156
+  const clientWidth = 800;
+  // Comfortable band is [scrollLeft + 156, scrollLeft + 720].
+
+  // Playhead already inside the band (including exactly on either edge): the
+  // seek must not move the viewport at all.
+  assert.equal(computeSeekRevealScrollLeft(0, clientWidth, header + 300), null);
+  assert.equal(computeSeekRevealScrollLeft(0, clientWidth, header), null);
+  assert.equal(computeSeekRevealScrollLeft(0, clientWidth, clientWidth - 80), null);
+
+  // A jump far down the timeline resolves in ONE minimal step, landing the
+  // playhead exactly on the right-margin boundary — not the ~60% stride
+  // playback follow uses, which would need many ticks to arrive.
+  const farX = header + 5_000;
+  const revealed = computeSeekRevealScrollLeft(0, clientWidth, farX);
+  assert.equal(revealed, farX - (clientWidth - 80));
+  assert.equal(computeFollowScrollLeft(0, clientWidth, farX), 386);
+  assert.ok(revealed !== null && revealed > 386);
+  // One application is enough: the playhead now sits inside the band.
+  if (revealed !== null) {
+    const screenX = farX - revealed;
+    assert.ok(screenX >= header && screenX <= clientWidth - 80);
+  }
+
+  // Playhead scrolled off under the sticky headers realigns just past them,
+  // and clamps at 0 for content near the timeline start.
+  assert.equal(computeSeekRevealScrollLeft(500, clientWidth, header + 100), 100);
+  assert.equal(computeSeekRevealScrollLeft(500, clientWidth, 20), 0);
+
+  // A sub-pixel overshoot is not worth scrolling for.
+  assert.equal(computeSeekRevealScrollLeft(0, clientWidth, clientWidth - 80 + 0.4), null);
+
+  // Degenerate viewports (collapsed / hidden timeline) never scroll.
+  assert.equal(computeSeekRevealScrollLeft(0, 120, 500), null);
+  assert.equal(computeSeekRevealScrollLeft(0, Number.NaN, 500), null);
+  assert.equal(computeSeekRevealScrollLeft(Number.NaN, clientWidth, 500), null);
+
+  // A custom right margin narrows the band: 600px is comfortable by default
+  // (boundary 720) but needs a reveal once the margin pushes it to 560.
+  assert.equal(computeSeekRevealScrollLeft(0, clientWidth, 600), null);
+  assert.equal(computeSeekRevealScrollLeft(0, clientWidth, 600, header, 240), 40);
 });
 
 test("resolveEscapeStep prioritizes overlays, drawing, and typing over deselect", () => {

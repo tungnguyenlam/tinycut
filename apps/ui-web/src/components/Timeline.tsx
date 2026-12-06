@@ -10,6 +10,7 @@ import type {
 import { commands, isTauriRuntime } from "../bridge";
 import {
   computeFollowScrollLeft,
+  computeSeekRevealScrollLeft,
   dragTranscriptSegment,
   formatSegTime,
   frameToMs,
@@ -516,6 +517,29 @@ export const Timeline: Component = () => {
     if (Date.now() - lastManualScrollAt < 1_500) return;
     const contentX = TIMELINE_HEADER_WIDTH_PX + playheadPx();
     const next = computeFollowScrollLeft(
+      body.scrollLeft,
+      body.clientWidth,
+      contentX
+    );
+    if (next !== null) body.scrollLeft = next;
+  });
+
+  // Seek reveal: clicking a cue, a subtitle row, arrow-key transport, or a
+  // palette jump moves the playhead in a single step, and playback follow does
+  // not run while paused — so without this the playhead (and the cue you just
+  // picked) stays off-screen. Unlike playback follow, which eases forward in
+  // ~60% strides, a discrete seek resolves the scroll in one jump. Suppressed
+  // while drag-scrubbing the canvas, where scrolling would fight the pointer.
+  let lastRevealNonce = state.seekNonce();
+  createEffect(() => {
+    const nonce = state.seekNonce();
+    if (nonce === lastRevealNonce) return;
+    lastRevealNonce = nonce;
+    if (dragging) return;
+    const body = bodyEl;
+    if (!body) return;
+    const contentX = TIMELINE_HEADER_WIDTH_PX + playheadPx();
+    const next = computeSeekRevealScrollLeft(
       body.scrollLeft,
       body.clientWidth,
       contentX
