@@ -252,7 +252,7 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       title: "Copy selected subtitle text",
       keywords: "clipboard copy caption line text subtitle",
       section: "Edit",
-      hint: "C",
+      hint: "C / ⌘C",
       run: () => {
         state.closeOverlays();
         void state.copySelectedSegmentText();

@@ -20,6 +20,7 @@ import {
   clampSeekMs,
   mergeTranscriptSegments,
   pageSeekMs,
+  resolveCmdCopyShortcut,
   resolveEscapeStep,
   resolveZoomReset,
   shiftTranscriptSegment,
@@ -361,6 +362,23 @@ const StudioWorkspace: Component = () => {
           evt.preventDefault();
           if (evt.shiftKey) state.redo();
           else state.undo();
+          return;
+        }
+        if (lower === "c") {
+          // ⌘C / Ctrl+C parity with the single-key C shortcut: copy the
+          // selected subtitle line, while a live text selection or active
+          // text editing keeps the platform's native copy behavior.
+          const hasTextSelection =
+            (window.getSelection()?.toString().length ?? 0) > 0;
+          const decision = resolveCmdCopyShortcut({
+            editing,
+            hasTextSelection,
+            hasSelectedSegment: state.selectedSegmentId() !== null,
+          });
+          if (decision === "copy-selected") {
+            evt.preventDefault();
+            void state.copySelectedSegmentText();
+          }
           return;
         }
       }

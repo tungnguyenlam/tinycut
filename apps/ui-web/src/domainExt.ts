@@ -122,6 +122,30 @@ export function resolveEscapeStep(input: {
   return "ignore";
 }
 
+/** Outcome of the Ctrl/⌘+C shortcut resolution for the subtitle editor. */
+export type CmdCopyDecision = "copy-selected" | "native";
+
+/**
+ * Resolves whether Ctrl/⌘+C should copy the selected subtitle line (parity
+ * with the single-key `C` shortcut) or leave the key to the platform's native
+ * copy behavior.
+ *
+ * Native copy wins while the user is editing text or has an active text
+ * selection (e.g. selected inside the export preview code box); otherwise, with
+ * a subtitle line selected, the shortcut copies that line's text. With nothing
+ * selected the key stays native so the browser/OS keeps full control.
+ */
+export function resolveCmdCopyShortcut(input: {
+  editing: boolean;
+  hasTextSelection: boolean;
+  hasSelectedSegment: boolean;
+}): CmdCopyDecision {
+  if (input.editing) return "native";
+  if (input.hasTextSelection) return "native";
+  if (input.hasSelectedSegment) return "copy-selected";
+  return "native";
+}
+
 /**
  * Frame-accurate relative seek for ←/→ NLE transport shortcuts.
  * Snaps the current position to its frame boundary, moves `frames` frames

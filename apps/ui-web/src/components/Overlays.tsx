@@ -151,7 +151,7 @@ const SHORTCUTS: [string, string][] = [
   ["Nudge Subtitle ∓1s", "⇧, / ⇧."],
   ["Trim Subtitle In / Out to Playhead", "[ / ]"],
   ["Duplicate Selected Subtitle", "Ctrl/⌘+D"],
-  ["Copy Selected Subtitle Text", "C"],
+  ["Copy Selected Subtitle Text", "C / ⌘C"],
   ["Beep / Censor Selected Subtitle", "B"],
   ["Fullscreen Preview", "F"],
   ["Search Subtitles", "⌘F"],

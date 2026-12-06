@@ -993,7 +993,7 @@ export function createStudioState() {
       ? transcript().segments.find((s) => s.id === selId)
       : undefined;
     if (!seg) {
-      notify("info", "Select a subtitle line first (C copies it)");
+      notify("info", "Select a subtitle line first (C / ⌘C copies it)");
       return;
     }
     try {

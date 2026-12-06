@@ -38,6 +38,7 @@ import {
   RECOMMENDED_MAX_LINE_CHARS,
   remapTranscriptForCuts,
   resolveCpsTooFast,
+  resolveCmdCopyShortcut,
   resolveEscapeStep,
   resizeSegmentToReadingSpeed,
   resolveLineTooLong,
@@ -2525,5 +2526,37 @@ test("resolveEscapeStep prioritizes overlays, drawing, and typing over deselect"
   assert.equal(
     resolveEscapeStep({ ...idle, hasSelection: false }),
     "ignore"
+  );
+});
+
+test("resolveCmdCopyShortcut copies the selected line only when native copy yields", () => {
+  const idle = {
+    editing: false,
+    hasTextSelection: false,
+    hasSelectedSegment: true,
+  };
+
+  // Idle state with a selected subtitle line: ⌘C/Ctrl+C copies that line
+  // (parity with the single-key C shortcut).
+  assert.equal(resolveCmdCopyShortcut(idle), "copy-selected");
+
+  // While typing in a field the key belongs to the field (native copy of the
+  // field's selection), never to the subtitle line.
+  assert.equal(
+    resolveCmdCopyShortcut({ ...idle, editing: true }),
+    "native"
+  );
+
+  // A live text selection anywhere on the page (e.g. the export preview code
+  // box) keeps the platform's native copy even with a subtitle line selected.
+  assert.equal(
+    resolveCmdCopyShortcut({ ...idle, hasTextSelection: true }),
+    "native"
+  );
+
+  // With nothing selected the shortcut is a no-op that leaves the key native.
+  assert.equal(
+    resolveCmdCopyShortcut({ ...idle, hasSelectedSegment: false }),
+    "native"
   );
 });
