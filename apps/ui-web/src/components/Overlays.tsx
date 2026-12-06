@@ -154,6 +154,7 @@ const SHORTCUTS: [string, string][] = [
   ["Beep / Censor Selected Subtitle", "B"],
   ["Search Subtitles", "⌘F"],
   ["Next / Prev Search Match", "Enter / ⇧Enter in search"],
+  ["Clear Subtitle Search", "Esc in search"],
   ["Toggle Inline Diff", "D"],
   ["Toggle Blur Masks", "M"],
   ["Whitelist Selected Face", "W"],

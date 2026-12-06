@@ -305,6 +305,7 @@ export const SubtitlesInspector: Component = () => {
   const state = useStudio();
 
   let undoPushedForSegId: string | null = null;
+  let searchInputEl: HTMLInputElement | undefined;
 
   const segments = () => state.transcript().segments;
   const busy = () => state.busyJob() !== null;
@@ -520,6 +521,12 @@ export const SubtitlesInspector: Component = () => {
   const [matchIdx, setMatchIdx] = createSignal(-1);
   createEffect(on(filterQ, () => setMatchIdx(-1)));
 
+  /** Browser-style search affordance: clear the query and keep focus in the box. */
+  function clearSubtitleSearch(): void {
+    state.setSubFilter("");
+    requestAnimationFrame(() => searchInputEl?.focus());
+  }
+
   /** Selects + seeks to the next/previous filtered line containing the query. */
   function jumpToMatch(direction: 1 | -1): void {
     if (!filterQ()) return;
@@ -639,8 +646,20 @@ export const SubtitlesInspector: Component = () => {
             value={state.subFilter()}
             onFocus={() => state.setEditingText(true)}
             onBlur={() => state.setEditingText(false)}
+            ref={(el) => (searchInputEl = el)}
             onInput={(e) => state.setSubFilter(e.currentTarget.value)}
             onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                // While the query is non-empty, Esc clears the search (and does
+                // not close sheets). On an empty query the global Esc handler
+                // closes overlays as usual.
+                if (state.subFilter().length > 0) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  clearSubtitleSearch();
+                }
+                return;
+              }
               if (e.key !== "Enter" || e.isComposing) return;
               e.preventDefault();
               jumpToMatch(e.shiftKey ? -1 : 1);
@@ -669,6 +688,16 @@ export const SubtitlesInspector: Component = () => {
               onClick={() => jumpToMatch(1)}
             >
               <IconChevronDown />
+            </button>
+          </Show>
+          <Show when={state.subFilter().length > 0}>
+            <button
+              class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+              aria-label="Clear subtitle search (Esc)"
+              title="Clear search (Esc)"
+              onClick={clearSubtitleSearch}
+            >
+              <IconClose />
             </button>
           </Show>
         </div>
