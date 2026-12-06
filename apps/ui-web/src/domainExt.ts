@@ -45,6 +45,25 @@ export function formatSegTime(ms: number): string {
   return `${pad2(mins)}:${pad2(secs)}.${pad3(millis)}`;
 }
 
+/** Transport timecode display style: SMPTE frames (`HH:MM:SS:FF`) or wall clock (`HH:MM:SS.mmm`). */
+export type TransportTimecodeFormat = "smpte" | "clock";
+
+/**
+ * Formats a transport timecode for the Stage readout in the user's chosen
+ * style. `smpte` delegates to [`formatSmpte`] (frame-snapped `HH:MM:SS:FF`);
+ * `clock` delegates to [`formatSegTime`] (millisecond `MM:SS.mmm`, or
+ * `HH:MM:SS.mmm` past an hour). Clamps negatives to zero.
+ */
+export function formatTransportTimecode(
+  ms: number,
+  fps: number,
+  format: TransportTimecodeFormat
+): string {
+  return format === "clock"
+    ? formatSegTime(ms)
+    : formatSmpte(ms, fps);
+}
+
 export function msToFrame(ms: number, fps: number): number {
   return Math.floor((Math.max(0, ms) / 1000) * Math.max(1, fps));
 }

@@ -22,6 +22,7 @@ import {
   detectSpokenPii,
   duplicateTranscriptSegment,
   findSearchMatches,
+  formatTransportTimecode,
   hexToAssColor,
   insertSubtitleCueAtMs,
   interpolateTrackAt,
@@ -1129,6 +1130,21 @@ test("normalizeStudioSettings sanitizes persisted subtitle styles", () => {
   assert.equal(normalized.subtitleStyle.outlineWidth, 0);
   assert.equal(normalized.subtitleStyle.shadow, 16);
   assert.equal(normalized.subtitleStyle.marginV, 1080);
+});
+
+test("formatTransportTimecode flips the Stage readout between SMPTE and wall clock", () => {
+  // SMPTE style counts frames at the project fps.
+  assert.equal(formatTransportTimecode(0, 30, "smpte"), "00:00:00:00");
+  assert.equal(formatTransportTimecode(1_000, 30, "smpte"), "00:00:01:00");
+  assert.equal(formatTransportTimecode(65_000, 25, "smpte"), "00:01:05:00");
+  assert.equal(formatTransportTimecode(3_661_500, 24, "smpte"), "01:01:01:12");
+  // Wall-clock style shows milliseconds (and hours past one hour).
+  assert.equal(formatTransportTimecode(0, 30, "clock"), "00:00.000");
+  assert.equal(formatTransportTimecode(65_250, 30, "clock"), "01:05.250");
+  assert.equal(formatTransportTimecode(3_661_500, 30, "clock"), "01:01:01.500");
+  // Negatives clamp to zero in both styles.
+  assert.equal(formatTransportTimecode(-500, 30, "smpte"), "00:00:00:00");
+  assert.equal(formatTransportTimecode(-500, 30, "clock"), "00:00.000");
 });
 
 test("clampSeekMs and stepFrameSeek drive NLE arrow-key transport", () => {

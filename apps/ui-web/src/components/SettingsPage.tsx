@@ -678,6 +678,16 @@ export const SettingsPage: Component = () => {
                     onToggle={(v) => state.updateSettings({ showStatusBar: v })}
                   />
 
+                  <SwitchRow
+                    title="SMPTE timecode display"
+                    desc="Show transport timecode as SMPTE frames (HH:MM:SS:FF) instead of wall clock (HH:MM:SS.mmm) — you can also click the timecode readout to flip it"
+                    checked={s().transportTimecodeSmpte}
+                    keywords="timecode smpte frames clock transport readout"
+                    onToggle={(v) =>
+                      state.updateSettings({ transportTimecodeSmpte: v })
+                    }
+                  />
+
                   <Show when={matchesQuery("Keyboard Shortcuts reference")}>
                     <div class="tc-form-row">
                       <div class="tc-settings-row__info">

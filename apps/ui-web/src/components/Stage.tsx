@@ -16,11 +16,12 @@ import type {
 import { convertFileSrc } from "../bridge";
 import {
   computeVideoContentRect,
-  formatSmpte,
+  formatTransportTimecode,
   frameToMs,
   interpolateTrackAt,
   msToFrame,
   type InterpolatedBox,
+  type TransportTimecodeFormat,
   type VideoContentRect,
 } from "../domainExt";
 import { DEMO_MEDIA_PATH, useStudio } from "../state";
@@ -184,6 +185,10 @@ export const Stage: Component = () => {
   }
 
   const fps = () => Math.max(1, state.project().media.fps);
+  // Transport timecode display style — SMPTE frames by default, wall clock
+  // when toggled (click the readout or Settings › Interface).
+  const tcFormat = (): TransportTimecodeFormat =>
+    state.settings().transportTimecodeSmpte ? "smpte" : "clock";
   const currentFrame = () => msToFrame(state.currentMs(), fps());
   const totalFrames = () =>
     Math.max(1, msToFrame(state.project().media.duration_ms, fps()));
@@ -1367,11 +1372,36 @@ export const Stage: Component = () => {
           </div>
 
           <div class="tc-transport__tc tc-mono">
-            <span>{formatSmpte(state.currentMs(), fps())}</span>
-            <span class="tc-transport__tc-total">
-              {" "}
-              / {formatSmpte(state.project().media.duration_ms, fps())}
-            </span>
+            <button
+              class="tc-transport__tc-toggle"
+              aria-label={
+                tcFormat() === "smpte"
+                  ? "Switch timecode display to wall clock (HH:MM:SS.mmm)"
+                  : "Switch timecode display to SMPTE frames (HH:MM:SS:FF)"
+              }
+              title={
+                tcFormat() === "smpte"
+                  ? "SMPTE timecode (HH:MM:SS:FF) — click for wall clock"
+                  : "Wall clock (HH:MM:SS.mmm) — click for SMPTE frames"
+              }
+              onClick={() => {
+                const next = tcFormat() === "smpte" ? "clock" : "smpte";
+                state.updateSettings({ transportTimecodeSmpte: next === "smpte" });
+                state.notify(
+                  "info",
+                  next === "smpte"
+                    ? "Timecode display: SMPTE frames (HH:MM:SS:FF)"
+                    : "Timecode display: wall clock (HH:MM:SS.mmm)"
+                );
+              }}
+            >
+              <span>{formatTransportTimecode(state.currentMs(), fps(), tcFormat())}</span>
+              <span class="tc-transport__tc-total">
+                {" "}
+                /{" "}
+                {formatTransportTimecode(state.project().media.duration_ms, fps(), tcFormat())}
+              </span>
+            </button>
           </div>
 
           <div class="tc-transport__group tc-transport__group--end">

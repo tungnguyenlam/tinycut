@@ -108,6 +108,7 @@ export interface StudioSettings {
   showTrackActionPill: boolean;
   stageHudMode: StageHudMode;
   autoFollowPlayhead: boolean;
+  transportTimecodeSmpte: boolean;
   defaultShowDiffs: boolean;
   defaultShowMasks: boolean;
   defaultShowZeroLeakMargin: boolean;
@@ -266,6 +267,7 @@ export function createDefaultStudioSettings(): StudioSettings {
     showTrackActionPill: true,
     stageHudMode: "hover",
     autoFollowPlayhead: true,
+    transportTimecodeSmpte: true,
     defaultShowDiffs: true,
     defaultShowMasks: true,
     defaultShowZeroLeakMargin: true,
@@ -431,6 +433,10 @@ export function normalizeStudioSettings(raw: unknown): StudioSettings {
     showTrackActionPill: asBool(obj.showTrackActionPill, d.showTrackActionPill),
     stageHudMode: asStageHudMode(obj.stageHudMode, d.stageHudMode),
     autoFollowPlayhead: asBool(obj.autoFollowPlayhead, d.autoFollowPlayhead),
+    transportTimecodeSmpte: asBool(
+      obj.transportTimecodeSmpte,
+      d.transportTimecodeSmpte
+    ),
     defaultShowDiffs: asBool(obj.defaultShowDiffs, d.defaultShowDiffs),
     defaultShowMasks: asBool(obj.defaultShowMasks, d.defaultShowMasks),
     defaultShowZeroLeakMargin: asBool(obj.defaultShowZeroLeakMargin, d.defaultShowZeroLeakMargin),

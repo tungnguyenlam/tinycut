@@ -1317,6 +1317,28 @@ textarea:focus-visible {
   color: var(--stage-fg-2);
 }
 
+/* Click-to-toggle timecode readout (SMPTE frames ⇄ wall clock) */
+.tc-transport__tc-toggle {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 2px 6px;
+  margin: 0;
+  border-radius: var(--r-sm, 4px);
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.tc-transport__tc-toggle:hover {
+  background: color-mix(in srgb, var(--stage-fg-1) 10%, transparent);
+}
+
+.tc-transport__tc-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .tc-transport__rate {
   height: var(--h-sm);
   padding: 0 8px;
