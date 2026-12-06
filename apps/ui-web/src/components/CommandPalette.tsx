@@ -405,6 +405,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "strip-subtitle-fillers",
+      title: "Strip speech filler words (uh, um, er)",
+      keywords: "filler filler word uh um er hm strip remove clean spoken pause transcript subtitle fix",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.stripFillerWords();
+      },
+    },
+    {
       id: "undo",
       title: "Undo last edit",
       keywords: "revert rollback history",

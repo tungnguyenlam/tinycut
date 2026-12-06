@@ -31,6 +31,7 @@ import {
 import {
   defaultLightweightModels,
   capitalizeTranscriptSegments,
+  countFillersInText,
   dedupeTranscriptSegments,
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
@@ -40,6 +41,7 @@ import {
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
   resolveTooFastSubtitleDurations,
+  stripFillersText,
   toggleSpokenPiiMarker,
   resolveSegmentPreview,
   scrubPiiLocal,
@@ -844,6 +846,34 @@ export function createStudioState() {
     notify(
       "success",
       `Capitalized ${n} subtitle line${n === 1 ? "" : "s"} — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
+   * Strips speech filler words ("uh", "um", "er", plus regional packs as
+   * countries roll out) from every subtitle line in one undoable step — the
+   * inspector's "Clean fillers" button and the command palette. Lines are only
+   * replaced when they actually contain a filler, and empty results fall back
+   * to the original text so a cue never disappears entirely.
+   */
+  function stripFillerWords(): void {
+    const segs = transcript().segments;
+    const count = segs.reduce((acc, seg) => acc + countFillersInText(seg.text), 0);
+    if (count === 0) {
+      notify("info", "No filler words found in the transcript");
+      return;
+    }
+    pushUndo();
+    setTranscript((tr) => ({
+      ...tr,
+      segments: tr.segments.map((seg) => {
+        const stripped = stripFillersText(seg.text);
+        return stripped.trim().length === 0 ? seg : { ...seg, text: stripped };
+      }),
+    }));
+    notify(
+      "success",
+      `Cleaned ${count} filler word${count === 1 ? "" : "s"} — Ctrl/⌘+Z to undo`
     );
   }
 
@@ -1713,6 +1743,7 @@ export function createStudioState() {
     // Subtitle segment actions
     deleteSegmentById,
     dedupeSubtitleSegments,
+    stripFillerWords,
     resolveSubtitleOverlaps,
     fixTooFastSubtitleDurations,
     fixLongSubtitleLines,

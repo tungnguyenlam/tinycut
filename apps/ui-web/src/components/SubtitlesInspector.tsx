@@ -553,17 +553,7 @@ export const SubtitlesInspector: Component = () => {
   }
 
   function onCleanAllFillers(): void {
-    const count = totalFillers();
-    if (count === 0) return;
-    state.pushUndo();
-    state.setTranscript((tr) => ({
-      ...tr,
-      segments: tr.segments.map((seg) => ({
-        ...seg,
-        text: stripFillersText(seg.text),
-      })),
-    }));
-    state.notify("success", `Cleaned ${count} filler word(s)`);
+    state.stripFillerWords();
   }
 
   function onDedupeConsecutive(): void {
