@@ -1243,10 +1243,10 @@ export const SettingsPage: Component = () => {
 
                   <SwitchRow
                     title="Detect spoken phone numbers"
-                    desc="Flag VN/international mobile & landline sequences (e.g. 0901 234 567, +84…)"
+                    desc="Flag VN, US/Canada, UK, AU & NZ mobile and landline sequences (e.g. 0901 234 567, 415 555 0132, 07946 012345, +1/+44/+61/+84)"
                     checked={s().piiDetectPhone}
                     disabled={!s().enableSpokenPiiDetection}
-                    keywords="phone mobile number"
+                    keywords="phone mobile number us uk au nz nanp toll-free landline"
                     onToggle={(v) => state.updateSettings({ piiDetectPhone: v })}
                   />
 

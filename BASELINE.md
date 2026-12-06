@@ -34,7 +34,7 @@
 - **Flexible Export:** Fast GPU burn-in (Gaussian blur, pixelate, solid mask via `wgpu`) or non-destructive transparent alpha-mask overlay / keyframed XML for Premiere, Final Cut, and DaVinci Resolve.
 
 ### Pillar 3: Spoken PII Auto-Beep (Audio + Text Synergy)
-- Leverages word-level timestamps from the transcript to automatically flag spoken phone numbers, addresses, or sensitive names, allowing 1-click beep/mute redaction at exact timestamps — per line (`B`), or every still-unarmed flagged line at once ("Beep all"), with a one-click "Disarm all" reversal that un-arms every armed PII line in a single undoable step, so matches found after transcription do not need row-by-row arming.
+- Leverages word-level timestamps from the transcript to automatically flag spoken phone numbers, addresses, or sensitive names. Numeric detection covers Vietnamese trunk-prefixed numbers and the Phase-1 English shapes — NANP (US/Canada, incl. `1-800` toll-free), UK, AU & NZ mobile/landline, and `+1`/`+44`/`+61`/`+64`/`+84` dial-ins — while other 9+ digit spans (CCCD, bank, card) stay labeled `ID / Number`. Allows 1-click beep/mute redaction at exact timestamps — per line (`B`), or every still-unarmed flagged line at once ("Beep all"), with a one-click "Disarm all" reversal that un-arms every armed PII line in a single undoable step, so matches found after transcription do not need row-by-row arming.
 
 ---
 

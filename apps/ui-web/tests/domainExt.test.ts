@@ -490,6 +490,40 @@ test("detectSpokenPii and resolveSpokenPii honor master and per-category disable
   );
 });
 
+test("detectSpokenPii labels NANP, UK, AU/NZ, and international phone shapes as Phone #", () => {
+  // US / Canada (NANP): area code and exchange both start 2-9, incl. toll-free.
+  assert.equal(detectSpokenPii("call me at 415 555 0132 tomorrow"), "Phone #");
+  assert.equal(detectSpokenPii("dial (416) 555-0198 for support"), "Phone #");
+  assert.equal(detectSpokenPii("toll-free 1-800-555-0134"), "Phone #");
+  // International dial-in forms keep the country code in the spoken span.
+  assert.equal(detectSpokenPii("reach us +1 (415) 555-0132"), "Phone #");
+  assert.equal(detectSpokenPii("London office +44 20 7946 0123"), "Phone #");
+  assert.equal(detectSpokenPii("Sydney +61 412 345 678"), "Phone #");
+  // Trunk-prefixed national shapes outside VN.
+  assert.equal(detectSpokenPii("my mobile is 07946 012345"), "Phone #");
+  assert.equal(detectSpokenPii("landline 020 7946 0123"), "Phone #");
+  assert.equal(detectSpokenPii("aus mobile 0412 345 678"), "Phone #");
+
+  // Long identifiers that are not phone-shaped stay classified as ID / Number.
+  assert.equal(detectSpokenPii("my CCCD is 012345678912"), "ID / Number");
+  assert.equal(
+    detectSpokenPii("card 4111 1111 1111 1111 declined"),
+    "ID / Number"
+  );
+  // Unknown international codes are not guessed as phones.
+  assert.equal(detectSpokenPii("office +998 1234 5678 901"), "ID / Number");
+
+  // The phone toggle keeps governing the new shapes too.
+  assert.equal(detectSpokenPii("call 415 555 0132", { phone: false }), null);
+  assert.equal(
+    detectSpokenPii("call 415 555 0132", { phone: false, idNumber: true }),
+    null
+  );
+
+  // Scattered short numbers still never false-positive.
+  assert.equal(detectSpokenPii("shot 4 of 12 at 60fps in 2026"), null);
+});
+
 test("normalizeStudioSettings clamps numeric bounds, validates enums, and preserves defaults", () => {
   const defaults = createDefaultStudioSettings();
   assert.equal(defaults.autoSaveWorkspace, true);

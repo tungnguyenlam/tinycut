@@ -1647,7 +1647,7 @@ export function computeThreeWayDiff(
 }
 
 // ============================================================================
-// Spoken PII Detection (VN phone numbers, emails, API keys, CCCD)
+// Spoken PII Detection (phone numbers, emails, API keys, ID numbers)
 // ============================================================================
 
 export interface SpokenPiiDetectOptions {
@@ -1656,6 +1656,83 @@ export interface SpokenPiiDetectOptions {
   email?: boolean;
   apiKey?: boolean;
   idNumber?: boolean;
+}
+
+/**
+ * NANP subscriber numbers (US, Canada, and the other NANP countries): the
+ * `NXX-NXX-XXXX` shape where both the area code and the exchange start with
+ * 2-9. Matches `415 555 0132` and toll-free `800 555 0132`, but rejects
+ * trunk-prefixed identifiers such as `012 345 6789`.
+ */
+function isNanpNumber(national: string): boolean {
+  return /^[2-9]\d{2}[2-9]\d{6}$/.test(national);
+}
+
+/**
+ * Trunk-prefixed national numbers: a leading `0` STD code followed by 8-10
+ * digits. Covers the original Vietnamese pack (`09x`, `08x`, `03x`, `05x`,
+ * `07x`, `02x`) and the Phase-1 English rollout shapes — UK `07946 012345` /
+ * `020 7946 0123`, Australia `0412 345 678`, New Zealand `021 234 5678`.
+ * 12-digit identifiers (VN CCCD, long card numbers) stay out of this shape.
+ */
+function isTrunkPrefixedNumber(national: string): boolean {
+  return /^0[1-9]\d{7,9}$/.test(national);
+}
+
+/**
+ * International dialling prefixes TinyCut recognizes. A `+`-prefixed span with
+ * one of these codes is a phone number as soon as the digits left over look
+ * like a national significant number (8-10 digits), which keeps `+1 (415)
+ * 555-0132`, `+44 20 7946 0123`, `+61 412 345 678`, and `+84 90 123 4567`
+ * labeled `Phone #` instead of the vaguer `ID / Number`.
+ */
+const INTERNATIONAL_PHONE_CODES: readonly string[] = ["1", "44", "61", "64", "84"];
+
+/**
+ * Classifies one contiguous numeric span. `international` is true when the
+ * spoken span carried a leading `+`, so a known country code can be stripped
+ * before the national-shape tests run. Anything that is not a recognizable
+ * phone number falls back to `"id"` once it is long enough to be an identifier
+ * (CCCD, bank account, card number).
+ */
+function classifyNumericSpan(
+  digits: string,
+  international: boolean
+): "phone" | "id" {
+  if (digits.length < 9) {
+    return "id";
+  }
+  // Spoken exactly like a Vietnamese number: trunk `0` pack, or the `+84` code.
+  if (
+    digits.startsWith("09") ||
+    digits.startsWith("08") ||
+    digits.startsWith("03") ||
+    digits.startsWith("07") ||
+    digits.startsWith("05") ||
+    digits.startsWith("84")
+  ) {
+    return "phone";
+  }
+  if (international) {
+    const code = INTERNATIONAL_PHONE_CODES.find((c) => digits.startsWith(c));
+    if (code !== undefined) {
+      const rest = digits.slice(code.length);
+      if (rest.length >= 8 && rest.length <= 10) {
+        return "phone";
+      }
+      return "id";
+    }
+    return "id";
+  }
+  // NANP written with the country code but no `+` (toll-free `1-800-555-0134`).
+  const nanp =
+    digits.startsWith("1") && digits.length === 11
+      ? digits.slice(1)
+      : digits;
+  if (isNanpNumber(nanp) || isTrunkPrefixedNumber(digits)) {
+    return "phone";
+  }
+  return "id";
 }
 
 export function detectSpokenPii(
@@ -1683,23 +1760,18 @@ export function detectSpokenPii(
   const numericSpans = text.match(/\+?\d[\d\s.\-()]{7,}\d/g) ?? [];
   for (const span of numericSpans) {
     const digitsOnly = span.replace(/\D/g, "");
-    if (digitsOnly.length >= 9) {
-      const looksLikePhone =
-        digitsOnly.startsWith("09") ||
-        digitsOnly.startsWith("08") ||
-        digitsOnly.startsWith("03") ||
-        digitsOnly.startsWith("07") ||
-        digitsOnly.startsWith("05") ||
-        digitsOnly.startsWith("84");
-      if (looksLikePhone) {
-        if (options?.phone !== false) {
-          return "Phone #";
-        }
-        continue;
+    if (digitsOnly.length < 9) {
+      continue;
+    }
+    const international = span.trimStart().startsWith("+");
+    if (classifyNumericSpan(digitsOnly, international) === "phone") {
+      if (options?.phone !== false) {
+        return "Phone #";
       }
-      if (options?.idNumber !== false) {
-        return "ID / Number";
-      }
+      continue;
+    }
+    if (options?.idNumber !== false) {
+      return "ID / Number";
     }
   }
   return null;

@@ -1043,7 +1043,7 @@ export const SubtitlesInspector: Component = () => {
                             <Show when={piiKind() !== null}>
                               <span
                                 class="tc-dot-ind tc-dot-ind--pii"
-                                title="Spoken PII detected"
+                                title={`Spoken PII detected: ${piiKind()}`}
                               />
                             </Show>
                           }
