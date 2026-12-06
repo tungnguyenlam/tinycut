@@ -40,6 +40,7 @@ import {
   stepFrameSeek,
   stepMatchCursor,
   TIMELINE_HEADER_WIDTH_PX,
+  toggleSpokenPiiMarker,
 } from "../src/domainExt.ts";
 import type { Transcript, TranscriptSegment } from "../src/bindings.ts";
 import {
@@ -262,6 +263,30 @@ test("resolveSpokenPii supports dismissing false positives and adding missed PII
       source: "manual_added",
     }
   );
+});
+
+test("toggleSpokenPiiMarker arms and disarms the censorship marker per segment", () => {
+  // Arming an un-beeped segment adds its id and reports `added: true`.
+  const armed = toggleSpokenPiiMarker(["seg-a", "seg-b"], "seg-c");
+  assert.equal(armed.added, true);
+  assert.deepEqual([...armed.beepedIds].sort(), ["seg-a", "seg-b", "seg-c"]);
+
+  // Disarming removes the id and reports `added: false`.
+  const cleared = toggleSpokenPiiMarker(armed.beepedIds, "seg-a");
+  assert.equal(cleared.added, false);
+  assert.deepEqual([...cleared.beepedIds].sort(), ["seg-b", "seg-c"]);
+
+  // Empty state arms cleanly, and toggling never duplicates ids.
+  const fresh = toggleSpokenPiiMarker([], "seg-x");
+  assert.deepEqual(fresh, { beepedIds: ["seg-x"], added: true });
+  const again = toggleSpokenPiiMarker(["seg-x", "seg-x"], "seg-x");
+  assert.equal(again.added, false);
+  assert.deepEqual(again.beepedIds, []);
+
+  // The input array is never mutated.
+  const input = ["seg-a"];
+  toggleSpokenPiiMarker(input, "seg-b");
+  assert.deepEqual(input, ["seg-a"]);
 });
 
 test("scrubPiiLocal redacts emails, URLs, API keys, and spaced phone numbers", () => {

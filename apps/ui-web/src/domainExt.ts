@@ -1244,6 +1244,27 @@ export function resolveSpokenPii(
 }
 
 /**
+ * Toggles the spoken-PII audio censorship marker (beep/mute at export) for one
+ * segment: adds it when absent, removes it when present. Returns the new id
+ * list plus whether the marker was armed (`added: true`) or cleared.
+ */
+export function toggleSpokenPiiMarker(
+  beepedIds: readonly string[],
+  segmentId: string
+): { beepedIds: string[]; added: boolean } {
+  const next = new Set(beepedIds);
+  let added: boolean;
+  if (next.has(segmentId)) {
+    next.delete(segmentId);
+    added = false;
+  } else {
+    next.add(segmentId);
+    added = true;
+  }
+  return { beepedIds: Array.from(next), added };
+}
+
+/**
  * Client-side mirror of `tinycut_sync_client::scrub_pii` used for browser preview mode
  * and UI transparency previews. Rust backend always runs `scrub_pii` independently.
  */

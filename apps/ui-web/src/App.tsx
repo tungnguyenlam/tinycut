@@ -401,6 +401,10 @@ const StudioWorkspace: Component = () => {
             ? "Preview audio muted (V)"
             : "Preview audio on (V)"
         );
+      } else if (lower === "b") {
+        // Arm/disarm spoken-PII audio censorship on the selected line (BEEP, B).
+        evt.preventDefault();
+        state.toggleBeepForSelectedSegment();
       } else if (lower === "c") {
         // Copy the selected subtitle line text to the clipboard (COPY, C).
         evt.preventDefault();

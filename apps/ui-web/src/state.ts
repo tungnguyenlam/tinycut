@@ -37,6 +37,7 @@ import {
   frameToMs,
   moveTranscriptSegment,
   resolveOverlappingSubtitles,
+  toggleSpokenPiiMarker,
   resolveSegmentPreview,
   scrubPiiLocal,
   shiftAllTranscriptTimes,
@@ -948,6 +949,38 @@ export function createStudioState() {
   }
 
   /**
+   * Toggles the spoken-PII audio censorship marker (beep/mute at export) on a
+   * segment (B key, palette, inspector button). Undo-snapshotted so the armed
+   * redaction can be reverted with Ctrl/⌘+Z.
+   */
+  function toggleBeepForSegment(segmentId: string): void {
+    pushUndo();
+    const result = toggleSpokenPiiMarker(Array.from(beepedSegments()), segmentId);
+    setBeepedSegments(new Set(result.beepedIds));
+    if (result.added) {
+      notify(
+        "success",
+        `Armed audio ${audioRedactMode()} censorship for this line (B) — Ctrl/⌘+Z to undo`
+      );
+    } else {
+      notify("info", "Removed audio censorship marker (B) — Ctrl/⌘+Z to undo");
+    }
+  }
+
+  /**
+   * B-key entry point: toggles the censorship marker on the currently selected
+   * subtitle line, nudging the user to pick a line first.
+   */
+  function toggleBeepForSelectedSegment(): void {
+    const selId = selectedSegmentId();
+    if (!selId) {
+      notify("info", "Select a subtitle line first (B beeps it)");
+      return;
+    }
+    toggleBeepForSegment(selId);
+  }
+
+  /**
    * Moves a subtitle line up or down past its neighbour (Alt+↑ / Alt+↓ and the
    * command palette). The line keeps its selection; the transcript stays sorted
    * because the whole line swaps with the adjacent one.
@@ -1602,6 +1635,8 @@ export function createStudioState() {
     resolveSubtitleOverlaps,
     capitalizeSubtitleLines,
     duplicateSegmentById,
+    toggleBeepForSegment,
+    toggleBeepForSelectedSegment,
     moveSegmentById,
     copySelectedSegmentText,
     focusSubtitleFilter,

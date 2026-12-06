@@ -149,6 +149,7 @@ const SHORTCUTS: [string, string][] = [
   ["Nudge Subtitle ∓1s", "⇧, / ⇧."],
   ["Duplicate Selected Subtitle", "Ctrl/⌘+D"],
   ["Copy Selected Subtitle Text", "C"],
+  ["Beep / Censor Selected Subtitle", "B"],
   ["Search Subtitles", "⌘F"],
   ["Next / Prev Search Match", "Enter / ⇧Enter in search"],
   ["Toggle Inline Diff", "D"],

@@ -245,6 +245,17 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "toggle-subtitle-beep",
+      title: "Toggle audio beep/mute on selected subtitle",
+      keywords: "beep censor mute redact pii spoken audio bleep bleeped segment privacy",
+      section: "Edit",
+      hint: "B",
+      run: () => {
+        state.closeOverlays();
+        state.toggleBeepForSelectedSegment();
+      },
+    },
+    {
       id: "nudge-subtitle-earlier",
       title: "Nudge selected subtitle earlier (1 frame)",
       keywords: "nudge retime shift earlier left timing sync subtitle",
