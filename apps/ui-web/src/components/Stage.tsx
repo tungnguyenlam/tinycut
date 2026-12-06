@@ -500,12 +500,13 @@ export const Stage: Component = () => {
         const tagW = tm.width + 10;
         const tagH = 16;
         const tagY = y >= tagH + 4 ? y - tagH - 3 : y + 3;
+        const tagX = clamp(x, vr.x + 2, Math.max(vr.x + 2, vr.x + vr.w - tagW - 2));
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.roundRect(x, tagY, tagW, tagH, 4);
+        ctx.roundRect(tagX, tagY, tagW, tagH, 4);
         ctx.fill();
         ctx.fillStyle = track.kind === "face" && !track.whitelisted && !isRejected ? "#ffffff" : "#0b0d10";
-        ctx.fillText(tagText, x + 5, tagY + 11.5);
+        ctx.fillText(tagText, tagX + 5, tagY + 11.5);
         ctx.restore();
       }
     }
@@ -1282,11 +1283,20 @@ export const Stage: Component = () => {
               const pillPos = () => {
                 const dims = viewportDims();
                 const vr = getContentRect(dims.w, dims.h);
-                const cx = (vr.x + (p().x + p().w * 0.5) * vr.w) / Math.max(1, dims.w);
-                const by = (vr.y + (p().y + p().h) * vr.h) / Math.max(1, dims.h);
+                const halfPillPx = t().kind === "face" ? 128 : 76;
+                const cxPx = vr.x + (p().x + p().w * 0.5) * vr.w;
+                const clampedX =
+                  dims.w <= halfPillPx * 2 + 16
+                    ? dims.w * 0.5
+                    : clamp(cxPx, halfPillPx + 8, dims.w - halfPillPx - 8);
+                const byPx = clamp(
+                  vr.y + (p().y + p().h) * vr.h,
+                  8,
+                  Math.max(8, dims.h - 36)
+                );
                 return {
-                  left: `${(clamp(cx, 0.08, 0.92) * 100).toFixed(2)}%`,
-                  top: `${(clamp(by, 0.06, 0.92) * 100).toFixed(2)}%`,
+                  left: `${clampedX.toFixed(1)}px`,
+                  top: `${byPx.toFixed(1)}px`,
                 };
               };
               return (

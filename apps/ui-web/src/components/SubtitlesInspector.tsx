@@ -577,7 +577,7 @@ export const SubtitlesInspector: Component = () => {
           <span>Subtitles</span>
           <span class="tc-insp-header__count tc-mono">{segments().length}</span>
         </div>
-        <div class="tc-flex-row tc-gap-1">
+        <div class="tc-flex-row tc-gap-1 tc-insp-header__actions">
           <button aria-label="Toggle Manual Edit Mode to add missing subtitles/PII or dismiss false machine labels"
             class={
               state.subtitlesManualEdit()
@@ -1251,7 +1251,7 @@ export const SubtitlesInspector: Component = () => {
                             </Show>
                           </span>
 
-                          <div class="tc-flex-row tc-gap-1">
+                          <div class="tc-flex-row tc-gap-1 tc-insp-header__actions">
                             <Show when={piiInfo().source === "machine"}>
                               <button
                                 class="tc-btn tc-btn--danger tc-btn--sm"
