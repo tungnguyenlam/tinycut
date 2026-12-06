@@ -11,6 +11,7 @@ import {
   computeVideoContentRect,
   countConsecutiveDuplicateLines,
   countOverlappingSubtitles,
+  countTooFastSubtitles,
   capitalizeLineText,
   capitalizeTranscriptSegments,
   countCapitalizableLines,
@@ -31,6 +32,7 @@ import {
   resolveCpsTooFast,
   renderExportLocal,
   resolveOverlappingSubtitles,
+  resolveTooFastSubtitleDurations,
   resolveSegmentPreview,
   resolveZoomReset,
   resolveSpokenPii,
@@ -1772,6 +1774,93 @@ test("computeSubtitleCps and resolveCpsTooFast assess reading speed per line", (
   assert.equal(resolveCpsTooFast("a".repeat(18), 0, 1_000), true);
   // Custom thresholds are honored (CJK-style stricter 10 cps).
   assert.equal(resolveCpsTooFast("a".repeat(12), 0, 1_000, 10), true);
+});
+
+test("countTooFastSubtitles and resolveTooFastSubtitleDurations extend fast lines without overlaps", () => {
+  const seg = (id: string, start: number, end: number, text: string): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: `raw ${id}`,
+    llm_draft: null,
+    text,
+    speaker: null,
+    words: [],
+  });
+
+  // 68 chars in 2 s = 34 cps (too fast) with 6 s of breathing room.
+  const fastText = "a".repeat(68);
+  const segments = [
+    seg("b", 4_000, 6_000, "all good here"),
+    seg("a", 0, 2_000, fastText),
+    seg("c", 6_000, 8_000, "also fine"),
+  ];
+  assert.equal(countTooFastSubtitles(segments), 1);
+
+  const result = resolveTooFastSubtitleDurations(segments);
+  assert.equal(result.tooFastCount, 1);
+  assert.deepEqual(result.extendedIds, ["a"]);
+  // Safe duration = ceil(68 / 17 * 1000) = 4000 ms, so end stretches 2000 → 4000.
+  assert.equal(result.segments[1]?.end_ms, 4_000);
+  // Nothing else moves, input order is preserved, and input is never mutated.
+  assert.equal(result.segments[0], segments[0]);
+  assert.equal(result.segments[2], segments[2]);
+  assert.equal(segments[1]?.end_ms, 2_000);
+  // After the fix nothing reads too fast and no cue overlaps.
+  assert.equal(countTooFastSubtitles(result.segments), 0);
+  assert.equal(countOverlappingSubtitles(result.segments), 0);
+
+  // Cues packed back-to-back have no room: capped at the next start, still
+  // too fast → left untouched (and never shortened).
+  const packed = resolveTooFastSubtitleDurations([
+    seg("x", 0, 1_000, fastText),
+    seg("y", 1_000, 3_000, "next cue"),
+  ]);
+  assert.equal(packed.tooFastCount, 1);
+  assert.deepEqual(packed.extendedIds, []);
+  assert.equal(packed.segments[0]?.end_ms, 1_000);
+
+  // Partial room: a long line with only 1 s of gap is extended flush to the
+  // next cue's start — still flagged, but strictly easier to read, and no
+  // overlap is created. Re-running the fix is then a no-op.
+  const tight = resolveTooFastSubtitleDurations([
+    seg("p", 0, 500, fastText),
+    seg("q", 1_500, 3_000, "second"),
+  ]);
+  assert.equal(tight.tooFastCount, 1);
+  assert.deepEqual(tight.extendedIds, ["p"]);
+  assert.equal(tight.segments[0]?.end_ms, 1_500);
+  assert.equal(countOverlappingSubtitles(tight.segments), 0);
+  const tightAgain = resolveTooFastSubtitleDurations(tight.segments);
+  assert.deepEqual(tightAgain.extendedIds, []);
+
+  // Exactly-at-threshold lines are never touched (strictly greater only), and
+  // blank/degenerate cues are skipped.
+  const edge = resolveTooFastSubtitleDurations([
+    seg("e1", 0, 1_000, "a".repeat(17)),
+    seg("e2", 1_000, 1_000, ""),
+  ]);
+  assert.equal(edge.tooFastCount, 0);
+  assert.deepEqual(edge.extendedIds, []);
+  assert.deepEqual(edge.segments.map((s) => [s.id, s.start_ms, s.end_ms]), [
+    ["e1", 0, 1_000],
+    ["e2", 1_000, 1_000],
+  ]);
+
+  // Custom thresholds are honored.
+  const strict = resolveTooFastSubtitleDurations(
+    [seg("s", 0, 2_000, "a".repeat(30))], // 15 cps
+    10
+  );
+  assert.equal(strict.tooFastCount, 1);
+  // Safe duration = ceil(30 / 10 * 1000) = 3000 ms.
+  assert.equal(strict.segments[0]?.end_ms, 3_000);
+
+  // Empty input is a safe no-op.
+  const empty = resolveTooFastSubtitleDurations([]);
+  assert.deepEqual(empty.segments, []);
+  assert.deepEqual(empty.extendedIds, []);
+  assert.equal(empty.tooFastCount, 0);
 });
 
 test("resolveZoomReset clamps the configured default zoom into the slider range", () => {

@@ -942,6 +942,87 @@ export function resolveOverlappingSubtitles(
 }
 
 // ============================================================================
+// Reading Speed: Too-Fast Detection + One-Click Duration Extension
+// ============================================================================
+
+export interface ResolveTooFastDurationsResult {
+  /** All segments, original input order preserved, too-fast cues extended. */
+  segments: TranscriptSegment[];
+  /** Ids of segments whose `end_ms` changed, in input order. */
+  extendedIds: string[];
+  /** How many cues read above `thresholdCps` before the fix (badge count). */
+  tooFastCount: number;
+}
+
+/**
+ * Counts subtitle cues whose reading speed exceeds `thresholdCps` (default the
+ * recommended 17 cps) — powers the inspector's "Fast" toolbar badge. Degenerate
+ * timing or blank text never counts.
+ */
+export function countTooFastSubtitles(
+  segments: TranscriptSegment[],
+  thresholdCps: number = RECOMMENDED_MAX_CPS
+): number {
+  return segments.reduce(
+    (acc, seg) =>
+      acc + (resolveCpsTooFast(seg.text, seg.start_ms, seg.end_ms, thresholdCps) ? 1 : 0),
+    0
+  );
+}
+
+/**
+ * Extends too-fast subtitle cues in one undoable step: each cue reading above
+ * `thresholdCps` gets its `end_ms` stretched to the shortest duration that
+ * reads comfortably, capped at the next cue's start so no new overlap can
+ * appear. Cues with no breathing room (the next cue already starts at or
+ * before the cue's current end) are left untouched, and a cue is never
+ * shortened.
+ * Starts, text, ids, and the input array are never mutated; segments come
+ * back in their original input order.
+ */
+export function resolveTooFastSubtitleDurations(
+  segments: TranscriptSegment[],
+  thresholdCps: number = RECOMMENDED_MAX_CPS
+): ResolveTooFastDurationsResult {
+  const ordered = [...segments].sort(
+    (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+  );
+  const newEnds = new Map<string, number>();
+  let tooFastCount = 0;
+  for (let i = 0; i < ordered.length; i++) {
+    const cur = ordered[i];
+    if (!cur) continue;
+    if (!resolveCpsTooFast(cur.text, cur.start_ms, cur.end_ms, thresholdCps)) continue;
+    tooFastCount++;
+    const readable = cur.text.trim().replace(/\s+/g, " ").length;
+    const safeDurationMs = Math.ceil((readable / thresholdCps) * 1000);
+    let candidateEnd = cur.start_ms + safeDurationMs;
+    // Never spill into the next cue's start, so extensions can't create overlaps.
+    const nextStart = ordered[i + 1]?.start_ms;
+    if (nextStart !== undefined) candidateEnd = Math.min(candidateEnd, nextStart);
+    const currentEnd = newEnds.get(cur.id) ?? cur.end_ms;
+    // No room to grow (the next cue already starts at/before this cue's end)
+    // — leave the cue for a manual reword/retime. When the safe duration
+    // exceeds the gap, extending flush to the next start is still a strict
+    // improvement (shorter flash) and re-running this fix is then a no-op.
+    if (candidateEnd <= currentEnd) continue;
+    newEnds.set(cur.id, candidateEnd);
+  }
+  const result: TranscriptSegment[] = [];
+  const extendedIds: string[] = [];
+  for (const seg of segments) {
+    const newEnd = newEnds.get(seg.id);
+    if (newEnd !== undefined && newEnd !== seg.end_ms) {
+      extendedIds.push(seg.id);
+      result.push({ ...seg, end_ms: newEnd });
+    } else {
+      result.push(seg);
+    }
+  }
+  return { segments: result, extendedIds, tooFastCount };
+}
+
+// ============================================================================
 // Subtitle Search: Match Ranges + Next/Prev Match Navigation
 // ============================================================================
 

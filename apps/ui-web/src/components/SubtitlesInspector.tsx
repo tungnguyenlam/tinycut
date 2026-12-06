@@ -18,6 +18,7 @@ import {
   countFillersInText,
   countCapitalizableLines,
   countOverlappingSubtitles,
+  countTooFastSubtitles,
   findSearchMatches,
   formatSegTime,
   mergeTranscriptSegments,
@@ -318,6 +319,8 @@ export const SubtitlesInspector: Component = () => {
   const capCount = createMemo(() => countCapitalizableLines(segments()));
   // Cues whose time windows collide (a player would double-render or drop lines).
   const overlapCount = createMemo(() => countOverlappingSubtitles(segments()));
+  // Cues that flash by faster than the recommended comfortable reading speed.
+  const tooFastCount = createMemo(() => countTooFastSubtitles(segments()));
   const piiOpts = createMemo(() => spokenPiiOptionsFromSettings(state.settings()));
   const piiCount = createMemo(
     () =>
@@ -720,6 +723,16 @@ export const SubtitlesInspector: Component = () => {
             onClick={() => state.resolveSubtitleOverlaps()}
           >
             Overlaps ({overlapCount()})
+          </button>
+        </Show>
+
+        <Show when={tooFastCount() > 0}>
+          <button aria-label="Extend too-fast subtitle lines to a comfortable reading speed in one undoable step"
+            class="tc-filter-btn tc-filter-btn--warn"
+            title={`Some subtitle lines flash by faster than ${RECOMMENDED_MAX_CPS} characters per second — extend each line's duration to the shortest comfortable reading window (never into the next cue) in one undoable step`}
+            onClick={() => state.fixTooFastSubtitleDurations()}
+          >
+            Fast ({tooFastCount()})
           </button>
         </Show>
 

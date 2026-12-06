@@ -350,6 +350,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "fix-subtitle-reading-speed",
+      title: "Extend too-fast subtitle lines (reading speed)",
+      keywords: "fast reading speed cps too fast quick flash retime extend duration subtitle fix",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.fixTooFastSubtitleDurations();
+      },
+    },
+    {
       id: "capitalize-subtitle-lines",
       title: "Capitalize first letter of subtitle lines",
       keywords: "capitalize capitalisation uppercase lower case letter asr clean fix sentence start",

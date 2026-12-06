@@ -37,6 +37,7 @@ import {
   frameToMs,
   moveTranscriptSegment,
   resolveOverlappingSubtitles,
+  resolveTooFastSubtitleDurations,
   toggleSpokenPiiMarker,
   resolveSegmentPreview,
   scrubPiiLocal,
@@ -868,6 +869,33 @@ export function createStudioState() {
   }
 
   /**
+   * Extends subtitle cues that read too fast (> 17 cps) in a single undoable
+   * step — the inspector's "Fast" button and the command palette. Each cue's
+   * end is stretched to the shortest comfortable reading window, capped at the
+   * next cue's start so no overlap appears; packed cues are left for a manual
+   * reword. Starts, text, and selection are untouched.
+   */
+  function fixTooFastSubtitleDurations(): void {
+    const result = resolveTooFastSubtitleDurations(transcript().segments);
+    if (result.extendedIds.length === 0) {
+      notify(
+        "info",
+        result.tooFastCount > 0
+          ? "Fast lines are packed against the next cue — reword or retime them by hand"
+          : "Every subtitle line reads at a comfortable speed"
+      );
+      return;
+    }
+    pushUndo();
+    setTranscript((tr) => ({ ...tr, segments: result.segments }));
+    const n = result.extendedIds.length;
+    notify(
+      "success",
+      `Extended ${n} too-fast subtitle line${n === 1 ? "" : "s"} toward a comfortable reading speed — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
    * Shifts every subtitle line's timing by one offset in a single undoable step
    * — the "Retime all subtitles…" sheet from the command palette. Fixes a
    * globally drifted ASR pass (sync offset) without retouching lines by hand.
@@ -1633,6 +1661,7 @@ export function createStudioState() {
     deleteSegmentById,
     dedupeSubtitleSegments,
     resolveSubtitleOverlaps,
+    fixTooFastSubtitleDurations,
     capitalizeSubtitleLines,
     duplicateSegmentById,
     toggleBeepForSegment,
