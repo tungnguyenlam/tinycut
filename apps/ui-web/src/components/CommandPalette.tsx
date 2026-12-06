@@ -354,6 +354,22 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "duplicate-subtitle",
+      title: "Duplicate selected subtitle",
+      keywords: "duplicate copy clone repeat selected line caption subtitle below",
+      section: "Edit",
+      hint: "⌘D",
+      run: () => {
+        const selId = state.selectedSegmentId();
+        if (!selId) {
+          state.notify("info", "Select a subtitle line first (Ctrl/⌘+D duplicates it)");
+          return;
+        }
+        state.closeOverlays();
+        state.duplicateSegmentById(selId);
+      },
+    },
+    {
       id: "insert-subtitle-line",
       title: "Insert new subtitle line at playhead",
       keywords: "insert add new create blank empty cue line subtitle missed asr transcribe type words",
