@@ -16,6 +16,7 @@ import {
   prepareExportTranscript,
   remapTranscriptForCuts,
   renderExportLocal,
+  resolveExportPreviewWindow,
   sanitizeFileTitle,
 } from "../domainExt";
 import { useFocusTrap } from "../focus";
@@ -131,7 +132,13 @@ export const ExportDrawer: Component = () => {
     )
   );
 
-  const lines = createMemo(() => previewText().split("\n"));
+  // The preview box is only ~10 rows tall, so a long transcript would otherwise
+  // put thousands of DOM rows in the sheet (and rebuild them on every format,
+  // style, or cut toggle). Window it and label the collapsed tail instead.
+  const previewWindow = createMemo(() =>
+    resolveExportPreviewWindow(previewText())
+  );
+  const lines = () => previewWindow().lines;
 
   const activeMasks = createMemo(
     () => state.tracks().filter((t) => t.enabled && !t.whitelisted).length
@@ -808,7 +815,11 @@ export const ExportDrawer: Component = () => {
           <div class="tc-group">
             <div class="tc-group__title">
               <span>Preview ({fmtInfo().label})</span>
-              <span class="tc-group__sub tc-mono">{lines().length} lines</span>
+              <span class="tc-group__sub tc-mono">
+                {previewWindow().truncated
+                  ? `${previewWindow().shownLines} of ${previewWindow().totalLines} lines`
+                  : `${previewWindow().totalLines} lines`}
+              </span>
             </div>
             <div class="tc-code-box">
               <For each={lines()}>
@@ -837,6 +848,13 @@ export const ExportDrawer: Component = () => {
                   );
                 }}
               </For>
+              <Show when={previewWindow().truncated}>
+                <div class="tc-code-box__more tc-muted">
+                  Preview shows the first {previewWindow().shownLines} of{" "}
+                  {previewWindow().totalLines} lines — Save and Copy still write
+                  the full file.
+                </div>
+              </Show>
             </div>
           </div>
 

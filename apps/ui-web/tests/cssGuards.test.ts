@@ -18,6 +18,10 @@ const stageSrc = readFileSync(
   "utf8",
 );
 const appSrc = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+const exportSrc = readFileSync(
+  new URL("../src/components/ExportDrawer.tsx", import.meta.url),
+  "utf8",
+);
 
 interface CssRule {
   selector: string;
@@ -148,6 +152,62 @@ test("transport capsule brackets playback with both jump-to-edge buttons", () =>
     appSrc,
     /resolveTimelineEndMs\(state\.project\(\)\.media\.duration_ms\)/,
     "the End key must resolve its target through the same helper",
+  );
+});
+
+test("export preview windows long renders instead of mounting every line", () => {
+  // Regression guard: the preview box is ~220 px tall, so rendering a whole
+  // hour-long export put thousands of rows in the sheet and rebuilt them on
+  // every format / style / cut toggle. The preview must go through the shared
+  // windowing helper, and the collapsed tail must be labelled rather than
+  // silently hidden.
+  assert.match(
+    exportSrc,
+    /resolveExportPreviewWindow\(\s*previewText\(\)\s*\)/,
+    "the export preview must be windowed through resolveExportPreviewWindow",
+  );
+  assert.match(
+    exportSrc,
+    /<For each=\{lines\(\)\}>/,
+    "the preview must render the windowed lines, not the raw split",
+  );
+  assert.doesNotMatch(
+    exportSrc,
+    /previewText\(\)\.split\("\\n"\)/,
+    "the preview must not split the whole render into the DOM",
+  );
+
+  // The footer only shows when a tail was actually collapsed, and it says the
+  // file on disk / clipboard is still complete.
+  assert.match(
+    exportSrc,
+    /<Show when=\{previewWindow\(\)\.truncated\}>/,
+    "the truncation footer must be conditional on a collapsed tail",
+  );
+  assert.match(
+    exportSrc,
+    /class="tc-code-box__more tc-muted"/,
+    "the truncation footer needs its own style hook",
+  );
+  assert.match(
+    exportSrc,
+    /Save and Copy still write\s+the full file\./,
+    "the footer must reassure that the exported file is not truncated",
+  );
+
+  // The group subtitle reports "shown of total" once truncated, so the line
+  // count in the header stops lying about what is on screen.
+  assert.match(
+    exportSrc,
+    /\$\{previewWindow\(\)\.shownLines\} of \$\{previewWindow\(\)\.totalLines\} lines/,
+    "the header count must fall back to shown-of-total when truncated",
+  );
+
+  const more = rules.find((rule) => rule.selector === ".tc-code-box__more");
+  assert.ok(more, "missing .tc-code-box__more footer rule");
+  assert.ok(
+    more.decls.has("border-top"),
+    "the footer must read as a separate block from the code rows",
   );
 });
 

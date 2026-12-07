@@ -2501,6 +2501,58 @@ export function hexToAssColor(raw: string): string {
   return `&H00${b}${g}${r}`;
 }
 
+/**
+ * Longest preview the export sheet renders before collapsing the tail.
+ *
+ * The preview box is ~220 px tall (~10 visible rows), so a window of a few
+ * hundred lines is already far more than a reader can consume, while an
+ * hour-long transcript renders thousands of lines per format (SRT alone is
+ * ~4 lines per cue). Keeping the DOM window small also keeps every format /
+ * style / cut toggle cheap, since the whole preview is rebuilt on each one.
+ */
+export const EXPORT_PREVIEW_MAX_LINES = 400;
+
+/** A bounded slice of a rendered export, plus the totals needed to label it. */
+export interface ExportPreviewWindow {
+  /** The lines to render (never longer than the cap). */
+  lines: string[];
+  /** Total lines in the rendered file, including anything collapsed. */
+  totalLines: number;
+  /** Lines actually handed to the DOM. */
+  shownLines: number;
+  /** True when `totalLines` exceeded the cap and a tail was collapsed. */
+  truncated: boolean;
+}
+
+/**
+ * Windows a rendered export down to a renderable preview.
+ *
+ * Preview-only concern: `renderExportLocal` output is written to disk / the
+ * clipboard in full, so this never trims the file itself — it only decides how
+ * much of it the export sheet puts in the DOM, and reports the real totals so
+ * the sheet can say what it collapsed instead of silently hiding it.
+ *
+ * An empty render (no cues) reports zero lines rather than one blank line, and
+ * a non-finite or non-positive cap falls back to the default so a bad call
+ * site can never blank the preview or render unbounded lines.
+ */
+export function resolveExportPreviewWindow(
+  text: string,
+  maxLines: number = EXPORT_PREVIEW_MAX_LINES
+): ExportPreviewWindow {
+  const cap = Number.isFinite(maxLines)
+    ? Math.max(1, Math.floor(maxLines))
+    : EXPORT_PREVIEW_MAX_LINES;
+  const all = text.length === 0 ? [] : text.split("\n");
+  const shownLines = Math.min(all.length, cap);
+  return {
+    lines: all.slice(0, shownLines),
+    totalLines: all.length,
+    shownLines,
+    truncated: all.length > shownLines,
+  };
+}
+
 export function renderExportLocal(
   transcript: Transcript,
   media: MediaRef,

@@ -45,6 +45,8 @@ import {
   resizeSegmentToReadingSpeed,
   resolveLineTooLong,
   renderExportLocal,
+  resolveExportPreviewWindow,
+  EXPORT_PREVIEW_MAX_LINES,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
   resolveTooFastSubtitleDurations,
@@ -599,6 +601,77 @@ test("sanitizeFileTitle neutralizes reserved filename characters and pathologica
   assert.ok(!/[-. ]$/.test(long));
   // Capping never strips the whole title down to the fallback.
   assert.ok(long.startsWith("xxx"));
+});
+
+test("resolveExportPreviewWindow caps the preview but reports the full totals", () => {
+  // A short render passes through untouched and is never reported as truncated.
+  const short = resolveExportPreviewWindow("1\n00:00:01,000 --> 00:00:02,000\nHi\n");
+  assert.deepEqual(short.lines, [
+    "1",
+    "00:00:01,000 --> 00:00:02,000",
+    "Hi",
+    "",
+  ]);
+  assert.equal(short.totalLines, 4);
+  assert.equal(short.shownLines, 4);
+  assert.equal(short.truncated, false);
+
+  // An empty render (no cues) is zero lines, not one blank line.
+  const empty = resolveExportPreviewWindow("");
+  assert.deepEqual(empty.lines, []);
+  assert.equal(empty.totalLines, 0);
+  assert.equal(empty.shownLines, 0);
+  assert.equal(empty.truncated, false);
+
+  // A long render keeps the head, drops the tail, and still reports the real
+  // total so the sheet can label what it collapsed.
+  const many = Array.from(
+    { length: EXPORT_PREVIEW_MAX_LINES + 250 },
+    (_, i) => `line ${i + 1}`
+  ).join("\n");
+  const windowed = resolveExportPreviewWindow(many);
+  assert.equal(windowed.lines.length, EXPORT_PREVIEW_MAX_LINES);
+  assert.equal(windowed.lines[0], "line 1");
+  assert.equal(
+    windowed.lines[EXPORT_PREVIEW_MAX_LINES - 1],
+    `line ${EXPORT_PREVIEW_MAX_LINES}`
+  );
+  assert.equal(windowed.totalLines, EXPORT_PREVIEW_MAX_LINES + 250);
+  assert.equal(windowed.shownLines, EXPORT_PREVIEW_MAX_LINES);
+  assert.equal(windowed.truncated, true);
+
+  // Exactly at the cap is not "truncated" — the footer only appears when a
+  // tail was actually collapsed.
+  const exact = resolveExportPreviewWindow(
+    Array.from({ length: EXPORT_PREVIEW_MAX_LINES }, (_, i) => `l${i}`).join("\n")
+  );
+  assert.equal(exact.truncated, false);
+  assert.equal(exact.shownLines, EXPORT_PREVIEW_MAX_LINES);
+
+  // One line past the cap flips it.
+  const over = resolveExportPreviewWindow(
+    Array.from({ length: EXPORT_PREVIEW_MAX_LINES + 1 }, (_, i) => `l${i}`).join("\n")
+  );
+  assert.equal(over.truncated, true);
+  assert.equal(over.shownLines, EXPORT_PREVIEW_MAX_LINES);
+
+  // A custom cap is honored, and a bad cap can never blank the preview or
+  // hand the DOM an unbounded window.
+  assert.equal(resolveExportPreviewWindow("a\nb\nc", 2).lines.length, 2);
+  assert.equal(resolveExportPreviewWindow("a\nb\nc", 2).truncated, true);
+  assert.equal(resolveExportPreviewWindow("a\nb\nc", 0).lines.length, 1);
+  assert.equal(resolveExportPreviewWindow("a\nb\nc", -5).lines.length, 1);
+  assert.equal(
+    resolveExportPreviewWindow("a\nb\nc", Number.NaN).lines.length,
+    3
+  );
+  assert.equal(
+    resolveExportPreviewWindow("a\nb\nc", Number.POSITIVE_INFINITY).lines.length,
+    3
+  );
+
+  // Fractional caps floor to a whole row count.
+  assert.equal(resolveExportPreviewWindow("a\nb\nc", 2.9).lines.length, 2);
 });
 
 test("hexToAssColor converts RGB(A) hex into ASS BGR format with fallback", () => {

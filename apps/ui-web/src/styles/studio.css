@@ -2752,6 +2752,15 @@ textarea:focus-visible {
 .tc-code-line__text--tc  { color: var(--code-tc); }
 .tc-code-line__text--tag { color: var(--code-tag); }
 
+/* Footer that labels the tail collapsed out of a long export preview. */
+.tc-code-box__more {
+  padding: var(--s2);
+  font-size: var(--t-xs);
+  line-height: 1.5;
+  border-top: 1px solid var(--sep);
+  margin-top: var(--s1);
+}
+
 /* Shortcuts Sheet */
 .tc-shortcut-grid {
   display: grid;
