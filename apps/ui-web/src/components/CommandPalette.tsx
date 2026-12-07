@@ -9,7 +9,9 @@ import {
 } from "solid-js";
 import { commands, isTauriRuntime } from "../bridge";
 import {
+  clampSeekMs,
   mergeTranscriptSegments,
+  resolveTimelineEndMs,
   resolveZoomReset,
   shiftTranscriptSegment,
   splitTranscriptSegment,
@@ -537,6 +539,44 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       run: () => {
         state.closeOverlays();
         state.seekMs(Math.max(0, state.currentMs() - 1_000));
+      },
+    },
+    {
+      id: "forward-1s",
+      title: "Jump forward 1 second",
+      keywords: "l arrow right forward later skip ahead playback transport",
+      section: "Playback",
+      hint: "→",
+      run: () => {
+        state.closeOverlays();
+        const dur = Math.max(1, state.project().media.duration_ms);
+        state.seekMs(clampSeekMs(state.currentMs() + 1_000, dur));
+      },
+    },
+    {
+      id: "jump-to-start",
+      title: "Jump to start of timeline",
+      keywords: "home beginning start rewind first frame playback transport",
+      section: "Playback",
+      hint: "Home",
+      run: () => {
+        state.closeOverlays();
+        state.seekMs(0);
+      },
+    },
+    {
+      id: "jump-to-end",
+      title: "Jump to end of timeline",
+      keywords: "end last final tail finish playback transport",
+      section: "Playback",
+      hint: "End",
+      run: () => {
+        state.closeOverlays();
+        // Same end-of-timeline target as the End key and the transport
+        // capsule's "Jump to end" button, so click and palette never disagree.
+        state.seekMs(
+          resolveTimelineEndMs(state.project().media.duration_ms)
+        );
       },
     },
 
