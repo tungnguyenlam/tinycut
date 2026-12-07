@@ -33,17 +33,16 @@ import {
   capitalizeTranscriptSegments,
   collectUnarmedSpokenPii,
   collectArmedSpokenPii,
-  countFillersInText,
   dedupeTranscriptSegments,
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
   frameToMs,
   insertSubtitleCueAtMs,
   moveTranscriptSegment,
+  planFillerCleanup,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
   resolveTooFastSubtitleDurations,
-  stripFillersText,
   toggleSpokenPiiMarker,
   resolveSegmentPreview,
   resolveZoomToFit,
@@ -862,23 +861,25 @@ export function createStudioState() {
    * to the original text so a cue never disappears entirely.
    */
   function stripFillerWords(): void {
-    const segs = transcript().segments;
-    const count = segs.reduce((acc, seg) => acc + countFillersInText(seg.text), 0);
-    if (count === 0) {
+    const plan = planFillerCleanup(transcript().segments);
+    if (plan.count === 0) {
       notify("info", "No filler words found in the transcript");
       return;
     }
+    // Only cues the plan actually rewrites are touched, so a filler-only cue
+    // (`"Um."`) survives and the toast count matches what changed.
+    const rewritten = new Map(plan.changes.map((c) => [c.id, c.text]));
     pushUndo();
     setTranscript((tr) => ({
       ...tr,
       segments: tr.segments.map((seg) => {
-        const stripped = stripFillersText(seg.text);
-        return stripped.trim().length === 0 ? seg : { ...seg, text: stripped };
+        const next = rewritten.get(seg.id);
+        return next === undefined ? seg : { ...seg, text: next };
       }),
     }));
     notify(
       "success",
-      `Cleaned ${count} filler word${count === 1 ? "" : "s"} — Ctrl/⌘+Z to undo`
+      `Cleaned ${plan.count} filler word${plan.count === 1 ? "" : "s"} — Ctrl/⌘+Z to undo`
     );
   }
 

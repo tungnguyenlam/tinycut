@@ -1156,9 +1156,9 @@ export const SettingsPage: Component = () => {
 
                   <SwitchRow
                     title="Filler word detection & highlighting"
-                    desc="Highlight speech fillers (ờ, à, um, uh) and show one-click Fillers cleanup"
+                    desc="Highlight speech fillers (uh, um, er, ờ, à, ừm) and show one-click Fillers cleanup"
                     checked={s().enableFillerDetection}
-                    keywords="fillers um uh"
+                    keywords="fillers um uh er ờ à ừm"
                     onToggle={(v) =>
                       state.updateSettings({ enableFillerDetection: v })
                     }

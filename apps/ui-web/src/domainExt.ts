@@ -1675,45 +1675,41 @@ export interface GlossaryCandidate {
   preferred_term: string;
 }
 
-const FILLER_PHRASES = [
-  "kiểu như ",
-  "thì là ",
-  "ờ, ",
-  "à, ",
-  "ừm, ",
-  "ừ, ",
-  "uh, ",
-  "um, ",
-];
+/**
+ * Multi-word spoken filler phrases the one-click cleanup removes verbatim.
+ * Single-word fillers live in `FILLER_WORDS` instead so that punctuation glued
+ * to them (`Um.` / `(uh)`) is recognised too. Kept in sync with the
+ * deterministic Rust fixer in `crates/ai-audio`.
+ */
+const FILLER_PHRASES = ["kiểu như", "thì là"];
 
-const FILLER_SINGLE = new Set([
-  "ờ",
-  "ờ,",
-  "à",
-  "à,",
-  "ừm",
-  "ừm,",
-  "ừ",
-  "uh",
-  "um",
-]);
+/**
+ * Single-word spoken filler TinyCut strips — the `uh`/`um`/`er` set advertised
+ * by the command palette plus the Vietnamese pack. Matching is
+ * punctuation-tolerant (see `isFillerToken`), so bare entries are enough.
+ */
+const FILLER_WORDS = new Set(["ờ", "à", "ừm", "ừ", "uh", "um", "er"]);
 
+/**
+ * True when `tok` is a spoken filler word, ignoring punctuation wrapped around
+ * it so `Um.`, `(uh)` and `ừm…` all count as fillers.
+ */
 export function isFillerToken(tok: string): boolean {
-  return FILLER_SINGLE.has(tok.trim().toLowerCase());
+  const core = normalizeWord(tok);
+  return core.length > 0 && FILLER_WORDS.has(core);
 }
 
 export function countFillersInText(text: string): number {
   const lower = text.toLowerCase();
   let count = 0;
-  for (const phrase of ["kiểu như", "thì là"]) {
-    let idx = 0;
-    while ((idx = lower.indexOf(phrase, idx)) !== -1) {
-      count += 1;
-      idx += phrase.length;
-    }
+  for (const phrase of FILLER_PHRASES) {
+    // Same boundary the remover uses, so the "Fillers (n)" badge never counts a
+    // phrase the one-click cleanup would leave on the line.
+    const re = new RegExp(`${escapeRegExp(phrase)}(?=\\s|$)`, "gi");
+    count += lower.match(re)?.length ?? 0;
   }
   for (const word of lower.split(/\s+/)) {
-    if (FILLER_SINGLE.has(word)) {
+    if (isFillerToken(word)) {
       count += 1;
     }
   }
@@ -1724,18 +1720,75 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** Sentence-ending marks a removed terminal filler may have been carrying. */
+const SENTENCE_TAIL_RE = /[.!?…]+$/u;
+
+/**
+ * Removes every filler word and phrase from one subtitle line, collapsing the
+ * whitespace the removals leave behind, handing a cue's sentence punctuation
+ * back when the filler that carried it was last, and re-capitalizing the first
+ * letter. Returns an empty string when nothing but fillers remained, which
+ * callers treat as "leave the cue alone" so a line never vanishes from the
+ * timeline. See `planFillerCleanup` for the transcript-wide pass.
+ */
 export function stripFillersText(text: string): string {
   let out = text;
   for (const phrase of FILLER_PHRASES) {
-    out = out.replace(new RegExp(escapeRegExp(phrase), "gi"), "");
+    // Collapse the phrase to a single space; the token pass below re-joins. The
+    // lookahead keeps `"…kiểu như."` (punctuation, not a space, after it) out of
+    // the way so a phrase glued to full stop is never half-removed.
+    out = out.replace(new RegExp(`${escapeRegExp(phrase)}(?=\\s|$)`, "gi"), " ");
   }
-  const tokens = out
-    .split(/\s+/)
-    .filter((w) => w.length > 0 && !isFillerToken(w));
-  const joined = tokens.join(" ");
-  if (!joined) return "";
-  const [first, ...rest] = Array.from(joined);
-  return first.toUpperCase() + rest.join("");
+  const rawTokens = out.split(/\s+/).filter((w) => w.length > 0);
+  const kept = rawTokens.filter((w) => !isFillerToken(w));
+  // A cue made only of fillers collapses to "" so callers keep the original cue.
+  if (kept.length === 0) return "";
+  // A cue ending in a filler ("We shipped it, um.") would lose the full stop
+  // that rode along on the removed token, so hand it back to the line — and
+  // drop the comma that then dangles in front of it.
+  const lastToken = rawTokens[rawTokens.length - 1] ?? "";
+  const tail = isFillerToken(lastToken)
+    ? (lastToken.match(SENTENCE_TAIL_RE)?.[0] ?? "")
+    : "";
+  const body = kept.join(" ");
+  const joined = (tail ? body.replace(/[,;:]+$/u, "") : body) + tail;
+  if (!joined.trim()) return "";
+  // Same capitalization rule the one-click "Capitalize" fix uses, so a cleaned
+  // line never downgrades `iPhone` or skips a cue that opens with an em dash.
+  return capitalizeLineText(joined);
+}
+
+export interface FillerCleanupChange {
+  id: string;
+  text: string;
+}
+
+export interface FillerCleanupPlan {
+  /** Fillers the plan really removes (cues it leaves intact are not counted). */
+  count: number;
+  /** Cues whose text changes, in transcript order. */
+  changes: FillerCleanupChange[];
+}
+
+/**
+ * Plans the one-click "Clean fillers" pass: how many fillers it removes and
+ * which cue texts change. A cue made only of fillers (`"Um."`) is left exactly
+ * as-is so the cue never disappears from the timeline, and its filler is
+ * therefore excluded from `count` — the confirmation toast never claims more
+ * than it cleaned.
+ */
+export function planFillerCleanup(
+  segments: readonly { id: string; text: string }[]
+): FillerCleanupPlan {
+  let count = 0;
+  const changes: FillerCleanupChange[] = [];
+  for (const seg of segments) {
+    const stripped = stripFillersText(seg.text);
+    if (stripped.trim().length === 0 || stripped === seg.text) continue;
+    count += countFillersInText(seg.text);
+    changes.push({ id: seg.id, text: stripped });
+  }
+  return { count, changes };
 }
 
 function normalizeWord(w: string): string {

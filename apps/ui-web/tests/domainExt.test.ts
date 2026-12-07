@@ -70,6 +70,10 @@ import {
   TIMELINE_INSERT_PRIMARY_BUTTON,
   toggleSpokenPiiMarker,
   wrapSubtitleLine,
+  isFillerToken,
+  countFillersInText,
+  planFillerCleanup,
+  stripFillersText,
 } from "../src/domainExt.ts";
 import type { Transcript, TranscriptSegment } from "../src/bindings.ts";
 import {
@@ -2916,4 +2920,111 @@ test("resolveCmdCopyShortcut copies the selected line only when native copy yiel
     resolveCmdCopyShortcut({ ...idle, hasSelectedSegment: false }),
     "native"
   );
+});
+
+test("isFillerToken matches uh/um/er across punctuation, case, and the Vietnamese pack", () => {
+  // The English set the command palette advertises.
+  assert.ok(isFillerToken("uh"));
+  assert.ok(isFillerToken("um"));
+  assert.ok(isFillerToken("er"));
+  assert.ok(isFillerToken("UH"));
+  assert.ok(isFillerToken("Um"));
+
+  // Punctuation glued to a filler must not hide it: "Um." at the end of a cue
+  // and "(uh)" in a bracketed sound note are both fillers.
+  assert.ok(isFillerToken("uh."));
+  assert.ok(isFillerToken("um,"));
+  assert.ok(isFillerToken("er!"));
+  assert.ok(isFillerToken("(um)"));
+  assert.ok(isFillerToken("…uh"));
+
+  // Vietnamese pack.
+  assert.ok(isFillerToken("ờ"));
+  assert.ok(isFillerToken("ừm,"));
+  assert.ok(isFillerToken("à"));
+
+  // Real words that merely contain or rhyme with a filler are never fillers.
+  assert.ok(!isFillerToken("super"));
+  assert.ok(!isFillerToken("her"));
+  assert.ok(!isFillerToken("uh-huh"));
+  assert.ok(!isFillerToken("errs"));
+  assert.ok(!isFillerToken("hello"));
+
+  // Pure punctuation carries no filler.
+  assert.ok(!isFillerToken("—"));
+  assert.ok(!isFillerToken("..."));
+  assert.ok(!isFillerToken(""));
+});
+
+test("countFillersInText counts every filler occurrence, punctuation included", () => {
+  assert.equal(countFillersInText("We shipped it today"), 0);
+  assert.equal(countFillersInText("Uh, we shipped it today"), 1);
+  assert.equal(countFillersInText("So, um, we shipped it, er, today"), 2);
+  // Trailing punctuation on the last filler no longer hides it from the badge.
+  assert.equal(countFillersInText("We shipped it, um."), 1);
+  // Multi-word Vietnamese fillers count per occurrence.
+  assert.equal(countFillersInText("Cái này kiểu như cái kia kiểu khác"), 1);
+  assert.equal(countFillersInText("kiểu như thì là"), 2);
+  // A phrase glued to punctuation is not the phrase the remover strips, so the
+  // badge and the cleanup agree on leaving it alone.
+  assert.equal(countFillersInText("Cái này kiểu như."), 0);
+  assert.equal(stripFillersText("Cái này kiểu như."), "Cái này kiểu như.");
+  // Empty / whitespace-only lines contain nothing.
+  assert.equal(countFillersInText(""), 0);
+  assert.equal(countFillersInText("   "), 0);
+});
+
+test("stripFillersText removes fillers, collapses the gap, and re-capitalizes", () => {
+  // Mid-line filler with its comma.
+  assert.equal(stripFillersText("Uh, we shipped it"), "We shipped it");
+  // Two fillers in one cue.
+  assert.equal(stripFillersText("So, um, we shipped it"), "So, we shipped it");
+  // Punctuation attached to the filler ("Um." / "(uh)") is removed too.
+  assert.equal(stripFillersText("We shipped it, um."), "We shipped it.");
+  assert.equal(stripFillersText("(uh) rolling footage"), "Rolling footage");
+  // Whitespace left behind by a removal collapses into one space.
+  assert.equal(stripFillersText("We   um   shipped it"), "We shipped it");
+  // A filler at the very end of the cue leaves the rest of the line intact.
+  assert.equal(stripFillersText("We shipped it um"), "We shipped it");
+  // Vietnamese pack.
+  assert.equal(
+    stripFillersText("ờ, hôm nay mình dùng Cursor"),
+    "Hôm nay mình dùng Cursor"
+  );
+  // Brand-name casing and em-dash openings survive the re-capitalization.
+  assert.equal(stripFillersText("um, iPhone is great"), "iPhone is great");
+  assert.equal(stripFillersText("uh — rolling"), "— Rolling");
+  // Real words containing a filler are preserved.
+  assert.equal(stripFillersText("The super crew herded them"), "The super crew herded them");
+  // A cue made only of fillers collapses to "" so callers can keep the original.
+  assert.equal(stripFillersText("Um."), "");
+  assert.equal(stripFillersText("uh um"), "");
+  // Clean text keeps its first letter capitalized by the shared rule.
+  assert.equal(stripFillersText("we shipped it"), "We shipped it");
+  assert.equal(stripFillersText(""), "");
+});
+
+test("planFillerCleanup rewrites only the cues that change and counts honestly", () => {
+  const plan = planFillerCleanup([
+    { id: "a", text: "Uh, we shipped it" },
+    { id: "b", text: "We shipped it today" },
+    { id: "c", text: "Um." },
+  ]);
+
+  // Only cue "a" changes; the clean cue and the filler-only cue are left alone,
+  // so the toast count (1) matches what the transcript actually lost.
+  assert.equal(plan.count, 1);
+  assert.deepEqual(plan.changes, [{ id: "a", text: "We shipped it" }]);
+
+  // A cue with two fillers contributes both to the count.
+  const multi = planFillerCleanup([
+    { id: "x", text: "So, um, we shipped it, er, today" },
+  ]);
+  assert.equal(multi.count, 2);
+  assert.deepEqual(multi.changes, [
+    { id: "x", text: "So, we shipped it, today" },
+  ]);
+
+  // An empty transcript plans nothing rather than throwing.
+  assert.deepEqual(planFillerCleanup([]), { count: 0, changes: [] });
 });

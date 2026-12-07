@@ -207,7 +207,18 @@ pub fn apply_glossary_and_cleanup(
         apply_glossary_single_pass(trimmed, &ordered_entries);
 
     if strip_fillers {
-        for filler in ["ờ, ", "à, ", "ừm, ", "kiểu như ", "uh, ", "um, "] {
+        // Word-boundary-guarded, so `"er, "` never eats the tail of `"super, "`.
+        // Mirrors the web client's `FILLER_WORDS` pack (uh / um / er + Vietnamese).
+        for filler in [
+            "ờ, ",
+            "à, ",
+            "ừm, ",
+            "ừ, ",
+            "kiểu như ",
+            "uh, ",
+            "um, ",
+            "er, ",
+        ] {
             result = replace_case_insensitive_unicode(&result, filler, "", true);
         }
     }
@@ -1525,6 +1536,18 @@ mod tests {
             true,
         );
         assert_eq!(cleaned, "Hôm nay mình dùng Cursor trên MacBook");
+    }
+
+    #[test]
+    fn filler_cleanup_covers_english_er_without_eating_real_words() {
+        // `er` is advertised by the LLM prompt and the client's "Strip speech
+        // filler words (uh, um, er)" action, so the deterministic fixer has to
+        // honour it too — while the word-boundary guard keeps `Super,` intact.
+        let cleaned = apply_glossary_and_cleanup("Er, we shipped it. Super, right?", &[], true);
+        assert_eq!(cleaned, "We shipped it. Super, right?");
+
+        let keep = apply_glossary_and_cleanup("Er, we shipped it. Super, right?", &[], false);
+        assert_eq!(keep, "Er, we shipped it. Super, right?");
     }
 
     #[test]
