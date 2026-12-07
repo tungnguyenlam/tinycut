@@ -20,6 +20,7 @@ import {
   frameToMs,
   interpolateTrackAt,
   msToFrame,
+  resolveTimelineEndMs,
   type InterpolatedBox,
   type TransportTimecodeFormat,
   type VideoContentRect,
@@ -34,6 +35,7 @@ import {
   IconPause,
   IconPlay,
   IconSkipBack,
+  IconSkipForward,
   IconSliders,
   IconStepBack,
   IconStepForward,
@@ -209,6 +211,10 @@ export const Stage: Component = () => {
   const currentFrame = () => msToFrame(state.currentMs(), fps());
   const totalFrames = () =>
     Math.max(1, msToFrame(state.project().media.duration_ms, fps()));
+  // Shared with the `End` key so the capsule button and the shortcut land on
+  // the same frame, even before media has been measured.
+  const timelineEndMs = () =>
+    resolveTimelineEndMs(state.project().media.duration_ms);
 
   const videoSrc = createMemo(() => {
     if (state.isDemoMedia()) {
@@ -1376,9 +1382,9 @@ export const Stage: Component = () => {
         {/* Floating Liquid Glass Transport Capsule */}
         <div class="tc-transport">
           <div class="tc-transport__group">
-            <button aria-label="Jump to start"
+            <button aria-label="Jump to start (Home)"
               class="tc-transport__icon"
-              title="Jump to start"
+              title="Jump to start (Home)"
               onClick={() => state.seekMs(0)}
             >
               <IconSkipBack />
@@ -1432,6 +1438,13 @@ export const Stage: Component = () => {
               }}
             >
               <IconStepForward />
+            </button>
+            <button aria-label="Jump to end (End)"
+              class="tc-transport__icon"
+              title="Jump to end (End)"
+              onClick={() => state.seekMs(timelineEndMs())}
+            >
+              <IconSkipForward />
             </button>
           </div>
 

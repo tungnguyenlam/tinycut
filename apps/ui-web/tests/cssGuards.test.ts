@@ -13,6 +13,11 @@ const timelineSrc = readFileSync(
   new URL("../src/components/Timeline.tsx", import.meta.url),
   "utf8",
 );
+const stageSrc = readFileSync(
+  new URL("../src/components/Stage.tsx", import.meta.url),
+  "utf8",
+);
+const appSrc = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
 
 interface CssRule {
   selector: string;
@@ -105,6 +110,47 @@ test("timeline reveals the playhead after a discrete seek", () => {
     "seek reveal must not fight an in-progress drag scrub",
   );
 });
+test("transport capsule brackets playback with both jump-to-edge buttons", () => {
+  // Regression guard: the capsule shipped with "Jump to start" but no
+  // counterpart, so a mouse-only user could reach t=0 but never the end of the
+  // media — even though `Home`/`End` both worked and the shortcuts sheet
+  // already advertised "Jump to Start / End". Both edges must be clickable, and
+  // both must name their shortcut so the gesture is discoverable.
+  assert.match(
+    stageSrc,
+    /aria-label="Jump to start \(Home\)"/,
+    "jump-to-start must announce its Home shortcut",
+  );
+  assert.match(
+    stageSrc,
+    /aria-label="Jump to end \(End\)"/,
+    "jump-to-end must announce its End shortcut",
+  );
+  assert.match(
+    stageSrc,
+    /<IconSkipForward \/>/,
+    "jump-to-end needs its own skip-forward glyph, not a reused one",
+  );
+
+  // The button and the `End` key must resolve the same target through the same
+  // helper, or a click and the shortcut can land on different frames.
+  assert.match(
+    stageSrc,
+    /resolveTimelineEndMs\(state\.project\(\)\.media\.duration_ms\)/,
+    "jump-to-end must resolve its target through resolveTimelineEndMs",
+  );
+  assert.match(
+    stageSrc,
+    /state\.seekMs\(timelineEndMs\(\)\)/,
+    "jump-to-end must seek through the shared end target",
+  );
+  assert.match(
+    appSrc,
+    /resolveTimelineEndMs\(state\.project\(\)\.media\.duration_ms\)/,
+    "the End key must resolve its target through the same helper",
+  );
+});
+
 test("timeline subtitle lane offers a discoverable double-click insert affordance", () => {
   // Regression guard: dropping a new cue used to require scrubbing the playhead
   // first and then pressing `I`. The lane now takes a double-click at the

@@ -22,6 +22,7 @@ import {
   pageSeekMs,
   resolveCmdCopyShortcut,
   resolveEscapeStep,
+  resolveTimelineEndMs,
   resolveZoomReset,
   shiftTranscriptSegment,
   splitTranscriptSegment,
@@ -681,10 +682,12 @@ const StudioWorkspace: Component = () => {
           pageSeekMs(state.currentMs(), key === "PageDown" ? 1 : -1, dur)
         );
       } else if (key === "Home" || key === "End") {
-        // Jump to the start / end of the timeline.
+        // Jump to the start / end of the timeline. The end target is shared with
+        // the transport capsule's "Jump to end" button so click and key agree.
         evt.preventDefault();
-        const dur = Math.max(1, state.project().media.duration_ms);
-        state.seekMs(key === "Home" ? 0 : dur);
+        state.seekMs(
+          key === "Home" ? 0 : resolveTimelineEndMs(state.project().media.duration_ms)
+        );
       }
     };
 

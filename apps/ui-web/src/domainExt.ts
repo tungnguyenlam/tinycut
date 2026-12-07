@@ -79,6 +79,18 @@ export function clampSeekMs(targetMs: number, durationMs: number): number {
   return Math.max(0, Math.min(dur, Math.round(targetMs)));
 }
 
+/**
+ * End-of-timeline seek target, shared by the `End` key and the transport
+ * capsule's "Jump to end" button so a click and the shortcut can never land on
+ * different frames. Never returns 0: an empty or not-yet-measured project still
+ * needs a seekable position, and a non-finite duration must not poison the
+ * playhead with NaN.
+ */
+export function resolveTimelineEndMs(durationMs: number): number {
+  if (!Number.isFinite(durationMs)) return 1;
+  return Math.max(1, Math.round(durationMs));
+}
+
 /** Timeline zoom slider bounds, in px per second (shared with SettingsPage). */
 export const TIMELINE_ZOOM_MIN = 32;
 export const TIMELINE_ZOOM_MAX = 240;

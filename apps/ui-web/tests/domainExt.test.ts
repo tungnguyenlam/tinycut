@@ -49,6 +49,7 @@ import {
   resolveOverlappingSubtitles,
   resolveTooFastSubtitleDurations,
   resolveSegmentPreview,
+  resolveTimelineEndMs,
   resolveTimelineInsertClick,
   resolveZoomToFit,
   resolveZoomReset,
@@ -1426,6 +1427,31 @@ test("clampSeekMs and stepFrameSeek drive NLE arrow-key transport", () => {
   // 29.97fps NTSC stays frame-accurate across a second.
   const ntsc30 = stepFrameSeek(0, 30, 29.97, 60_000);
   assert.ok(Math.abs(ntsc30 - 1_000.89) <= 5);
+});
+
+test("resolveTimelineEndMs is the shared Jump-to-end / End key target", () => {
+  // The end of the timeline is the media duration, rounded to whole ms.
+  assert.equal(resolveTimelineEndMs(60_000), 60_000);
+  assert.equal(resolveTimelineEndMs(60_000.4), 60_000);
+  assert.equal(resolveTimelineEndMs(60_000.6), 60_001);
+
+  // Never 0: an empty or not-yet-measured project still needs a seekable
+  // position, otherwise "Jump to end" would silently mean "jump to start".
+  assert.equal(resolveTimelineEndMs(0), 1);
+  assert.equal(resolveTimelineEndMs(-500), 1);
+
+  // A non-finite duration must not poison the playhead with NaN.
+  assert.equal(resolveTimelineEndMs(Number.NaN), 1);
+  assert.equal(resolveTimelineEndMs(Number.POSITIVE_INFINITY), 1);
+
+  // The result is always a legal `clampSeekMs` target for any duration, so the
+  // seek can never land outside the playable range.
+  for (const dur of [0, 1, 240, 59_940, 3_600_000]) {
+    const end = resolveTimelineEndMs(dur);
+    assert.ok(Number.isInteger(end));
+    assert.ok(end >= 1);
+    assert.ok(end <= Math.max(1, dur) + 1);
+  }
 });
 
 test("pageSeekMs drives PageUp/PageDown transport at 5% of duration", () => {

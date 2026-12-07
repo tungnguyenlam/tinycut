@@ -93,6 +93,14 @@ export const IconSkipBack: Component = () => (
   </svg>
 );
 
+/** Mirror of {@link IconSkipBack}: triangle points right, bar sits on the right. */
+export const IconSkipForward: Component = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <polygon points="5 4 15 12 5 20 5 4" />
+    <line x1="19" y1="5" x2="19" y2="19" />
+  </svg>
+);
+
 export const IconStepBack: Component = () => (
   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
     <path d="M15 18l-6-6 6-6" />
