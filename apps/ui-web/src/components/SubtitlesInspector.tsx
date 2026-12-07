@@ -22,12 +22,14 @@ import {
   countLongSubtitleLines,
   countOverlappingSubtitles,
   countTooFastSubtitles,
+  countTooShortSubtitles,
   findSearchMatches,
   formatSegTime,
   mergeTranscriptSegments,
   resizeSegmentToReadingSpeed,
   RECOMMENDED_MAX_CPS,
   RECOMMENDED_MAX_LINE_CHARS,
+  RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveSpokenPii,
   splitTranscriptSegment,
   stepMatchCursor,
@@ -387,6 +389,10 @@ export const SubtitlesInspector: Component = () => {
   const overlapCount = createMemo(() => countOverlappingSubtitles(segments()));
   // Cues that flash by faster than the recommended comfortable reading speed.
   const tooFastCount = createMemo(() => countTooFastSubtitles(segments()));
+  // Cues that vanish in under the recommended minimum on-screen duration.
+  const tooShortCount = createMemo(() =>
+    countTooShortSubtitles(segments())
+  );
   // Cues with lines longer than the recommended caption width (~42 chars).
   const longCount = createMemo(() => countLongSubtitleLines(segments()));
   const piiOpts = createMemo(() => spokenPiiOptionsFromSettings(state.settings()));
@@ -837,6 +843,16 @@ export const SubtitlesInspector: Component = () => {
             onClick={() => state.resolveSubtitleOverlaps()}
           >
             Overlaps ({overlapCount()})
+          </button>
+        </Show>
+
+        <Show when={tooShortCount() > 0}>
+          <button aria-label="Extend flash-short subtitle lines to the minimum on-screen duration in one undoable step"
+            class="tc-filter-btn tc-filter-btn--warn"
+            title={`Some subtitle cues flash off-screen in under ${RECOMMENDED_MIN_CUE_DURATION_MS} ms — hold each one on screen for the full minimum window (never into the next cue) in one undoable step`}
+            onClick={() => state.fixTooShortSubtitleDurations()}
+          >
+            Short ({tooShortCount()})
           </button>
         </Show>
 

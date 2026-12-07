@@ -413,6 +413,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "fix-subtitle-minimum-duration",
+      title: "Hold flash-short subtitle lines on screen (minimum duration)",
+      keywords: "short short cue flash min minimum duration on screen quick blink retime extend subtitle fix",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.fixTooShortSubtitleDurations();
+      },
+    },
+    {
       id: "fix-subtitle-reading-speed",
       title: "Extend too-fast subtitle lines (reading speed)",
       keywords: "fast reading speed cps too fast quick flash retime extend duration subtitle fix",

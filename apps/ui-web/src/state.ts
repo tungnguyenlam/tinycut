@@ -40,9 +40,11 @@ import {
   insertSubtitleCueAtMs,
   moveTranscriptSegment,
   planFillerCleanup,
+  RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
   resolveTooFastSubtitleDurations,
+  resolveTooShortSubtitleDurations,
   toggleSpokenPiiMarker,
   resolveSegmentPreview,
   resolveZoomToFit,
@@ -930,6 +932,33 @@ export function createStudioState() {
     notify(
       "success",
       `Extended ${n} too-fast subtitle line${n === 1 ? "" : "s"} toward a comfortable reading speed — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
+   * Holds flash-short subtitle cues (under the recommended ~500 ms on screen)
+   * in a single undoable step — the inspector's "Short" button and the command
+   * palette. Each cue's end is stretched to the minimum window, capped at the
+   * next cue's start so no overlap appears; packed cues are left for a manual
+   * retime. Starts, text, and selection are untouched.
+   */
+  function fixTooShortSubtitleDurations(): void {
+    const result = resolveTooShortSubtitleDurations(transcript().segments);
+    if (result.extendedIds.length === 0) {
+      notify(
+        "info",
+        result.tooShortCount > 0
+          ? "Flash-short lines are packed against the next cue — retime or reword them by hand"
+          : `Every subtitle line stays on screen for at least ${RECOMMENDED_MIN_CUE_DURATION_MS} ms`
+      );
+      return;
+    }
+    pushUndo();
+    setTranscript((tr) => ({ ...tr, segments: result.segments }));
+    const n = result.extendedIds.length;
+    notify(
+      "success",
+      `Held ${n} flash-short subtitle line${n === 1 ? "" : "s"} on screen for at least ${RECOMMENDED_MIN_CUE_DURATION_MS} ms — Ctrl/⌘+Z to undo`
     );
   }
 
@@ -1882,6 +1911,7 @@ export function createStudioState() {
     stripFillerWords,
     resolveSubtitleOverlaps,
     fixTooFastSubtitleDurations,
+    fixTooShortSubtitleDurations,
     fixLongSubtitleLines,
     capitalizeSubtitleLines,
     duplicateSegmentById,

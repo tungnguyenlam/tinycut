@@ -1419,6 +1419,119 @@ export function resolveTooFastSubtitleDurations(
 }
 
 // ============================================================================
+// Minimum On-Screen Duration: Flash-Cue Detection + One-Click Extension
+// ============================================================================
+
+/**
+ * Recommended minimum on-screen duration for a subtitle cue, in milliseconds.
+ * A cue shorter than half a second flashes past faster than a viewer can
+ * fixate on it — even when its reading speed is comfortably under
+ * `RECOMMENDED_MAX_CPS` (a 4-character "Yeah." over 300 ms reads at ~13 cps
+ * yet still vanishes). This is the duration sibling of the cps guideline, so
+ * the inspector can flag flash-short cues and one click can hold every line on
+ * screen long enough to read.
+ */
+export const RECOMMENDED_MIN_CUE_DURATION_MS = 500;
+
+export interface ResolveTooShortDurationsResult {
+  /** All segments, original input order preserved, flash-short cues extended. */
+  segments: TranscriptSegment[];
+  /** Ids of segments whose `end_ms` changed, in input order. */
+  extendedIds: string[];
+  /** How many cues were shorter than `minDurationMs` before the fix (badge count). */
+  tooShortCount: number;
+}
+
+/**
+ * True when a cue with readable text stays on screen for less than
+ * `minDurationMs`. Blank/whitespace-only placeholder rows are never flagged —
+ * there is nothing to read yet. The requested floor is raised to
+ * `MIN_SUBTITLE_TRIM_DURATION_MS` so a manual `[` / `]` trim can never disagree
+ * with the QC rule about how short a cue may get.
+ */
+export function isCueTooShort(
+  text: string,
+  startMs: number,
+  endMs: number,
+  minDurationMs: number = RECOMMENDED_MIN_CUE_DURATION_MS
+): boolean {
+  const readable = text.trim().replace(/\s+/g, " ").length;
+  if (readable === 0) return false;
+  return endMs - startMs < resolveMinCueFloor(minDurationMs);
+}
+
+/** Clamps a requested minimum cue duration to the hard cue-length floor. */
+function resolveMinCueFloor(minDurationMs: number): number {
+  return Math.max(MIN_SUBTITLE_TRIM_DURATION_MS, Math.floor(minDurationMs));
+}
+
+/**
+ * Counts subtitle cues that flash by in under `minDurationMs` — powers the
+ * inspector's "Short" toolbar badge. See `isCueTooShort`.
+ */
+export function countTooShortSubtitles(
+  segments: TranscriptSegment[],
+  minDurationMs: number = RECOMMENDED_MIN_CUE_DURATION_MS
+): number {
+  return segments.reduce(
+    (acc, seg) =>
+      acc +
+      (isCueTooShort(seg.text, seg.start_ms, seg.end_ms, minDurationMs) ? 1 : 0),
+    0
+  );
+}
+
+/**
+ * Holds flash-short subtitle cues on screen in one undoable step: every cue
+ * shorter than `minDurationMs` gets its `end_ms` stretched to the full minimum
+ * window, capped at the next cue's start so no new overlap can appear. Cues
+ * with no breathing room (the next cue already starts at or before the minimum
+ * window) are left untouched for a manual retime, and a cue is never shortened.
+ *
+ * Starts, text, ids, and the input array are never mutated; segments come back
+ * in their original input order.
+ */
+export function resolveTooShortSubtitleDurations(
+  segments: TranscriptSegment[],
+  minDurationMs: number = RECOMMENDED_MIN_CUE_DURATION_MS
+): ResolveTooShortDurationsResult {
+  const ordered = [...segments].sort(
+    (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+  );
+  const floor = resolveMinCueFloor(minDurationMs);
+  const newEnds = new Map<string, number>();
+  let tooShortCount = 0;
+  for (let i = 0; i < ordered.length; i++) {
+    const cur = ordered[i];
+    if (!cur) continue;
+    if (!isCueTooShort(cur.text, cur.start_ms, cur.end_ms, floor)) continue;
+    tooShortCount++;
+    const targetEnd = cur.start_ms + floor;
+    const nextStart = ordered[i + 1]?.start_ms;
+    // Never spill into the next cue's start, so extensions can't create overlaps.
+    const candidateEnd =
+      nextStart !== undefined ? Math.min(targetEnd, nextStart) : targetEnd;
+    const currentEnd = newEnds.get(cur.id) ?? cur.end_ms;
+    // No room to grow (the next cue already starts inside the minimum window)
+    // — leave the cue for a manual retime instead of stacking overlaps.
+    if (candidateEnd <= currentEnd) continue;
+    newEnds.set(cur.id, candidateEnd);
+  }
+  const result: TranscriptSegment[] = [];
+  const extendedIds: string[] = [];
+  for (const seg of segments) {
+    const newEnd = newEnds.get(seg.id);
+    if (newEnd !== undefined && newEnd !== seg.end_ms) {
+      extendedIds.push(seg.id);
+      result.push({ ...seg, end_ms: newEnd });
+    } else {
+      result.push(seg);
+    }
+  }
+  return { segments: result, extendedIds, tooShortCount };
+}
+
+// ============================================================================
 // New-Cue Sizing: Reading-Speed-Aware Default Duration for Inserted Cues
 // ============================================================================
 

@@ -16,6 +16,7 @@ import {
   countLongSubtitleLines,
   countOverlappingSubtitles,
   computePlannedCueDurationMs,
+  countTooShortSubtitles,
   countTooFastSubtitles,
   capitalizeLineText,
   capitalizeTranscriptSegments,
@@ -49,6 +50,9 @@ import {
   EXPORT_PREVIEW_MAX_LINES,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
+  isCueTooShort,
+  resolveTooShortSubtitleDurations,
+  RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveTooFastSubtitleDurations,
   resolveSegmentPreview,
   resolveTimelineEndMs,
@@ -2561,6 +2565,104 @@ test("countTooFastSubtitles and resolveTooFastSubtitleDurations extend fast line
   assert.deepEqual(empty.segments, []);
   assert.deepEqual(empty.extendedIds, []);
   assert.equal(empty.tooFastCount, 0);
+});
+
+test("countTooShortSubtitles and resolveTooShortSubtitleDurations hold flash-short cues on screen", () => {
+  const seg = (id: string, start: number, end: number, text: string): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: `raw ${id}`,
+    llm_draft: null,
+    text,
+    speaker: null,
+    words: [],
+  });
+
+  // "Yeah." over 300 ms reads at ~17 cps — under the speed guideline — yet it
+  // still flashes off-screen. The minimum-duration rule is what catches it.
+  const segments = [
+    seg("b", 1_000, 4_000, "all good here"), // 3 s, comfortable
+    seg("a", 0, 300, "Yeah."), // flash-short, room to grow
+    seg("c", 4_000, 4_400, "Right."), // flash-short, next cue 1 s away
+    seg("blank", 5_000, 5_100, "   "), // manual placeholder row, never flagged
+  ];
+  assert.equal(countTooShortSubtitles(segments), 2);
+
+  // Exactly at the recommended floor is fine; blank rows are never flagged.
+  assert.equal(isCueTooShort("Yeah.", 0, 300), true);
+  assert.equal(
+    isCueTooShort("Yeah.", 0, RECOMMENDED_MIN_CUE_DURATION_MS),
+    false
+  );
+  assert.equal(isCueTooShort("   \n ", 0, 100), false);
+
+  const result = resolveTooShortSubtitleDurations(segments);
+  assert.equal(result.tooShortCount, 2);
+  assert.deepEqual(result.extendedIds, ["a", "c"]);
+  assert.equal(result.segments[1]?.end_ms, 500);
+  assert.equal(result.segments[2]?.end_ms, 4_500);
+  // Untouched cues keep their identity, input order is preserved, and the input
+  // array is never mutated.
+  assert.equal(result.segments[0], segments[0]);
+  assert.equal(result.segments[3], segments[3]);
+  assert.deepEqual(
+    result.segments.map((s) => s.id),
+    ["b", "a", "c", "blank"]
+  );
+  assert.equal(segments[1]?.end_ms, 300);
+  // After the fix every readable cue clears the minimum and nothing overlaps.
+  assert.equal(countTooShortSubtitles(result.segments), 0);
+  assert.equal(countOverlappingSubtitles(result.segments), 0);
+  // Re-running is a no-op.
+  assert.deepEqual(
+    resolveTooShortSubtitleDurations(result.segments).extendedIds,
+    []
+  );
+
+  // Packed cue: the next cue starts inside the minimum window, so there is no
+  // room at all — the cue is left alone instead of being stacked on top of its
+  // neighbour (and is never shortened).
+  const packed = resolveTooShortSubtitleDurations([
+    seg("x", 0, 200, "Hi."),
+    seg("y", 200, 3_000, "next cue"),
+  ]);
+  assert.equal(packed.tooShortCount, 1);
+  assert.deepEqual(packed.extendedIds, []);
+  assert.equal(packed.segments[0]?.end_ms, 200);
+
+  // Partial room: extended flush to the next cue's start — still under the
+  // minimum, but a strict improvement, and no overlap is created. Re-running the
+  // fix changes nothing further.
+  const tight = resolveTooShortSubtitleDurations([
+    seg("p", 0, 100, "Okay"),
+    seg("q", 400, 3_000, "second"),
+  ]);
+  assert.deepEqual(tight.extendedIds, ["p"]);
+  assert.equal(tight.segments[0]?.end_ms, 400);
+  assert.equal(countOverlappingSubtitles(tight.segments), 0);
+  assert.deepEqual(
+    resolveTooShortSubtitleDurations(tight.segments).extendedIds,
+    []
+  );
+
+  // A custom minimum is honored, and the hard cue-length floor still wins over
+  // an absurdly small request.
+  const strict = resolveTooShortSubtitleDurations(
+    [seg("s", 0, 800, "Hello there")],
+    1_000
+  );
+  assert.equal(strict.tooShortCount, 1);
+  assert.equal(strict.segments[0]?.end_ms, 1_000);
+  assert.equal(isCueTooShort("Hi", 0, 50, 10), true); // floored to the min trim length
+  assert.equal(isCueTooShort("Hi", 0, MIN_SUBTITLE_TRIM_DURATION_MS, 10), false);
+
+  // Empty input is a safe no-op.
+  const empty = resolveTooShortSubtitleDurations([]);
+  assert.deepEqual(empty.segments, []);
+  assert.deepEqual(empty.extendedIds, []);
+  assert.equal(empty.tooShortCount, 0);
+  assert.equal(countTooShortSubtitles([]), 0);
 });
 
 test("computePlannedCueDurationMs sizes new cues to their planned reading speed", () => {
