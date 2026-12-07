@@ -2031,7 +2031,7 @@ export function computeThreeWayDiff(
 }
 
 // ============================================================================
-// Spoken PII Detection (phone numbers, emails, API keys, ID numbers)
+// Spoken PII Detection (phone numbers, emails, API keys, card & ID numbers)
 // ============================================================================
 
 export interface SpokenPiiDetectOptions {
@@ -2039,7 +2039,45 @@ export interface SpokenPiiDetectOptions {
   phone?: boolean;
   email?: boolean;
   apiKey?: boolean;
+  card?: boolean;
   idNumber?: boolean;
+}
+
+/**
+ * Luhn mod-10 checksum, the standard validity test printed on every payment
+ * card. A digit span that passes it at card length (13-19 digits) is a real
+ * PAN candidate; a random spoken 16-digit span fails it ~90% of the time, so
+ * the check keeps `Card #` labels precise instead of over-flagging.
+ */
+function luhnValid(digits: string): boolean {
+  let sum = 0;
+  let double = false;
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    let n = digits.charCodeAt(i) - 48;
+    if (double) {
+      n *= 2;
+      if (n > 9) {
+        n -= 9;
+      }
+    }
+    sum += n;
+    double = !double;
+  }
+  return sum % 10 === 0;
+}
+
+/**
+ * Payment-card PAN shape: 13-19 digits passing the Luhn checksum (Visa 16,
+ * Mastercard 16, Amex 15, Discover 16). Only checked on spans without a
+ * leading `+`, since card numbers are never dialled internationally.
+ */
+function isCardNumber(digits: string, international: boolean): boolean {
+  return (
+    !international &&
+    digits.length >= 13 &&
+    digits.length <= 19 &&
+    luhnValid(digits)
+  );
 }
 
 /**
@@ -2075,16 +2113,23 @@ const INTERNATIONAL_PHONE_CODES: readonly string[] = ["1", "44", "61", "64", "84
 /**
  * Classifies one contiguous numeric span. `international` is true when the
  * spoken span carried a leading `+`, so a known country code can be stripped
- * before the national-shape tests run. Anything that is not a recognizable
- * phone number falls back to `"id"` once it is long enough to be an identifier
- * (CCCD, bank account, card number).
+ * before the national-shape tests run. Luhn-valid 13-19 digit spans are
+ * payment cards; everything else that is not a recognizable phone number falls
+ * back to `"id"` once it is long enough to be an identifier (CCCD, bank
+ * account).
  */
 function classifyNumericSpan(
   digits: string,
   international: boolean
-): "phone" | "id" {
+): "phone" | "card" | "id" {
   if (digits.length < 9) {
     return "id";
+  }
+  // Card numbers are 13-19 digits, so the Luhn check never competes with the
+  // 9-12 digit phone shapes below — yet it does catch card PANs whose leading
+  // digits would otherwise look like a country code (e.g. an `84...` card).
+  if (isCardNumber(digits, international)) {
+    return "card";
   }
   // Spoken exactly like a Vietnamese number: trunk `0` pack, or the `+84` code.
   if (
@@ -2119,6 +2164,7 @@ function classifyNumericSpan(
   return "id";
 }
 
+
 export function detectSpokenPii(
   text: string,
   options?: SpokenPiiDetectOptions
@@ -2135,10 +2181,14 @@ export function detectSpokenPii(
   ) {
     return "API Key";
   }
-  if (options?.phone === false && options?.idNumber === false) {
+  if (
+    options?.phone === false &&
+    options?.card === false &&
+    options?.idNumber === false
+  ) {
     return null;
   }
-  // Match contiguous phone / CCCD / bank / card number spans (digits separated only by
+  // Match contiguous phone / card / CCCD / bank number spans (digits separated only by
   // spaces, hyphens, dots, parentheses, or leading '+') to avoid false positives from
   // unrelated small numbers scattered across a sentence.
   const numericSpans = text.match(/\+?\d[\d\s.\-()]{7,}\d/g) ?? [];
@@ -2148,7 +2198,14 @@ export function detectSpokenPii(
       continue;
     }
     const international = span.trimStart().startsWith("+");
-    if (classifyNumericSpan(digitsOnly, international) === "phone") {
+    const kind = classifyNumericSpan(digitsOnly, international);
+    if (kind === "card") {
+      if (options?.card !== false) {
+        return "Card #";
+      }
+      continue;
+    }
+    if (kind === "phone") {
       if (options?.phone !== false) {
         return "Phone #";
       }
@@ -2165,6 +2222,7 @@ export const SPOKEN_PII_CATEGORIES: string[] = [
   "Phone #",
   "Email",
   "API Key",
+  "Card #",
   "ID / Number",
   "Address / Name",
   "Sensitive",

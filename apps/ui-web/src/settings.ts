@@ -130,6 +130,7 @@ export interface StudioSettings {
   piiDetectPhone: boolean;
   piiDetectEmail: boolean;
   piiDetectApiKey: boolean;
+  piiDetectCard: boolean;
   piiDetectIdNumber: boolean;
   defaultAudioRedactMode: AudioRedactMode;
   muteAudioOnBeepPreview: boolean;
@@ -289,6 +290,7 @@ export function createDefaultStudioSettings(): StudioSettings {
     piiDetectPhone: true,
     piiDetectEmail: true,
     piiDetectApiKey: true,
+    piiDetectCard: true,
     piiDetectIdNumber: true,
     defaultAudioRedactMode: "beep",
     muteAudioOnBeepPreview: true,
@@ -461,6 +463,7 @@ export function normalizeStudioSettings(raw: unknown): StudioSettings {
     piiDetectPhone: asBool(obj.piiDetectPhone, d.piiDetectPhone),
     piiDetectEmail: asBool(obj.piiDetectEmail, d.piiDetectEmail),
     piiDetectApiKey: asBool(obj.piiDetectApiKey, d.piiDetectApiKey),
+    piiDetectCard: asBool(obj.piiDetectCard, d.piiDetectCard),
     piiDetectIdNumber: asBool(obj.piiDetectIdNumber, d.piiDetectIdNumber),
     defaultAudioRedactMode: asAudioRedactMode(
       obj.defaultAudioRedactMode,
@@ -540,6 +543,7 @@ export function spokenPiiOptionsFromSettings(s: StudioSettings): SpokenPiiDetect
     phone: s.piiDetectPhone,
     email: s.piiDetectEmail,
     apiKey: s.piiDetectApiKey,
+    card: s.piiDetectCard,
     idNumber: s.piiDetectIdNumber,
   };
 }

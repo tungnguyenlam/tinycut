@@ -524,9 +524,10 @@ test("detectSpokenPii labels NANP, UK, AU/NZ, and international phone shapes as 
 
   // Long identifiers that are not phone-shaped stay classified as ID / Number.
   assert.equal(detectSpokenPii("my CCCD is 012345678912"), "ID / Number");
+  // A Luhn-valid 16-digit PAN earns the dedicated Card # label instead.
   assert.equal(
     detectSpokenPii("card 4111 1111 1111 1111 declined"),
-    "ID / Number"
+    "Card #"
   );
   // Unknown international codes are not guessed as phones.
   assert.equal(detectSpokenPii("office +998 1234 5678 901"), "ID / Number");
@@ -542,10 +543,41 @@ test("detectSpokenPii labels NANP, UK, AU/NZ, and international phone shapes as 
   assert.equal(detectSpokenPii("shot 4 of 12 at 60fps in 2026"), null);
 });
 
+test("detectSpokenPii flags Luhn-valid card numbers as Card # and keeps misses as ID / Number", () => {
+  // Visa / Mastercard 16-digit PANs, spoken with spaces or hyphens.
+  assert.equal(detectSpokenPii("card 4111 1111 1111 1111 declined"), "Card #");
+  assert.equal(detectSpokenPii("charge 5555-5555-5555-4444 now"), "Card #");
+  // Amex 15-digit PAN grouped 4-6-5 the way it is read aloud.
+  assert.equal(detectSpokenPii("amex 3782 822463 10005 works"), "Card #");
+  // A 15-digit span that starts with the VN `84` code is a card, not a phone.
+  assert.equal(detectSpokenPii("ref 8412 3456 7890 122"), "Card #");
+  // Failing the Luhn checksum keeps the vague ID / Number label.
+  assert.equal(detectSpokenPii("card 4111 1111 1111 1112 declined"), "ID / Number");
+  // 12-digit CCCD stays below the 13-19 digit card window.
+  assert.equal(detectSpokenPii("my CCCD is 012345678912"), "ID / Number");
+  // Phone shapes are unaffected: 9-12 digit spans never reach the card window.
+  assert.equal(detectSpokenPii("call me at 415 555 0132"), "Phone #");
+  assert.equal(detectSpokenPii("reach us +84 90 123 4567"), "Phone #");
+  // `+`-prefixed spans are dial-ins, never cards, even when Luhn-valid.
+  assert.equal(detectSpokenPii("office +1 4111 1111 1111 1111"), "ID / Number");
+  // The card toggle governs the new label alone: off means the span stays unflagged
+  // (mirroring the phone toggle), while other detectors keep working.
+  assert.equal(detectSpokenPii("card 4111 1111 1111 1111", { card: false }), null);
+  assert.equal(
+    detectSpokenPii("card 4111 1111 1111 1111", { card: false, idNumber: true }),
+    null
+  );
+  assert.equal(
+    detectSpokenPii("card 4111 1111 1111 1111", { phone: false }),
+    "Card #"
+  );
+});
+
 test("normalizeStudioSettings clamps numeric bounds, validates enums, and preserves defaults", () => {
   const defaults = createDefaultStudioSettings();
   assert.equal(defaults.autoSaveWorkspace, true);
   assert.equal(defaults.enableSpokenPiiDetection, true);
+  assert.equal(defaults.piiDetectCard, true);
   assert.equal(defaults.minSilenceMs, 400);
 
   const normalized = normalizeStudioSettings({
@@ -581,6 +613,11 @@ test("normalizeStudioSettings clamps numeric bounds, validates enums, and preser
   assert.equal(piiOpts.enabled, true);
   assert.equal(piiOpts.phone, false);
   assert.equal(piiOpts.email, true);
+  assert.equal(piiOpts.card, true);
+  assert.equal(
+    spokenPiiOptionsFromSettings({ ...defaults, piiDetectCard: false }).card,
+    false
+  );
 });
 
 test("sanitizeFileTitle neutralizes reserved filename characters and pathological titles", () => {

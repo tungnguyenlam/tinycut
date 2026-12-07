@@ -410,7 +410,7 @@ export const SettingsPage: Component = () => {
     if (
       showSection(
         "spoken_pii",
-        "spoken pii phone email api key id cccd number audio beep mute preview auto arm"
+        "spoken pii phone email api key card luhn id cccd number audio beep mute preview auto arm"
       )
     )
       out.push("spoken_pii");
@@ -1219,6 +1219,7 @@ export const SettingsPage: Component = () => {
                           piiDetectPhone: false,
                           piiDetectEmail: false,
                           piiDetectApiKey: false,
+                          piiDetectCard: false,
                           piiDetectIdNumber: false,
                           autoArmSpokenPii: false,
                         })
@@ -1234,6 +1235,7 @@ export const SettingsPage: Component = () => {
                           piiDetectPhone: true,
                           piiDetectEmail: true,
                           piiDetectApiKey: true,
+                          piiDetectCard: true,
                           piiDetectIdNumber: true,
                         })
                       }
@@ -1281,11 +1283,20 @@ export const SettingsPage: Component = () => {
                   />
 
                   <SwitchRow
-                    title="Detect ID / CCCD / card number spans"
-                    desc="Flag 9+ digit numeric identifiers not matched as phone numbers"
+                    title="Detect spoken card numbers"
+                    desc="Flag 13-19 digit spans passing the Luhn checksum (Visa, Mastercard, Amex) as Card # instead of a vague ID / Number"
+                    checked={s().piiDetectCard}
+                    disabled={!s().enableSpokenPiiDetection}
+                    keywords="card visa mastercard amex discover luhn credit debit pan"
+                    onToggle={(v) => state.updateSettings({ piiDetectCard: v })}
+                  />
+
+                  <SwitchRow
+                    title="Detect ID / CCCD / bank number spans"
+                    desc="Flag 9+ digit numeric identifiers not matched as phone numbers or card numbers"
                     checked={s().piiDetectIdNumber}
                     disabled={!s().enableSpokenPiiDetection}
-                    keywords="cccd id bank card number"
+                    keywords="cccd id bank number"
                     onToggle={(v) => state.updateSettings({ piiDetectIdNumber: v })}
                   />
 
