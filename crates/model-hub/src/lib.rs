@@ -285,6 +285,8 @@ impl ModelManager {
 
     /// Merges OTA manifest artifact overrides (`download_url`, `sha256`, `size_bytes`, `version`)
     /// onto the built-in catalog while keeping local filenames pinned (preventing path traversal).
+    /// Empty override fields never clobber built-in values: an artifact that omits `sha256` keeps
+    /// the catalog's pinned digest so verification stays enforced for that model.
     pub fn merge_manifest_specs(manifest: &ModelManifest) -> Vec<DefaultModelSpec> {
         default_lightweight_models()
             .into_iter()
@@ -298,7 +300,10 @@ impl ModelManager {
                     if !url.is_empty() {
                         spec.download_url = url.to_string();
                     }
-                    spec.sha256 = ov.sha256.trim().to_string();
+                    let sha = ov.sha256.trim();
+                    if !sha.is_empty() {
+                        spec.sha256 = sha.to_string();
+                    }
                     if ov.size_bytes > 0 {
                         spec.size_bytes = ov.size_bytes;
                     }
@@ -640,6 +645,62 @@ mod tests {
         mgr.delete_model(ModelType::FaceDetector).unwrap();
         assert!(mgr.resolve_if_installed(ModelType::FaceDetector).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_manifest_empty_override_never_clobbers_builtin_pinning() {
+        use tinycut_core_domain::{DeviceTier, ModelArtifact, ModelManifest};
+
+        let builtin = ModelManager::merge_manifest_specs(&ModelManifest {
+            generated_at_unix: 0,
+            models: vec![],
+        })
+        .into_iter()
+        .find(|s| s.task == ModelType::FaceDetector)
+        .expect("built-in FaceDetector spec");
+        let builtin_sha = builtin.sha256.clone();
+        let builtin_url = builtin.download_url.clone();
+        assert!(!builtin_sha.is_empty(), "built-in specs pin a SHA-256 digest");
+
+        // An OTA artifact that omits sha256 / download_url but bumps the version
+        // must keep the built-in digest and URL instead of disabling verification.
+        let sparse = ModelManager::merge_manifest_specs(&ModelManifest {
+            generated_at_unix: 1,
+            models: vec![ModelArtifact {
+                model_type: ModelType::FaceDetector,
+                tier: DeviceTier::Mobile,
+                version: "yunet-sparse".into(),
+                download_url: "   ".into(),
+                sha256: String::new(),
+                size_bytes: 0,
+            }],
+        })
+        .into_iter()
+        .find(|s| s.task == ModelType::FaceDetector)
+        .unwrap();
+        assert_eq!(sparse.id, "yunet-sparse");
+        assert_eq!(sparse.sha256, builtin_sha, "empty override must not clear the pinned digest");
+        assert_eq!(sparse.download_url, builtin_url, "blank override must not clear the URL");
+        assert_eq!(sparse.size_bytes, builtin.size_bytes);
+
+        // A whitespace-padded digest override is still applied, trimmed.
+        let padded = ModelManager::merge_manifest_specs(&ModelManifest {
+            generated_at_unix: 1,
+            models: vec![ModelArtifact {
+                model_type: ModelType::FaceDetector,
+                tier: DeviceTier::Mobile,
+                version: String::new(),
+                download_url: String::new(),
+                sha256: format!("  {builtin_sha}  "),
+                size_bytes: 4096,
+            }],
+        })
+        .into_iter()
+        .find(|s| s.task == ModelType::FaceDetector)
+        .unwrap();
+        assert_eq!(padded.sha256, builtin_sha.trim());
+        assert_eq!(padded.id, builtin.id, "empty version override keeps the built-in id");
+        assert_eq!(padded.size_bytes, 4096);
     }
 
     #[tokio::test]
