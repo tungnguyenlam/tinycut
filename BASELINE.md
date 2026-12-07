@@ -107,7 +107,8 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 2. **Per-Project "NDA / Private" Lock:** Enforced in Rust (`Project::allow_cloud_or_telemetry`) — blocks both Cloud Boost and telemetry for embargoed/client projects.
 3. **Compile-Time Strip Option:** `tinycut-sync-client` gates Cloud Boost (`cloud-boost`) and telemetry batching (`telemetry`) behind Cargo features so air-gapped builds can disable them completely.
 4. **On-Device PII Scrubbing:** Emails, URLs, API keys (`sk-...`), and long numeric sequences (phone/bank/ID numbers) are redacted locally before any opt-in text diff is queued.
-5. **Commercial-Safe Default Weights:** Every default local model in `core-domain` uses MIT or Apache-2.0 licenses.
+5. **Explicit Offline Queue Sync:** Opt-in telemetry (text diffs, label corrections) queues locally and only leaves the device on an explicit "Sync now" against a configured `TINYCUT_API_BASE_URL`; queued rows are deleted only after the server accepts each batch and survive any failure for retry.
+6. **Commercial-Safe Default Weights:** Every default local model in `core-domain` uses MIT or Apache-2.0 licenses.
 
 ---
 

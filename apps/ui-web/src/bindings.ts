@@ -44,6 +44,7 @@ export const commands = {
 	recordLabelCorrection: (project: Project, feedback: LabelCorrectionFeedback, optInTelemetry: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("record_label_correction", { project, feedback, optInTelemetry }, options),
 	listPendingLabelCorrections: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<LabelCorrectionFeedback[]>("list_pending_label_corrections", { limit }, options),
 	recordEditDiff: (project: Project, diff: EditDiff, optInTelemetry: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("record_edit_diff", { project, diff, optInTelemetry }, options),
+	flushTelemetryQueue: (options?: InvokeOptions) => __TAURI_INVOKE<TelemetryStatus>("flush_telemetry_queue", undefined, options),
 	pendingTelemetryCount: (options?: InvokeOptions) => __TAURI_INVOKE<number>("pending_telemetry_count", undefined, options),
 	clearTelemetryQueue: (options?: InvokeOptions) => __TAURI_INVOKE<number>("clear_telemetry_queue", undefined, options),
 	scrubTextPreview: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("scrub_text_preview", { text }, options),

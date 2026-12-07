@@ -643,6 +643,38 @@ export function createStudioState() {
     }
   }
 
+  /**
+   * Pushes the offline opt-in telemetry queues to the configured `/v1` endpoint
+   * (`TINYCUT_API_BASE_URL`). Queued rows survive any failure and retry next sync.
+   */
+  async function syncTelemetryQueue(): Promise<void> {
+    if (!isTauriRuntime()) {
+      notify("info", "Telemetry queue sync is only available in the desktop app");
+      return;
+    }
+    if (!optInTelemetry()) {
+      notify("warning", "Opt in to model improvement feedback before syncing the queue");
+      return;
+    }
+    try {
+      const status = await commands.flushTelemetryQueue();
+      setPendingFeedbackCount(status.total_pending);
+      if (status.total_pending === 0) {
+        setRecentFeedback([]);
+      } else {
+        void refreshTelemetryStatus();
+      }
+      notify(
+        "info",
+        status.total_pending === 0
+          ? "Synced all queued feedback to the configured telemetry endpoint"
+          : `Synced what the server accepted — ${status.total_pending} item(s) still queued`
+      );
+    } catch (e) {
+      notify("error", `Telemetry sync failed: ${String(e)}`);
+    }
+  }
+
   async function clearCollectedFeedback(): Promise<void> {
     if (isTauriRuntime()) {
       try {
@@ -1901,6 +1933,7 @@ export function createStudioState() {
     refreshTelemetryStatus,
     setTelemetryOptIn,
     clearCollectedFeedback,
+    syncTelemetryQueue,
     recordLabelCorrection,
     visionModelVersionForKind,
     markTrackNotPii,

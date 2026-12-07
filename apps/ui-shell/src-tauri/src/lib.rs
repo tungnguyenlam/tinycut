@@ -8,9 +8,10 @@ use tinycut_ai_audio::{
 };
 use tinycut_core_domain::{
     AudioRedactRange, CutSpan, EditDiff, GlossaryEntry, InferenceMode, JobProgressUpdate,
-    LabelCorrectionFeedback, MediaRef, ModelInstallStatus, ModelType, Project,
-    ProjectWorkspaceState, RedactionTrack, ShieldConfig, SubtitleStyle, TelemetryStatus,
-    Transcript, WhitelistedFaceInfo,
+    LabelCorrectionFeedback, LabelCorrectionTelemetryBatch, MediaRef, ModelInstallStatus,
+    ModelType, Project, ProjectWorkspaceState, RedactionTrack, ShieldConfig, SubtitleStyle,
+    TelemetryStatus, TextDiffTelemetryBatch, Transcript, WhitelistedFaceInfo,
+    default_model_spec,
 };
 use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
@@ -24,7 +25,7 @@ use tinycut_gpu_compositor::{CompositorFrameTask, create_best_compositor};
 use tinycut_local_store::{GlossaryStore, SqliteStore, WhitelistedFace};
 use tinycut_media_engine::{FfmpegMediaExtractor, MediaExtractor};
 use tinycut_model_hub::ModelManager;
-use tinycut_sync_client::{scrub_label_correction, scrub_pii};
+use tinycut_sync_client::{ApiEndpointConfig, TelemetryClient, scrub_label_correction, scrub_pii};
 use tinycut_vision_shield::{
     LocalVisionEngine, apply_zero_leak_padding, interpolate_boxes_for_frame,
 };
@@ -32,6 +33,135 @@ use uuid::Uuid;
 
 pub const JOB_PROGRESS_EVENT: &str = "tinycut://job-progress";
 const STUDIO_SETTINGS_PREF_KEY: &str = "studio_settings_v1";
+const ANONYMOUS_CLIENT_ID_PREF_KEY: &str = "anonymous_client_id";
+/// Upper bound on queued rows drained per queue during a single manual flush.
+const TELEMETRY_FLUSH_BATCH_LIMIT: usize = 256;
+
+/// Enqueue-time project context a telemetry batch is grouped by (one batch per locale/domain).
+type TelemetryContextKey = (String, Option<String>);
+type TextDiffGroup = (TelemetryContextKey, Vec<(i64, EditDiff)>);
+type LabelCorrectionGroup = (TelemetryContextKey, Vec<(i64, LabelCorrectionFeedback)>);
+
+/// Returns the stable anonymous client id for telemetry batches, generating and
+/// persisting one on first use. Never contains identifying data.
+fn anonymous_client_id(store: &SqliteStore) -> Result<String, String> {
+    if let Some(existing) = store.get_preference(ANONYMOUS_CLIENT_ID_PREF_KEY).map_err(|e| e.to_string())?
+        && !existing.trim().is_empty()
+    {
+        return Ok(existing);
+    }
+    let generated = Uuid::new_v4().to_string();
+    store
+        .set_preference(ANONYMOUS_CLIENT_ID_PREF_KEY, &generated)
+        .map_err(|e| e.to_string())?;
+    Ok(generated)
+}
+
+/// Flushes the offline opt-in telemetry queues to a compatible `/v1` server:
+/// queued PII-scrubbed text diffs and label corrections are grouped by their
+/// enqueue-time project context, uploaded, and only then deleted from SQLite.
+/// Rows survive any transport or HTTP failure so nothing is silently lost.
+async fn flush_telemetry_queue_impl(
+    store: &SqliteStore,
+    endpoint: Option<ApiEndpointConfig>,
+) -> Result<TelemetryStatus, String> {
+    if !store.get_telemetry_opt_in().map_err(|e| e.to_string())? {
+        return Err("telemetry opt-in is disabled — nothing to sync".into());
+    }
+    let Some(endpoint) = endpoint else {
+        return Err(
+            "no API base URL configured — set TINYCUT_API_BASE_URL to sync the queue".into(),
+        );
+    };
+    let client = TelemetryClient::new(endpoint);
+    let client_id = anonymous_client_id(store)?;
+    let app_version = env!("CARGO_PKG_VERSION").to_string();
+    let asr_model_version = default_model_spec(ModelType::Asr)
+        .map(|s| s.id.clone())
+        .unwrap_or_else(|| "unknown".into());
+    let llm_model_version = default_model_spec(ModelType::TextFixer).map(|s| s.id.clone());
+
+    // Text diffs: group by (locale, content_domain) so each batch matches the v1 DTO shape.
+    let queued = store
+        .list_pending_telemetry(TELEMETRY_FLUSH_BATCH_LIMIT)
+        .map_err(|e| e.to_string())?;
+    let mut groups: Vec<TextDiffGroup> = Vec::new();
+    for item in queued {
+        let key = (item.locale.clone(), item.content_domain.clone());
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, rows)) => rows.push((item.id, item.diff)),
+            None => groups.push((key, vec![(item.id, item.diff)])),
+        }
+    }
+    for ((locale, content_domain), rows) in groups {
+        let batch = TextDiffTelemetryBatch {
+            anonymous_client_id: client_id.clone(),
+            app_version: app_version.clone(),
+            asr_model_version: asr_model_version.clone(),
+            llm_model_version: llm_model_version.clone(),
+            locale,
+            content_domain,
+            corrections: rows
+                .iter()
+                .map(|(_, diff)| EditDiff {
+                    // Defense in depth: rows were scrubbed at enqueue time, scrub again
+                    // in case older builds queued un-scrubbed payloads.
+                    raw_asr: scrub_pii(&diff.raw_asr),
+                    llm_draft: diff.llm_draft.as_deref().map(scrub_pii),
+                    user_final: scrub_pii(&diff.user_final),
+                    edit_type: diff.edit_type,
+                    audio_clip_ref: None,
+                })
+                .collect(),
+        };
+        client
+            .submit_text_diff_batch(&batch)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        store.delete_telemetry_ids(&ids).map_err(|e| e.to_string())?;
+    }
+
+    // Label corrections carry their own locale/content-domain inside each payload;
+    // group by that context so one batch never mixes locales.
+    let queued_labels = store
+        .list_pending_label_corrections(TELEMETRY_FLUSH_BATCH_LIMIT)
+        .map_err(|e| e.to_string())?;
+    let mut label_groups: Vec<LabelCorrectionGroup> = Vec::new();
+    for (id, feedback) in queued_labels {
+        let key = (feedback.locale.clone(), feedback.content_domain.clone());
+        match label_groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, rows)) => rows.push((id, feedback)),
+            None => label_groups.push((key, vec![(id, feedback)])),
+        }
+    }
+    for ((locale, content_domain), rows) in label_groups {
+        let batch = LabelCorrectionTelemetryBatch {
+            anonymous_client_id: client_id.clone(),
+            app_version: app_version.clone(),
+            locale,
+            content_domain,
+            corrections: rows.iter().map(|(_, fb)| scrub_label_correction(fb)).collect(),
+        };
+        client
+            .submit_label_correction_batch(&batch)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        store.delete_label_correction_ids(&ids).map_err(|e| e.to_string())?;
+    }
+
+    build_telemetry_status(store)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn flush_telemetry_queue(
+    state: State<'_, AppState>,
+) -> Result<TelemetryStatus, String> {
+    let endpoint = ApiEndpointConfig::from_env(std::env::var("TINYCUT_API_TOKEN").ok());
+    flush_telemetry_queue_impl(&state.store, endpoint).await
+}
 
 fn read_studio_setting_bool(store: &SqliteStore, field: &str, default: bool) -> bool {
     let Ok(Some(raw)) = store.get_preference(STUDIO_SETTINGS_PREF_KEY) else {
@@ -1156,6 +1286,7 @@ fn record_label_correction_impl(
     Ok(true)
 }
 
+
 #[tauri::command]
 #[specta::specta]
 fn get_telemetry_status(state: State<'_, AppState>) -> Result<TelemetryStatus, String> {
@@ -1228,7 +1359,7 @@ fn record_edit_diff(
     };
     state
         .store
-        .enqueue_text_diff(&scrubbed)
+        .enqueue_text_diff(&scrubbed, &project.locale, project.content_domain.as_deref())
         .map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -1326,6 +1457,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             record_label_correction,
             list_pending_label_corrections,
             record_edit_diff,
+            flush_telemetry_queue,
             pending_telemetry_count,
             clear_telemetry_queue,
             scrub_text_preview,
@@ -1471,5 +1603,181 @@ mod tests {
             demo.as_deref().is_some_and(|p| p.ends_with("tinycut_demo.mp4")),
             "expected demo/tinycut_demo.mp4 to be discoverable, got {demo:?}"
         );
+    }
+
+    fn make_label_feedback(locale: &str, content_domain: Option<&str>) -> LabelCorrectionFeedback {
+        use tinycut_core_domain::{CorrectionKind, FeatureArea};
+        LabelCorrectionFeedback {
+            id: Uuid::new_v4(),
+            feature: FeatureArea::SpokenPii,
+            correction: CorrectionKind::MissingLabel,
+            machine_label: None,
+            user_label: Some("phone_number".into()),
+            machine_text: Some("call 800 555 0123".into()),
+            user_text: None,
+            machine_bbox: None,
+            user_bbox: None,
+            machine_start_ms: Some(1_000),
+            machine_end_ms: Some(2_000),
+            user_start_ms: None,
+            user_end_ms: None,
+            model_version: None,
+            machine_confidence: None,
+            locale: locale.into(),
+            content_domain: content_domain.map(|d| d.into()),
+            created_at_unix: 1_700_000_000,
+        }
+    }
+
+    fn make_text_diff(raw: &str, final_text: &str) -> EditDiff {
+        use tinycut_core_domain::EditType;
+        EditDiff {
+            raw_asr: raw.into(),
+            llm_draft: None,
+            user_final: final_text.into(),
+            edit_type: EditType::WordFix,
+            audio_clip_ref: None,
+        }
+    }
+
+    /// Minimal loopback `/v1` telemetry server: records request lines and bodies, replies
+    /// with `status_line`. Returns the bound address and a handle to the recorded requests.
+    async fn spawn_telemetry_server(
+        status_line: &'static str,
+        max_requests: usize,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<(String, String)>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            for _ in 0..max_requests {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\r\n\r\n") {
+                    match sock.read(&mut byte).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => buf.push(byte[0]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let content_length = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_length];
+                let _ = sock.read_exact(&mut body).await;
+                let request_line = head.lines().next().unwrap_or("").to_string();
+                recorded.push((request_line, String::from_utf8_lossy(&body).to_string()));
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+            recorded
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn flush_telemetry_queue_requires_opt_in_and_configured_endpoint() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw", "final"), "en-US", None)
+            .unwrap();
+
+        // Opted out: flush refuses and keeps the row.
+        let err = flush_telemetry_queue_impl(&store, None).await.unwrap_err();
+        assert!(err.contains("opt-in"), "unexpected error: {err}");
+        assert_eq!(store.pending_telemetry_count().unwrap(), 1);
+
+        // Opted in but no endpoint configured: flush refuses and keeps the row.
+        store.set_telemetry_opt_in(true).unwrap();
+        let err = flush_telemetry_queue_impl(&store, None).await.unwrap_err();
+        assert!(
+            err.contains("TINYCUT_API_BASE_URL"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(store.pending_telemetry_count().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn flush_telemetry_queue_uploads_grouped_batches_and_drains_queues() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_telemetry_opt_in(true).unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw a", "final a"), "en-US", Some("vlog"))
+            .unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw b", "final b"), "en-GB", None)
+            .unwrap();
+        store
+            .enqueue_label_correction(&make_label_feedback("en-US", Some("vlog")))
+            .unwrap();
+
+        // Two text-diff batches (one per locale/domain group) + one label-correction batch.
+        let (addr, server) = spawn_telemetry_server("200 OK", 3).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
+
+        assert_eq!(status.total_pending, 0);
+        assert_eq!(store.pending_telemetry_count().unwrap(), 0);
+        assert_eq!(store.pending_label_correction_count().unwrap(), 0);
+        // The anonymous client id is generated once and stays stable.
+        let client_id = anonymous_client_id(&store).unwrap();
+        assert!(!client_id.is_empty());
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let text_posts: Vec<&(String, String)> = requests
+            .iter()
+            .filter(|(line, _)| line.contains("/v1/telemetry/text-diffs"))
+            .collect();
+        let label_posts: Vec<&(String, String)> = requests
+            .iter()
+            .filter(|(line, _)| line.contains("/v1/telemetry/label-corrections"))
+            .collect();
+        assert_eq!(text_posts.len(), 2);
+        assert_eq!(label_posts.len(), 1);
+        for (_, body) in &text_posts {
+            assert!(body.contains(&client_id));
+            assert!(body.contains("anonymous_client_id"));
+        }
+        let locales: Vec<bool> = text_posts
+            .iter()
+            .map(|(_, body)| body.contains("\"en-US\"") || body.contains("\"en-GB\""))
+            .collect();
+        assert!(locales.iter().all(|ok| *ok));
+        assert!(label_posts[0].1.contains("phone_number"));
+    }
+
+    #[tokio::test]
+    async fn flush_telemetry_queue_keeps_rows_when_server_rejects() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_telemetry_opt_in(true).unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw", "final"), "en-US", None)
+            .unwrap();
+        store
+            .enqueue_label_correction(&make_label_feedback("en-US", None))
+            .unwrap();
+
+        let (addr, server) = spawn_telemetry_server("500 Internal Server Error", 1).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let err = flush_telemetry_queue_impl(&store, Some(endpoint))
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 500"), "unexpected error: {err}");
+
+        // Failed upload must not lose queued rows; they retry on the next flush.
+        assert_eq!(store.pending_telemetry_count().unwrap(), 1);
+        assert_eq!(store.pending_label_correction_count().unwrap(), 1);
+        server.abort();
     }
 }

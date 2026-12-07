@@ -1012,6 +1012,18 @@ export const SettingsPage: Component = () => {
                         </Show>
                         <button
                           class="tc-btn tc-btn--ghost tc-btn--sm"
+                          disabled={state.pendingFeedbackCount() === 0 || !state.optInTelemetry()}
+                          title={
+                            state.optInTelemetry()
+                              ? "Push queued feedback to the configured /v1 telemetry endpoint"
+                              : "Opt in to feedback collection before syncing"
+                          }
+                          onClick={() => void state.syncTelemetryQueue()}
+                        >
+                          Sync Now
+                        </button>
+                        <button
+                          class="tc-btn tc-btn--ghost tc-btn--sm"
                           disabled={state.pendingFeedbackCount() === 0}
                           onClick={() => void state.clearCollectedFeedback()}
                         >

@@ -30,3 +30,6 @@ tinycut-media-engine = { path = "../../../crates/media-engine" }
 tinycut-model-hub = { path = "../../../crates/model-hub" }
 tinycut-sync-client = { path = "../../../crates/sync-client" }
 tinycut-vision-shield = { path = "../../../crates/vision-shield" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "net", "io-util", "rt-multi-thread"] }

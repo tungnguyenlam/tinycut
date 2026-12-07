@@ -15,6 +15,17 @@ pub trait GlossaryStore: Send + Sync {
     fn all_entries(&self) -> DomainResult<Vec<GlossaryEntry>>;
 }
 
+/// A queued opt-in text diff plus the minimal project context captured at enqueue time
+/// (locale + content domain), so an offline flush can build a spec-compliant wire batch
+/// without re-reading (or re-trusting) the project's current NDA state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedTelemetry {
+    pub id: i64,
+    pub diff: EditDiff,
+    pub locale: String,
+    pub content_domain: Option<String>,
+}
+
 /// Creator face embedding stored locally for the Visual Privacy Shield whitelist.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WhitelistedFace {
@@ -130,6 +141,45 @@ impl SqliteStore {
                 ",
             )
             .map_err(|e| DomainError::Storage(format!("sqlite migration failed: {e}")))?;
+        // Additive migration: older builds queued telemetry without project context.
+        // Must stay idempotent for databases already created by newer builds.
+        self.ensure_queue_context_columns()?;
+        Ok(())
+    }
+
+    fn table_has_column(conn: &Connection, table: &str, column: &str) -> DomainResult<bool> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| DomainError::Storage(format!("failed reading {table} schema: {e}")))?;
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| DomainError::Storage(format!("failed mapping {table} columns: {e}")))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| DomainError::Storage(format!("failed reading {table} columns: {e}")))?;
+        Ok(names.iter().any(|n| n == column))
+    }
+
+    /// Idempotently adds `locale` / `content_domain` context columns to the text-diff
+    /// telemetry queue so queued rows can later be flushed into `/v1` telemetry batches.
+    fn ensure_queue_context_columns(&self) -> DomainResult<()> {
+        let conn = self.lock_conn()?;
+        let table = "telemetry_queue";
+        if !Self::table_has_column(&conn, table, "locale")? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN locale TEXT NOT NULL DEFAULT '';"
+            ))
+            .map_err(|e| {
+                DomainError::Storage(format!("failed adding {table}.locale column: {e}"))
+            })?;
+        }
+        if !Self::table_has_column(&conn, table, "content_domain")? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN content_domain TEXT;"
+            ))
+            .map_err(|e| {
+                DomainError::Storage(format!("failed adding {table}.content_domain column: {e}"))
+            })?;
+        }
         Ok(())
     }
 
@@ -428,13 +478,20 @@ impl SqliteStore {
             .collect())
     }
 
-    pub fn enqueue_text_diff(&self, diff: &EditDiff) -> DomainResult<()> {
+    /// Queues a PII-scrubbed text diff together with the project context (locale +
+    /// content domain) needed to build its wire batch during an online flush.
+    pub fn enqueue_text_diff(
+        &self,
+        diff: &EditDiff,
+        locale: &str,
+        content_domain: Option<&str>,
+    ) -> DomainResult<()> {
         let payload = serde_json::to_string(diff)
             .map_err(|e| DomainError::Storage(format!("failed to serialize edit diff: {e}")))?;
         self.lock_conn()?
             .execute(
-                "INSERT INTO telemetry_queue (payload_json) VALUES (?1)",
-                params![payload],
+                "INSERT INTO telemetry_queue (payload_json, locale, content_domain) VALUES (?1, ?2, ?3)",
+                params![payload, locale, content_domain],
             )
             .map_err(|e| DomainError::Storage(format!("failed to enqueue telemetry: {e}")))?;
         Ok(())
@@ -456,19 +513,23 @@ impl SqliteStore {
         Ok(deleted)
     }
 
-    /// Reads up to `limit` queued telemetry diffs in FIFO order along with their row IDs.
+    /// Reads up to `limit` queued telemetry diffs in FIFO order along with their row IDs
+    /// and enqueue-time project context.
     ///
     /// Rows whose payload can no longer be decoded (e.g. written by an older `EditDiff` schema)
     /// can never be sent, so they are purged instead of failing the read; otherwise a single
     /// corrupt row would block the opt-in queue from ever flushing.
-    pub fn list_pending_telemetry(&self, limit: usize) -> DomainResult<Vec<(i64, EditDiff)>> {
+    pub fn list_pending_telemetry(
+        &self,
+        limit: usize,
+    ) -> DomainResult<Vec<QueuedTelemetry>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, payload_json FROM telemetry_queue ORDER BY id ASC LIMIT ?1 OFFSET ?2",
+                "SELECT id, payload_json, locale, content_domain FROM telemetry_queue ORDER BY id ASC LIMIT ?1 OFFSET ?2",
             )
             .map_err(|e| DomainError::Storage(format!("failed to query telemetry queue: {e}")))?;
 
@@ -476,9 +537,14 @@ impl SqliteStore {
         let mut offset = 0_i64;
         loop {
             let remaining = limit - out.len();
-            let rows: Vec<(i64, String)> = stmt
+            let rows: Vec<(i64, String, String, Option<String>)> = stmt
                 .query_map(params![remaining as i64, offset], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
                 })
                 .map_err(|e| DomainError::Storage(format!("failed to map telemetry rows: {e}")))?
                 .collect::<Result<_, _>>()
@@ -489,9 +555,14 @@ impl SqliteStore {
             offset += rows.len() as i64;
 
             let mut corrupt_ids = Vec::new();
-            for (id, json) in rows {
+            for (id, json, locale, content_domain) in rows {
                 match serde_json::from_str::<EditDiff>(&json) {
-                    Ok(diff) => out.push((id, diff)),
+                    Ok(diff) => out.push(QueuedTelemetry {
+                        id,
+                        diff,
+                        locale,
+                        content_domain,
+                    }),
                     Err(_) => corrupt_ids.push(id),
                 }
             }
@@ -577,6 +648,7 @@ impl SqliteStore {
     }
 
     /// Enqueues a PII-scrubbed manual label correction into the offline opt-in queue.
+    /// The feedback payload already carries its own locale/content-domain context.
     pub fn enqueue_label_correction(
         &self,
         feedback: &LabelCorrectionFeedback,
@@ -883,15 +955,22 @@ mod tests {
         assert_eq!(store.list_face_whitelist().unwrap().len(), 1);
 
         store
-            .enqueue_text_diff(&EditDiff {
-                raw_asr: "cơ sơ".into(),
-                llm_draft: None,
-                user_final: "Cursor".into(),
-                edit_type: EditType::WordFix,
-                audio_clip_ref: None,
-            })
+            .enqueue_text_diff(
+                &EditDiff {
+                    raw_asr: "cơ sơ".into(),
+                    llm_draft: None,
+                    user_final: "Cursor".into(),
+                    edit_type: EditType::WordFix,
+                    audio_clip_ref: None,
+                },
+                "vi-VN",
+                Some("tech_review"),
+            )
             .unwrap();
         assert_eq!(store.pending_telemetry_count().unwrap(), 1);
+        let queued = store.list_pending_telemetry(1).unwrap();
+        assert_eq!(queued[0].locale, "vi-VN");
+        assert_eq!(queued[0].content_domain.as_deref(), Some("tech_review"));
     }
 
     #[test]
@@ -1078,22 +1157,26 @@ mod tests {
 
         for i in 0..3 {
             store
-                .enqueue_text_diff(&EditDiff {
-                    raw_asr: format!("raw {i}"),
-                    llm_draft: None,
-                    user_final: format!("fixed {i}"),
-                    edit_type: EditType::WordFix,
-                    audio_clip_ref: None,
-                })
+                .enqueue_text_diff(
+                    &EditDiff {
+                        raw_asr: format!("raw {i}"),
+                        llm_draft: None,
+                        user_final: format!("fixed {i}"),
+                        edit_type: EditType::WordFix,
+                        audio_clip_ref: None,
+                    },
+                    "en-US",
+                    None,
+                )
                 .unwrap();
         }
         assert_eq!(store.pending_telemetry_count().unwrap(), 3);
 
         let batch = store.list_pending_telemetry(2).unwrap();
         assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0].1.raw_asr, "raw 0");
-        assert_eq!(batch[1].1.raw_asr, "raw 1");
-        let ids: Vec<i64> = batch.iter().map(|(id, _)| *id).collect();
+        assert_eq!(batch[0].diff.raw_asr, "raw 0");
+        assert_eq!(batch[1].diff.raw_asr, "raw 1");
+        let ids: Vec<i64> = batch.iter().map(|q| q.id).collect();
         assert_eq!(store.delete_telemetry_ids(&ids).unwrap(), 2);
         assert_eq!(store.pending_telemetry_count().unwrap(), 1);
 
@@ -1167,7 +1250,7 @@ mod tests {
             edit_type: EditType::WordFix,
             audio_clip_ref: None,
         };
-        store.enqueue_text_diff(&diff(0)).unwrap();
+        store.enqueue_text_diff(&diff(0), "en-US", None).unwrap();
         for _ in 0..3 {
             store
                 .lock_conn()
@@ -1178,16 +1261,86 @@ mod tests {
                 )
                 .unwrap();
         }
-        store.enqueue_text_diff(&diff(1)).unwrap();
-        store.enqueue_text_diff(&diff(2)).unwrap();
+        store.enqueue_text_diff(&diff(1), "en-US", None).unwrap();
+        store.enqueue_text_diff(&diff(2), "en-US", None).unwrap();
 
         let batch = store.list_pending_telemetry(2).unwrap();
-        let raws: Vec<&str> = batch.iter().map(|(_, d)| d.raw_asr.as_str()).collect();
+        let raws: Vec<&str> = batch.iter().map(|q| q.diff.raw_asr.as_str()).collect();
         assert_eq!(raws, vec!["raw 0", "raw 1"]);
         assert_eq!(store.pending_telemetry_count().unwrap(), 3);
 
         let all = store.list_pending_telemetry(10).unwrap();
         assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn legacy_queue_without_context_columns_migrates_and_roundtrips() {
+        // Simulate a database written by an older build: telemetry_queue has no
+        // locale/content_domain columns. Opening the store must add them additively
+        // and legacy rows must flush cleanly with an empty context.
+        let dir = std::env::temp_dir().join(format!(
+            "tinycut_store_migrate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE telemetry_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    payload_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO telemetry_queue (payload_json) VALUES (?1)",
+                params![serde_json::to_string(&EditDiff {
+                    raw_asr: "legacy raw".into(),
+                    llm_draft: None,
+                    user_final: "legacy final".into(),
+                    edit_type: EditType::WordFix,
+                    audio_clip_ref: None,
+                })
+                .unwrap()],
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(&db_path).unwrap();
+        let rows = store.list_pending_telemetry(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].diff.user_final, "legacy final");
+        assert_eq!(rows[0].locale, "");
+        assert_eq!(rows[0].content_domain, None);
+
+        // Re-opening must be a no-op (columns already exist) and keep the row.
+        drop(store);
+        let store = SqliteStore::open(&db_path).unwrap();
+        store
+            .enqueue_text_diff(
+                &EditDiff {
+                    raw_asr: "new raw".into(),
+                    llm_draft: None,
+                    user_final: "new final".into(),
+                    edit_type: EditType::WordFix,
+                    audio_clip_ref: None,
+                },
+                "en-GB",
+                Some("podcast"),
+            )
+            .unwrap();
+        let rows = store.list_pending_telemetry(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].locale, "en-GB");
+        assert_eq!(rows[1].content_domain.as_deref(), Some("podcast"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
