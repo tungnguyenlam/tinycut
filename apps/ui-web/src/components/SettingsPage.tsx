@@ -1266,7 +1266,7 @@ export const SettingsPage: Component = () => {
 
                   <SwitchRow
                     title="Detect spoken email addresses"
-                    desc="Flag email patterns inside transcript lines"
+                    desc="Flag email patterns, including addresses spoken word by word"
                     checked={s().piiDetectEmail}
                     disabled={!s().enableSpokenPiiDetection}
                     keywords="email address"

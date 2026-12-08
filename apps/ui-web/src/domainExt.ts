@@ -2165,6 +2165,37 @@ function classifyNumericSpan(
 }
 
 
+/**
+ * Known top-level domains a spoken address ends with. Requiring a real TLD
+ * keeps ordinary sentences out: "dropped at five dot five dollars" or "meet
+ * at the office" never matches, while "at tinycut dot dev" does.
+ */
+const EMAIL_TLD_ALTERNATIVES =
+  "com|net|org|edu|gov|mil|int|io|dev|app|ai|co|me|tv|fm|info|biz|xyz|online|site|space|tech|store|cloud|vn|uk|us|ca|au|nz|de|fr|jp|cn|in|sg";
+
+/**
+ * Spoken email shape: `<local parts joined by "dot"> at <domain labels joined
+ * by "dot"> <TLD>`, e.g. "john dot doe at gmail dot com". The local part may
+ * also arrive underscore-joined from some ASR engines ("john_doe").
+ */
+const SPOKEN_EMAIL_RE = new RegExp(
+  String.raw`\b[A-Za-z0-9._%+-]+(?:\s+dot\s+[A-Za-z0-9._%+-]+)*\s+at\s+[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\s+dot\s+(?:${EMAIL_TLD_ALTERNATIVES}))+\b`,
+  "i"
+);
+
+/**
+ * Detects email addresses spoken out word by word — the way ASR transcribes
+ * them when the speaker reads the address aloud ("reach me john dot doe at
+ * gmail dot com") — including underscore-joined token runs
+ * ("john_doe_at_gmail_dot_com") that some engines emit. The written
+ * `user@domain` form is already covered by the plain-email regex; this fills
+ * the spoken gap so a read-aloud address is still offered for beeping.
+ */
+function detectSpokenEmail(text: string): boolean {
+  const normalized = text.replace(/_+(at|dot)_+/gi, (_match, word) => ` ${word} `);
+  return SPOKEN_EMAIL_RE.test(normalized);
+}
+
 export function detectSpokenPii(
   text: string,
   options?: SpokenPiiDetectOptions
@@ -2172,7 +2203,10 @@ export function detectSpokenPii(
   if (options?.enabled === false) {
     return null;
   }
-  if (options?.email !== false && /\S+@\S+\.\S+/.test(text)) {
+  if (
+    options?.email !== false &&
+    (/\S+@\S+\.\S+/.test(text) || detectSpokenEmail(text))
+  ) {
     return "Email";
   }
   if (

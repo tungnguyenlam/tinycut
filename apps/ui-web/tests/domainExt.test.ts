@@ -570,6 +570,51 @@ test("detectSpokenPii and resolveSpokenPii honor master and per-category disable
   );
 });
 
+test("detectSpokenPii flags email addresses spoken word by word", () => {
+  // "dot"-joined local parts and domains.
+  assert.equal(
+    detectSpokenPii("reach me john dot doe at gmail dot com"),
+    "Email"
+  );
+  assert.equal(
+    detectSpokenPii("contact support at tinycut dot dev anytime"),
+    "Email"
+  );
+  // Multi-label domains ending in a ccTLD.
+  assert.equal(
+    detectSpokenPii("her address is ann dot 92 at outlook dot co dot uk"),
+    "Email"
+  );
+  // Underscore-joined token runs some ASR engines emit.
+  assert.equal(
+    detectSpokenPii("write to john_doe_at_gmail_dot_com please"),
+    "Email"
+  );
+  // Mixed form: underscore-joined local part, spoken domain.
+  assert.equal(
+    detectSpokenPii("ping jane_doe at protonmail dot com"),
+    "Email"
+  );
+  // Ordinary sentences with "at" / "dot" are not flagged.
+  assert.equal(detectSpokenPii("we met at the office near the store"), null);
+  assert.equal(
+    detectSpokenPii("the price dropped at five dot five dollars"),
+    null
+  );
+  assert.equal(detectSpokenPii("type google dot com in the browser"), null);
+  // A spoken phone number is still labeled Phone #, not swallowed by email.
+  assert.equal(detectSpokenPii("call me at 415 555 0132 tomorrow"), "Phone #");
+  // The email toggle governs spoken addresses too.
+  assert.equal(
+    detectSpokenPii("reach me john dot doe at gmail dot com", { email: false }),
+    null
+  );
+  assert.equal(
+    detectSpokenPii("reach me john dot doe at gmail dot com", { enabled: false }),
+    null
+  );
+});
+
 test("detectSpokenPii labels NANP, UK, AU/NZ, and international phone shapes as Phone #", () => {
   // US / Canada (NANP): area code and exchange both start 2-9, incl. toll-free.
   assert.equal(detectSpokenPii("call me at 415 555 0132 tomorrow"), "Phone #");
