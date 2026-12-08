@@ -2494,6 +2494,62 @@ export function adjustTrackFrameRange(
   };
 }
 
+/**
+ * Pointer travel (px) required before pressing a redaction track bar arms the
+ * drag-to-retime gesture. Tiny hand tremor never moves a privacy track, and a
+ * plain click still selects it.
+ */
+export const REDACTION_CLIP_DRAG_THRESHOLD_PX = 4;
+
+export interface DragRedactionTrackResult {
+  /** The shifted track (the source track is never mutated). */
+  track: RedactionTrack;
+  /** Frame offset actually applied after clamping to the media bounds. */
+  appliedDeltaFrames: number;
+  /** True when the drag stopped at t=0 or at the end of the media. */
+  clamped: boolean;
+  /** False when clamping pinned the track in place (no history step needed). */
+  changed: boolean;
+}
+
+/**
+ * Shifts a whole `RedactionTrack` by `deltaFrames`, preserving interior
+ * keyframe spacing, clamped so the track can never run before t=0 or past the
+ * end of the media (`totalFrames`). A track wider than the media pins to t=0
+ * instead of being allowed a negative start, mirroring `dragTranscriptSegment`.
+ */
+export function dragRedactionTrack(
+  track: RedactionTrack,
+  deltaFrames: number,
+  totalFrames: number
+): DragRedactionTrackResult {
+  const kfs = track.keyframes;
+  const rounded = Math.round(deltaFrames);
+  if (kfs.length === 0 || !Number.isFinite(deltaFrames) || rounded === 0) {
+    return { track, appliedDeltaFrames: 0, clamped: false, changed: false };
+  }
+  const first = kfs[0].frame_index;
+  const last = kfs[kfs.length - 1].frame_index;
+  // Shift window that keeps the first keyframe >= 0 and the last <= totalFrames.
+  const lower = -first;
+  let upper = totalFrames - last;
+  if (upper < lower) upper = lower;
+  const applied = Math.max(lower, Math.min(rounded, upper));
+  const clamped = applied !== rounded;
+  if (applied === 0) {
+    return { track, appliedDeltaFrames: 0, clamped, changed: false };
+  }
+  return {
+    track: {
+      ...track,
+      keyframes: kfs.map((kf) => ({ ...kf, frame_index: kf.frame_index + applied })),
+    },
+    appliedDeltaFrames: applied,
+    clamped,
+    changed: true,
+  };
+}
+
 // ============================================================================
 // Redaction Track Interpolation + Zero-Leak Padding
 // ============================================================================

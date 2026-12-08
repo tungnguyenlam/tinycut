@@ -22,6 +22,7 @@ import {
   capitalizeTranscriptSegments,
   countCapitalizableLines,
   dedupeTranscriptSegments,
+  dragRedactionTrack,
   dragTranscriptSegment,
   findOverlappingSubtitlePairs,
   deleteTranscriptSegment,
@@ -478,6 +479,67 @@ test("adjustTrackFrameRange trims and extends RedactionTrack keyframes accuratel
   assert.equal(extended.keyframes[3].frame_index, 40);
   assert.ok(Math.abs(extended.keyframes[0].bbox.x - 0.1) < 1e-5);
   assert.ok(Math.abs(extended.keyframes[3].bbox.x - 0.3) < 1e-5);
+});
+
+test("dragRedactionTrack shifts whole tracks and clamps to the media bounds", () => {
+  const track = {
+    track_id: 3,
+    kind: "license_plate" as const,
+    enabled: true,
+    whitelisted: false,
+    keyframes: [
+      { frame_index: 20, bbox: { x: 0.1, y: 0.2, w: 0.2, h: 0.2 }, confidence: 0.9 },
+      { frame_index: 40, bbox: { x: 0.3, y: 0.2, w: 0.2, h: 0.2 }, confidence: 0.8 },
+      { frame_index: 60, bbox: { x: 0.5, y: 0.2, w: 0.2, h: 0.2 }, confidence: 0.7 },
+    ],
+  };
+
+  // A mid-media shift moves every keyframe, preserving interior spacing and boxes.
+  const shifted = dragRedactionTrack(track, 15, 300);
+  assert.equal(shifted.changed, true);
+  assert.equal(shifted.clamped, false);
+  assert.equal(shifted.appliedDeltaFrames, 15);
+  assert.deepEqual(
+    shifted.track.keyframes.map((kf) => kf.frame_index),
+    [35, 55, 75]
+  );
+  assert.deepEqual(shifted.track.keyframes[1].bbox, track.keyframes[1].bbox);
+  // The source track is never mutated.
+  assert.equal(track.keyframes[0].frame_index, 20);
+
+  // Shifting left of t=0 clamps at the first frame instead of going negative.
+  const left = dragRedactionTrack(track, -30, 300);
+  assert.equal(left.changed, true);
+  assert.equal(left.clamped, true);
+  assert.equal(left.appliedDeltaFrames, -20);
+  assert.equal(left.track.keyframes[0].frame_index, 0);
+
+  // Shifting past the media end clamps the last keyframe at totalFrames.
+  const right = dragRedactionTrack(track, 260, 300);
+  assert.equal(right.changed, true);
+  assert.equal(right.clamped, true);
+  assert.equal(right.appliedDeltaFrames, 240);
+  assert.equal(right.track.keyframes[right.track.keyframes.length - 1].frame_index, 300);
+
+  // Already pinned at an edge: no history step is needed.
+  const pinned = dragRedactionTrack(left.track, -5, 300);
+  assert.equal(pinned.changed, false);
+  assert.equal(pinned.clamped, true);
+  assert.equal(pinned.appliedDeltaFrames, 0);
+
+  // Zero / NaN deltas and keyframe-less tracks are no-ops.
+  assert.equal(dragRedactionTrack(track, 0, 300).changed, false);
+  assert.equal(dragRedactionTrack(track, Number.NaN, 300).changed, false);
+  assert.equal(
+    dragRedactionTrack({ ...track, keyframes: [] }, 10, 300).changed,
+    false
+  );
+
+  // A track wider than the media pins to t=0 instead of a negative start.
+  const tooWide = dragRedactionTrack(track, -100, 10);
+  assert.equal(tooWide.changed, true);
+  assert.equal(tooWide.clamped, true);
+  assert.equal(tooWide.track.keyframes[0].frame_index, 0);
 });
 
 test("detectSpokenPii and resolveSpokenPii honor master and per-category disable options", () => {

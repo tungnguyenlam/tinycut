@@ -114,6 +114,51 @@ test("timeline reveals the playhead after a discrete seek", () => {
     "seek reveal must not fight an in-progress drag scrub",
   );
 });
+test("redaction track bars drag-to-retime while plain clicks still select", () => {
+  // The Privacy Shield lanes gained drag-to-retime parity with subtitle clips:
+  // the press arms a drag that only activates past the click threshold, retimes
+  // through the shared clamping helper, and suppresses the trailing click so a
+  // drag never double-fires as a select+seek.
+  assert.match(
+    timelineSrc,
+    /onPointerDown=\{\(e\) => beginRedClipDrag\(e, track\.track_id\)\}/,
+    "track bars must arm the drag gesture on pointer down",
+  );
+  assert.match(
+    timelineSrc,
+    /onPointerMove=\{moveRedClipDrag\}/,
+    "redaction lanes must route pointer moves into the drag handler",
+  );
+  assert.match(
+    timelineSrc,
+    /dragRedactionTrack\(drag\.origTrack/,
+    "the drag must retime from the pre-drag track through dragRedactionTrack",
+  );
+  assert.match(
+    timelineSrc,
+    /Math\.abs\(dxPx\) < REDACTION_CLIP_DRAG_THRESHOLD_PX/,
+    "tiny hand tremor must not retime a privacy track",
+  );
+  assert.match(
+    timelineSrc,
+    /if \(suppressTrackBarClick\) \{/,
+    "a completed drag must not also fire the click-to-select handler",
+  );
+
+  const bar = rules.find((rule) => rule.selector === ".tc-tl-rbar");
+  assert.ok(bar, "missing .tc-tl-rbar rule");
+  assert.equal(bar.decls.get("cursor"), "grab", "draggable bars need a grab cursor");
+  assert.equal(
+    bar.decls.get("touch-action"),
+    "none",
+    "touch drags must not be swallowed by the timeline scroll",
+  );
+  assert.ok(
+    rules.some((rule) => rule.selector === ".tc-tl-rbar--dragging"),
+    "the live drag needs its own lifted/outline style hook",
+  );
+});
+
 test("transport capsule brackets playback with both jump-to-edge buttons", () => {
   // Regression guard: the capsule shipped with "Jump to start" but no
   // counterpart, so a mouse-only user could reach t=0 but never the end of the

@@ -2209,9 +2209,25 @@ textarea:focus-visible {
   align-items: center;
   overflow: hidden;
   white-space: nowrap;
-  cursor: pointer;
+  /* Click selects the track; a drag past the click threshold retimes it.
+     `none` keeps a touch drag from being swallowed by the timeline's scroll. */
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
   z-index: 2;
   transition: filter 100ms ease, box-shadow 100ms ease;
+}
+
+/* Live drag-to-retime: lifted above its neighbours so the bar being moved is
+   never hidden behind the tracks it slides past. */
+.tc-tl-rbar--dragging {
+  cursor: grabbing;
+  z-index: 6;
+  opacity: 0.94;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.42);
+  outline: 1.5px dashed var(--fg-1);
+  outline-offset: -1.5px;
 }
 
 .tc-tl-rbar:hover {

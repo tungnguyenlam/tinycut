@@ -11,10 +11,12 @@ import { commands, isTauriRuntime } from "../bridge";
 import {
   computeFollowScrollLeft,
   computeSeekRevealScrollLeft,
+  dragRedactionTrack,
   dragTranscriptSegment,
   formatSegTime,
   frameToMs,
   msToFrame,
+  REDACTION_CLIP_DRAG_THRESHOLD_PX,
   resolveSpokenPii,
   resolveTimelineInsertClick,
   resolveZoomReset,
@@ -281,6 +283,24 @@ function computeRedactionLaneLayout(
   return { packed, rowCount, clusters };
 }
 
+/** In-flight drag-to-retime of one timeline redaction track bar. */
+interface RedClipDragState {
+  pointerId: number;
+  trackId: number;
+  /** Client X where the press landed, so the offset stays absolute. */
+  startClientX: number;
+  /** The track exactly as it was when the drag began (never re-read mid-drag). */
+  origTrack: RedactionTrack;
+  /** False until the pointer travels past the click threshold. */
+  active: boolean;
+  /** Set once the first real retime landed, so undo captures the pre-drag state. */
+  undoPushed: boolean;
+  /** Frame offset actually applied after clamping to the media bounds. */
+  appliedDeltaFrames: number;
+  /** True when the drag stopped at t=0 or at the end of the media. */
+  clamped: boolean;
+}
+
 /** In-flight drag-to-retime of one timeline subtitle clip. */
 interface SubClipDragState {
   pointerId: number;
@@ -359,6 +379,17 @@ export const Timeline: Component = () => {
     null
   );
   let suppressClipClick = false;
+
+  // Drag-to-retime of a redaction track bar on the Privacy Shield lanes: the
+  // press is armed here and only becomes a drag after
+  // `REDACTION_CLIP_DRAG_THRESHOLD_PX` of travel, so a plain click still
+  // selects the track. Pointer capture lives on the redaction lane (not the
+  // bar) because each live retime replaces the bar's DOM node.
+  let redClipDrag: RedClipDragState | null = null;
+  const [draggingTrackId, setDraggingTrackId] = createSignal<number | null>(
+    null
+  );
+  let suppressTrackBarClick = false;
 
   const selectedCut = createMemo(() => {
     const idx = state.selectedCutIndex();
@@ -729,6 +760,107 @@ export const Timeline: Component = () => {
     setDraggingSegmentId(null);
   }
 
+  /**
+   * Arms a drag-to-retime on a redaction track bar. Nothing moves until the
+   * pointer travels past the click threshold, so clicking a track keeps
+   * selecting it and seeking to its start.
+   */
+  function beginRedClipDrag(e: PointerEvent, trackId: number): void {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    const track = state.tracks().find((t) => t.track_id === trackId);
+    if (!track || track.keyframes.length === 0) return;
+    suppressTrackBarClick = false;
+    redClipDrag = {
+      pointerId: e.pointerId,
+      trackId,
+      startClientX: e.clientX,
+      origTrack: track,
+      active: false,
+      undoPushed: false,
+      appliedDeltaFrames: 0,
+      clamped: false,
+    };
+  }
+
+  function moveRedClipDrag(e: PointerEvent): void {
+    const drag = redClipDrag;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dxPx = e.clientX - drag.startClientX;
+    if (!drag.active) {
+      if (Math.abs(dxPx) < REDACTION_CLIP_DRAG_THRESHOLD_PX) return;
+      drag.active = true;
+      state.setSelectedTrackId(drag.trackId);
+      setDraggingTrackId(drag.trackId);
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    }
+    e.stopPropagation();
+    e.preventDefault();
+    // Always retime from the track as it was when the drag started, so
+    // successive pointer moves stay absolute instead of compounding.
+    const rawDeltaMs = dxPx / pxPerMs();
+    const frameMs = 1000 / Math.max(1, fps());
+    const deltaMs = state.timelineSnap()
+      ? Math.round(rawDeltaMs / frameMs) * frameMs
+      : Math.round(rawDeltaMs);
+    const result = dragRedactionTrack(drag.origTrack, deltaMs / frameMs, totalFrames());
+    drag.appliedDeltaFrames = result.appliedDeltaFrames;
+    drag.clamped = result.clamped;
+    if (!result.changed) return;
+    // Undo is pushed on the first frame that really moves the track, so a drag
+    // that only bumps into a media edge costs no history step.
+    if (!drag.undoPushed) {
+      state.pushUndo();
+      drag.undoPushed = true;
+    }
+    state.setTracks((prev) =>
+      prev.map((t) => (t.track_id === drag.trackId ? result.track : t))
+    );
+  }
+
+  function endRedClipDrag(e: PointerEvent): void {
+    const drag = redClipDrag;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const target = e.currentTarget as HTMLElement;
+    if (drag.active) {
+      suppressTrackBarClick = true;
+      e.stopPropagation();
+      if (target.hasPointerCapture?.(e.pointerId)) {
+        target.releasePointerCapture(e.pointerId);
+      }
+      if (drag.appliedDeltaFrames === 0) {
+        state.notify(
+          "info",
+          "That privacy track is already pinned to the edge of the timeline"
+        );
+      } else {
+        const live =
+          state.tracks().find((t) => t.track_id === drag.trackId) ??
+          drag.origTrack;
+        const lastKf = live.keyframes[live.keyframes.length - 1];
+        const sMs = frameToMs(live.keyframes[0].frame_index, fps());
+        const eMs = frameToMs(lastKf.frame_index, fps());
+        const sign = drag.appliedDeltaFrames > 0 ? "+" : "−";
+        const deltaSec = (Math.abs(drag.appliedDeltaFrames) / fps()).toFixed(2);
+        state.notify(
+          "success",
+          `Retimed ${redactionKindLabel(live.kind)} #${live.track_id} to ${formatSegTime(
+            sMs
+          )} → ${formatSegTime(eMs)} (${sign}${deltaSec}s)${
+            drag.clamped ? " — stopped at the timeline edge" : ""
+          } — Ctrl/⌘+Z to undo`
+        );
+      }
+    }
+    redClipDrag = null;
+    setDraggingTrackId(null);
+  }
+
+  function cancelRedClipDrag(): void {
+    redClipDrag = null;
+    setDraggingTrackId(null);
+  }
+
   /** The dragged cue as it sits after the last live drag frame. */
   function draggedSegment(drag: SubClipDragState): TranscriptSegment {
     const live = state.transcript().segments.find((s) => s.id === drag.segmentId);
@@ -989,7 +1121,7 @@ export const Timeline: Component = () => {
         ? " · Not PII"
         : "";
     const durSec = ((eMs - sMs) / 1000).toFixed(2);
-    return `${redactionKindLabel(track.kind)} #${track.track_id}${status} · ${formatSegTime(sMs)} – ${formatSegTime(eMs)} (${durSec}s)`;
+    return `${redactionKindLabel(track.kind)} #${track.track_id}${status} · ${formatSegTime(sMs)} – ${formatSegTime(eMs)} (${durSec}s) · drag to retime, click to select`;
   }
 
   function renderSingleTrackBar(
@@ -1004,6 +1136,7 @@ export const Timeline: Component = () => {
       const cur = state.currentMs();
       return cur >= item.sMs && cur <= item.eMs;
     };
+    const isDragging = () => draggingTrackId() === track.track_id;
     const classes = () => trackBarClasses(track);
     const label = () => adaptiveTrackLabel(track, item.widthPx);
 
@@ -1031,6 +1164,7 @@ export const Timeline: Component = () => {
             classes()[0],
             isSelected() ? "tc-tl-rbar--selected" : "",
             isAtPlayhead() ? "tc-tl-rbar--playhead" : "",
+            isDragging() ? "tc-tl-rbar--dragging" : "",
           ]
             .filter(Boolean)
             .join(" ")}
@@ -1041,15 +1175,22 @@ export const Timeline: Component = () => {
             height: `${heightPx}px`,
           }}
           title={trackTooltip(item)}
+          aria-label={`${redactionKindLabel(track.kind)} track ${track.track_id}, ${formatSegTime(
+            item.sMs
+          )} to ${formatSegTime(item.eMs)}. Drag to retime, click to select.`}
           onMouseEnter={() => setHoveredTrackId(track.track_id)}
           onMouseLeave={() => {
             if (hoveredTrackId() === track.track_id) {
               setHoveredTrackId(null);
             }
           }}
-          onPointerDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => beginRedClipDrag(e, track.track_id)}
           onClick={(e) => {
             e.stopPropagation();
+            if (suppressTrackBarClick) {
+              suppressTrackBarClick = false;
+              return;
+            }
             state.setSelectedTrackId(track.track_id);
             state.seekMs(item.sMs);
             state.setMode("shield");
@@ -1141,6 +1282,10 @@ export const Timeline: Component = () => {
             : "tc-tl-lane tc-tl-lane--red"
         }
         style={{ height: `${laneHeightPx(lane)}px` }}
+        onPointerMove={moveRedClipDrag}
+        onPointerUp={endRedClipDrag}
+        onPointerCancel={cancelRedClipDrag}
+        onLostPointerCapture={cancelRedClipDrag}
       >
         <Show
           when={expanded()}
