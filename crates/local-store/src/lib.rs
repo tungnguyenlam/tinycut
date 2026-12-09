@@ -41,6 +41,14 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// Maximum rows kept in each offline opt-in queue. Past the cap the oldest
+    /// rows are evicted FIFO, so a user who opted in but never configures an
+    /// endpoint or presses "Sync now" cannot grow the local SQLite database
+    /// without bound. Comfortably above the /v1 flush batch limit, so a regular
+    /// sync cycle never evicts anything.
+    pub const TEXT_DIFF_QUEUE_CAP: usize = 1_000;
+    pub const LABEL_CORRECTION_QUEUE_CAP: usize = 1_000;
+
     pub fn open(path: impl AsRef<Path>) -> DomainResult<Self> {
         let conn = Connection::open(path)
             .map_err(|e| DomainError::Storage(format!("failed to open sqlite db: {e}")))?;
@@ -488,13 +496,41 @@ impl SqliteStore {
     ) -> DomainResult<()> {
         let payload = serde_json::to_string(diff)
             .map_err(|e| DomainError::Storage(format!("failed to serialize edit diff: {e}")))?;
-        self.lock_conn()?
-            .execute(
-                "INSERT INTO telemetry_queue (payload_json, locale, content_domain) VALUES (?1, ?2, ?3)",
-                params![payload, locale, content_domain],
-            )
-            .map_err(|e| DomainError::Storage(format!("failed to enqueue telemetry: {e}")))?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| {
+            DomainError::Storage(format!("failed to begin telemetry enqueue tx: {e}"))
+        })?;
+        tx.execute(
+            "INSERT INTO telemetry_queue (payload_json, locale, content_domain) VALUES (?1, ?2, ?3)",
+            params![payload, locale, content_domain],
+        )
+        .map_err(|e| DomainError::Storage(format!("failed to enqueue telemetry: {e}")))?;
+        Self::evict_oldest_beyond_cap(&tx, "telemetry_queue", Self::TEXT_DIFF_QUEUE_CAP)?;
+        tx.commit().map_err(|e| {
+            DomainError::Storage(format!("failed to commit telemetry enqueue: {e}"))
+        })?;
         Ok(())
+    }
+
+    /// FIFO eviction for an offline opt-in queue: keeps only the newest `cap` rows
+    /// (autoincrement row ids are insertion order) and deletes the oldest ones past
+    /// the cap, so an opt-in queue that is never flushed stays bounded on disk.
+    /// `table` is always one of the two internal queue tables, never user input.
+    fn evict_oldest_beyond_cap(
+        tx: &rusqlite::Transaction<'_>,
+        table: &str,
+        cap: usize,
+    ) -> DomainResult<usize> {
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} WHERE id NOT IN \
+                 (SELECT id FROM {table} ORDER BY id DESC LIMIT ?1)"
+            ),
+            params![cap as i64],
+        )
+        .map_err(|e| {
+            DomainError::Storage(format!("failed trimming {table} queue to {cap} rows: {e}"))
+        })
     }
 
     pub fn pending_telemetry_count(&self) -> DomainResult<usize> {
@@ -662,19 +698,30 @@ impl SqliteStore {
         let payload = serde_json::to_string(feedback).map_err(|e| {
             DomainError::Storage(format!("failed to serialize label correction: {e}"))
         })?;
-        self.lock_conn()?
-            .execute(
-                "INSERT INTO label_correction_queue (feature, correction, payload_json)
-                 VALUES (?1, ?2, ?3)",
-                params![
-                    feature.trim_matches('"'),
-                    correction.trim_matches('"'),
-                    payload
-                ],
-            )
-            .map_err(|e| {
-                DomainError::Storage(format!("failed to enqueue label correction: {e}"))
-            })?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| {
+            DomainError::Storage(format!("failed to begin label correction enqueue tx: {e}"))
+        })?;
+        tx.execute(
+            "INSERT INTO label_correction_queue (feature, correction, payload_json)
+             VALUES (?1, ?2, ?3)",
+            params![
+                feature.trim_matches('"'),
+                correction.trim_matches('"'),
+                payload
+            ],
+        )
+        .map_err(|e| {
+            DomainError::Storage(format!("failed to enqueue label correction: {e}"))
+        })?;
+        Self::evict_oldest_beyond_cap(
+            &tx,
+            "label_correction_queue",
+            Self::LABEL_CORRECTION_QUEUE_CAP,
+        )?;
+        tx.commit().map_err(|e| {
+            DomainError::Storage(format!("failed to commit label correction enqueue: {e}"))
+        })?;
         Ok(())
     }
 
@@ -1448,6 +1495,82 @@ mod tests {
         assert_eq!(
             store.get_preference("studio_settings_v1").unwrap().as_deref(),
             Some(r#"{"theme":"dark","autoSave":true}"#)
+        );
+    }
+
+    #[test]
+    fn text_diff_queue_evicts_oldest_rows_beyond_the_cap() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let cap = SqliteStore::TEXT_DIFF_QUEUE_CAP;
+        let total = cap + 15;
+        let diff = |i: usize| EditDiff {
+            raw_asr: format!("raw {i}"),
+            llm_draft: None,
+            user_final: format!("fixed {i}"),
+            edit_type: EditType::WordFix,
+            audio_clip_ref: None,
+        };
+        for i in 0..total {
+            store.enqueue_text_diff(&diff(i), "en-US", None).unwrap();
+        }
+
+        // The queue stays capped and the newest rows survive FIFO eviction.
+        assert_eq!(store.pending_telemetry_count().unwrap(), cap);
+        let all = store.list_pending_telemetry(cap + 5).unwrap();
+        assert_eq!(all.len(), cap);
+        assert_eq!(all[0].diff.raw_asr, "raw 15");
+        assert_eq!(all[cap - 1].diff.raw_asr, format!("raw {}", total - 1));
+
+        // After a partial drain, further enqueues still respect the cap.
+        let ids: Vec<i64> = all[..10].iter().map(|q| q.id).collect();
+        store.delete_telemetry_ids(&ids).unwrap();
+        for i in 0..25 {
+            store.enqueue_text_diff(&diff(i), "en-GB", None).unwrap();
+        }
+        assert_eq!(store.pending_telemetry_count().unwrap(), cap);
+    }
+
+    #[test]
+    fn label_correction_queue_evicts_oldest_rows_beyond_the_cap() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let cap = SqliteStore::LABEL_CORRECTION_QUEUE_CAP;
+        let total = cap + 7;
+        use tinycut_core_domain::{CorrectionKind, FeatureArea};
+        let feedback = |i: usize| LabelCorrectionFeedback {
+            id: Uuid::new_v4(),
+            feature: FeatureArea::VisionShield,
+            correction: CorrectionKind::FalseLabel,
+            machine_label: Some(format!("machine {i}")),
+            user_label: None,
+            machine_text: None,
+            user_text: Some(format!("user {i}")),
+            machine_bbox: None,
+            user_bbox: None,
+            machine_start_ms: None,
+            machine_end_ms: None,
+            user_start_ms: None,
+            user_end_ms: None,
+            model_version: None,
+            machine_confidence: None,
+            locale: "en-US".into(),
+            content_domain: None,
+            created_at_unix: 1_700_000_000,
+        };
+        for i in 0..total {
+            store.enqueue_label_correction(&feedback(i)).unwrap();
+        }
+
+        assert_eq!(store.pending_label_correction_count().unwrap(), cap);
+        let all = store.list_pending_label_corrections(cap + 5).unwrap();
+        assert_eq!(all.len(), cap);
+        assert_eq!(
+            all[0].1.user_text.as_deref(),
+            Some("user 7"),
+            "oldest rows past the cap must be evicted first"
+        );
+        assert_eq!(
+            all[cap - 1].1.user_text.as_deref(),
+            Some(format!("user {}", total - 1).as_str())
         );
     }
 }
