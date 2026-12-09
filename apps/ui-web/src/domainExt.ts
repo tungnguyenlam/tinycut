@@ -6,6 +6,7 @@ import type {
   RedactionTrack,
   ShieldConfig,
   SubtitleStyle,
+  TelemetryErasureReceipt,
   Transcript,
   TranscriptSegment,
 } from "./bindings";
@@ -3387,6 +3388,65 @@ export function renderExportLocal(
       return out;
     }
   }
+}
+
+// ============================================================================
+// Right-to-Erasure of opt-in telemetry
+// ============================================================================
+
+/** How loudly to tell the user about a completed erasure. */
+export type TelemetryErasureTone = "info" | "warning";
+
+/** The single toast line shown after a Right-to-Erasure run. */
+export interface TelemetryErasureNotice {
+  tone: TelemetryErasureTone;
+  message: string;
+}
+
+/**
+ * Turns a Right-to-Erasure receipt into the one line the user is told.
+ *
+ * By the time a receipt exists the local wipe has already happened, so the wording never
+ * reads as a total failure: only the server-side half can be unconfirmed, and that is
+ * reported as a *warning*, not an error — the user's own queued data is gone from this
+ * device either way, and an unreachable endpoint must not imply it is still sitting there.
+ *
+ * Every claim is earned from the receipt: the row count is floored and clamped, and the
+ * opt-in / anonymous-id clauses only appear when the receipt says they actually changed.
+ */
+export function resolveTelemetryErasureNotice(
+  receipt: TelemetryErasureReceipt
+): TelemetryErasureNotice {
+  const rows = Number.isFinite(receipt.local_rows_erased)
+    ? Math.max(0, Math.floor(receipt.local_rows_erased))
+    : 0;
+  const local =
+    rows === 0
+      ? "No queued feedback was stored on this device"
+      : rows === 1
+        ? "Erased 1 queued feedback item"
+        : `Erased ${rows} queued feedback items`;
+
+  const done = [local];
+  if (receipt.opt_in_disabled) {
+    done.push("telemetry opt-in is off");
+  }
+  if (receipt.client_id_retired) {
+    done.push("your anonymous id was retired");
+  }
+
+  if (receipt.server_erasure === "failed") {
+    return {
+      tone: "warning",
+      message: `${done.join(", ")}. The configured endpoint could not confirm server-side erasure — your local data is already gone; try erasing again while online.`,
+    };
+  }
+  if (receipt.server_erasure === "confirmed") {
+    done.push("the configured endpoint confirmed erasure");
+  } else {
+    done.push("no telemetry endpoint is configured, so nothing was ever uploaded");
+  }
+  return { tone: "info", message: `${done.join(", ")}.` };
 }
 
 // ============================================================================

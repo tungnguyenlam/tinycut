@@ -993,7 +993,7 @@ export const SettingsPage: Component = () => {
                     }
                   />
 
-                  <Show when={matchesQuery("Local feedback queue inspect clear")}>
+                  <Show when={matchesQuery("Local feedback queue inspect clear erase")}>
                     <div class="tc-form-row">
                       <div class="tc-settings-row__info">
                         <div class="tc-form-row__label">Local feedback queue</div>
@@ -1028,6 +1028,13 @@ export const SettingsPage: Component = () => {
                           onClick={() => void state.clearCollectedFeedback()}
                         >
                           Clear Queue
+                        </button>
+                        <button
+                          class="tc-btn tc-btn--danger tc-btn--sm"
+                          title="Erase my data: delete every queued correction, turn telemetry off, retire your anonymous id, and ask the configured endpoint to erase what it holds for it"
+                          onClick={() => void state.eraseAllTelemetry()}
+                        >
+                          Erase My Data
                         </button>
                       </div>
                     </div>

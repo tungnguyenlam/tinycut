@@ -20,6 +20,7 @@ tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 tinycut-ai-audio = { path = "../../../crates/ai-audio" }
 tinycut-core-domain = { path = "../../../crates/core-domain", features = ["specta"] }

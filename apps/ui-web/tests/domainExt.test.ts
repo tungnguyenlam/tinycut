@@ -53,6 +53,7 @@ import {
   EXPORT_PREVIEW_MAX_LINES,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
+  resolveTelemetryErasureNotice,
   isCueTooShort,
   resolveTooShortSubtitleDurations,
   RECOMMENDED_MIN_CUE_DURATION_MS,
@@ -82,7 +83,12 @@ import {
   planFillerCleanup,
   stripFillersText,
 } from "../src/domainExt.ts";
-import type { RedactionTrack, Transcript, TranscriptSegment } from "../src/bindings.ts";
+import type {
+  RedactionTrack,
+  TelemetryErasureReceipt,
+  Transcript,
+  TranscriptSegment,
+} from "../src/bindings.ts";
 import {
   createDefaultStudioSettings,
   normalizeStudioSettings,
@@ -3387,4 +3393,99 @@ test("planFillerCleanup rewrites only the cues that change and counts honestly",
 
   // An empty transcript plans nothing rather than throwing.
   assert.deepEqual(planFillerCleanup([]), { count: 0, changes: [] });
+});
+
+function erasureReceipt(
+  overrides: Partial<TelemetryErasureReceipt> = {}
+): TelemetryErasureReceipt {
+  return {
+    local_rows_erased: 0,
+    opt_in_disabled: false,
+    client_id_retired: false,
+    server_erasure: "no_endpoint_configured",
+    ...overrides,
+  };
+}
+
+test("resolveTelemetryErasureNotice reports the local wipe as done and counts rows exactly", () => {
+  // Zero rows never claims a deletion that did not happen.
+  const empty = resolveTelemetryErasureNotice(erasureReceipt());
+  assert.equal(empty.tone, "info");
+  assert.match(empty.message, /^No queued feedback was stored on this device/);
+  assert.ok(!empty.message.includes("Erased"), `unexpected claim: ${empty.message}`);
+
+  // Singular vs plural, and only the clauses the receipt actually earned.
+  const one = resolveTelemetryErasureNotice(
+    erasureReceipt({
+      local_rows_erased: 1,
+      opt_in_disabled: true,
+      client_id_retired: true,
+    })
+  );
+  assert.equal(one.tone, "info");
+  assert.match(one.message, /^Erased 1 queued feedback item, telemetry opt-in is off, your anonymous id was retired/);
+  assert.ok(!one.message.includes("2 "), `bad plural in: ${one.message}`);
+
+  const many = resolveTelemetryErasureNotice(
+    erasureReceipt({ local_rows_erased: 37, opt_in_disabled: true })
+  );
+  assert.match(many.message, /^Erased 37 queued feedback items, telemetry opt-in is off/);
+  assert.ok(
+    !many.message.includes("anonymous id"),
+    `unearned claim in: ${many.message}`
+  );
+
+  // A nonsense row count degrades to the honest "nothing stored" wording, never NaN.
+  const bogus = resolveTelemetryErasureNotice(
+    erasureReceipt({ local_rows_erased: Number.NaN })
+  );
+  assert.match(bogus.message, /^No queued feedback was stored/);
+  const negative = resolveTelemetryErasureNotice(
+    erasureReceipt({ local_rows_erased: -5 })
+  );
+  assert.match(negative.message, /^No queued feedback was stored/);
+});
+
+test("resolveTelemetryErasureNotice separates a confirmed server erasure from an unconfirmed one", () => {
+  const confirmed = resolveTelemetryErasureNotice(
+    erasureReceipt({
+      local_rows_erased: 4,
+      opt_in_disabled: true,
+      client_id_retired: true,
+      server_erasure: "confirmed",
+    })
+  );
+  assert.equal(confirmed.tone, "info");
+  assert.match(
+    confirmed.message,
+    /the configured endpoint confirmed erasure\.$/
+  );
+
+  // No endpoint means nothing was ever uploaded, so the message says so instead of
+  // leaving the user wondering whether a server still holds their data.
+  const offline = resolveTelemetryErasureNotice(
+    erasureReceipt({ local_rows_erased: 2, opt_in_disabled: true })
+  );
+  assert.equal(offline.tone, "info");
+  assert.match(
+    offline.message,
+    /no telemetry endpoint is configured, so nothing was ever uploaded\.$/
+  );
+
+  // A rejected server call is a *warning*, and still states the local data is gone:
+  // the wipe already happened, so an error tone would misreport the outcome.
+  const failed = resolveTelemetryErasureNotice(
+    erasureReceipt({
+      local_rows_erased: 9,
+      opt_in_disabled: true,
+      client_id_retired: true,
+      server_erasure: "failed",
+    })
+  );
+  assert.equal(failed.tone, "warning");
+  assert.match(failed.message, /^Erased 9 queued feedback items, telemetry opt-in is off, your anonymous id was retired\./);
+  assert.match(
+    failed.message,
+    /could not confirm server-side erasure .* local data is already gone/
+  );
 });

@@ -273,6 +273,41 @@ pub struct TelemetryStatus {
     pub total_pending: u32,
 }
 
+/// Whether the server-side half of a Right-to-Erasure (`DELETE /v1/telemetry/me`) ran.
+///
+/// The local wipe is unconditional; this only reports what happened with the copy a
+/// configured `/v1` endpoint may be holding for the retired `anonymous_client_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum ServerErasureOutcome {
+    /// No `TINYCUT_API_BASE_URL` configured, so nothing was ever uploaded and there is
+    /// nothing server-side to erase.
+    NoEndpointConfigured,
+    /// The endpoint accepted the erasure request.
+    Confirmed,
+    /// The endpoint was contacted but could not confirm erasure. The local wipe still happened.
+    Failed,
+}
+
+/// Receipt for the one-click Right-to-Erasure control.
+///
+/// Local erasure always runs and always succeeds: every queued opt-in row is deleted, the
+/// opt-in switch is turned off, and the anonymous client id is retired so a later opt-in
+/// starts a brand-new identity. `server_erasure` is best-effort and never gates the above.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TelemetryErasureReceipt {
+    /// Queued text diffs + label corrections deleted from the local SQLite store.
+    pub local_rows_erased: u32,
+    /// Opt-in collection was live on this device beforehand; it is now off.
+    pub opt_in_disabled: bool,
+    /// An anonymous client id existed and was retired by this erasure.
+    pub client_id_retired: bool,
+    /// What happened with the copy held by a configured `/v1` endpoint.
+    pub server_erasure: ServerErasureOutcome,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]

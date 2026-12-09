@@ -45,6 +45,7 @@ import {
   RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
+  resolveTelemetryErasureNotice,
   resolveTooFastSubtitleDurations,
   resolveTooShortSubtitleDurations,
   toggleSpokenPiiMarker,
@@ -692,6 +693,42 @@ export function createStudioState() {
       setPendingFeedbackCount(0);
       setRecentFeedback([]);
       notify("info", `Cleared ${cleared} queued feedback item(s)`);
+    }
+  }
+
+  /**
+   * One-click Right-to-Erasure of opt-in telemetry: deletes every queued text diff and label
+   * correction, turns collection off, and retires the anonymous client id so a later opt-in
+   * cannot be linked back to the erased one. When a `/v1` endpoint is configured the retired
+   * id is also erased server-side; a failing endpoint is reported as a warning and never
+   * blocks or hides the local wipe.
+   */
+  async function eraseAllTelemetry(): Promise<void> {
+    if (!isTauriRuntime()) {
+      const wasOptedIn = optInTelemetry();
+      const cleared = pendingFeedbackCount();
+      setOptInTelemetry(false);
+      saveWebTelemetryOptIn(false);
+      setPendingFeedbackCount(0);
+      setRecentFeedback([]);
+      const notice = resolveTelemetryErasureNotice({
+        local_rows_erased: cleared,
+        opt_in_disabled: wasOptedIn,
+        client_id_retired: false,
+        server_erasure: "no_endpoint_configured",
+      });
+      notify(notice.tone, notice.message);
+      return;
+    }
+    try {
+      const receipt = await commands.eraseMyTelemetry();
+      setOptInTelemetry(false);
+      setPendingFeedbackCount(0);
+      setRecentFeedback([]);
+      const notice = resolveTelemetryErasureNotice(receipt);
+      notify(notice.tone, notice.message);
+    } catch (e) {
+      notify("error", `Failed to erase telemetry: ${String(e)}`);
     }
   }
 
@@ -1988,6 +2025,7 @@ export function createStudioState() {
     refreshTelemetryStatus,
     setTelemetryOptIn,
     clearCollectedFeedback,
+    eraseAllTelemetry,
     syncTelemetryQueue,
     recordLabelCorrection,
     visionModelVersionForKind,

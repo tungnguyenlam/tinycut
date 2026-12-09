@@ -45,6 +45,7 @@ export const commands = {
 	listPendingLabelCorrections: (limit: number, options?: InvokeOptions) => __TAURI_INVOKE<LabelCorrectionFeedback[]>("list_pending_label_corrections", { limit }, options),
 	recordEditDiff: (project: Project, diff: EditDiff, optInTelemetry: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("record_edit_diff", { project, diff, optInTelemetry }, options),
 	flushTelemetryQueue: (options?: InvokeOptions) => __TAURI_INVOKE<TelemetryStatus>("flush_telemetry_queue", undefined, options),
+	eraseMyTelemetry: (options?: InvokeOptions) => __TAURI_INVOKE<TelemetryErasureReceipt>("erase_my_telemetry", undefined, options),
 	pendingTelemetryCount: (options?: InvokeOptions) => __TAURI_INVOKE<number>("pending_telemetry_count", undefined, options),
 	clearTelemetryQueue: (options?: InvokeOptions) => __TAURI_INVOKE<number>("clear_telemetry_queue", undefined, options),
 	scrubTextPreview: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("scrub_text_preview", { text }, options),
@@ -235,6 +236,23 @@ export type RedactionTrack = {
 	keyframes: RedactionKeyframe[],
 };
 
+/**
+ *  Whether the server-side half of a Right-to-Erasure (`DELETE /v1/telemetry/me`) ran.
+ * 
+ *  The local wipe is unconditional; this only reports what happened with the copy a
+ *  configured `/v1` endpoint may be holding for the retired `anonymous_client_id`.
+ */
+export type ServerErasureOutcome = 
+/**
+ *  No `TINYCUT_API_BASE_URL` configured, so nothing was ever uploaded and there is
+ *  nothing server-side to erase.
+ */
+"no_endpoint_configured" | 
+/**  The endpoint accepted the erasure request. */
+"confirmed" | 
+/**  The endpoint was contacted but could not confirm erasure. The local wipe still happened. */
+"failed";
+
 export type ShieldConfig = {
 	detect_plates: boolean,
 	detect_faces: boolean,
@@ -276,6 +294,24 @@ export type SubtitleStyle = {
 	shadow: number,
 	/**  Bottom margin in pixels (`MarginV` at 1080p). */
 	margin_v: number,
+};
+
+/**
+ *  Receipt for the one-click Right-to-Erasure control.
+ * 
+ *  Local erasure always runs and always succeeds: every queued opt-in row is deleted, the
+ *  opt-in switch is turned off, and the anonymous client id is retired so a later opt-in
+ *  starts a brand-new identity. `server_erasure` is best-effort and never gates the above.
+ */
+export type TelemetryErasureReceipt = {
+	/**  Queued text diffs + label corrections deleted from the local SQLite store. */
+	local_rows_erased: number,
+	/**  Opt-in collection was live on this device beforehand; it is now off. */
+	opt_in_disabled: boolean,
+	/**  An anonymous client id existed and was retired by this erasure. */
+	client_id_retired: boolean,
+	/**  What happened with the copy held by a configured `/v1` endpoint. */
+	server_erasure: ServerErasureOutcome,
 };
 
 /**  Local summary of opt-in model-improvement telemetry preference and queued items. */

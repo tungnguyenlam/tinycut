@@ -9,9 +9,9 @@ use tinycut_ai_audio::{
 use tinycut_core_domain::{
     AudioRedactRange, CutSpan, EditDiff, GlossaryEntry, InferenceMode, JobProgressUpdate,
     LabelCorrectionFeedback, LabelCorrectionTelemetryBatch, MediaRef, ModelInstallStatus,
-    ModelType, Project, ProjectWorkspaceState, RedactionTrack, ShieldConfig, SubtitleStyle,
-    TelemetryStatus, TextDiffTelemetryBatch, Transcript, WhitelistedFaceInfo,
-    default_model_spec,
+    ModelType, Project, ProjectWorkspaceState, RedactionTrack, ServerErasureOutcome,
+    ShieldConfig, SubtitleStyle, TelemetryErasureReceipt, TelemetryStatus, TextDiffTelemetryBatch,
+    Transcript, WhitelistedFaceInfo, default_model_spec,
 };
 use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
@@ -161,6 +161,77 @@ async fn flush_telemetry_queue(
 ) -> Result<TelemetryStatus, String> {
     let endpoint = ApiEndpointConfig::from_env(std::env::var("TINYCUT_API_TOKEN").ok());
     flush_telemetry_queue_impl(&state.store, endpoint).await
+}
+
+/// One-click Right-to-Erasure of opt-in model-improvement telemetry.
+///
+/// The local half always runs and never depends on the network: every queued text diff and
+/// label correction is deleted, the opt-in switch is turned off, and the stored anonymous
+/// client id is retired so a later opt-in starts a brand-new identity instead of quietly
+/// re-linking to the retired one. The id is read *before* it is retired so the server can
+/// erase exactly the rows that were sent under it.
+///
+/// The server half is best-effort: when a `TINYCUT_API_BASE_URL` is configured the retired
+/// id is erased via `DELETE /v1/telemetry/me`, and a transport or HTTP failure is reported
+/// as `ServerErasureOutcome::Failed` rather than aborting the local wipe — a user asking to
+/// be forgotten must never be left with data on disk because a server was unreachable.
+async fn erase_my_telemetry_impl(
+    store: &SqliteStore,
+    endpoint: Option<ApiEndpointConfig>,
+) -> Result<TelemetryErasureReceipt, String> {
+    let stored_client_id = store
+        .get_preference(ANONYMOUS_CLIENT_ID_PREF_KEY)
+        .map_err(|e| e.to_string())?
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+
+    // Local wipe first, so no network failure can leave opt-in rows on disk.
+    let text_cleared = store.clear_telemetry_queue().map_err(|e| e.to_string())? as u32;
+    let label_cleared = store.clear_label_correction_queue().map_err(|e| e.to_string())? as u32;
+    let local_rows_erased = text_cleared.saturating_add(label_cleared);
+
+    // Report whether collection was actually live, so the UI can say "stopped collecting"
+    // instead of implying a change that never happened.
+    let was_opted_in = store.get_telemetry_opt_in().map_err(|e| e.to_string())?;
+    store.set_telemetry_opt_in(false).map_err(|e| e.to_string())?;
+
+    // Retire the anonymous id: `anonymous_client_id` regenerates an empty value on next use.
+    let client_id_retired = stored_client_id.is_some();
+    if client_id_retired {
+        store
+            .set_preference(ANONYMOUS_CLIENT_ID_PREF_KEY, "")
+            .map_err(|e| e.to_string())?;
+    }
+
+    let server_erasure = match (endpoint, stored_client_id) {
+        (Some(endpoint), Some(client_id)) => {
+            match TelemetryClient::new(endpoint).erase_my_telemetry(&client_id).await {
+                Ok(()) => ServerErasureOutcome::Confirmed,
+                Err(e) => {
+                    // Deliberately not surfaced as an error: the local rows are already gone.
+                    tracing::warn!(error = %e, "server-side telemetry erasure could not be confirmed");
+                    ServerErasureOutcome::Failed
+                }
+            }
+        }
+        _ => ServerErasureOutcome::NoEndpointConfigured,
+    };
+
+    Ok(TelemetryErasureReceipt {
+        local_rows_erased,
+        opt_in_disabled: was_opted_in,
+        client_id_retired,
+        server_erasure,
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn erase_my_telemetry(
+    state: State<'_, AppState>,
+) -> Result<TelemetryErasureReceipt, String> {
+    let endpoint = ApiEndpointConfig::from_env(std::env::var("TINYCUT_API_TOKEN").ok());
+    erase_my_telemetry_impl(&state.store, endpoint).await
 }
 
 fn read_studio_setting_bool(store: &SqliteStore, field: &str, default: bool) -> bool {
@@ -1458,6 +1529,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             list_pending_label_corrections,
             record_edit_diff,
             flush_telemetry_queue,
+            erase_my_telemetry,
             pending_telemetry_count,
             clear_telemetry_queue,
             scrub_text_preview,
@@ -1520,6 +1592,7 @@ mod tests {
         assert!(content.contains("pickMediaFile") || content.contains("pick_media_file"));
         assert!(content.contains("recordLabelCorrection") || content.contains("record_label_correction"));
         assert!(content.contains("setTelemetryOptIn") || content.contains("set_telemetry_opt_in"));
+        assert!(content.contains("eraseMyTelemetry") || content.contains("erase_my_telemetry"));
         assert!(content.contains("getStudioSettings") || content.contains("get_studio_settings"));
         assert!(content.contains("saveStudioSettings") || content.contains("save_studio_settings"));
     }
@@ -1640,8 +1713,9 @@ mod tests {
         }
     }
 
-    /// Minimal loopback `/v1` telemetry server: records request lines and bodies, replies
-    /// with `status_line`. Returns the bound address and a handle to the recorded requests.
+    /// Minimal loopback `/v1` telemetry server: records each request's full head (request line
+    /// plus headers) and body, replies with `status_line`. Returns the bound address and a
+    /// handle to the recorded requests.
     async fn spawn_telemetry_server(
         status_line: &'static str,
         max_requests: usize,
@@ -1672,8 +1746,11 @@ mod tests {
                     .unwrap_or(0);
                 let mut body = vec![0u8; content_length];
                 let _ = sock.read_exact(&mut body).await;
-                let request_line = head.lines().next().unwrap_or("").to_string();
-                recorded.push((request_line, String::from_utf8_lossy(&body).to_string()));
+                // Record the whole head (request line + headers, \n-joined) so tests can
+                // assert on headers too, e.g. the anonymous client id carried by a
+                // Right-to-Erasure request.
+                let head_joined = head.replace("\r\n", "\n");
+                recorded.push((head_joined, String::from_utf8_lossy(&body).to_string()));
                 let response = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
@@ -1737,11 +1814,11 @@ mod tests {
         assert_eq!(requests.len(), 3);
         let text_posts: Vec<&(String, String)> = requests
             .iter()
-            .filter(|(line, _)| line.contains("/v1/telemetry/text-diffs"))
+            .filter(|(head, _)| head.contains("/v1/telemetry/text-diffs"))
             .collect();
         let label_posts: Vec<&(String, String)> = requests
             .iter()
-            .filter(|(line, _)| line.contains("/v1/telemetry/label-corrections"))
+            .filter(|(head, _)| head.contains("/v1/telemetry/label-corrections"))
             .collect();
         assert_eq!(text_posts.len(), 2);
         assert_eq!(label_posts.len(), 1);
@@ -1778,6 +1855,119 @@ mod tests {
         // Failed upload must not lose queued rows; they retry on the next flush.
         assert_eq!(store.pending_telemetry_count().unwrap(), 1);
         assert_eq!(store.pending_label_correction_count().unwrap(), 1);
+        server.abort();
+    }
+
+    /// Seeds both opt-in queues plus a persisted anonymous client id.
+    fn seed_opt_in_telemetry(store: &SqliteStore) -> String {
+        store.set_telemetry_opt_in(true).unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw a", "final a"), "en-US", Some("vlog"))
+            .unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw b", "final b"), "en-GB", None)
+            .unwrap();
+        store
+            .enqueue_label_correction(&make_label_feedback("en-US", Some("vlog")))
+            .unwrap();
+        anonymous_client_id(store).unwrap()
+    }
+
+    #[tokio::test]
+    async fn erase_my_telemetry_wipes_queues_opt_out_and_rotates_client_id_offline() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let client_id = seed_opt_in_telemetry(&store);
+        assert!(!client_id.is_empty());
+
+        let receipt = erase_my_telemetry_impl(&store, None).await.unwrap();
+
+        assert_eq!(receipt.local_rows_erased, 3);
+        assert!(receipt.opt_in_disabled);
+        assert!(receipt.client_id_retired);
+        assert_eq!(receipt.server_erasure, ServerErasureOutcome::NoEndpointConfigured);
+
+        // Every queued row is gone from both queues and the status reads clean.
+        let status = build_telemetry_status(&store).unwrap();
+        assert!(!status.opt_in);
+        assert_eq!(status.total_pending, 0);
+        assert_eq!(store.pending_telemetry_count().unwrap(), 0);
+        assert_eq!(store.pending_label_correction_count().unwrap(), 0);
+
+        // The retired id is never handed back out: the next batch starts a fresh identity,
+        // and that fresh id is stable across calls (it is not regenerated every time).
+        let fresh = anonymous_client_id(&store).unwrap();
+        assert!(!fresh.is_empty());
+        assert_ne!(fresh, client_id, "retired id must not be reused");
+        assert_eq!(anonymous_client_id(&store).unwrap(), fresh);
+
+        // Erasing again is idempotent: nothing left to wipe, opt-in already off.
+        let again = erase_my_telemetry_impl(&store, None).await.unwrap();
+        assert_eq!(again.local_rows_erased, 0);
+        assert!(!again.opt_in_disabled);
+        assert_eq!(again.server_erasure, ServerErasureOutcome::NoEndpointConfigured);
+    }
+
+    #[tokio::test]
+    async fn erase_my_telemetry_on_a_device_that_never_collected_is_a_clean_no_op() {
+        let store = SqliteStore::open_in_memory().unwrap();
+
+        let receipt = erase_my_telemetry_impl(&store, None).await.unwrap();
+        assert_eq!(receipt.local_rows_erased, 0);
+        assert!(!receipt.opt_in_disabled);
+        assert!(
+            !receipt.client_id_retired,
+            "no anonymous id was ever issued, so there is nothing to retire"
+        );
+        assert_eq!(receipt.server_erasure, ServerErasureOutcome::NoEndpointConfigured);
+
+        // Still fully opted out and still empty afterwards.
+        let status = build_telemetry_status(&store).unwrap();
+        assert!(!status.opt_in);
+        assert_eq!(status.total_pending, 0);
+    }
+
+    #[tokio::test]
+    async fn erase_my_telemetry_requests_server_erasure_for_the_retired_client_id() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let client_id = seed_opt_in_telemetry(&store);
+
+        let (addr, server) = spawn_telemetry_server("204 No Content", 1).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let receipt = erase_my_telemetry_impl(&store, Some(endpoint)).await.unwrap();
+
+        assert_eq!(receipt.local_rows_erased, 3);
+        assert_eq!(receipt.server_erasure, ServerErasureOutcome::Confirmed);
+        assert_eq!(store.pending_telemetry_count().unwrap(), 0);
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].0.starts_with("DELETE ") && requests[0].0.contains("/v1/telemetry/me"),
+            "unexpected request head: {}",
+            requests[0].0
+        );
+        assert!(
+            requests[0].0.to_ascii_lowercase().contains(&format!("x-tinycut-anonymous-client-id: {client_id}")),
+            "erasure must name the anonymous client id it retires, got: {}",
+            requests[0].0
+        );
+    }
+
+    #[tokio::test]
+    async fn erase_my_telemetry_still_wipes_local_rows_when_server_rejects() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_opt_in_telemetry(&store);
+
+        let (addr, server) = spawn_telemetry_server("500 Internal Server Error", 1).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let receipt = erase_my_telemetry_impl(&store, Some(endpoint)).await.unwrap();
+
+        // An unreachable/rejecting server must never block, or hide, the local wipe.
+        assert_eq!(receipt.server_erasure, ServerErasureOutcome::Failed);
+        assert_eq!(receipt.local_rows_erased, 3);
+        assert_eq!(store.pending_telemetry_count().unwrap(), 0);
+        assert_eq!(store.pending_label_correction_count().unwrap(), 0);
+        assert!(!store.get_telemetry_opt_in().unwrap());
         server.abort();
     }
 }
