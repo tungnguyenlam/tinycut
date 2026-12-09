@@ -29,7 +29,7 @@
 ### Pillar 2: Visual Privacy Shield (Video)
 - **License Plate Redaction:** Detects both 1-line car plates and 2-line motorbike plates, including motion blur, night glare, and oblique street-vlog angles.
 - **Face Blur + Creator Whitelist:** Blurs all bystander faces automatically while letting the user click **"Keep Unblurred"** on their own (or co-host's) face via local face Re-ID embeddings (`SFace` / `MobileFaceNet`).
-- **On-Screen PII & QR Redaction (Screen-Recording Mode):** Detects emails, phone numbers, home addresses, bank/ID numbers, API keys (`sk-...`), chat pop-ups, and QR codes.
+- **On-Screen PII & QR Redaction (Screen-Recording Mode):** Detects emails, phone numbers, home addresses, bank/ID numbers, API keys (`sk-...`), PEM private-key blocks, JWTs, plaintext password/secret assignments (masked fields ignored), credential-bearing DB connection strings, chat pop-ups, and QR codes.
 - **Smooth Tracking & Zero-Leak Padding:** Pure-Rust `ByteTrack` / Kalman Filter tracking across frames with **+10% spatial margin** and **±3 frames temporal padding** so no sensitive frame flashes unblurred.
 - **Flexible Export:** Fast GPU burn-in (Gaussian blur, pixelate, solid mask via `wgpu`) or non-destructive transparent alpha-mask overlay / keyframed XML for Premiere, Final Cut, and DaVinci Resolve.
 - **Timeline Retime:** Privacy track bars on the Shield lanes drag along the timeline to shift a whole track (frame-snapped with magnetic scrubbing, stopped at t=0 and the media end, one `Ctrl/⌘+Z` to undo) while a plain click still selects and seeks.

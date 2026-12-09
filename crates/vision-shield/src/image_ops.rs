@@ -337,15 +337,131 @@ fn has_secret_token(trimmed: &str) -> bool {
     false
 }
 
+/// Detects PEM private-key blocks such as `-----BEGIN RSA PRIVATE KEY-----`, tolerating OCR that
+/// keeps the dashes around a clipped `BEGIN` marker. Certificates (`BEGIN CERTIFICATE`) never match.
+fn has_pem_private_key(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains("private") || !lower.contains("key") {
+        return false;
+    }
+    lower.contains("begin") && lower.contains("---")
+}
+
+/// Detects compact JWTs: three non-empty base64url segments whose first starts with `eyJ`
+/// (the base64 encoding of `{"`), e.g. `eyJhbGciOi...9.eyJzdWIiOi...fQ.SflKxwRJSMe...`.
+fn has_jwt_token(trimmed: &str) -> bool {
+    trimmed
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '=' | ':'
+                        | '"'
+                        | '\''
+                        | ','
+                        | ';'
+                        | '(' | ')'
+                        | '[' | ']'
+                        | '<' | '>'
+                )
+        })
+        .any(|tok| {
+            let parts: Vec<&str> = tok.split('.').collect();
+            parts.len() == 3
+                && parts[0].starts_with("eyJ")
+                && parts.iter().all(|p| {
+                    p.len() >= 4 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                })
+        })
+}
+
+/// Assignment keys whose plaintext values count as on-screen secret leaks.
+const CREDENTIAL_KEYS: [&str; 14] = [
+    "password", "passwd", "passphrase", "pwd", "secret", "secret_key", "client_secret",
+    "api_key", "apikey", "access_key", "access_token", "auth_token", "refresh_token",
+    "private_key",
+];
+
+/// Detects plaintext secret assignments like `password=hunter2`, `DB_PASSWORD: "Sup3rS3cret"`,
+/// or `api_key = abc12345`. Masked placeholders (`password: ******`) and bare labels
+/// (`Enter your password`, no `=`/`:`) never match.
+fn has_credential_assignment(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    CREDENTIAL_KEYS.iter().any(|key| {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(key) {
+            let at = search_from + rel;
+            search_from = at + key.len();
+            // The `=`/`:` separator plus a real (non-masked) value keeps this precise: words like
+            // `passwordless` or bare labels like `Enter your password` never match.
+            if let Some(value) = assignment_value(&lower[at + key.len()..])
+                && value.chars().count() >= 4
+                && !is_masked_placeholder(value)
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Extracts the value of a `= value` / `: value` remainder (leading spaces and quotes stripped).
+fn assignment_value(rest: &str) -> Option<&str> {
+    let rest = rest.trim_start_matches(' ');
+    let (sep_idx, sep) = rest.char_indices().next()?;
+    if sep != '=' && sep != ':' {
+        return None;
+    }
+    let after = &rest[sep_idx + sep.len_utf8()..];
+    let after = after.trim_start_matches([' ', '"', '\'']);
+    Some(after.split_whitespace().next().unwrap_or(""))
+}
+
+/// `true` when a credential value is only mask characters (an already-redacted field).
+fn is_masked_placeholder(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| matches!(c, '*' | '\u{2022}' | 'x' | 'X' | '.' | '-' | '_'))
+}
+
+/// Detects connection strings with embedded credentials, e.g.
+/// `postgres://admin:s3cret@db.internal:5432/analytics`. Userinfo without a password
+/// (`https://user@site.com`) and `@` symbols after the path never match.
+fn has_credential_url(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("://") {
+        let rest = &lower[search_from + rel + 3..];
+        let authority = rest
+            .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        if let Some(at_pos) = authority.find('@')
+            && authority[..at_pos].contains(':')
+        {
+            return true;
+        }
+        search_from += rel + 3;
+    }
+    false
+}
+
 /// Checks whether OCR-recognized screen text contains sensitive PII (email, phone/CCCD/bank digits,
-/// API keys/secrets, or authenticated URLs).
+/// API keys/secrets, PEM private-key blocks, JWTs, plaintext password assignments, or
+/// credential-bearing connection URLs).
 pub fn is_screen_pii_text(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.len() < 5 {
         return false;
     }
 
-    if has_secret_token(trimmed) {
+    if has_secret_token(trimmed)
+        || has_pem_private_key(trimmed)
+        || has_jwt_token(trimmed)
+        || has_credential_assignment(trimmed)
+        || has_credential_url(trimmed)
+    {
         return true;
     }
 

@@ -973,6 +973,43 @@ mod tests {
     }
 
     #[test]
+    fn screen_pii_classifier_flags_pem_keys_jwts_passwords_and_credential_urls() {
+        // PEM private-key blocks (standard and lowercased OCR output).
+        assert!(image_ops::is_screen_pii_text("-----BEGIN RSA PRIVATE KEY-----"));
+        assert!(image_ops::is_screen_pii_text("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        assert!(image_ops::is_screen_pii_text("---- begin encrypted private key ----"));
+        // Certificates and prose mentioning keys must not false-positive.
+        assert!(!image_ops::is_screen_pii_text("-----BEGIN CERTIFICATE-----"));
+        assert!(!image_ops::is_screen_pii_text("Press the secret button to begin"));
+        // Compact JWTs (header.payload.signature, base64url).
+        assert!(image_ops::is_screen_pii_text(
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        ));
+        assert!(image_ops::is_screen_pii_text("token: eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.abcd1234"));
+        // Version strings and dotted domains are not JWTs.
+        assert!(!image_ops::is_screen_pii_text("release v1.2.3 shipped today"));
+        assert!(!image_ops::is_screen_pii_text("www.example.com is down"));
+        // Plaintext credential assignments (various keys, separators, and quoting styles).
+        assert!(image_ops::is_screen_pii_text("password=hunter2secret"));
+        assert!(image_ops::is_screen_pii_text("db_password: 'Sup3rS3cret'"));
+        assert!(image_ops::is_screen_pii_text("MY_APP_SECRET =  xK9#mQ2vT4"));
+        assert!(image_ops::is_screen_pii_text("refresh_token=abc12345def"));
+        // Masked password fields and bare labels must not false-positive.
+        assert!(!image_ops::is_screen_pii_text("password: ********"));
+        assert!(!image_ops::is_screen_pii_text("Enter your password"));
+        assert!(!image_ops::is_screen_pii_text("max_token_count: 4096 items"));
+        // Connection strings with embedded credentials.
+        assert!(image_ops::is_screen_pii_text(
+            "postgres://admin:s3cret@db.internal:5432/analytics"
+        ));
+        assert!(image_ops::is_screen_pii_text("mongodb+srv://app:P4ssw0rd@cluster0.abcde.mongodb.net/mydb"));
+        assert!(image_ops::is_screen_pii_text("mysql://root:pw@localhost:3306/prod"));
+        // Plain URLs and paths containing '@' (after the authority) never match as credential URLs.
+        assert!(!image_ops::is_screen_pii_text("https://example.com/pricing@features"));
+        assert!(!image_ops::is_screen_pii_text("https://tinycut.dev/dashboard"));
+    }
+
+    #[test]
     fn bytetracker_highest_iou_matching_prevents_id_swap_and_unsorted_interp_is_safe() {
         let mut tracker = ByteTracker::default();
         // Frame 0: Track 1 at left, Track 2 slightly overlapping to the right.
