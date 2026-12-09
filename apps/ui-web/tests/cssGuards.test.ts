@@ -290,3 +290,46 @@ test("timeline subtitle lane offers a discoverable double-click insert affordanc
     "subtitle lane must document the double-click gesture",
   );
 });
+
+const domainExtSrc = readFileSync(
+  new URL("../src/domainExt.ts", import.meta.url),
+  "utf8",
+);
+const mediaEngineSrc = readFileSync(
+  new URL("../../../crates/media-engine/src/lib.rs", import.meta.url),
+  "utf8",
+);
+
+test("the spoken-PII audio zero-leak pad matches the Rust censor window", () => {
+  // ASR word timings hug the vowel of a digit, so a censor window that stops
+  // exactly at the cue bounds leaks the leading consonant or trailing sibilant
+  // of a spoken phone or card number. `media-engine` grows every window by a
+  // fixed margin before building the FFmpeg filtergraph; the export sheet quotes
+  // that margin back to the user, so drift between the two would be a lie.
+  const rust = mediaEngineSrc.match(
+    /pub const AUDIO_REDACT_ZERO_LEAK_PAD_MS:\s*u64\s*=\s*(\d+);/,
+  );
+  assert.ok(rust, "missing AUDIO_REDACT_ZERO_LEAK_PAD_MS in media-engine");
+  const web = domainExtSrc.match(
+    /export const AUDIO_REDACT_ZERO_LEAK_PAD_MS\s*=\s*(\d+);/,
+  );
+  assert.ok(web, "missing AUDIO_REDACT_ZERO_LEAK_PAD_MS in domainExt");
+  assert.equal(
+    web[1],
+    rust[1],
+    "the web-side pad must match the Rust censor window pad",
+  );
+
+  // The pad has to be applied at the single filtergraph choke point, not by
+  // callers that remember to widen their own ranges.
+  assert.match(
+    mediaEngineSrc,
+    /build_audio_redaction_filter_with_pad\(ranges, AUDIO_REDACT_ZERO_LEAK_PAD_MS\)/,
+    "build_audio_redaction_filter must apply the zero-leak pad itself",
+  );
+  assert.match(
+    exportSrc,
+    /AUDIO_REDACT_ZERO_LEAK_PAD_MS/,
+    "the redacted-video export summary must surface the audio zero-leak pad",
+  );
+});

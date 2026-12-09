@@ -37,6 +37,7 @@
 
 ### Pillar 3: Spoken PII Auto-Beep (Audio + Text Synergy)
 - Leverages word-level timestamps from the transcript to automatically flag spoken phone numbers, addresses, or sensitive names. Spoken email addresses are caught both written (`user@domain`) and spoken word by word (`john dot doe at gmail dot com`, underscore-joined variants), with a known-TLD guard against false positives. Numeric detection covers Vietnamese trunk-prefixed numbers and the Phase-1 English shapes — NANP (US/Canada, incl. `1-800` toll-free), UK, AU & NZ mobile/landline, and `+1`/`+44`/`+61`/`+64`/`+84` dial-ins — plus 13-19 digit payment cards passing a Luhn checksum as `Card #`, while other 9+ digit spans (CCCD, bank) stay labeled `ID / Number`. Allows 1-click beep/mute redaction at exact timestamps — per line (`B`), or every still-unarmed flagged line at once ("Beep all"), with a one-click "Disarm all" reversal that un-arms every armed PII line in a single undoable step, so matches found after transcription do not need row-by-row arming.
+- **Zero-Leak Censor Padding:** every beep/mute window grows ±150 ms past the cue bounds and touching windows coalesce, so a spoken phone or card number cannot leak its first or last phoneme. Applied at the single FFmpeg filtergraph choke point, covering both redacted and Smart Auto-Cut exports, and quoted in the export sheet's Zero-Leak summary.
 
 ---
 

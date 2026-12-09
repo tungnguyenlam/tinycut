@@ -126,32 +126,97 @@ impl Drop for SampledFrameStream {
     }
 }
 
-/// Builds an FFmpeg audio filtergraph for spoken PII redactions on input `[1:a]`,
-/// outputting the redacted stream as `[aout]`.
+/// Zero-Leak margin (ms) grown onto **both** ends of every spoken-PII censor window before the
+/// FFmpeg filtergraph is built.
 ///
-/// - Invalid ranges (`end_ms <= start_ms`) are ignored; valid ranges are sorted by `start_ms`.
+/// ASR word timings hug the vowel of a digit, so muting or beeping exactly at a cue's
+/// `start_ms` / `end_ms` can still let the leading consonant or trailing sibilant of a spoken
+/// phone or card number through. 150 ms mirrors the pad `tinycut_ai_audio` applies around VAD
+/// speech windows so cue bounds and censor bounds agree.
+pub const AUDIO_REDACT_ZERO_LEAK_PAD_MS: u64 = 150;
+
+/// Grows every censor window by `pad_ms` on both sides (clamped at 0), drops windows with no
+/// length, and coalesces windows that overlap or touch once grown.
+///
+/// A coalesced window keeps [`AudioRedactMode::Beep`] when any constituent is a beep: the 1 kHz
+/// tone replaces the speech outright, so it is never less protective than a mute, and folding a
+/// run of back-to-back cues into one window keeps the generated FFmpeg expression compact.
+///
+/// The result is sorted by `(start_ms, end_ms)`. Pass `pad_ms = 0` to only normalize and merge.
+pub fn pad_audio_redaction_ranges(
+    ranges: &[AudioRedactRange],
+    pad_ms: u64,
+) -> Vec<AudioRedactRange> {
+    let mut grown: Vec<(u64, u64, AudioRedactMode)> = ranges
+        .iter()
+        .filter(|r| r.end_ms > r.start_ms)
+        .map(|r| {
+            (
+                r.start_ms.saturating_sub(pad_ms),
+                r.end_ms.saturating_add(pad_ms),
+                r.mode,
+            )
+        })
+        .collect();
+    if grown.is_empty() {
+        return Vec::new();
+    }
+    grown.sort_by_key(|(start, end, _)| (*start, *end));
+
+    let mut merged: Vec<(u64, u64, AudioRedactMode)> = Vec::with_capacity(grown.len());
+    for (start, end, mode) in grown {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => {
+                last.1 = last.1.max(end);
+                if mode == AudioRedactMode::Beep {
+                    last.2 = AudioRedactMode::Beep;
+                }
+            }
+            _ => merged.push((start, end, mode)),
+        }
+    }
+
+    merged
+        .into_iter()
+        .map(|(start_ms, end_ms, mode)| AudioRedactRange {
+            start_ms,
+            end_ms,
+            mode,
+        })
+        .collect()
+}
+
+/// Builds an FFmpeg audio filtergraph for spoken PII redactions on input `[1:a]`,
+/// outputting the redacted stream as `[aout]`, using the default
+/// [`AUDIO_REDACT_ZERO_LEAK_PAD_MS`] zero-leak margin.
+///
 /// - Returns `None` if no valid ranges remain.
 /// - Mutes `[1:a]` during all ranges (`Mute` and `Beep`).
 /// - If any `AudioRedactMode::Beep` ranges are present, overlays a 1000 Hz censor tone
 ///   gated strictly to the `Beep` ranges and mixes it with the muted source audio.
 pub fn build_audio_redaction_filter(ranges: &[AudioRedactRange]) -> Option<String> {
-    build_audio_redaction_filter_for("[1:a]", "[aout]", ranges)
+    build_audio_redaction_filter_with_pad(ranges, AUDIO_REDACT_ZERO_LEAK_PAD_MS)
+}
+
+/// [`build_audio_redaction_filter`] with an explicit zero-leak margin, so callers (and tests)
+/// can widen or disable the censor lead-in / lead-out around each armed cue.
+pub fn build_audio_redaction_filter_with_pad(
+    ranges: &[AudioRedactRange],
+    pad_ms: u64,
+) -> Option<String> {
+    build_audio_redaction_filter_for("[1:a]", "[aout]", ranges, pad_ms)
 }
 
 fn build_audio_redaction_filter_for(
     input_pad: &str,
     output_pad: &str,
     ranges: &[AudioRedactRange],
+    pad_ms: u64,
 ) -> Option<String> {
-    let mut valid: Vec<AudioRedactRange> = ranges
-        .iter()
-        .copied()
-        .filter(|r| r.end_ms > r.start_ms)
-        .collect();
+    let valid = pad_audio_redaction_ranges(ranges, pad_ms);
     if valid.is_empty() {
         return None;
     }
-    valid.sort_by_key(|r| (r.start_ms, r.end_ms));
 
     let format_between = |r: &AudioRedactRange| -> String {
         let start_s = r.start_ms as f64 / 1000.0;
@@ -431,9 +496,12 @@ impl FrameVideoWriter {
             if has_audio_stream && !valid_keep_ranges.is_empty() {
                 let mut filter_parts: Vec<String> = Vec::new();
                 let k = valid_keep_ranges.len();
-                let base_pad = if let Some(red_filter) =
-                    build_audio_redaction_filter_for("[1:a]", "[ared]", audio_redactions)
-                {
+                let base_pad = if let Some(red_filter) = build_audio_redaction_filter_for(
+                    "[1:a]",
+                    "[ared]",
+                    audio_redactions,
+                    AUDIO_REDACT_ZERO_LEAK_PAD_MS,
+                ) {
                     filter_parts.push(red_filter);
                     "[ared]"
                 } else {
@@ -1199,9 +1267,12 @@ impl FfmpegMediaExtractor {
         let mut audio_base = "[0:a]".to_string();
 
         if has_audio {
-            if let Some(audio_filter) =
-                build_audio_redaction_filter_for("[0:a]", "[ared]", audio_redactions)
-            {
+            if let Some(audio_filter) = build_audio_redaction_filter_for(
+                "[0:a]",
+                "[ared]",
+                audio_redactions,
+                AUDIO_REDACT_ZERO_LEAK_PAD_MS,
+            ) {
                 filter_parts.push(audio_filter);
                 audio_base = "[ared]".to_string();
             } else {
@@ -1602,6 +1673,21 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_wav);
     }
 
+    /// RMS amplitude of 16 kHz mono PCM inside `[from_ms, to_ms)`.
+    fn rms_window(pcm: &[f32], from_ms: u64, to_ms: u64) -> f32 {
+        const SAMPLE_RATE: usize = 16_000;
+        let start = (from_ms as usize * SAMPLE_RATE) / 1000;
+        let end = (((to_ms as usize * SAMPLE_RATE) / 1000).min(pcm.len())).max(start);
+        if end <= start {
+            return 0.0;
+        }
+        let sum_sq: f64 = pcm[start..end]
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum();
+        (sum_sq / (end - start) as f64).sqrt() as f32
+    }
+
     fn generate_test_video(path: &Path, width: u32, height: u32, fps: u32, duration_s: u32) {
         let src = format!("testsrc=duration={duration_s}:size={width}x{height}:rate={fps}");
         let status = Command::new("ffmpeg")
@@ -1830,7 +1916,8 @@ mod tests {
             None
         );
 
-        // Mute-only ranges are sorted and produce a single volume filter without tone mixing
+        // Mute-only ranges are grown by the zero-leak pad, sorted, and produce a single volume
+        // filter without tone mixing
         let mute_only = build_audio_redaction_filter(&[
             AudioRedactRange {
                 start_ms: 5000,
@@ -1846,10 +1933,10 @@ mod tests {
         .expect("mute-only filter should be Some");
         assert_eq!(
             mute_only,
-            "[1:a]asetpts=PTS-STARTPTS,volume=enable='between(t,1.250,2.500)+between(t,5.000,6.000)':volume=0[aout]"
+            "[1:a]asetpts=PTS-STARTPTS,volume=enable='between(t,1.100,2.650)+between(t,4.850,6.150)':volume=0[aout]"
         );
 
-        // Beep-only generates 1000 Hz tone gated to beep range and mixed with muted source
+        // Beep-only generates 1000 Hz tone gated to the padded beep range and mixed with muted source
         let beep_only = build_audio_redaction_filter(&[AudioRedactRange {
             start_ms: 500,
             end_ms: 1250,
@@ -1857,10 +1944,10 @@ mod tests {
         }])
         .expect("beep-only filter should be Some");
         assert!(beep_only.starts_with(
-            "[1:a]asetpts=PTS-STARTPTS,volume=enable='between(t,0.500,1.250)':volume=0[muted];"
+            "[1:a]asetpts=PTS-STARTPTS,volume=enable='between(t,0.350,1.400)':volume=0[muted];"
         ));
         assert!(beep_only.contains("sin(2*PI*1000*t)"));
-        assert!(beep_only.contains("volume=enable='not(between(t,0.500,1.250))':volume=0[beep];"));
+        assert!(beep_only.contains("volume=enable='not(between(t,0.350,1.400))':volume=0[beep];"));
         assert!(
             beep_only.ends_with(
                 "[muted][beep]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
@@ -1887,9 +1974,113 @@ mod tests {
         ])
         .expect("mixed filter should be Some");
         assert!(mixed.contains(
-            "[1:a]asetpts=PTS-STARTPTS,volume=enable='between(t,1.000,1.500)+between(t,3.000,3.500)':volume=0[muted];"
+            "[1:a]asetpts=PTS-STARTPTS,volume=enable='between(t,0.850,1.650)+between(t,2.850,3.650)':volume=0[muted];"
         ));
-        assert!(mixed.contains("volume=enable='not(between(t,3.000,3.500))':volume=0[beep];"));
+        assert!(mixed.contains("volume=enable='not(between(t,2.850,3.650))':volume=0[beep];"));
+    }
+
+    #[test]
+    fn pad_audio_redaction_ranges_grows_clamps_and_coalesces() {
+        let mute = |start_ms: u64, end_ms: u64| AudioRedactRange {
+            start_ms,
+            end_ms,
+            mode: AudioRedactMode::Mute,
+        };
+        let beep = |start_ms: u64, end_ms: u64| AudioRedactRange {
+            start_ms,
+            end_ms,
+            mode: AudioRedactMode::Beep,
+        };
+
+        // Grows both ends and sorts by start
+        let grown = pad_audio_redaction_ranges(&[mute(2000, 2500), mute(1000, 1500)], 150);
+        assert_eq!(
+            grown,
+            vec![mute(850, 1650), mute(1850, 2650)],
+            "windows should be padded and sorted by start_ms"
+        );
+
+        // Lead-in clamps at zero instead of underflowing
+        assert_eq!(
+            pad_audio_redaction_ranges(&[mute(50, 300)], 150),
+            vec![mute(0, 450)]
+        );
+
+        // Zero pad only normalizes / merges: back-to-back cues collapse into one window
+        assert_eq!(
+            pad_audio_redaction_ranges(&[mute(1500, 2000), mute(1000, 1500)], 0),
+            vec![mute(1000, 2000)]
+        );
+
+        // A run of back-to-back 500 ms cues is one window once padded, not four overlapping ones
+        let spoken_digits = [
+            mute(1000, 1500),
+            mute(1500, 2000),
+            mute(2000, 2500),
+            mute(2500, 3000),
+        ];
+        assert_eq!(
+            pad_audio_redaction_ranges(&spoken_digits, AUDIO_REDACT_ZERO_LEAK_PAD_MS),
+            vec![mute(850, 3150)]
+        );
+
+        // Overlapping windows merge, and a beep constituent wins over a mute
+        assert_eq!(
+            pad_audio_redaction_ranges(&[mute(0, 1000), beep(900, 2000)], 0),
+            vec![beep(0, 2000)]
+        );
+        // ... but a mute-only overlap keeps its mute rather than inventing a tone
+        assert_eq!(
+            pad_audio_redaction_ranges(&[mute(0, 1000), mute(500, 1500)], 0),
+            vec![mute(0, 1500)]
+        );
+
+        // Empty-length and inverted windows are dropped
+        assert!(pad_audio_redaction_ranges(&[mute(700, 700), mute(900, 800)], 150).is_empty());
+        assert!(pad_audio_redaction_ranges(&[], 150).is_empty());
+    }
+
+    #[test]
+    fn build_audio_redaction_filter_zero_leak_pad_widens_the_censored_audio() {
+        let range = || {
+            [AudioRedactRange {
+                start_ms: 1000,
+                end_ms: 2000,
+                mode: AudioRedactMode::Mute,
+            }]
+        };
+
+        // The censor window starts 150 ms before the cue and ends 150 ms after it
+        let padded = build_audio_redaction_filter(&range()).expect("filter should be Some");
+        assert_eq!(
+            padded,
+            "[1:a]asetpts=PTS-STARTPTS,volume=enable='between(t,0.850,2.150)':volume=0[aout]"
+        );
+
+        // An explicit wider pad is honored, and pad 0 reproduces the bare cue bounds
+        assert!(
+            build_audio_redaction_filter_with_pad(&range(), 500)
+                .expect("wide pad filter should be Some")
+                .contains("between(t,0.500,2.500)")
+        );
+        assert!(
+            build_audio_redaction_filter_with_pad(&range(), 0)
+                .expect("zero pad filter should be Some")
+                .contains("between(t,1.000,2.000)")
+        );
+
+        // Only invalid ranges means no filter at all, pad or not
+        assert_eq!(
+            build_audio_redaction_filter_with_pad(
+                &[AudioRedactRange {
+                    start_ms: 1000,
+                    end_ms: 1000,
+                    mode: AudioRedactMode::Beep,
+                }],
+                150
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2251,6 +2442,82 @@ mod tests {
             out_media.duration_ms
         );
         assert!(extractor.has_audio_stream(&out_mp4));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// End-to-end proof of the Pillar-3 zero-leak rule: a mute window grown by
+    /// [`AUDIO_REDACT_ZERO_LEAK_PAD_MS`] really silences the audio *around* the cue bounds, so a
+    /// spoken phone number cannot leak its leading consonant or trailing sibilant, while the
+    /// surrounding audio is left untouched.
+    #[test]
+    fn audio_redaction_zero_leak_pad_silences_around_the_cue_bounds() {
+        let tmp_dir = std::env::temp_dir().join(format!("tinycut_redact_pad_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("src.mp4");
+        let out_mp4 = tmp_dir.join("redacted.mp4");
+        generate_test_video(&src_mp4, 64, 48, 10, 3);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor.probe_media(&src_mp4).unwrap();
+        let redactions = vec![AudioRedactRange {
+            start_ms: 1000,
+            end_ms: 2000,
+            mode: AudioRedactMode::Mute,
+        }];
+        let mut writer = extractor
+            .open_video_writer_with_audio_redactions(
+                media.width,
+                media.height,
+                media.fps,
+                Some(Path::new(&media.path)),
+                &redactions,
+                &out_mp4,
+            )
+            .unwrap();
+        let frame = vec![80u8; (media.width * media.height * 4) as usize];
+        for _ in 0..30 {
+            writer.write_frame_rgba(&frame).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let out_media = extractor.probe_media(&out_mp4).unwrap();
+        assert_eq!(out_media.duration_ms, media.duration_ms);
+        let src_pcm = extractor.extract_pcm_16k(&media).unwrap();
+        let out_pcm = extractor.extract_pcm_16k(&out_media).unwrap();
+        assert!(!src_pcm.is_empty() && !out_pcm.is_empty());
+
+        // The cue is armed at 1000-2000 ms, so the censor window is 850-2150 ms.
+        let reference = rms_window(&out_pcm, 400, 800);
+        assert!(
+            reference > 0.01,
+            "source sine should be audible, got {reference}"
+        );
+
+        for (name, from_ms, to_ms) in [
+            ("cue start", 1200u64, 1800u64),
+            ("padded lead-in", 880, 990),
+            ("padded lead-out", 2010, 2120),
+        ] {
+            let leaked = rms_window(&out_pcm, from_ms, to_ms);
+            assert!(
+                leaked < reference * 0.01,
+                "{name} of the censor window leaked audio (rms {leaked:.5} vs reference {reference:.5})"
+            );
+        }
+
+        // Nothing outside the padded window is censored
+        for (name, from_ms, to_ms) in [
+            ("before the lead-in", 400u64, 800u64),
+            ("after the lead-out", 2300, 2700),
+        ] {
+            let kept = rms_window(&out_pcm, from_ms, to_ms);
+            let original = rms_window(&src_pcm, from_ms, to_ms);
+            assert!(
+                kept > original * 0.9 && kept < original * 1.1,
+                "{name} should be untouched, got {kept:.5} vs source {original:.5}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

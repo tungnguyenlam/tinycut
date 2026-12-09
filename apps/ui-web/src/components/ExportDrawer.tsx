@@ -13,6 +13,7 @@ import {
   isTauriRuntime,
 } from "../bridge";
 import {
+  AUDIO_REDACT_ZERO_LEAK_PAD_MS,
   prepareExportTranscript,
   remapTranscriptForCuts,
   renderExportLocal,
@@ -897,9 +898,10 @@ export const ExportDrawer: Component = () => {
                 </div>
               </div>
               <div class="tc-burnin-actions">
-                <span class="tc-form-row__sub">
+                <span class="tc-form-row__sub" title={`Each Spoken PII censor window is grown by ±${AUDIO_REDACT_ZERO_LEAK_PAD_MS}ms so a spoken phone or card number cannot leak its first or last phoneme`}>
                   Zero-Leak +{Math.round(state.shieldCfg().spatial_padding_ratio * 100)}% · ±
-                  {state.shieldCfg().temporal_padding_frames}f ·{" "}
+                  {state.shieldCfg().temporal_padding_frames}f · audio ±
+                  {AUDIO_REDACT_ZERO_LEAK_PAD_MS}ms ·{" "}
                   {audioRedactions().length} Spoken PII{" "}
                   {state.audioRedactMode() === "beep" ? "beep" : "mute"}(s)
                 </span>

@@ -2588,6 +2588,18 @@ export function dragRedactionTrack(
 // Redaction Track Interpolation + Zero-Leak Padding
 // ============================================================================
 
+/**
+ * Zero-Leak margin (ms) grown onto **both** ends of every spoken-PII censor window
+ * before the export FFmpeg filtergraph is built, mirroring
+ * `tinycut_media_engine::AUDIO_REDACT_ZERO_LEAK_PAD_MS` (kept in sync with it by
+ * `cssGuards.test.ts`).
+ *
+ * ASR word timings hug the vowel of a digit, so beeping or muting exactly at a
+ * cue's bounds can still let the leading consonant or trailing sibilant of a
+ * spoken phone or card number through.
+ */
+export const AUDIO_REDACT_ZERO_LEAK_PAD_MS = 150;
+
 export interface InterpolatedBox {
   raw: NormalizedBox;
   padded: NormalizedBox;
