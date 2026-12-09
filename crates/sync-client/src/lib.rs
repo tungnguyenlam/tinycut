@@ -28,15 +28,40 @@ pub const API_BASE_URL_ENV: &str = "TINYCUT_API_BASE_URL";
 pub const MAX_HARD_NEGATIVE_CROP_PX: u32 = 256;
 
 /// On-device PII scrubber run BEFORE any opt-in text diff leaves the device.
-/// Redacts emails, URLs, API key/token prefixes (`sk-...`, `pk_live_`, `ghp_`, `AIza`, `AKIA`, `xoxb-`),
-/// and long numeric sequences — including spaced phone numbers (`0901 234 567`), bank/card numbers,
-/// and 12-digit IDs (CCCD).
+/// Redacts emails, URLs, credential-bearing connection strings (`scheme://user:pass@host`),
+/// API key/token prefixes (`sk-...`, `pk_live_`, `ghp_`, `AIza`, `AKIA`, `xoxb-`), PEM
+/// private-key blocks, compact JWTs, plaintext credential assignments (`password=…`,
+/// `api_key: …`), and long numeric sequences — including spaced phone numbers (`0901 234 567`),
+/// bank/card numbers, and 12-digit IDs (CCCD).
+///
+/// These categories mirror the screen-recording PII classifier in `tinycut-vision-shield`, so a
+/// secret shown on screen and the same secret typed into a subtitle are scrubbed identically.
 pub fn scrub_pii(input: &str) -> String {
-    let tokens: Vec<&str> = input.split_whitespace().collect();
+    // Private-key bodies are multi-line base64, which whitespace tokenization would otherwise
+    // scatter onto one line and lose the `BEGIN`/`END` markers, so they are collapsed first.
+    let armored = redact_armored_private_keys(input);
+    let tokens: Vec<&str> = armored.split_whitespace().collect();
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0;
 
     while i < tokens.len() {
+        // `password: hunter2` and `password = hunter2` arrive as several whitespace tokens, so the
+        // label and its value are paired here before either half is scrubbed on its own.
+        let next_token = tokens.get(i + 1).copied();
+        if let Some(key) = credential_label_token(tokens[i], next_token) {
+            let mut value_at = i + 1;
+            if tokens.get(value_at) == Some(&"=") {
+                value_at += 1;
+            }
+            if let Some(value) = tokens.get(value_at)
+                && is_plaintext_credential_value(value)
+            {
+                out.push(format!("{key}=[REDACTED_KEY]"));
+                i = value_at + 1;
+                continue;
+            }
+        }
+
         // Detect multi-token spaced phone / credit card / ID numbers (e.g. "0901 234 567" or "+84 90 123 4567").
         if is_numeric_sequence_token(tokens[i]) {
             let mut j = i;
@@ -108,14 +133,181 @@ fn is_secret_value(val: &str) -> bool {
         || lower.starts_with("xoxb-")
 }
 
+/// Armor markers of a PEM-style block: `-----BEGIN … -----` and `-----END … -----`. Matched
+/// case-insensitively by searching them (lowercased) inside the lowercased haystack.
+const ARMOR_BEGIN: &str = "-----begin";
+const ARMOR_END: &str = "-----end";
+const ARMOR_MARK: &str = "-----";
+
+/// Assignment keys whose plaintext values count as secret leaks. Mirrors
+/// `tinycut_vision_shield::image_ops::CREDENTIAL_KEYS` so both scrubbers agree.
+const CREDENTIAL_KEYS: [&str; 14] = [
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "secret",
+    "secret_key",
+    "client_secret",
+    "api_key",
+    "apikey",
+    "access_key",
+    "access_token",
+    "auth_token",
+    "refresh_token",
+    "private_key",
+];
+
+/// Collapses every PEM **private-key** block into one `[REDACTED_KEY]` marker, including blocks
+/// whose `END` marker was clipped off. Certificates and public keys are left intact so an
+/// innocuous paste is not destroyed. A `BEGIN` marker with no key body under it (prose that merely
+/// mentions the marker) is replaced by the marker alone rather than swallowing the rest of the text.
+fn redact_armored_private_keys(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower[cursor..].find(ARMOR_BEGIN) {
+        let begin_at = cursor + rel;
+        let label_at = begin_at + ARMOR_BEGIN.len();
+        let Some(close_rel) = lower[label_at..].find(ARMOR_MARK) else {
+            // A clipped `-----BEGIN` marker: drop the tail rather than risk leaking key material.
+            out.push_str(&input[cursor..begin_at]);
+            return out;
+        };
+        let label_end = label_at + close_rel;
+        let marker_end = label_end + ARMOR_MARK.len();
+
+        if !lower[label_at..label_end].contains("private") {
+            out.push_str(&input[cursor..marker_end]);
+            cursor = marker_end;
+            continue;
+        }
+
+        let block_end = match lower[label_end..].find(ARMOR_END) {
+            Some(end_rel) => {
+                let keyword_end = label_end + end_rel + ARMOR_END.len();
+                match lower[keyword_end..].find(ARMOR_MARK) {
+                    Some(mark_rel) => keyword_end + mark_rel + ARMOR_MARK.len(),
+                    None => input.len(),
+                }
+            }
+            None if has_wrapped_base64_body(&input[marker_end..]) => input.len(),
+            None => marker_end,
+        };
+
+        out.push_str(&input[cursor..begin_at]);
+        out.push_str("[REDACTED_KEY]");
+        cursor = block_end;
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// `true` when `rest` holds a line of base64 key material (≥ 24 base64 chars), the signature of a
+/// real private-key body rather than ordinary text that happens to mention `BEGIN`.
+fn has_wrapped_base64_body(rest: &str) -> bool {
+    rest.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.len() >= 24
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+    })
+}
+
+/// Returns the canonical key when `token` is a `password`-style label that introduces a value —
+/// `password:` / `password=` / `password = hunter2`. A bare mention in prose is not a label.
+fn credential_label_token(token: &str, next: Option<&str>) -> Option<&'static str> {
+    let bare = trim_token_delimiters(token).to_ascii_lowercase();
+    let key = CREDENTIAL_KEYS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == bare)?;
+    let carries_separator = token
+        .trim_end()
+        .chars()
+        .last()
+        .is_some_and(|c| c == ':' || c == '=');
+    if carries_separator || next == Some("=") {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// `true` when a credential token holds a real (non-masked) secret value of at least 4 chars.
+fn is_plaintext_credential_value(token: &str) -> bool {
+    let trimmed = trim_token_delimiters(token);
+    !trimmed.is_empty()
+        && !trimmed.starts_with("[REDACTED")
+        && trimmed.chars().count() >= 4
+        && !is_masked_placeholder(trimmed)
+}
+
+/// `true` when a credential value is only mask characters (an already-redacted field).
+fn is_masked_placeholder(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| matches!(c, '*' | '\u{2022}' | 'x' | 'X' | '.' | '-' | '_'))
+}
+
+/// Detects compact JWTs (`eyJ….eyJ….signature`), mirroring the screen-recording classifier: three
+/// base64url segments whose first is the base64 encoding of `{"`.
+fn is_jwt_token(trimmed: &str) -> bool {
+    let mut parts = trimmed.split('.');
+    let head = parts.next().unwrap_or("");
+    if !head.starts_with("eyJ") {
+        return false;
+    }
+    let second = parts.next().unwrap_or("");
+    let third = parts.next().unwrap_or("");
+    parts.next().is_none()
+        && [head, second, third].iter().all(|part| {
+            part.len() >= 4
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+}
+
+/// `true` when a `scheme://…` URL carries `user:password@` userinfo, e.g.
+/// `postgres://admin:s3cret@db.internal:5432/analytics`. Userinfo without a password
+/// (`https://user@site.com`) never matches.
+fn has_url_userinfo_password(lower: &str) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("://") {
+        let rest = &lower[search_from + rel + 3..];
+        let authority = rest
+            .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        if let Some(at) = authority.find('@')
+            && authority[..at].contains(':')
+        {
+            return true;
+        }
+        search_from += rel + 3;
+    }
+    false
+}
+
 fn scrub_value_kind(trimmed: &str) -> Option<&'static str> {
     let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("://") && has_url_userinfo_password(&lower) {
+        return Some("[REDACTED_URL]");
+    }
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.contains("](http://")
         || lower.contains("](https://")
     {
         return Some("[REDACTED_URL]");
+    }
+    if is_jwt_token(trimmed) {
+        return Some("[REDACTED_TOKEN]");
     }
     if trimmed.contains('@') && trimmed.contains('.') {
         return Some("[REDACTED_EMAIL]");
@@ -141,6 +333,10 @@ fn scrub_token(token: &str) -> String {
         || lower.contains("](https://");
     if !is_url && let Some((lhs, rhs)) = trimmed.split_once('=') {
         let rhs_trimmed = trim_token_delimiters(rhs);
+        let lhs_key = trim_token_delimiters(lhs).to_ascii_lowercase();
+        if CREDENTIAL_KEYS.contains(&lhs_key.as_str()) && is_plaintext_credential_value(rhs) {
+            return format!("{lhs}=[REDACTED_KEY]");
+        }
         if let Some(redacted) = scrub_value_kind(rhs_trimmed) {
             return format!("{lhs}={redacted}");
         }
@@ -1013,6 +1209,66 @@ mod tests {
         assert!(!scrubbed_edge.contains("sk-1234567890abcdef"));
         assert!(!scrubbed_edge.contains("ghp_xyz987654"));
         assert!(scrubbed_edge.contains("token=[REDACTED_KEY]"));
+    }
+
+    #[test]
+    fn scrubs_pem_private_key_blocks_end_to_end() {
+        // A complete multi-line PEM block collapses to one marker: no base64 line survives.
+        let paste = "here is the key\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAxq\n7v3Rt9Lm0PwQ2Za1\n-----END RSA PRIVATE KEY-----\nafter the key";
+        assert_eq!(
+            scrub_pii(paste),
+            "here is the key [REDACTED_KEY] after the key"
+        );
+
+        // A truncated paste (no END marker) still carries secret material, so the tail is redacted too.
+        let truncated = "key start -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nG1tYWxlZmljdGlvbnM=";
+        assert_eq!(scrub_pii(truncated), "key start [REDACTED_KEY]");
+
+        // A one-line marker with no key body under it is replaced alone, keeping the sentence.
+        assert_eq!(
+            scrub_pii("the file starts with -----BEGIN PRIVATE KEY----- and stays valid"),
+            "the file starts with [REDACTED_KEY] and stays valid"
+        );
+
+        // Certificates and public keys are not secrets and must survive untouched.
+        let cert = scrub_pii(
+            "-----BEGIN CERTIFICATE-----\nMIIDdzCCAl\n2CFjky6\n-----END CERTIFICATE-----",
+        );
+        assert!(!cert.contains("[REDACTED"));
+        assert!(cert.contains("CERTIFICATE"));
+    }
+
+    #[test]
+    fn scrubs_jwts_credential_assignments_and_credential_urls() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NSIsIm5hbWUiOiJKb2huIn0.SflKxwRJSMeKKF2QT4fwpM";
+        assert_eq!(
+            scrub_pii(&format!("bearer {jwt} expired")),
+            "bearer [REDACTED_TOKEN] expired"
+        );
+
+        // `=` glued, `:` spaced, and ` = ` spaced variants all redact the value only.
+        assert_eq!(
+            scrub_pii("password=hunter2 and api_key: abc12345 and pwd = Sup3rS3cret done"),
+            "password=[REDACTED_KEY] and api_key=[REDACTED_KEY] and pwd=[REDACTED_KEY] done"
+        );
+
+        // Masked placeholders and prose mentions of a label are left intact.
+        assert_eq!(scrub_pii("password: ******"), "password: ******");
+        assert_eq!(
+            scrub_pii("ask them for the password to log in"),
+            "ask them for the password to log in"
+        );
+
+        // Connection strings with userinfo credentials scrub as URLs, not as vague emails.
+        assert_eq!(
+            scrub_pii("connect postgres://admin:s3cret@db.internal:5432/analytics now"),
+            "connect [REDACTED_URL] now"
+        );
+        // Plain URLs and passwordless userinfo keep their existing behaviour.
+        assert_eq!(
+            scrub_pii("see https://user@site.com/docs"),
+            "see [REDACTED_URL]"
+        );
     }
 
     #[test]

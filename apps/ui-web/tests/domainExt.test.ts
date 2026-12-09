@@ -455,6 +455,64 @@ test("scrubPiiLocal redacts emails, URLs, API keys, and spaced phone numbers", (
   );
 });
 
+test("scrubPiiLocal collapses PEM private-key blocks end to end", () => {
+  // A complete multi-line PEM block collapses to one marker: no base64 line survives.
+  assert.equal(
+    scrubPiiLocal(
+      "here is the key\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAxq\n7v3Rt9Lm0PwQ2Za1\n-----END RSA PRIVATE KEY-----\nafter the key"
+    ),
+    "here is the key [REDACTED_KEY] after the key"
+  );
+
+  // A truncated paste (no END marker) still carries secret material, so the tail is redacted too.
+  assert.equal(
+    scrubPiiLocal(
+      "key start -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nG1tYWxlZmljdGlvbnM="
+    ),
+    "key start [REDACTED_KEY]"
+  );
+
+  // A one-line marker with no key body under it is replaced alone, keeping the sentence.
+  assert.equal(
+    scrubPiiLocal("the file starts with -----BEGIN PRIVATE KEY----- and stays valid"),
+    "the file starts with [REDACTED_KEY] and stays valid"
+  );
+
+  // Certificates are not secrets and must survive untouched.
+  const cert = scrubPiiLocal(
+    "-----BEGIN CERTIFICATE-----\nMIIDdzCCAl\n2CFjky6\n-----END CERTIFICATE-----"
+  );
+  assert.ok(!cert.includes("[REDACTED"));
+  assert.ok(cert.includes("CERTIFICATE"));
+});
+
+test("scrubPiiLocal redacts JWTs, credential assignments, and credential URLs", () => {
+  const jwt =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NSIsIm5hbWUiOiJKb2huIn0.SflKxwRJSMeKKF2QT4fwpM";
+  assert.equal(scrubPiiLocal(`bearer ${jwt} expired`), "bearer [REDACTED_TOKEN] expired");
+
+  // `=` glued, `:` spaced, and ` = ` spaced variants all redact the value only.
+  assert.equal(
+    scrubPiiLocal("password=hunter2 and api_key: abc12345 and pwd = Sup3rS3cret done"),
+    "password=[REDACTED_KEY] and api_key=[REDACTED_KEY] and pwd=[REDACTED_KEY] done"
+  );
+
+  // Masked placeholders and prose mentions of a label are left intact.
+  assert.equal(scrubPiiLocal("password: ******"), "password: ******");
+  assert.equal(
+    scrubPiiLocal("ask them for the password to log in"),
+    "ask them for the password to log in"
+  );
+
+  // Connection strings with userinfo credentials scrub as URLs, not as vague emails.
+  assert.equal(
+    scrubPiiLocal("connect postgres://admin:s3cret@db.internal:5432/analytics now"),
+    "connect [REDACTED_URL] now"
+  );
+  // Plain URLs and passwordless userinfo keep their existing behaviour.
+  assert.equal(scrubPiiLocal("see https://user@site.com/docs"), "see [REDACTED_URL]");
+});
+
 test("adjustTrackFrameRange trims and extends RedactionTrack keyframes accurately", () => {
   const track = {
     track_id: 7,

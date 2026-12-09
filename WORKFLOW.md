@@ -71,7 +71,7 @@ sequenceDiagram
 Only executes when compiled with the `telemetry` feature, explicitly opted in by the user, AND `!project.is_nda_private`:
 
 1. **Gate Check:** `can_send_telemetry(user_opted_in, &project)` checks both opt-in consent and the NDA lock.
-2. **On-Device PII Scrubber:** `scrub_pii` redacts emails, URLs, API key prefixes (`sk-...`), and numeric sequences (`>= 9` digits) locally before queuing into SQLite.
+2. **On-Device PII Scrubber:** `scrub_pii` redacts emails, URLs, credential-bearing connection strings (`user:pass@host`), API key prefixes (`sk-...`), PEM private-key blocks, compact JWTs, plaintext credential assignments (`password=…`, masked fields left alone), and numeric sequences (`>= 9` digits) locally before queuing into SQLite — the same categories the screen-recording classifier flags.
 3. **Hard-Negative Crops Only:** Vision feedback only ever sends user-confirmed false-positive crops clamped to `<= 256×256px` — never real faces, real plates, or missed-PII boxes.
 4. **Right to Erasure:** User can invoke `DELETE /v1/telemetry/me` with their rotatable `anonymous_client_id` and immediately rotate the local ID.
 

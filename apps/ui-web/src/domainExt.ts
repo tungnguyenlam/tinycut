@@ -2376,8 +2376,119 @@ export function collectArmedSpokenPii(
 }
 
 /**
+ * Armor markers of a PEM-style block, matched case-insensitively against a lowercased haystack.
+ */
+const ARMOR_BEGIN = "-----begin";
+const ARMOR_END = "-----end";
+const ARMOR_MARK = "-----";
+
+/**
+ * Assignment keys whose plaintext values count as secret leaks. Mirrors
+ * `tinycut_sync_client::CREDENTIAL_KEYS` (and the screen-recording classifier) so every
+ * scrubber agrees on what counts as a credential.
+ */
+const CREDENTIAL_KEYS = [
+  "password",
+  "passwd",
+  "passphrase",
+  "pwd",
+  "secret",
+  "secret_key",
+  "client_secret",
+  "api_key",
+  "apikey",
+  "access_key",
+  "access_token",
+  "auth_token",
+  "refresh_token",
+  "private_key",
+];
+
+/** ASCII-only lowercase: unlike `String#toLowerCase` it never changes the string length. */
+function lowerAscii(value: string): string {
+  return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/** `true` when `rest` holds a line of base64 key material, the signature of a real key body. */
+function hasWrappedBase64Body(rest: string): boolean {
+  return rest.split("\n").some((line) => {
+    const trimmed = line.trim();
+    return trimmed.length >= 24 && /^[A-Za-z0-9+/=]+$/.test(trimmed);
+  });
+}
+
+/**
+ * Collapses every PEM private-key block into one `[REDACTED_KEY]` marker, including blocks whose
+ * `END` marker was clipped off. Mirrors `tinycut_sync_client::redact_armored_private_keys`.
+ */
+function redactArmoredPrivateKeys(input: string): string {
+  const lower = lowerAscii(input);
+  let out = "";
+  let cursor = 0;
+
+  for (;;) {
+    const rel = lower.indexOf(ARMOR_BEGIN, cursor);
+    if (rel < 0) break;
+    const labelAt = rel + ARMOR_BEGIN.length;
+    const closeRel = lower.indexOf(ARMOR_MARK, labelAt);
+    if (closeRel < 0) {
+      // A clipped `-----BEGIN` marker: drop the tail rather than risk leaking key material.
+      return out + input.slice(cursor, rel);
+    }
+    const markerEnd = closeRel + ARMOR_MARK.length;
+    if (!lower.slice(labelAt, closeRel).includes("private")) {
+      out += input.slice(cursor, markerEnd);
+      cursor = markerEnd;
+      continue;
+    }
+
+    let blockEnd: number;
+    const endRel = lower.indexOf(ARMOR_END, closeRel);
+    if (endRel >= 0) {
+      const keywordEnd = endRel + ARMOR_END.length;
+      const markRel = lower.indexOf(ARMOR_MARK, keywordEnd);
+      blockEnd = markRel < 0 ? input.length : markRel + ARMOR_MARK.length;
+    } else {
+      blockEnd = hasWrappedBase64Body(input.slice(markerEnd)) ? input.length : markerEnd;
+    }
+
+    out += input.slice(cursor, rel) + "[REDACTED_KEY]";
+    cursor = blockEnd;
+  }
+
+  return out + input.slice(cursor);
+}
+
+/** Detects compact JWTs (`eyJ….eyJ….signature`); mirrors the Rust scrubber. */
+function isJwtToken(trimmed: string): boolean {
+  const parts = trimmed.split(".");
+  if (parts.length !== 3 || !parts[0].startsWith("eyJ")) return false;
+  return parts.every((part) => part.length >= 4 && /^[A-Za-z0-9_-]+$/.test(part));
+}
+
+/** `true` when a `scheme://…` URL carries `user:password@` userinfo in its authority. */
+function hasUrlUserinfoPassword(lower: string): boolean {
+  let from = 0;
+  for (;;) {
+    const rel = lower.indexOf("://", from);
+    if (rel < 0) return false;
+    const authority = lower.slice(rel + 3).split(/[/?#\s]/)[0];
+    const at = authority.indexOf("@");
+    if (at > 0 && authority.slice(0, at).includes(":")) return true;
+    from = rel + 3;
+  }
+}
+
+/** `true` when a credential value is only mask characters (an already-redacted field). */
+function isMaskedPlaceholder(value: string): boolean {
+  return value.length > 0 && /^[*•xX.\-_]+$/.test(value);
+}
+
+/**
  * Client-side mirror of `tinycut_sync_client::scrub_pii` used for browser preview mode
  * and UI transparency previews. Rust backend always runs `scrub_pii` independently.
+ * Redacts emails, URLs, credential-bearing connection strings, API key prefixes, PEM
+ * private-key blocks, compact JWTs, plaintext credential assignments, and long digit runs.
  */
 export function scrubPiiLocal(input: string): string {
   const trimDelims = (tok: string) =>
@@ -2387,8 +2498,29 @@ export function scrubPiiLocal(input: string): string {
     if (!t || !/^[0-9.\-+()]+$/.test(t)) return false;
     return /\d/.test(t);
   };
+  /** Returns the canonical key when `token` is a `password`-style label introducing a value. */
+  const credentialLabel = (token: string, next: string | undefined) => {
+    const bare = lowerAscii(trimDelims(token));
+    if (!CREDENTIAL_KEYS.includes(bare)) return null;
+    const raw = token.replace(/\s+$/, "");
+    const carriesSeparator = raw.endsWith(":") || raw.endsWith("=");
+    return carriesSeparator || next === "=" ? bare : null;
+  };
+  /** `true` when a credential token holds a real (non-masked) secret value. */
+  const isPlaintextCredentialValue = (token: string) => {
+    const trimmed = trimDelims(token);
+    return (
+      trimmed.length > 0 &&
+      !trimmed.startsWith("[REDACTED") &&
+      [...trimmed].length >= 4 &&
+      !isMaskedPlaceholder(trimmed)
+    );
+  };
   const scrubVal = (trimmed: string): string | null => {
     const lower = trimmed.toLowerCase();
+    if (lower.includes("://") && hasUrlUserinfoPassword(lower)) {
+      return "[REDACTED_URL]";
+    }
     if (
       lower.startsWith("http://") ||
       lower.startsWith("https://") ||
@@ -2396,6 +2528,9 @@ export function scrubPiiLocal(input: string): string {
       lower.includes("](https://")
     ) {
       return "[REDACTED_URL]";
+    }
+    if (isJwtToken(trimmed)) {
+      return "[REDACTED_TOKEN]";
     }
     if (trimmed.includes("@") && trimmed.includes(".")) {
       return "[REDACTED_EMAIL]";
@@ -2418,10 +2553,28 @@ export function scrubPiiLocal(input: string): string {
     return null;
   };
 
-  const tokens = input.trim().length > 0 ? input.trim().split(/\s+/) : [];
+  // Private-key bodies are multi-line base64, which whitespace tokenization would otherwise
+  // scatter onto one line and lose the `BEGIN`/`END` markers, so they are collapsed first.
+  const armoredInput = redactArmoredPrivateKeys(input);
+  const tokens =
+    armoredInput.trim().length > 0 ? armoredInput.trim().split(/\s+/) : [];
   const out: string[] = [];
   let i = 0;
   while (i < tokens.length) {
+    // `password: hunter2` and `password = hunter2` arrive as several whitespace tokens, so the
+    // label and its value are paired here before either half is scrubbed on its own.
+    const label = credentialLabel(tokens[i], tokens[i + 1]);
+    if (label !== null) {
+      let valueAt = i + 1;
+      if (tokens[valueAt] === "=") valueAt += 1;
+      const value = tokens[valueAt];
+      if (value !== undefined && isPlaintextCredentialValue(value)) {
+        out.push(`${label}=[REDACTED_KEY]`);
+        i = valueAt + 1;
+        continue;
+      }
+    }
+
     if (isNumericSeq(tokens[i])) {
       let j = i;
       let totalDigits = 0;
@@ -2447,6 +2600,12 @@ export function scrubPiiLocal(input: string): string {
     if (eqIdx > 0) {
       const lhs = trimmed.slice(0, eqIdx);
       const rhs = trimDelims(trimmed.slice(eqIdx + 1));
+      const lhsKey = lowerAscii(trimDelims(lhs));
+      if (CREDENTIAL_KEYS.includes(lhsKey) && isPlaintextCredentialValue(rhs)) {
+        out.push(`${lhs}=[REDACTED_KEY]`);
+        i++;
+        continue;
+      }
       const redacted = scrubVal(rhs);
       if (redacted) {
         out.push(`${lhs}=${redacted}`);
