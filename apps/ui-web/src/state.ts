@@ -33,6 +33,8 @@ import {
   capitalizeTranscriptSegments,
   collectUnarmedSpokenPii,
   collectArmedSpokenPii,
+  collectUnblurredShieldTracks,
+  collectBlurredShieldTracks,
   dedupeTranscriptSegments,
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
@@ -1353,6 +1355,59 @@ export function createStudioState() {
     notify("info", `Marked Track #${trackId} as Not PII`);
   }
 
+  /**
+   * Switches the blur back on for every privacy-flagged shield track that is
+   * not currently blurred — the one-click "Blur all" chip and the command
+   * palette. Tracks dismissed as Not PII and faces on the Creator Whitelist
+   * are deliberate decisions and stay untouched; a re-scan or a stray toggle
+   * off can no longer leave a flagged region playing unblurred. One undoable step.
+   */
+  function blurAllShieldTracks(): void {
+    const pending = collectUnblurredShieldTracks(tracks(), trackVerdicts());
+    if (pending.length === 0) {
+      notify("info", "Every privacy track is already being blurred");
+      return;
+    }
+    pushUndo();
+    const ids = new Set(pending);
+    setTracks((prev) =>
+      prev.map((t) => (ids.has(t.track_id) ? { ...t, enabled: true } : t))
+    );
+    notify(
+      "success",
+      `Blurring ${pending.length} unblurred ${
+        pending.length === 1 ? "privacy track" : "privacy tracks"
+      } — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
+   * Switches the blur off for every shield track that is actively blurring —
+   * the one-click complement of "Blur all" for the inspector chip and the
+   * command palette. Whitelisted faces and Not-PII dismissals never appear in
+   * the set, so a bulk disarm cannot silently re-expose a track the user
+   * deliberately kept unblurred, and a single row toggle re-arms any of them.
+   * One undoable step.
+   */
+  function disarmAllShieldTracks(): void {
+    const active = collectBlurredShieldTracks(tracks(), trackVerdicts());
+    if (active.length === 0) {
+      notify("info", "No privacy tracks are currently being blurred");
+      return;
+    }
+    pushUndo();
+    const ids = new Set(active);
+    setTracks((prev) =>
+      prev.map((t) => (ids.has(t.track_id) ? { ...t, enabled: false } : t))
+    );
+    notify(
+      "success",
+      `Stopped blurring ${active.length} ${
+        active.length === 1 ? "privacy track" : "privacy tracks"
+      } — Ctrl/⌘+Z to undo`
+    );
+  }
+
   function toggleFaceWhitelist(trackId: number, label = "Host"): void {
     const targetTrack = tracks().find(
       (t) => t.track_id === trackId && t.kind === "face"
@@ -1937,6 +1992,8 @@ export function createStudioState() {
     recordLabelCorrection,
     visionModelVersionForKind,
     markTrackNotPii,
+    blurAllShieldTracks,
+    disarmAllShieldTracks,
 
     // Subtitle segment actions
     deleteSegmentById,

@@ -292,6 +292,26 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "blur-all-shield-tracks",
+      title: "Blur all privacy tracks that are not blurred yet",
+      keywords: "blur all redact shield privacy track face plate pii qr unblurred one click undo vision",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.blurAllShieldTracks();
+      },
+    },
+    {
+      id: "disarm-all-shield-tracks",
+      title: "Stop blurring all privacy tracks at once",
+      keywords: "disarm all unblur stop blur shield privacy track face plate pii qr one click undo vision",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.disarmAllShieldTracks();
+      },
+    },
+    {
       id: "nudge-subtitle-earlier",
       title: "Nudge selected subtitle earlier (1 frame)",
       keywords: "nudge retime shift earlier left timing sync subtitle",

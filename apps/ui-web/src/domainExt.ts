@@ -2690,6 +2690,62 @@ export function interpolateTrackAt(
   };
 }
 
+/** Per-track user verdict mirrored from the Studio state (`not_pii` dismissed, `whitelisted` kept unblurred). */
+export type ShieldTrackVerdict = "not_pii" | "whitelisted";
+
+/**
+ * A shield track is "privacy-flagged" while the user has neither dismissed it
+ * as a false positive (`not_pii`) nor whitelisted the face to stay unblurred —
+ * both are deliberate decisions the bulk actions must never silently override.
+ */
+function isShieldTrackPrivacyFlagged(
+  track: RedactionTrack,
+  verdicts: Readonly<Record<number, ShieldTrackVerdict>>
+): boolean {
+  return verdicts[track.track_id] !== "not_pii" && !track.whitelisted;
+}
+
+/**
+ * Lists the shield tracks that are still privacy-flagged but not currently
+ * blurred — every non-whitelisted, non-dismissed track whose blur is switched
+ * off, in track order. Detection, a re-scan, or a manual "Enable blur" toggle
+ * off leaves sensitive regions playing unblurred, and flipping each row by hand
+ * does not scale; this feeds the one-click "Blur all" affordance in the Shield
+ * inspector and command palette. The returned array is always a fresh copy.
+ */
+export function collectUnblurredShieldTracks(
+  tracks: readonly RedactionTrack[],
+  verdicts: Readonly<Record<number, ShieldTrackVerdict>>
+): number[] {
+  const pending: number[] = [];
+  for (const track of tracks) {
+    if (track.enabled) continue;
+    if (!isShieldTrackPrivacyFlagged(track, verdicts)) continue;
+    pending.push(track.track_id);
+  }
+  return pending;
+}
+
+/**
+ * Lists the shield tracks that are actively blurring right now — enabled, not
+ * whitelisted, and not dismissed as a false positive (exactly the Stage
+ * "isBlurring" condition), in track order. It feeds the one-click "Disarm
+ * all" bulk reversal so a "Blur all" sweep can be undone in a single
+ * undoable step without touching whitelisted faces or dismissed rows.
+ */
+export function collectBlurredShieldTracks(
+  tracks: readonly RedactionTrack[],
+  verdicts: Readonly<Record<number, ShieldTrackVerdict>>
+): number[] {
+  const active: number[] = [];
+  for (const track of tracks) {
+    if (!track.enabled) continue;
+    if (!isShieldTrackPrivacyFlagged(track, verdicts)) continue;
+    active.push(track.track_id);
+  }
+  return active;
+}
+
 // ============================================================================
 // Client-side Multi-Format Export Previewer (mirrors export-engine)
 // ============================================================================

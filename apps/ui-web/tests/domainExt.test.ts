@@ -7,6 +7,8 @@ import {
   pageSeekMs,
   collectUnarmedSpokenPii,
   collectArmedSpokenPii,
+  collectUnblurredShieldTracks,
+  collectBlurredShieldTracks,
   computeFollowScrollLeft,
   computeSeekRevealScrollLeft,
   computeSubtitleCps,
@@ -80,7 +82,7 @@ import {
   planFillerCleanup,
   stripFillersText,
 } from "../src/domainExt.ts";
-import type { Transcript, TranscriptSegment } from "../src/bindings.ts";
+import type { RedactionTrack, Transcript, TranscriptSegment } from "../src/bindings.ts";
 import {
   createDefaultStudioSettings,
   normalizeStudioSettings,
@@ -540,6 +542,60 @@ test("dragRedactionTrack shifts whole tracks and clamps to the media bounds", ()
   assert.equal(tooWide.changed, true);
   assert.equal(tooWide.clamped, true);
   assert.equal(tooWide.track.keyframes[0].frame_index, 0);
+});
+
+test("collectUnblurredShieldTracks and collectBlurredShieldTracks drive the bulk shield blur actions", () => {
+  const track = (
+    id: number,
+    enabled: boolean,
+    whitelisted = false
+  ): RedactionTrack => ({
+    track_id: id,
+    kind: "license_plate",
+    enabled,
+    whitelisted,
+    keyframes: [
+      { frame_index: 10, bbox: { x: 0.1, y: 0.2, w: 0.2, h: 0.2 }, confidence: 0.9 },
+    ],
+  });
+  const tracks = [
+    track(1, true), // actively blurring
+    track(2, false), // flagged but unblurred
+    track(3, false, true), // whitelisted: keep unblurred, never swept
+    track(4, true, true), // whitelisted face left enabled: still not "blurring"
+  ];
+
+  // "Blur all" only lists flagged tracks whose blur is off, in track order.
+  assert.deepEqual(collectUnblurredShieldTracks(tracks, {}), [2]);
+
+  // A Not-PII dismissal is a deliberate decision: it is never re-blurred en masse.
+  assert.deepEqual(
+    collectUnblurredShieldTracks(tracks, { 2: "not_pii" }),
+    []
+  );
+  // Restoring the dismissal puts the track back in the pending set.
+  assert.deepEqual(
+    collectUnblurredShieldTracks(tracks, { 2: "whitelisted" }),
+    [2]
+  );
+
+  // "Disarm all" mirrors it: exactly the tracks blurring right now.
+  assert.deepEqual(collectBlurredShieldTracks(tracks, {}), [1]);
+  assert.deepEqual(
+    collectBlurredShieldTracks(tracks, { 1: "not_pii" }),
+    []
+  );
+
+  // The verdict record and the track array are never mutated.
+  const verdicts = { 2: "not_pii" as const };
+  collectUnblurredShieldTracks(tracks, verdicts);
+  collectBlurredShieldTracks(tracks, verdicts);
+  assert.deepEqual(verdicts, { 2: "not_pii" });
+  assert.equal(tracks[1].enabled, false);
+
+  // An empty track list is a no-op.
+  assert.deepEqual(collectUnblurredShieldTracks([], {}), []);
+  assert.deepEqual(collectBlurredShieldTracks([], {}), []);
 });
 
 test("detectSpokenPii and resolveSpokenPii honor master and per-category disable options", () => {

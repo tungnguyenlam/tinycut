@@ -1,8 +1,10 @@
-import { For, Show, createEffect, createSignal, type Component } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, type Component } from "solid-js";
 import type { BlurStyle, RedactionKind, RedactionTrack } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import {
   adjustTrackFrameRange,
+  collectBlurredShieldTracks,
+  collectUnblurredShieldTracks,
   formatSegTime,
   frameToMs,
   interpolateTrackAt,
@@ -177,6 +179,14 @@ export const ShieldInspector: Component = () => {
   const piiCount = () =>
     tracks().filter((t) => t.kind === "screen_pii").length;
   const qrCount = () => tracks().filter((t) => t.kind === "qr_code").length;
+  // Privacy-flagged tracks whose blur is switched off — the "Blur all" sweep.
+  const unblurredShieldCount = createMemo(() =>
+    collectUnblurredShieldTracks(tracks(), state.trackVerdicts()).length
+  );
+  // Tracks actively blurring right now — the "Disarm all" bulk reversal.
+  const blurredShieldCount = createMemo(() =>
+    collectBlurredShieldTracks(tracks(), state.trackVerdicts()).length
+  );
 
   function updateShieldCfg(
     updater: (c: ReturnType<typeof state.shieldCfg>) => ReturnType<typeof state.shieldCfg>
@@ -624,6 +634,32 @@ export const ShieldInspector: Component = () => {
             </Show>
           </div>
         </div>
+
+        {/* 4b. Bulk blur actions for the flagged tracks below */}
+        <Show when={unblurredShieldCount() > 0 || blurredShieldCount() > 0}>
+          <div class="tc-flex-row" style={{ "flex-wrap": "wrap", padding: "0 2px 8px" }}>
+            <Show when={unblurredShieldCount() > 0}>
+              <button
+                aria-label="Switch the blur back on for every privacy track that is not blurred yet, in one undoable step"
+                class="tc-filter-btn tc-filter-btn--warn"
+                title="Some flagged tracks are playing unblurred — switch the blur back on for all of them at once (whitelisted faces and Not-PII dismissals stay untouched)"
+                onClick={() => state.blurAllShieldTracks()}
+              >
+                Blur all ({unblurredShieldCount()})
+              </button>
+            </Show>
+            <Show when={blurredShieldCount() > 0}>
+              <button
+                aria-label="Switch the blur off for every privacy track that is blurring now, in one undoable step"
+                class="tc-filter-btn"
+                title="Switch the blur off for every track blurring right now, in one undoable step (whitelisted faces and Not-PII dismissals stay untouched)"
+                onClick={() => state.disarmAllShieldTracks()}
+              >
+                Disarm all ({blurredShieldCount()})
+              </button>
+            </Show>
+          </div>
+        </Show>
 
         {/* 5. Flat Track List Rows */}
         <div class="tc-insp-body--list">
