@@ -11,6 +11,7 @@ import { commands, isTauriRuntime } from "../bridge";
 import {
   clampSeekMs,
   mergeTranscriptSegments,
+  resolveHistoryAffordance,
   resolveTimelineEndMs,
   resolveZoomReset,
   shiftTranscriptSegment,
@@ -71,7 +72,7 @@ function nudgeSelectedSegment(state: StudioState, dir: 1 | -1): void {
   const fps = Math.max(1, state.project().media.fps);
   const frameMs = Math.max(1, Math.round(1000 / fps));
   state.closeOverlays();
-  state.pushUndo();
+  state.pushUndo(`Nudge subtitle ${dir > 0 ? "+" : "−"}1 frame`);
   state.setTranscript((tr) => {
     const nextList = [...tr.segments];
     const at = nextList.findIndex((s) => s.id === selId);
@@ -104,7 +105,7 @@ function splitSelectedSegment(state: StudioState): void {
     state.notify("info", "Need at least two words to split a subtitle");
     return;
   }
-  state.pushUndo();
+  state.pushUndo(atPlayhead ? "Split subtitle at playhead" : "Split subtitle line");
   state.setTranscript((tr) => {
     const nextList = [...tr.segments];
     const at = nextList.findIndex((s) => s.id === cur.id);
@@ -136,7 +137,7 @@ function mergeSelectedSegment(state: StudioState): void {
     );
     return;
   }
-  state.pushUndo();
+  state.pushUndo("Merge subtitle with next line");
   if (state.beepedSegments().has(nxt.id)) {
     const nextBeep = new Set(state.beepedSegments());
     nextBeep.delete(nxt.id);
@@ -160,6 +161,21 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       state.closeOverlays();
       state.setMode(mode);
     };
+
+  // Undo / Redo name the step they act on, exactly like the toolbar buttons and
+  // the toast they raise, so the palette never lags behind the edit just made.
+  const undoStep = () =>
+    resolveHistoryAffordance({
+      direction: "undo",
+      label: state.undoStack().at(-1)?.label,
+      depth: state.undoStack().length,
+    }).name;
+  const redoStep = () =>
+    resolveHistoryAffordance({
+      direction: "redo",
+      label: state.redoStack().at(-1)?.label,
+      depth: state.redoStack().length,
+    }).name;
 
   return [
     // Go to
@@ -494,7 +510,7 @@ function buildCommands(state: StudioState): PaletteCommand[] {
     },
     {
       id: "undo",
-      title: "Undo last edit",
+      title: undoStep(),
       keywords: "revert rollback history",
       section: "Edit",
       hint: "⌘Z",
@@ -505,7 +521,7 @@ function buildCommands(state: StudioState): PaletteCommand[] {
     },
     {
       id: "redo",
-      title: "Redo last edit",
+      title: redoStep(),
       keywords: "restore history",
       section: "Edit",
       hint: "⌘⇧Z",

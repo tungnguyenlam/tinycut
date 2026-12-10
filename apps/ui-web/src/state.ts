@@ -39,9 +39,11 @@ import {
   dedupeTranscriptSegments,
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
+  formatHistoryToast,
   frameToMs,
   insertSubtitleCueAtMs,
   moveTranscriptSegment,
+  normalizeUndoLabel,
   planFillerCleanup,
   RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveLongSubtitleLines,
@@ -111,6 +113,12 @@ export interface ToastItem {
 }
 
 export interface UndoSnapshot {
+  /**
+   * Short imperative name of the edit this step reverts ("Blur every privacy
+   * track"), quoted back by the Undo / Redo toast and toolbar tooltip. Empty
+   * only for a step whose caller had nothing to name.
+   */
+  label: string;
   transcript: Transcript;
   tracks: RedactionTrack[];
   trackVerdicts: Record<number, TrackVerdict>;
@@ -412,8 +420,9 @@ export function createStudioState() {
   const [undoStack, setUndoStack] = createSignal<UndoSnapshot[]>([]);
   const [redoStack, setRedoStack] = createSignal<UndoSnapshot[]>([]);
 
-  function snapshot(): UndoSnapshot {
+  function snapshot(label = ""): UndoSnapshot {
     return {
+      label: normalizeUndoLabel(label),
       transcript: structuredClone(transcript()),
       tracks: structuredClone(tracks()),
       trackVerdicts: { ...trackVerdicts() },
@@ -424,8 +433,12 @@ export function createStudioState() {
     };
   }
 
-  function pushUndo(): void {
-    const snap = snapshot();
+  /**
+   * Snapshots the workspace before an edit and names the step, so Undo can say
+   * what it is about to revert instead of the anonymous "last edit".
+   */
+  function pushUndo(label = ""): void {
+    const snap = snapshot(label);
     setUndoStack((prev) => {
       const next = [...prev, snap];
       return next.length > 50 ? next.slice(next.length - 50) : next;
@@ -439,7 +452,9 @@ export function createStudioState() {
     if (stack.length === 0) return;
     const prev = stack[stack.length - 1];
     setUndoStack(stack.slice(0, -1));
-    setRedoStack((r) => [...r, snapshot()]);
+    // The counterpart redo entry keeps the same name: redoing re-applies that
+    // very action, so both directions announce it identically.
+    setRedoStack((r) => [...r, snapshot(prev.label)]);
     setTranscript(prev.transcript);
     setTracks(prev.tracks);
     setTrackVerdicts(prev.trackVerdicts);
@@ -449,7 +464,7 @@ export function createStudioState() {
     setManualTrackIds(new Set(prev.manualTrackIds));
     setSelectedCutIndex(null);
     setDirty(true);
-    notify("info", "Undid last edit");
+    notify("info", formatHistoryToast("undo", prev.label));
   }
 
   function redo(): void {
@@ -457,7 +472,8 @@ export function createStudioState() {
     if (stack.length === 0) return;
     const next = stack[stack.length - 1];
     setRedoStack(stack.slice(0, -1));
-    setUndoStack((u) => [...u, snapshot()]);
+    // Undoing a redo reverts the action the redo re-applied, so carry its name.
+    setUndoStack((u) => [...u, snapshot(next.label)]);
     setTranscript(next.transcript);
     setTracks(next.tracks);
     setTrackVerdicts(next.trackVerdicts);
@@ -467,7 +483,7 @@ export function createStudioState() {
     setManualTrackIds(new Set(next.manualTrackIds));
     setSelectedCutIndex(null);
     setDirty(true);
-    notify("info", "Redid edit");
+    notify("info", formatHistoryToast("redo", next.label));
   }
 
   function notify(severity: ToastSeverity, message: string): void {
@@ -868,7 +884,7 @@ export function createStudioState() {
   function deleteSegmentById(segmentId: string): void {
     const result = deleteTranscriptSegment(transcript(), segmentId);
     if (!result) return;
-    pushUndo();
+    pushUndo("Delete subtitle line");
     if (beepedSegments().has(segmentId)) {
       const nextBeep = new Set(beepedSegments());
       nextBeep.delete(segmentId);
@@ -923,7 +939,7 @@ export function createStudioState() {
       return;
     }
     const removed = new Set(result.removedIds);
-    pushUndo();
+    pushUndo("Remove duplicate subtitle lines");
     if (beepedSegments().size > 0) {
       setBeepedSegments(
         new Set([...beepedSegments()].filter((id) => !removed.has(id)))
@@ -985,7 +1001,7 @@ export function createStudioState() {
       notify("info", "Every subtitle line already starts capitalized");
       return;
     }
-    pushUndo();
+    pushUndo("Capitalize subtitle lines");
     setTranscript((tr) => ({ ...tr, segments: result.segments }));
     const n = result.changedIds.length;
     notify(
@@ -1010,7 +1026,7 @@ export function createStudioState() {
     // Only cues the plan actually rewrites are touched, so a filler-only cue
     // (`"Um."`) survives and the toast count matches what changed.
     const rewritten = new Map(plan.changes.map((c) => [c.id, c.text]));
-    pushUndo();
+    pushUndo("Strip speech filler words");
     setTranscript((tr) => ({
       ...tr,
       segments: tr.segments.map((seg) => {
@@ -1038,7 +1054,7 @@ export function createStudioState() {
       notify("info", "No overlapping subtitle timings found");
       return;
     }
-    pushUndo();
+    pushUndo("Trim overlapping subtitle cues");
     setTranscript((tr) => ({ ...tr, segments: result.segments }));
     const n = result.overlapCount;
     notify(
@@ -1065,7 +1081,7 @@ export function createStudioState() {
       );
       return;
     }
-    pushUndo();
+    pushUndo("Extend too-fast subtitle lines");
     setTranscript((tr) => ({ ...tr, segments: result.segments }));
     const n = result.extendedIds.length;
     notify(
@@ -1092,7 +1108,7 @@ export function createStudioState() {
       );
       return;
     }
-    pushUndo();
+    pushUndo("Hold flash-short subtitle lines");
     setTranscript((tr) => ({ ...tr, segments: result.segments }));
     const n = result.extendedIds.length;
     notify(
@@ -1114,7 +1130,7 @@ export function createStudioState() {
       notify("info", "Every subtitle line already fits the caption width");
       return;
     }
-    pushUndo();
+    pushUndo("Re-wrap over-long subtitle lines");
     setTranscript((tr) => ({ ...tr, segments: result.segments }));
     const n = result.rewrappedIds.length;
     notify(
@@ -1141,7 +1157,7 @@ export function createStudioState() {
       notify("info", "Nothing to retime — enter a non-zero offset in ms");
       return;
     }
-    pushUndo();
+    pushUndo("Shift all subtitle timings");
     setTranscript(result.transcript);
     const applied = result.appliedDeltaMs;
     const sign = applied > 0 ? "+" : "−";
@@ -1229,7 +1245,7 @@ export function createStudioState() {
   function duplicateSegmentById(segmentId: string): void {
     const result = duplicateTranscriptSegment(transcript(), segmentId, newUuid());
     if (!result) return;
-    pushUndo();
+    pushUndo("Duplicate subtitle line");
     setTranscript(result.transcript);
     setSelectedSegmentId(result.newSelectedId);
     notify("info", "Duplicated subtitle line — Ctrl/⌘+Z to undo");
@@ -1270,7 +1286,7 @@ export function createStudioState() {
       );
       return;
     }
-    pushUndo();
+    pushUndo("Insert subtitle line");
     setTranscript(result.transcript);
     setSelectedSegmentId(result.newSelectedId);
     // A lane double-click parks the playhead on the fresh cue, so the next `[`
@@ -1293,7 +1309,7 @@ export function createStudioState() {
    * redaction can be reverted with Ctrl/⌘+Z.
    */
   function toggleBeepForSegment(segmentId: string): void {
-    pushUndo();
+    pushUndo("Toggle audio censorship marker");
     const result = toggleSpokenPiiMarker(Array.from(beepedSegments()), segmentId);
     setBeepedSegments(new Set(result.beepedIds));
     if (result.added) {
@@ -1338,7 +1354,7 @@ export function createStudioState() {
       notify("info", "Every spoken PII line is already armed for redaction");
       return;
     }
-    pushUndo();
+    pushUndo("Beep every spoken PII line");
     const armed = new Set(beepedSegments());
     for (const id of pending) armed.add(id);
     setBeepedSegments(armed);
@@ -1367,7 +1383,7 @@ export function createStudioState() {
       notify("info", "No spoken PII lines are armed for audio redaction");
       return;
     }
-    pushUndo();
+    pushUndo("Disarm every spoken PII line");
     const next = new Set(beepedSegments());
     for (const id of armed) next.delete(id);
     setBeepedSegments(next);
@@ -1395,7 +1411,7 @@ export function createStudioState() {
       );
       return;
     }
-    pushUndo();
+    pushUndo(direction === -1 ? "Move subtitle line up" : "Move subtitle line down");
     setTranscript(result.transcript);
     setSelectedSegmentId(segmentId);
     notify(
@@ -1421,7 +1437,9 @@ export function createStudioState() {
     const target = tracks().find((t) => t.track_id === trackId);
     if (!target) return;
     const alreadyRejected = trackVerdicts()[trackId] === "not_pii";
-    pushUndo();
+    pushUndo(
+      alreadyRejected ? "Restore privacy track" : "Mark privacy track Not PII"
+    );
     if (alreadyRejected) {
       setTrackVerdicts((v) => {
         const next = { ...v };
@@ -1473,7 +1491,7 @@ export function createStudioState() {
       notify("info", "Every privacy track is already being blurred");
       return;
     }
-    pushUndo();
+    pushUndo("Blur every privacy track");
     const ids = new Set(pending);
     setTracks((prev) =>
       prev.map((t) => (ids.has(t.track_id) ? { ...t, enabled: true } : t))
@@ -1500,7 +1518,7 @@ export function createStudioState() {
       notify("info", "No privacy tracks are currently being blurred");
       return;
     }
-    pushUndo();
+    pushUndo("Stop blurring privacy tracks");
     const ids = new Set(active);
     setTracks((prev) =>
       prev.map((t) => (ids.has(t.track_id) ? { ...t, enabled: false } : t))
@@ -1519,7 +1537,11 @@ export function createStudioState() {
     );
     if (!targetTrack) return;
     const becomingWl = !targetTrack.whitelisted;
-    pushUndo();
+    pushUndo(
+      becomingWl
+        ? "Remove Creator Face from whitelist"
+        : "Whitelist Creator Face"
+    );
     setTracks((prev) =>
       prev.map((t) =>
         t.track_id === trackId && t.kind === "face"
@@ -1665,7 +1687,7 @@ export function createStudioState() {
       notify("info", "No overlapping Smart Auto-Cut spans to merge");
       return;
     }
-    pushUndo();
+    pushUndo("Merge overlapping cut spans");
     setCutSpans(result.spans);
     setSelectedCutIndex(null);
     const n = result.collapsed;

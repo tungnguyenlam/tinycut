@@ -445,7 +445,7 @@ export const Timeline: Component = () => {
     const e = Math.max(s + 150, Math.min(dur, Math.round(Math.max(startMs, endMs))));
     if (e <= s) return;
     const added: CutSpan = { start_ms: s, end_ms: e, reason, enabled: true };
-    state.pushUndo();
+    state.pushUndo("Add cut span");
     let newIndex = 0;
     state.setCutSpans((prev) => {
       const next = [...prev, added].sort((a, b) => a.start_ms - b.start_ms);
@@ -484,7 +484,7 @@ export const Timeline: Component = () => {
     const nextEnd = Math.max(nextStart + 100, Math.min(durMs(), Math.round(eSec * 1000)));
     if (nextStart === sel.cut.start_ms && nextEnd === sel.cut.end_ms) return;
     const orig = sel.cut;
-    state.pushUndo();
+    state.pushUndo("Retime cut span");
     // Re-time the span in place and re-resolve the selection: the re-sort below can move this
     // cut to a different index, and keeping the stale index would make the strip show (and
     // silently re-edit) whichever span the sort landed on instead.
@@ -508,7 +508,7 @@ export const Timeline: Component = () => {
   function removeCutSpan(idx: number, markFalse: boolean): void {
     const target = state.cutSpans()[idx];
     if (!target) return;
-    state.pushUndo();
+    state.pushUndo(markFalse ? "Mark cut span false" : "Remove cut span");
     state.setCutSpans((prev) => prev.filter((_, j) => j !== idx));
     state.setSelectedCutIndex(null);
     if (markFalse && target.reason !== "manual") {
@@ -698,7 +698,7 @@ export const Timeline: Component = () => {
     // Undo is pushed on the first frame that really moves the cue, so a drag
     // that only bumps into a timeline edge costs no history step.
     if (!drag.undoPushed) {
-      state.pushUndo();
+      state.pushUndo("Move subtitle clip");
       drag.undoPushed = true;
     }
     state.setTranscript((tr) => ({
@@ -816,7 +816,7 @@ export const Timeline: Component = () => {
     // Undo is pushed on the first frame that really moves the track, so a drag
     // that only bumps into a media edge costs no history step.
     if (!drag.undoPushed) {
-      state.pushUndo();
+      state.pushUndo("Move privacy track");
       drag.undoPushed = true;
     }
     state.setTracks((prev) =>
@@ -948,7 +948,7 @@ export const Timeline: Component = () => {
         );
         return;
       }
-      state.pushUndo();
+      state.pushUndo("Detect silence spans");
       const merged = mergeCutSpans(state.cutSpans(), detected, "silence");
       state.setCutSpans(merged);
       const savedSec = totalCutSeconds(merged, durMs());
@@ -979,7 +979,7 @@ export const Timeline: Component = () => {
         state.notify("info", "No repeated takes detected in transcript");
         return;
       }
-      state.pushUndo();
+      state.pushUndo("Detect repeated takes");
       const merged = mergeCutSpans(
         state.cutSpans(),
         detected,
@@ -1000,7 +1000,7 @@ export const Timeline: Component = () => {
 
   function onClearCuts(): void {
     if (state.cutSpans().length === 0) return;
-    state.pushUndo();
+    state.pushUndo("Clear all cut spans");
     state.setCutSpans([]);
     state.setSelectedCutIndex(null);
     state.setSkipCutsOnPlayback(false);
@@ -1773,7 +1773,7 @@ export const Timeline: Component = () => {
                       const nextReason = e.currentTarget.value as CutReason;
                       const prevCut = sel().cut;
                       if (nextReason === prevCut.reason) return;
-                      state.pushUndo();
+                      state.pushUndo("Reclassify cut span");
                       state.setCutSpans((prev) =>
                         prev.map((c, j) =>
                           j === sel().idx ? { ...c, reason: nextReason } : c
@@ -1801,7 +1801,7 @@ export const Timeline: Component = () => {
                     onClick={() => {
                       const prevCut = sel().cut;
                       const nextEnabled = !prevCut.enabled;
-                      state.pushUndo();
+                      state.pushUndo(nextEnabled ? "Enable cut span" : "Disable cut span");
                       state.setCutSpans((prev) =>
                         prev.map((c, j) =>
                           j === sel().idx ? { ...c, enabled: nextEnabled } : c
@@ -2057,7 +2057,7 @@ export const Timeline: Component = () => {
                     const drag = cutResizeDrag;
                     const ms = clientXToTimelineMs(e.clientX);
                     if (!drag.undoPushed) {
-                      state.pushUndo();
+                      state.pushUndo(drag.edge === "move" ? "Move cut span" : "Resize cut span");
                       drag.undoPushed = true;
                     }
                     state.setCutSpans((prev) =>
@@ -2258,7 +2258,7 @@ export const Timeline: Component = () => {
                             return;
                           }
                           const nextEnabled = !cut.enabled;
-                          state.pushUndo();
+                          state.pushUndo(nextEnabled ? "Enable cut span" : "Disable cut span");
                           state.setCutSpans((prev) =>
                             prev.map((c, j) =>
                               j === i ? { ...c, enabled: nextEnabled } : c

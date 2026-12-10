@@ -81,6 +81,10 @@ pub trait InferenceBackend: Send + Sync {
 - **Resume Last Session:** the project opened most recently is recorded as a resume pointer in the persisted Studio settings (`studio_settings`), so a restart reopens that workspace — transcript, cuts, shield tracks, and spoken-PII arms — instead of the demo. Toggle off in *Settings → General & Workspace* to always cold-start on the demo.
 - **No stale-pointer resurrection:** a pointer to a project the library no longer knows about is reported once ("no longer in the library") and then dropped; a project library that failed to load is treated as *unknown*, never *missing*, so a transient store read cannot discard a good pointer. The bundled demo never becomes a pointer.
 
+### Studio Undo History
+
+- **Named Undo / Redo:** every undoable edit snapshots a short action name ("Blur every privacy track", "Retime cut span"), so the toast, the toolbar tooltip and the command palette all say what `Ctrl/⌘+Z` is about to take back instead of an anonymous "last edit". The Undo / Redo buttons resolve their accessible name and tooltip from the step at the top of their own stack, so they also state how many steps are left in that direction.
+
 ### Platform Hardware & Memory Matrix
 - **Hardware Acceleration:**
   - macOS / iOS / iPadOS → **Metal** & **CoreML** (audio/video via AVFoundation)

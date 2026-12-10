@@ -202,14 +202,14 @@ export const ShieldInspector: Component = () => {
     try {
       if (isTauriRuntime() && !state.isDemoMedia()) {
         const detected = await commands.detectPrivacyLocal(media, scanCfg);
-        state.pushUndo();
+        state.pushUndo("Run Privacy Shield scan");
         state.setTracks(detected);
         state.setManualTrackIds(new Set<number>());
         state.setTrackVerdicts(sampleTrackVerdicts(detected));
         state.setSelectedTrackId(detected[0]?.track_id ?? null);
         state.notify("success", `Detected ${detected.length} privacy track(s)`);
       } else {
-        state.pushUndo();
+        state.pushUndo("Run Privacy Shield scan");
         const demoTracks = sampleTracks();
         state.setTracks(demoTracks);
         state.setManualTrackIds(new Set<number>());
@@ -743,7 +743,7 @@ export const ShieldInspector: Component = () => {
                           }
                           onClick={(e) => {
                             e.stopPropagation();
-                            state.pushUndo();
+                            state.pushUndo("Toggle privacy track blur");
                             let nowEnabled = false;
                             state.setTracks((prev) =>
                               prev.map((t) => {
@@ -807,7 +807,7 @@ export const ShieldInspector: Component = () => {
                           title={`Delete Track #${tid}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            state.pushUndo();
+                            state.pushUndo("Delete privacy track");
                             const wasManual = state.manualTrackIds().has(tid);
                             state.setTracks((prev) =>
                               prev.filter((t) => t.track_id !== tid)
@@ -869,7 +869,7 @@ export const ShieldInspector: Component = () => {
                                     if (track.kind === kindOpt) return;
                                     const oldKind = track.kind;
                                     const firstKf = track.keyframes[0];
-                                    state.pushUndo();
+                                    state.pushUndo("Reclassify privacy track");
                                     state.setTracks((prev) =>
                                       prev.map((t) =>
                                         t.track_id === tid
@@ -924,7 +924,7 @@ export const ShieldInspector: Component = () => {
                               const prevEndMs = lastMs();
                               const nextStartF = msToFrame(nextStartMs, fps());
                               const nextEndF = msToFrame(nextEndMs, fps());
-                              state.pushUndo();
+                              state.pushUndo("Retime privacy track");
                               state.setTracks((prev) =>
                                 prev.map((t) =>
                                   t.track_id === tid
@@ -971,7 +971,7 @@ export const ShieldInspector: Component = () => {
                                   w: 0.2,
                                   h: 0.2,
                                 };
-                              state.pushUndo();
+                              state.pushUndo("Add keyframe to privacy track");
                               state.setTracks((prev) =>
                                 prev.map((t) => {
                                   if (t.track_id !== tid) return t;

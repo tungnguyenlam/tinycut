@@ -1,7 +1,7 @@
-import { For, Show, type Component } from "solid-js";
+import { For, Show, createMemo, type Component } from "solid-js";
 import type { Project } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
-import { formatSegTime } from "../domainExt";
+import { formatSegTime, resolveHistoryAffordance } from "../domainExt";
 import { useStudio } from "../state";
 import {
   IconBrand,
@@ -19,6 +19,24 @@ import {
 
 export const StudioBar: Component = () => {
   const state = useStudio();
+
+  // The Undo / Redo buttons name the step they revert, so a toolbar with ten
+  // different edits behind it still says what Ctrl+Z is about to take back
+  // instead of the anonymous "Undo".
+  const undoAffordance = createMemo(() =>
+    resolveHistoryAffordance({
+      direction: "undo",
+      label: state.undoStack().at(-1)?.label,
+      depth: state.undoStack().length,
+    })
+  );
+  const redoAffordance = createMemo(() =>
+    resolveHistoryAffordance({
+      direction: "redo",
+      label: state.redoStack().at(-1)?.label,
+      depth: state.redoStack().length,
+    })
+  );
 
   const resLabel = () => {
     const w = state.project().media.width;
@@ -131,18 +149,18 @@ export const StudioBar: Component = () => {
 
           <div class="tc-sep-v" />
 
-          <button aria-label="Undo (Ctrl/⌘+Z)"
+          <button aria-label={undoAffordance().ariaLabel}
             class="tc-btn tc-btn--ghost tc-btn--icon"
             disabled={state.undoStack().length === 0}
-            title="Undo (Ctrl/⌘+Z)"
+            title={undoAffordance().title}
             onClick={() => state.undo()}
           >
             <IconUndo />
           </button>
-          <button aria-label="Redo (Ctrl/⌘+Shift+Z)"
+          <button aria-label={redoAffordance().ariaLabel}
             class="tc-btn tc-btn--ghost tc-btn--icon"
             disabled={state.redoStack().length === 0}
-            title="Redo (Ctrl/⌘+Shift+Z)"
+            title={redoAffordance().title}
             onClick={() => state.redo()}
           >
             <IconRedo />

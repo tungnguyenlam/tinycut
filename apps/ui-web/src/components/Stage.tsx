@@ -825,7 +825,7 @@ export const Stage: Component = () => {
     const dyPx = e.clientY - drag.startClientY;
     if (!drag.undoPushed) {
       if (Math.hypot(dxPx, dyPx) <= 3) return;
-      state.pushUndo();
+      state.pushUndo(drag.kind === "move" ? "Move redaction box" : "Resize redaction box");
       drag.undoPushed = true;
     }
 
@@ -925,7 +925,7 @@ export const Stage: Component = () => {
           keyframes,
         };
 
-        state.pushUndo();
+        state.pushUndo("Draw manual redaction");
         state.setTracks((prev) => [...prev, newTrack]);
         state.setManualTrackIds((prev) => {
           const next = new Set(prev);
@@ -1330,7 +1330,7 @@ export const Stage: Component = () => {
                     class="tc-rbox__pill-btn"
                     onClick={() => {
                       const tid = t().track_id;
-                      state.pushUndo();
+                      state.pushUndo("Toggle privacy track blur");
                       let nowEnabled = false;
                       state.setTracks((prev) =>
                         prev.map((tr) => {

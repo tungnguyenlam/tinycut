@@ -508,7 +508,7 @@ const StudioWorkspace: Component = () => {
           state.notify("info", "Need at least two words to split a subtitle");
           return;
         }
-        state.pushUndo();
+        state.pushUndo(atPlayhead ? "Split subtitle at playhead" : "Split subtitle line");
         state.setTranscript((tr) => {
           const nextList = [...tr.segments];
           const at = nextList.findIndex((s) => s.id === cur.id);
@@ -538,7 +538,7 @@ const StudioWorkspace: Component = () => {
           );
           return;
         }
-        state.pushUndo();
+        state.pushUndo("Merge subtitle with next line");
         if (state.beepedSegments().has(nxt.id)) {
           const nextBeep = new Set(state.beepedSegments());
           nextBeep.delete(nxt.id);
@@ -586,7 +586,7 @@ const StudioWorkspace: Component = () => {
           );
           return;
         }
-        state.pushUndo();
+        state.pushUndo(`Set subtitle ${edge === "in" ? "in" : "out"}-point to playhead`);
         state.setTranscript((tr) => {
           const nextList = [...tr.segments];
           const at = nextList.findIndex((s) => s.id === cur.id);
@@ -612,7 +612,7 @@ const StudioWorkspace: Component = () => {
         const frameMs = 1000 / fps;
         const stepMs = evt.shiftKey ? 1_000 : Math.max(1, Math.round(frameMs));
         const delta = dir * stepMs;
-        state.pushUndo();
+        state.pushUndo(`Nudge subtitle ${dir > 0 ? "+" : "−"}${evt.shiftKey ? "1s" : "1 frame"}`);
         state.setTranscript((tr) => {
           const nextList = [...tr.segments];
           const at = nextList.findIndex((s) => s.id === selId);

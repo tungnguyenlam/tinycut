@@ -466,7 +466,7 @@ export const SubtitlesInspector: Component = () => {
     try {
       if (isTauriRuntime() && !state.isDemoMedia()) {
         const t = await commands.transcribeLocal(media, state.project().locale);
-        state.pushUndo();
+        state.pushUndo("Transcribe audio");
         state.setTranscript(t);
         state.setBeepedSegments(computeAutoBeep(t.segments));
         state.setSpokenPiiOverrides({});
@@ -478,7 +478,7 @@ export const SubtitlesInspector: Component = () => {
             : "Local Whisper raw ASR complete (LLM polish disabled)"
         );
       } else {
-        state.pushUndo();
+        state.pushUndo("Transcribe audio");
         const t = sampleTranscript();
         state.setTranscript(t);
         state.setBeepedSegments(computeAutoBeep(t.segments));
@@ -515,7 +515,7 @@ export const SubtitlesInspector: Component = () => {
       speaker: null,
       words: [],
     };
-    state.pushUndo();
+    state.pushUndo("Add subtitle line");
     state.setTranscript((tr) => ({
       ...tr,
       segments: [...tr.segments, newSeg].sort((a, b) => a.start_ms - b.start_ms),
@@ -548,11 +548,11 @@ export const SubtitlesInspector: Component = () => {
     try {
       if (isTauriRuntime()) {
         const fixed = await commands.fixSubtitlesLocal(current);
-        state.pushUndo();
+        state.pushUndo("Fix subtitles with local LLM");
         state.setTranscript(fixed);
         state.notify("success", "Local Qwen + Glossary subtitle fix complete");
       } else {
-        state.pushUndo();
+        state.pushUndo("Fix subtitles with local LLM");
         const gloss = state.settings().enableGlossaryInjection
           ? state.glossary()
           : [];
@@ -1139,7 +1139,7 @@ export const SubtitlesInspector: Component = () => {
                           }
                           onClick={(e) => {
                             e.stopPropagation();
-                            state.pushUndo();
+                            state.pushUndo("Toggle audio censorship marker");
                             const id = seg().id;
                             const next = new Set(state.beepedSegments());
                             const wasPresent = next.has(id);
@@ -1180,7 +1180,7 @@ export const SubtitlesInspector: Component = () => {
                             const cur = seg();
                             const parts = splitTranscriptSegment(cur, newUuid());
                             if (!parts) return;
-                            state.pushUndo();
+                            state.pushUndo("Split subtitle line");
                             const targetIdx = idx();
                             state.setTranscript((tr) => {
                               const nextList = [...tr.segments];
@@ -1202,7 +1202,7 @@ export const SubtitlesInspector: Component = () => {
                               e.stopPropagation();
                               const targetIdx = idx();
                               if (targetIdx + 1 >= segments().length) return;
-                              state.pushUndo();
+                              state.pushUndo("Merge subtitle with next line");
                               const nxtSeg = segments()[targetIdx + 1];
                               if (nxtSeg && state.beepedSegments().has(nxtSeg.id)) {
                                 const nextBeep = new Set(state.beepedSegments());
@@ -1276,7 +1276,7 @@ export const SubtitlesInspector: Component = () => {
                         }
                         const cur = seg();
                         const targetId = cur.id;
-                        state.pushUndo();
+                        state.pushUndo("Retime subtitle cue");
                         state.setTranscript((tr) => ({
                           ...tr,
                           segments: tr.segments
@@ -1302,7 +1302,7 @@ export const SubtitlesInspector: Component = () => {
                       onCommitSpeaker={(nextSpeaker) => {
                         const cur = seg();
                         const targetId = cur.id;
-                        state.pushUndo();
+                        state.pushUndo("Set speaker label");
                         state.setTranscript((tr) => ({
                           ...tr,
                           segments: tr.segments.map((s) =>
@@ -1377,7 +1377,7 @@ export const SubtitlesInspector: Component = () => {
                                 onClick={() => {
                                   const cur = seg();
                                   const machineKind = piiInfo().machineKind;
-                                  state.pushUndo();
+                                  state.pushUndo("Dismiss Spoken PII detection");
                                   state.setSpokenPiiOverrides((prev) => ({
                                     ...prev,
                                     [cur.id]: null,
@@ -1413,7 +1413,7 @@ export const SubtitlesInspector: Component = () => {
                                 title="Clear manual Spoken PII override"
                                 onClick={() => {
                                   const cur = seg();
-                                  state.pushUndo();
+                                  state.pushUndo("Clear Spoken PII override");
                                   state.setSpokenPiiOverrides((prev) => {
                                     const next = { ...prev };
                                     delete next[cur.id];
@@ -1457,7 +1457,7 @@ export const SubtitlesInspector: Component = () => {
                                 const cat = newPiiCategory();
                                 const prevKind = piiInfo().kind;
                                 const machineKind = piiInfo().machineKind;
-                                state.pushUndo();
+                                state.pushUndo("Flag Spoken PII category");
                                 state.setSpokenPiiOverrides((prev) => ({
                                   ...prev,
                                   [cur.id]: cat,
@@ -1504,7 +1504,7 @@ export const SubtitlesInspector: Component = () => {
                       onCommit={(nextVal) => {
                         const targetId = seg().id;
                         if (nextVal !== seg().text && undoPushedForSegId !== targetId) {
-                          state.pushUndo();
+                          state.pushUndo("Edit subtitle text");
                           undoPushedForSegId = targetId;
                         }
                         state.setTranscript((tr) => ({

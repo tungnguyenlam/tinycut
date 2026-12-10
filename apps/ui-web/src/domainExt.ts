@@ -3949,6 +3949,100 @@ export function resolveSessionRestore(
 }
 
 // ============================================================================
+// Undo / Redo History Naming
+// ============================================================================
+
+/** Longest action name we render inline; anything longer is ellipsised. */
+export const UNDO_LABEL_MAX_CHARS = 64;
+
+/** Name quoted for a history step that carries no label of its own. */
+export const UNDO_LABEL_FALLBACK = "last edit";
+
+export type HistoryDirection = "undo" | "redo";
+
+/** Shortcut strings the toolbar and the command palette both quote. */
+const HISTORY_SHORTCUTS: Record<HistoryDirection, string> = {
+  undo: "Ctrl/⌘+Z",
+  redo: "Ctrl/⌘+Shift+Z",
+};
+
+/**
+ * Collapses a caller-supplied action name into the single-line form the toolbar
+ * and toasts render: no stray line breaks, no empty name, and never long enough
+ * to push the shortcut out of a tooltip.
+ */
+export function normalizeUndoLabel(raw?: string | null): string {
+  const flat = (raw ?? "").replace(/\s+/g, " ").trim();
+  if (flat.length === 0) return "";
+  if (flat.length <= UNDO_LABEL_MAX_CHARS) return flat;
+  return `${flat.slice(0, UNDO_LABEL_MAX_CHARS - 1).trimEnd()}…`;
+}
+
+/**
+ * Toast copy for a history step. Naming the action (`Undid “Blur every privacy
+ * track”`) is the difference between trusting Undo and guessing at it: after
+ * ten unrelated edits, "Undid last edit" says nothing about what came back — and
+ * nothing about the shortcut that puts it back.
+ */
+export function formatHistoryToast(
+  direction: HistoryDirection,
+  label?: string | null
+): string {
+  const name = normalizeUndoLabel(label);
+  const target = name.length > 0 ? `“${name}”` : UNDO_LABEL_FALLBACK;
+  // Every undoable action in TinyCut quotes how to reverse it; history is no
+  // different, so the toast always names the gesture that goes back the other way.
+  return direction === "undo"
+    ? `Undid ${target} — Ctrl/⌘+Shift+Z to redo`
+    : `Redid ${target} — Ctrl/⌘+Z to undo`;
+}
+
+export interface HistoryAffordanceInput {
+  direction: HistoryDirection;
+  /** Name of the step at the top of the stack; null / empty = unnamed step. */
+  label?: string | null;
+  /** Steps still available in this direction (0 = the button is disabled). */
+  depth?: number;
+}
+
+export interface HistoryAffordance {
+  /** Shortcut-free name for a compact row (the command palette title). */
+  name: string;
+  /** Accessible name for the icon-only toolbar button. */
+  ariaLabel: string;
+  /** Tooltip: what it reverts, how much history is left, and the shortcut. */
+  title: string;
+}
+
+/**
+ * Builds the accessible name and tooltip for the Undo / Redo controls from the
+ * step sitting at the top of its stack, so a control never claims more (or less)
+ * than it can actually do. The same resolver feeds the toolbar, the toasts and
+ * the palette, so the three can never disagree about what the next undo is.
+ */
+export function resolveHistoryAffordance(
+  input: HistoryAffordanceInput
+): HistoryAffordance {
+  const name = normalizeUndoLabel(input.label);
+  const verb = input.direction === "undo" ? "Undo" : "Redo";
+  const shortcut = HISTORY_SHORTCUTS[input.direction];
+  const target = name.length > 0 ? `“${name}”` : UNDO_LABEL_FALLBACK;
+  const depth = Math.max(0, Math.floor(input.depth ?? 0));
+  const remaining =
+    depth > 0
+      ? ` — ${depth} more step${depth === 1 ? "" : "s"} ${
+          input.direction === "undo" ? "back" : "forward"
+        }`
+      : "";
+  const ariaLabel = `${verb} ${target} (${shortcut})`;
+  return {
+    name: `${verb} ${target}`,
+    ariaLabel,
+    title: `${ariaLabel}${remaining}`,
+  };
+}
+
+// ============================================================================
 // Default Lightweight Models Catalog (browser demo fallback; live Tauri uses listModels)
 // ============================================================================
 
