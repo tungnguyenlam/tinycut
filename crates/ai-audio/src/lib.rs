@@ -1087,6 +1087,12 @@ pub fn snap_words_to_speech(words: &mut [WordTiming], silences: &[SilenceSpan]) 
 /// Builds `(start_ms, end_ms)` ASR decode windows from VAD silences: speech runs separated by
 /// short pauses are merged (up to ~25 s, below Whisper's 30 s window) and padded slightly so
 /// word onsets are not clipped.
+///
+/// Windows are guaranteed **disjoint**: every sample of the timeline belongs to at most one
+/// window, and every speech sample belongs to at least one. Whisper decodes each window on its
+/// own, so an overlap would transcribe the same audio twice and emit those words twice in the
+/// transcript — which is what padding both sides of a 25 s split or of an unmerged short pause
+/// used to do.
 pub fn speech_chunks_for_asr(silences: &[SilenceSpan], audio_end_ms: u64) -> Vec<(u64, u64)> {
     const MERGE_GAP_MS: u64 = 700;
     const MAX_CHUNK_MS: u64 = 25_000;
@@ -1115,18 +1121,30 @@ pub fn speech_chunks_for_asr(silences: &[SilenceSpan], audio_end_ms: u64) -> Vec
     }
 
     // Split any single speech run that is still longer than Whisper's window.
-    let mut out = Vec::with_capacity(chunks.len());
+    let mut pieces = Vec::with_capacity(chunks.len());
     for (s, e) in chunks {
         let mut cur = s;
         while e - cur > MAX_CHUNK_MS {
-            out.push((cur, cur + MAX_CHUNK_MS));
+            pieces.push((cur, cur + MAX_CHUNK_MS));
             cur += MAX_CHUNK_MS;
         }
-        out.push((cur, e));
+        pieces.push((cur, e));
     }
-    for c in &mut out {
-        c.0 = c.0.saturating_sub(PAD_MS);
-        c.1 = (c.1 + PAD_MS).min(audio_end_ms);
+
+    // Pad each window outward into the surrounding silence, but never let two windows share a
+    // sample: clamp the leading pad up to whatever the previous window already covered.
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(pieces.len());
+    let mut covered_until = 0_u64;
+    for (s, e) in pieces {
+        let start = s.saturating_sub(PAD_MS).max(covered_until);
+        // The piece is already inside the previous window's trailing pad — decoding it again
+        // would only feed Whisper more silence and risk a hallucinated line.
+        if start >= e {
+            continue;
+        }
+        let end = (e + PAD_MS).min(audio_end_ms);
+        out.push((start, end));
+        covered_until = end;
     }
     out
 }
@@ -2129,8 +2147,88 @@ mod tests {
         assert_eq!(chunks[0], (170, 11_254));
         // 22_144..60_000 is ~38 s of speech: split below Whisper's 30 s window.
         assert_eq!(chunks[1], (21_994, 47_294));
-        assert_eq!(chunks[2], (46_994, 60_000));
+        // The split seam is padded once, not from both sides: the second window resumes exactly
+        // where the first one's trailing pad ends instead of re-decoding 300 ms of it.
+        assert_eq!(chunks[2], (47_294, 60_000));
+        assert_well_formed(&chunks, &invert_silences(&silences, 60_000));
         assert!(speech_chunks_for_asr(&[], 0).is_empty());
         assert_eq!(speech_chunks_for_asr(&[], 5_000), vec![(0, 5_000)]);
+    }
+
+    #[test]
+    fn asr_windows_do_not_overlap_on_an_unmerged_short_pause() {
+        // A 200 ms pause is below MERGE_GAP_MS, but the span already exceeds Whisper's window so
+        // the runs cannot merge. Padding both sides used to decode 24_950..25_050 twice, which
+        // surfaced in the transcript as the same words repeated around the 25 s mark.
+        let silences = [SilenceSpan {
+            start_ms: 24_900,
+            end_ms: 25_100,
+        }];
+        let chunks = speech_chunks_for_asr(&silences, 30_000);
+        assert_eq!(chunks, vec![(0, 25_050), (25_050, 30_000)]);
+        assert_well_formed(&chunks, &invert_silences(&silences, 30_000));
+    }
+
+    #[test]
+    fn asr_windows_stay_disjoint_across_many_long_runs() {
+        // Four 30 s speech runs separated by 500 ms pauses: each run is long enough to be split
+        // at 25 s and each pause is below MERGE_GAP_MS yet unmergeable, so every seam is a place
+        // where padding both sides used to decode the same audio twice.
+        let mut silences = Vec::new();
+        let mut cursor = 30_000_u64;
+        for _ in 0..3 {
+            silences.push(SilenceSpan {
+                start_ms: cursor,
+                end_ms: cursor + 500,
+            });
+            cursor += 30_500;
+        }
+        let audio_end = cursor;
+        let chunks = speech_chunks_for_asr(&silences, audio_end);
+        assert_eq!(chunks.len(), 8);
+        assert_well_formed(&chunks, &invert_silences(&silences, audio_end));
+    }
+
+    /// Decode windows must be non-empty, pairwise disjoint (an overlap makes Whisper transcribe
+    /// the shared audio twice), and their union must cover every speech sample (a gap drops
+    /// words entirely).
+    fn assert_well_formed(chunks: &[(u64, u64)], speech: &[SilenceSpan]) {
+        for &w in chunks {
+            assert!(w.1 > w.0, "empty decode window {w:?}");
+        }
+        for pair in chunks.windows(2) {
+            assert!(
+                pair[1].0 >= pair[0].1,
+                "decode windows {:?} and {:?} overlap and would transcribe twice",
+                pair[0],
+                pair[1]
+            );
+        }
+        // Windows are already sorted, so walk each speech run across them and fail on any hop
+        // that leaves a stretch of speech undecoded.
+        for sp in speech {
+            let mut cursor = sp.start_ms;
+            for &(ms, me) in chunks {
+                if me <= cursor {
+                    continue;
+                }
+                if ms > cursor {
+                    panic!(
+                        "speech {}..{} ms is not decoded: gap before {ms}",
+                        sp.start_ms, sp.end_ms
+                    );
+                }
+                cursor = cursor.max(me);
+                if cursor >= sp.end_ms {
+                    break;
+                }
+            }
+            assert!(
+                cursor >= sp.end_ms,
+                "speech {}..{} ms is only decoded up to {cursor}",
+                sp.start_ms,
+                sp.end_ms
+            );
+        }
     }
 }
