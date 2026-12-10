@@ -221,6 +221,10 @@ impl ActiveTrackState {
 
 /// Pure-Rust ByteTrack-style multi-object tracker with two-pass (high/low confidence)
 /// IoU association and velocity prediction.
+///
+/// A track that loses its detections keeps emitting its last confirmed box for every frame it
+/// stays alive (`max_lost_frames`), so the keyframe list is contiguous across the whole recovery
+/// window and [`interpolate_boxes_for_frame`] never resolves an empty box mid-occlusion.
 #[derive(Debug, Clone)]
 pub struct ByteTracker {
     pub high_conf_thresh: f32,
@@ -333,9 +337,23 @@ impl ByteTracker {
             }
         }
 
-        // Retire tracks lost for longer than `max_lost_frames`.
+        // Retire tracks lost for longer than `max_lost_frames`. On the way out, hold the last
+        // confirmed box forward for every frame this tracker still considers the object present:
+        // a track only grows a keyframe when a detection lands on it, so without this the whole
+        // recovery window resolves to *no* box and the burn-in export writes up to a second of
+        // sensitive footage unblurred (and flickers as the mask snaps back on recovery).
+        // `last_frame` still records detection history only, so holding boxes forward cannot keep
+        // a dead track alive any longer than `max_lost_frames`.
         let mut still_active = Vec::with_capacity(self.active.len());
-        for track in self.active.drain(..) {
+        for (idx, mut track) in self.active.drain(..).enumerate() {
+            let matched = matched_tracks.get(idx).copied().unwrap_or(false);
+            if !matched && frame_index > track.last_frame {
+                track.keyframes.push(RedactionKeyframe {
+                    frame_index,
+                    bbox: track.last_bbox,
+                    confidence: track.keyframes.last().map_or(0.0, |kf| kf.confidence),
+                });
+            }
             if frame_index.saturating_sub(track.last_frame) > self.max_lost_frames {
                 self.finished.push(track);
             } else {
@@ -1007,6 +1025,70 @@ mod tests {
         // Plain URLs and paths containing '@' (after the authority) never match as credential URLs.
         assert!(!image_ops::is_screen_pii_text("https://example.com/pricing@features"));
         assert!(!image_ops::is_screen_pii_text("https://tinycut.dev/dashboard"));
+    }
+
+    #[test]
+    fn bytetracker_holds_last_confirmed_box_through_the_lost_window_so_no_frame_leaks() {
+        // Mirrors the real 30 fps pipeline: the vision pass samples 6 fps, so `update_frame`
+        // only sees decoded frames 0, 5, 10, …, while the burn-in export asks for *every*
+        // decoded frame. `max_lost_frames` is scaled to ~1 s of decoded frames.
+        let mut tracker = ByteTracker {
+            max_lost_frames: 30,
+            ..ByteTracker::default()
+        };
+        let plate = |f: u64| FrameDetection {
+            frame_index: f,
+            kind: RedactionKind::LicensePlate,
+            bbox: NormalizedBox {
+                x: 0.30,
+                y: 0.60,
+                w: 0.16,
+                h: 0.08,
+            },
+            confidence: 0.9,
+            embedding: None,
+        };
+
+        // A plate is tracked on sampled frames 0…100, then the detector drops it for ~1 s
+        // (a passing truck, motion blur, a face turned away).
+        for f in (0..=100_u64).step_by(5) {
+            tracker.update_frame(f, &[plate(f)]);
+        }
+        for f in (105..=130_u64).step_by(5) {
+            tracker.update_frame(f, &[]);
+        }
+        // Frame 135 exhausts the tracker's patience and retires the track here.
+        tracker.update_frame(135, &[]);
+
+        let (tracks, _) = tracker.finish();
+        assert_eq!(tracks.len(), 1);
+
+        // Every decoded frame the tracker still considered the plate present must resolve to a
+        // redaction box. An empty box list makes the export write that frame unblurred.
+        for f in 100..=135_u64 {
+            let boxes = interpolate_boxes_for_frame(&tracks, f);
+            assert_eq!(
+                boxes.len(),
+                1,
+                "frame {f} would export with the plate unblurred"
+            );
+            assert_eq!(boxes[0], tracks[0].keyframes.last().unwrap().bbox);
+        }
+
+        // Past retirement the track is genuinely gone, so nothing is over-redacted.
+        assert!(interpolate_boxes_for_frame(&tracks, 136).is_empty());
+
+        // The burn-in export consumes the zero-leak *padded* track, so re-check the same
+        // window through that path (+10% spatial margin, ±3 frame temporal padding).
+        let cfg = ShieldConfig::default();
+        let padded = apply_zero_leak_padding(&tracks[0], &cfg, 200);
+        for f in 100..=135_u64 {
+            assert_eq!(
+                interpolate_boxes_for_frame(std::slice::from_ref(&padded), f).len(),
+                1,
+                "padded track leaks frame {f}"
+            );
+        }
     }
 
     #[test]
