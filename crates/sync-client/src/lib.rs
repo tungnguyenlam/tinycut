@@ -741,6 +741,36 @@ pub struct CloudBoostBackend {
     pub endpoint: ApiEndpointConfig,
     pub locale: String,
     client: reqwest::Client,
+    sse_limits: SseStreamLimits,
+}
+
+/// Safety rails for reading one Cloud Boost `text/event-stream` job response.
+///
+/// The `/v1/jobs/{id}/stream` connection is driven by a *remote* server, so a broken or
+/// unresponsive control plane must never be able to grow the client's heap without bound, nor
+/// leave the Studio waiting on a job that will never report. Every rail is generous enough for a
+/// multi-hour 4K job while still failing a wedged stream with an actionable message.
+#[cfg(feature = "cloud-boost")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SseStreamLimits {
+    /// Largest number of bytes held for a single still-unfinished SSE frame.
+    pub max_frame_bytes: usize,
+    /// Largest number of payload-bearing SSE frames one job may produce. SSE keep-alive comments
+    /// (`:`-prefixed lines) are dropped without counting, so chatty heartbeats stay free.
+    pub max_frames: usize,
+    /// How long the stream may stay completely silent before the client abandons the job.
+    pub idle_timeout: Duration,
+}
+
+#[cfg(feature = "cloud-boost")]
+impl Default for SseStreamLimits {
+    fn default() -> Self {
+        Self {
+            max_frame_bytes: 4 * 1024 * 1024,
+            max_frames: 4_096,
+            idle_timeout: Duration::from_secs(120),
+        }
+    }
 }
 
 #[cfg(feature = "cloud-boost")]
@@ -750,6 +780,7 @@ impl CloudBoostBackend {
             endpoint: ApiEndpointConfig::new(api_base_url, auth_token),
             locale: "en-US".into(),
             client: build_http_client(),
+            sse_limits: SseStreamLimits::default(),
         }
     }
 
@@ -758,12 +789,25 @@ impl CloudBoostBackend {
             endpoint,
             locale: "en-US".into(),
             client: build_http_client(),
+            sse_limits: SseStreamLimits::default(),
         })
     }
 
     pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
         self.locale = locale.into();
         self
+    }
+
+    /// Overrides the SSE safety rails (frame size, frame count, idle timeout) applied to
+    /// `/v1/jobs/{id}/stream`. Mostly useful for tests and for very large transcripts.
+    pub fn with_sse_limits(mut self, limits: SseStreamLimits) -> Self {
+        self.sse_limits = limits;
+        self
+    }
+
+    /// The SSE safety rails this backend applies to `/v1/jobs/{id}/stream`.
+    pub fn sse_limits(&self) -> SseStreamLimits {
+        self.sse_limits
     }
 
     /// Checks server liveness via `GET /health`.
@@ -1027,32 +1071,44 @@ impl CloudBoostBackend {
             )));
         }
 
-        let mut raw_buf: Vec<u8> = Vec::new();
+        let limits = self.sse_limits;
+        let mut accumulator = SseFrameAccumulator::default();
         let mut byte_stream = sse_resp.bytes_stream();
 
-        while let Some(chunk) = byte_stream.next().await {
-            let bytes = chunk.map_err(|e| {
-                DomainError::Inference(format!("SSE stream read error for job {}: {e}", job.job_id))
-            })?;
-            raw_buf.extend_from_slice(&bytes);
+        loop {
+            // A remote job can stall mid-flight (worker died, a load balancer silently dropped the
+            // idle connection). Waiting forever on `next()` would hang the Studio with no way out,
+            // so every read is raced against the idle deadline and the job fails fast instead.
+            let chunk = match tokio::time::timeout(limits.idle_timeout, byte_stream.next()).await {
+                Err(_elapsed) => {
+                    return Err(DomainError::Inference(format!(
+                        "cloud boost SSE stream for job {} went silent for {}s; abandoning the job",
+                        job.job_id,
+                        limits.idle_timeout.as_secs()
+                    )));
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    return Err(DomainError::Inference(format!(
+                        "SSE stream read error for job {}: {e}",
+                        job.job_id
+                    )));
+                }
+                Ok(Some(Ok(bytes))) => bytes,
+            };
 
-            while let Some((sep_idx, sep_len)) = find_sse_block_separator(&raw_buf) {
-                let block_bytes = raw_buf[..sep_idx].to_vec();
-                raw_buf.drain(..sep_idx + sep_len);
-                let block_text = String::from_utf8_lossy(&block_bytes).replace("\r\n", "\n");
+            for block in accumulator.push(&chunk, limits)? {
+                let block_text = String::from_utf8_lossy(&block).replace("\r\n", "\n");
                 if let Some(res) = handle_sse_block::<T, _>(&block_text, &mut on_progress)? {
                     return Ok(res);
                 }
             }
         }
 
-        if !raw_buf.is_empty() {
-            let tail_text = String::from_utf8_lossy(&raw_buf).replace("\r\n", "\n");
-            if !tail_text.trim().is_empty()
-                && let Some(res) = handle_sse_block::<T, _>(&tail_text, &mut on_progress)?
-            {
-                return Ok(res);
-            }
+        if let Some(tail) = accumulator.finish(limits)?
+            && let Some(res) = handle_sse_block::<T, _>(&tail, &mut on_progress)?
+        {
+            return Ok(res);
         }
 
         Err(DomainError::Inference(format!(
@@ -1062,6 +1118,89 @@ impl CloudBoostBackend {
     }
 }
 
+/// Bounded decoder for the `/v1/jobs/{id}/stream` SSE body.
+///
+/// Retains only the bytes of the frame currently being received, and refuses to grow past
+/// [`SseStreamLimits::max_frame_bytes`] or to emit more than [`SseStreamLimits::max_frames`]
+/// payload frames for one job, so a misbehaving server cannot exhaust client memory or spin the
+/// Studio indefinitely.
+#[cfg(feature = "cloud-boost")]
+#[derive(Debug, Default)]
+pub(crate) struct SseFrameAccumulator {
+    buf: Vec<u8>,
+    payload_frames: usize,
+}
+
+#[cfg(feature = "cloud-boost")]
+impl SseFrameAccumulator {
+    /// Appends `chunk` and returns every frame that is now complete, in arrival order.
+    pub(crate) fn push(
+        &mut self,
+        chunk: &[u8],
+        limits: SseStreamLimits,
+    ) -> DomainResult<Vec<Vec<u8>>> {
+        self.buf.extend_from_slice(chunk);
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        while let Some((sep_idx, sep_len)) = find_sse_block_separator(&self.buf) {
+            let end = sep_idx + sep_len;
+            frames.push(self.buf.drain(..end).collect());
+            if sse_block_carries_payload(frames.last().expect("just pushed a frame")) {
+                self.payload_frames += 1;
+            }
+        }
+        if self.payload_frames > limits.max_frames {
+            self.buf.clear();
+            return Err(DomainError::Inference(format!(
+                "cloud boost job produced more than {} SSE frames; abandoning the stream",
+                limits.max_frames
+            )));
+        }
+        if self.buf.len() > limits.max_frame_bytes {
+            let held = self.buf.len();
+            self.buf.clear();
+            return Err(DomainError::Inference(format!(
+                "cloud boost SSE frame exceeded {max} bytes (held {held}); abandoning the stream",
+                max = limits.max_frame_bytes
+            )));
+        }
+        Ok(frames)
+    }
+
+    /// Returns the trailing frame once the stream ends. A well-behaved server terminates every
+    /// frame with a blank line, but a server that closes right after its last `data:` line still
+    /// gets its final payload honored.
+    pub(crate) fn finish(&mut self, limits: SseStreamLimits) -> DomainResult<Option<String>> {
+        if self.buf.is_empty() {
+            return Ok(None);
+        }
+        if self.buf.len() > limits.max_frame_bytes {
+            let held = self.buf.len();
+            self.buf.clear();
+            return Err(DomainError::Inference(format!(
+                "cloud boost SSE frame exceeded {max} bytes (held {held}); abandoning the stream",
+                max = limits.max_frame_bytes
+            )));
+        }
+        let tail = std::mem::take(&mut self.buf);
+        let text = String::from_utf8_lossy(&tail).replace("\r\n", "\n");
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(text))
+    }
+}
+
+/// True when an SSE block carries at least one field line, i.e. it is not a `:`-comment heartbeat.
+#[cfg(feature = "cloud-boost")]
+fn sse_block_carries_payload(block: &[u8]) -> bool {
+    block.split(|b| *b == b'\n').any(|line| {
+        let decoded = String::from_utf8_lossy(line);
+        let trimmed = decoded.trim_end();
+        !trimmed.is_empty() && !trimmed.starts_with(':')
+    })
+}
+
+/// Locates the first SSE frame terminator (`\n\n` or `\r\n\r\n`) and its byte length.
 #[cfg(feature = "cloud-boost")]
 fn find_sse_block_separator(buf: &[u8]) -> Option<(usize, usize)> {
     let lf = buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
@@ -1618,6 +1757,221 @@ mod tests {
         assert!(err.to_string().contains("256x256px"));
 
         server.await.unwrap();
+    }
+
+    /// Serves the `POST /v1/jobs/cloud-boost` + presigned `PUT` handshake against a stub listener
+    /// and hands back the still-open SSE socket.
+    #[cfg(feature = "cloud-boost")]
+    async fn accept_cloud_boost_handshake(
+        listener: &tokio::net::TcpListener,
+        job_id: Uuid,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/v1/jobs/cloud-boost");
+            let dto = CreateCloudBoostJobResponse {
+                job_id,
+                upload_url: format!("/uploads/{job_id}"),
+                upload_expires_in_secs: 300,
+                stream_path: format!("/v1/jobs/{job_id}/stream"),
+            };
+            let body = serde_json::to_string(&dto).unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(body.as_bytes()).await.unwrap();
+        }
+        {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "PUT");
+            assert_eq!(path, format!("/uploads/{job_id}"));
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (method, path, _, _) = read_http_request(&mut sock).await;
+        assert_eq!(method, "GET");
+        assert_eq!(path, format!("/v1/jobs/{job_id}/stream"));
+        sock
+    }
+
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn sse_accumulator_caps_runaway_frames_and_counts_only_payloads() {
+        let limits = SseStreamLimits {
+            max_frame_bytes: 64,
+            max_frames: 3,
+            ..SseStreamLimits::default()
+        };
+
+        // Frames split across arbitrary chunk boundaries still decode in arrival order.
+        let mut acc = SseFrameAccumulator::default();
+        let wire = b"event: progress\ndata: one\n\nevent: progress\ndata: two\n\n";
+        let mut seen = Vec::new();
+        for byte in wire {
+            seen.extend(acc.push(&[*byte], limits).unwrap());
+        }
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            String::from_utf8_lossy(&seen[0]),
+            "event: progress\ndata: one\n\n"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&seen[1]),
+            "event: progress\ndata: two\n\n"
+        );
+
+        // `:` heartbeats keep the connection warm without spending the frame budget.
+        let mut acc = SseFrameAccumulator::default();
+        for _ in 0..500 {
+            assert_eq!(acc.push(b": keep-alive\n\n", limits).unwrap().len(), 1);
+        }
+        assert!(acc.finish(limits).unwrap().is_none());
+
+        // Payload frames past the budget abort the stream instead of spinning forever.
+        let mut acc = SseFrameAccumulator::default();
+        for i in 0..limits.max_frames {
+            let frame = format!("event: progress\ndata: {{\"n\":{i}}}\n\n");
+            assert_eq!(acc.push(frame.as_bytes(), limits).unwrap().len(), 1);
+        }
+        let overrun = acc
+            .push(b"event: progress\ndata: {\"n\":999}\n\n", limits)
+            .unwrap_err()
+            .to_string();
+        assert!(overrun.contains("more than 3 SSE frames"), "{overrun}");
+
+        // One unfinished frame that never terminates cannot grow the heap past the cap.
+        let mut acc = SseFrameAccumulator::default();
+        let chunk = vec![b'x'; 40];
+        let mut runaway = None;
+        for _ in 0..10 {
+            if let Err(e) = acc.push(&chunk, limits) {
+                runaway = Some(e.to_string());
+                break;
+            }
+        }
+        let err = runaway.expect("an unterminated frame must be rejected");
+        assert!(err.contains("exceeded 64 bytes"), "{err}");
+        // The buffer is released so a retried job starts from a clean slate.
+        assert!(acc.finish(limits).unwrap().is_none());
+
+        // A trailing frame with no blank-line terminator is still honored ... but capped.
+        let mut acc = SseFrameAccumulator::default();
+        acc.push(b"event: result\ndata: {\"ok\":true}", limits)
+            .unwrap();
+        assert_eq!(
+            acc.finish(limits).unwrap().as_deref(),
+            Some("event: result\ndata: {\"ok\":true}")
+        );
+        let mut acc = SseFrameAccumulator::default();
+        assert!(acc.push(&[b'y'; 128], limits).is_err());
+        assert!(acc.finish(limits).unwrap().is_none());
+    }
+
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cloud_boost_abandons_a_silent_sse_stream_instead_of_hanging() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let job_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            let mut sock = accept_cloud_boost_handshake(&listener, job_id).await;
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            // One progress frame, then the worker dies and the connection goes quiet.
+            let ev = serde_json::to_string(&JobProgressEvent {
+                job_id,
+                stage: "upload".into(),
+                percent: 10,
+                message: "working".into(),
+            })
+            .unwrap();
+            sock.write_all(format!("event: progress\ndata: {ev}\n\n").as_bytes())
+                .await
+                .unwrap();
+            // Stay connected but silent, the way a dead worker behind a load balancer looks:
+            // no FIN and no bytes, just a stream that never reports again.
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None).with_sse_limits(SseStreamLimits {
+            idle_timeout: Duration::from_millis(300),
+            ..SseStreamLimits::default()
+        });
+        assert_eq!(
+            backend.sse_limits().idle_timeout,
+            Duration::from_millis(300)
+        );
+
+        let raw = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "whisper-base".into(),
+            llm_model_version: None,
+            segments: vec![],
+        };
+        let started = std::time::Instant::now();
+        let outcome = backend.fix_subtitles_with_progress(&raw, &[], |_| {}).await;
+        let elapsed = started.elapsed();
+        // Awaiting the stub surfaces any panic in the fake server as a test failure.
+        server.await.unwrap();
+
+        let err = outcome.unwrap_err().to_string();
+        assert!(err.contains("went silent"), "{err}");
+        assert!(err.contains(&job_id.to_string()), "{err}");
+        // Abandoned on the idle deadline, not after the stub finally closes at 1.5 s.
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cloud_boost_abandons_a_runaway_sse_frame_and_never_returns_a_result() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let job_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            let mut sock = accept_cloud_boost_handshake(&listener, job_id).await;
+            // A "result" whose frame never terminates, padded well past the cap.
+            let pad = "x".repeat(64 * 1024);
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(format!("event: result\ndata: {pad}").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None).with_sse_limits(SseStreamLimits {
+            max_frame_bytes: 4096,
+            ..SseStreamLimits::default()
+        });
+        let raw = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "whisper-base".into(),
+            llm_model_version: None,
+            segments: vec![],
+        };
+        let outcome = backend.fix_subtitles_with_progress(&raw, &[], |_| {}).await;
+        server.await.unwrap();
+
+        let err = outcome.unwrap_err().to_string();
+        assert!(err.contains("exceeded 4096 bytes"), "{err}");
     }
 
     #[cfg(feature = "cloud-boost")]

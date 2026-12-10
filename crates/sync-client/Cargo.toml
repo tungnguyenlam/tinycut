@@ -15,6 +15,7 @@ cloud-boost = [
     "dep:serde",
     "dep:serde_json",
     "dep:tinycut-media-engine",
+    "dep:tokio",
     "tinycut-core-domain/native",
 ]
 telemetry = ["dep:reqwest", "dep:serde_json"]
@@ -27,6 +28,7 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tinycut-core-domain = { path = "../core-domain", default-features = false }
 tinycut-media-engine = { path = "../media-engine", optional = true }
+tokio = { workspace = true, optional = true, default-features = false, features = ["time"] }
 
 [dev-dependencies]
 tokio = { workspace = true }
