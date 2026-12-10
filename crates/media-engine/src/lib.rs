@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tinycut_core_domain::{
     AudioRedactMode, AudioRedactRange, DomainError, DomainResult, MediaRef,
 };
@@ -730,6 +730,207 @@ fn fnv1a_128_hex(parts: &[&[u8]]) -> String {
     format!("{hash:032x}")
 }
 
+/// Default ceiling on the number of preview proxies kept on disk.
+///
+/// The cache key folds in the source file's size *and* mtime, so re-exporting or
+/// re-encoding a clip mints a brand-new `preview_<hash>.mp4` and orphans the old
+/// one. Unbounded, a long project silently fills the disk.
+const PREVIEW_PROXY_CACHE_MAX_ENTRIES: usize = 12;
+
+/// Default ceiling on total preview-proxy cache size, in bytes (4 GiB).
+const PREVIEW_PROXY_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Age after which an orphaned `.tmp.mp4` is considered abandoned by its build.
+/// Long enough that a slow concurrent encode is never disturbed.
+const PREVIEW_PROXY_STALE_TMP_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Bounds applied when sweeping the on-disk preview proxy cache.
+///
+/// A zero `max_entries` clears the cache, which is the escape hatch for a
+/// user-facing "free up space" action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewCachePolicy {
+    /// Keep at most this many `preview_*.mp4` files; the oldest-built go first.
+    pub max_entries: usize,
+    /// Never keep more than this many bytes of proxies in total.
+    pub max_total_bytes: u64,
+    /// Delete `.preview_*.tmp.mp4` leftovers older than this. Defaults to 6 hours
+    /// so an interrupted encode's temp file is reclaimed without racing a live one.
+    pub stale_tmp_max_age: Duration,
+}
+
+impl Default for PreviewCachePolicy {
+    fn default() -> Self {
+        Self {
+            max_entries: PREVIEW_PROXY_CACHE_MAX_ENTRIES,
+            max_total_bytes: PREVIEW_PROXY_CACHE_MAX_BYTES,
+            stale_tmp_max_age: PREVIEW_PROXY_STALE_TMP_MAX_AGE,
+        }
+    }
+}
+
+/// Outcome of a [`sweep_preview_proxy_cache`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PreviewCacheSweep {
+    /// Proxy files deleted to get back under the policy.
+    pub evicted_entries: usize,
+    /// Bytes reclaimed by [`Self::evicted_entries`].
+    pub evicted_bytes: u64,
+    /// Abandoned `.preview_*.tmp.mp4` files deleted.
+    pub reclaimed_tmp_files: usize,
+    /// Bytes reclaimed by [`Self::reclaimed_tmp_files`].
+    pub reclaimed_tmp_bytes: u64,
+    /// `preview_*.mp4` files still on disk after the sweep.
+    pub remaining_entries: usize,
+    /// Bytes still occupied by proxies after the sweep.
+    pub remaining_bytes: u64,
+}
+
+impl PreviewCacheSweep {
+    /// Total bytes this sweep freed, proxies and temp files alike.
+    pub fn freed_bytes(&self) -> u64 {
+        self.evicted_bytes.saturating_add(self.reclaimed_tmp_bytes)
+    }
+}
+
+fn is_preview_entry(file_name: &str) -> bool {
+    file_name.starts_with("preview_") && file_name.ends_with(".mp4")
+}
+
+fn is_preview_tmp(file_name: &str) -> bool {
+    file_name.starts_with(".preview_") && file_name.ends_with(".tmp.mp4")
+}
+
+/// A proxy or temp file found while scanning the cache directory.
+struct CacheFile {
+    path: PathBuf,
+    bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+fn scan_cache_dir(cache_dir: &Path) -> DomainResult<(Vec<CacheFile>, Vec<CacheFile>)> {
+    let mut entries = Vec::new();
+    let mut temps = Vec::new();
+
+    let read_dir = match std::fs::read_dir(cache_dir) {
+        Ok(rd) => rd,
+        // No cache yet is not a failure; a "free up space" action may run before
+        // the first proxy is ever built.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((entries, temps)),
+        Err(e) => {
+            return Err(DomainError::Media(format!(
+                "failed to read preview cache dir {}: {e}",
+                cache_dir.display()
+            )));
+        }
+    };
+
+    for item in read_dir {
+        // A single unreadable directory entry must not abort the whole sweep.
+        let Ok(item) = item else { continue };
+        let path = item.path();
+        let Ok(meta) = item.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+
+        let file = CacheFile {
+            bytes: meta.len(),
+            modified: meta.modified().ok(),
+            path,
+        };
+
+        if is_preview_tmp(&name) {
+            temps.push(file);
+        } else if is_preview_entry(&name) {
+            entries.push(file);
+        }
+        // Anything else in the directory belongs to the user; leave it alone.
+    }
+
+    Ok((entries, temps))
+}
+
+/// Brings the on-disk preview proxy cache back within `policy`.
+///
+/// Evicts oldest `preview_*.mp4` files until both the entry count and the total
+/// size fit, then reclaims `.preview_*.tmp.mp4` leftovers older than
+/// `policy.stale_tmp_max_age` — those are orphans of an encode that never reached
+/// its atomic rename, and without this they leak forever.
+///
+/// Ordering is by mtime, i.e. when a proxy was *built*. A cache hit deliberately
+/// leaves the file untouched, so returning to an old clip does not protect it;
+/// that keeps the hit path free of writes.
+///
+/// `protect` names a path that must survive the sweep, so a build in progress can
+/// keep the file it is about to return. Files that cannot be deleted are skipped
+/// rather than failing the sweep: cache eviction is best-effort housekeeping.
+pub fn sweep_preview_proxy_cache(
+    cache_dir: &Path,
+    policy: &PreviewCachePolicy,
+    protect: Option<&Path>,
+) -> DomainResult<PreviewCacheSweep> {
+    let (mut entries, temps) = scan_cache_dir(cache_dir)?;
+    let mut sweep = PreviewCacheSweep::default();
+
+    // Oldest first so eviction reclaims the least recently built proxy; the path
+    // breaks ties deterministically when a filesystem cannot distinguish two writes.
+    entries.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut total_bytes: u64 = entries.iter().map(|f| f.bytes).sum();
+    let mut remaining = entries.len();
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        if remaining <= policy.max_entries && total_bytes <= policy.max_total_bytes {
+            break;
+        }
+
+        let victim = &entries[idx];
+        idx += 1;
+        // The caller is about to hand this path back; deleting it would break the
+        // build, so it is skipped rather than counted as evicted.
+        if protect == Some(victim.path.as_path()) {
+            continue;
+        }
+        if std::fs::remove_file(&victim.path).is_err() {
+            continue;
+        }
+
+        remaining -= 1;
+        total_bytes = total_bytes.saturating_sub(victim.bytes);
+        sweep.evicted_entries += 1;
+        sweep.evicted_bytes = sweep.evicted_bytes.saturating_add(victim.bytes);
+    }
+
+    let now = SystemTime::now();
+    for temp in &temps {
+        let Some(modified) = temp.modified else { continue };
+        // An unreadable or future-dated mtime means "leave it alone".
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < policy.stale_tmp_max_age {
+            continue;
+        }
+        if std::fs::remove_file(&temp.path).is_err() {
+            continue;
+        }
+        sweep.reclaimed_tmp_files += 1;
+        sweep.reclaimed_tmp_bytes = sweep.reclaimed_tmp_bytes.saturating_add(temp.bytes);
+    }
+
+    sweep.remaining_entries = remaining;
+    sweep.remaining_bytes = total_bytes;
+    Ok(sweep)
+}
+
 /// Smart Proxy Offloading & local media extraction interface.
 /// Native implementations will bind AVFoundation (Apple), MediaExtractor (Android),
 /// and symphonia / LGPL FFmpeg (Desktop).
@@ -998,8 +1199,23 @@ impl FfmpegMediaExtractor {
 
     /// Generates (and caches by deterministic hash of path + file size + mtime) a
     /// WebView-compatible MP4 preview proxy (`H.264 yuv420p + AAC + faststart`, max width 1280px).
-    /// Writes atomically via a temporary file + rename.
+    /// Writes atomically via a temporary file + rename, and sweeps the cache back within
+    /// [`PreviewCachePolicy::default`] first so repeated re-encodes cannot grow it without bound.
     pub fn build_preview_proxy(&self, media: &MediaRef, cache_dir: &Path) -> DomainResult<PathBuf> {
+        self.build_preview_proxy_with_policy(media, cache_dir, &PreviewCachePolicy::default())
+    }
+
+    /// [`Self::build_preview_proxy`] with an explicit cache policy.
+    ///
+    /// The sweep runs before encoding so the disk is reclaimed *before* the new proxy is
+    /// written, and `final_path` is protected so the file about to be returned (already
+    /// present on a cache hit) is never evicted underneath the caller.
+    pub fn build_preview_proxy_with_policy(
+        &self,
+        media: &MediaRef,
+        cache_dir: &Path,
+        policy: &PreviewCachePolicy,
+    ) -> DomainResult<PathBuf> {
         let meta = std::fs::metadata(&media.path).map_err(|e| {
             DomainError::Media(format!("failed to stat media {}: {e}", media.path))
         })?;
@@ -1025,6 +1241,11 @@ impl FfmpegMediaExtractor {
         })?;
 
         let final_path = cache_dir.join(format!("preview_{key}.mp4"));
+
+        // Best-effort housekeeping: a proxy that fails to evict is still a working proxy,
+        // so a sweep error must never fail the build.
+        let _ = sweep_preview_proxy_cache(cache_dir, policy, Some(&final_path));
+
         if std::fs::metadata(&final_path)
             .map(|m| m.is_file() && m.len() > 0)
             .unwrap_or(false)
@@ -1852,6 +2073,238 @@ mod tests {
         assert_eq!(proxy_path, proxy_path_2);
         let mtime_after = std::fs::metadata(&proxy_path_2).unwrap().modified().unwrap();
         assert_eq!(mtime_before, mtime_after);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Writes a placeholder proxy-sized file aged by `age`, so eviction order is
+    /// deterministic instead of depending on write timing.
+    fn write_aged_cache_file(cache_dir: &Path, name: &str, bytes: usize, age: Duration) -> PathBuf {
+        let path = cache_dir.join(name);
+        std::fs::write(&path, vec![0u8; bytes]).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        path
+    }
+
+    fn cache_entries(cache_dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn hours(n: u64) -> Duration {
+        Duration::from_secs(n * 60 * 60)
+    }
+
+    #[test]
+    fn sweep_preview_proxy_cache_evicts_the_oldest_built_entries() {
+        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_lru_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // Name order is the *reverse* of age order on purpose: if eviction fell back
+        // to sorting by file name instead of mtime, a different pair would survive.
+        let ages = [1, 2, 3, 4, 5];
+        let mut expected_survivors = Vec::new();
+        for (i, age) in ages.iter().enumerate() {
+            let name = format!("preview_{i:032x}.mp4");
+            write_aged_cache_file(&cache_dir, &name, 10, hours(*age));
+            if i < 2 {
+                expected_survivors.push(name);
+            }
+        }
+
+        let policy = PreviewCachePolicy {
+            max_entries: 2,
+            max_total_bytes: u64::MAX,
+            stale_tmp_max_age: hours(6),
+        };
+        let sweep = sweep_preview_proxy_cache(&cache_dir, &policy, None).unwrap();
+
+        assert_eq!(sweep.evicted_entries, 3);
+        assert_eq!(sweep.evicted_bytes, 30);
+        assert_eq!(sweep.remaining_entries, 2);
+        assert_eq!(sweep.remaining_bytes, 20);
+
+        let on_disk = cache_entries(&cache_dir);
+        assert_eq!(
+            on_disk, expected_survivors,
+            "eviction must follow mtime, not file name"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn sweep_preview_proxy_cache_enforces_the_total_byte_budget() {
+        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_bytes_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // 4 x 40 B = 160 B against a 100 B budget: evict until it fits.
+        for i in 0..4usize {
+            write_aged_cache_file(
+                &cache_dir,
+                &format!("preview_{i:032x}.mp4"),
+                40,
+                hours(5 - i as u64),
+            );
+        }
+
+        let policy = PreviewCachePolicy {
+            max_entries: usize::MAX,
+            max_total_bytes: 100,
+            stale_tmp_max_age: hours(6),
+        };
+        let sweep = sweep_preview_proxy_cache(&cache_dir, &policy, None).unwrap();
+
+        assert_eq!(sweep.evicted_entries, 2);
+        assert_eq!(sweep.evicted_bytes, 80);
+        assert_eq!(sweep.remaining_entries, 2);
+        assert_eq!(sweep.remaining_bytes, 80);
+        assert_eq!(cache_entries(&cache_dir).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn sweep_preview_proxy_cache_never_evicts_the_protected_proxy() {
+        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_protect_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // The protected file is deliberately the *oldest*: it must still survive,
+        // because the caller is about to hand that exact path back to the UI.
+        let protected = write_aged_cache_file(&cache_dir, "preview_protected.mp4", 10, hours(9));
+        write_aged_cache_file(&cache_dir, "preview_b.mp4", 10, hours(2));
+        write_aged_cache_file(&cache_dir, "preview_c.mp4", 10, hours(1));
+
+        let policy = PreviewCachePolicy {
+            max_entries: 1,
+            max_total_bytes: u64::MAX,
+            stale_tmp_max_age: hours(6),
+        };
+        let sweep =
+            sweep_preview_proxy_cache(&cache_dir, &policy, Some(&protected)).unwrap();
+
+        assert_eq!(sweep.evicted_entries, 2);
+        assert_eq!(sweep.remaining_entries, 1);
+        assert!(protected.exists(), "the in-flight proxy must not be evicted");
+        assert_eq!(cache_entries(&cache_dir), vec!["preview_protected.mp4"]);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn sweep_preview_proxy_cache_reclaims_only_orphaned_temp_files() {
+        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_tmp_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // A crashed encode left this behind; a concurrent encode owns the fresh one.
+        let orphan = write_aged_cache_file(&cache_dir, ".preview_orphan.tmp.mp4", 500, hours(24));
+        let fresh = write_aged_cache_file(&cache_dir, ".preview_live.tmp.mp4", 500, Duration::from_secs(30));
+        write_aged_cache_file(&cache_dir, "preview_real.mp4", 10, hours(1));
+
+        let policy = PreviewCachePolicy {
+            max_entries: 10,
+            max_total_bytes: u64::MAX,
+            stale_tmp_max_age: hours(6),
+        };
+        let sweep = sweep_preview_proxy_cache(&cache_dir, &policy, None).unwrap();
+
+        assert_eq!(sweep.reclaimed_tmp_files, 1);
+        assert_eq!(sweep.reclaimed_tmp_bytes, 500);
+        assert_eq!(sweep.freed_bytes(), 500);
+        assert!(!orphan.exists(), "an abandoned temp file must be reclaimed");
+        assert!(fresh.exists(), "a temp file from a live encode must be left alone");
+        assert_eq!(sweep.evicted_entries, 0);
+
+        let on_disk = cache_entries(&cache_dir);
+        assert_eq!(
+            on_disk,
+            vec![".preview_live.tmp.mp4", "preview_real.mp4"],
+            "only the orphaned temp file should be gone"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn sweep_preview_proxy_cache_ignores_files_it_does_not_own() {
+        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_foreign_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let notes = cache_dir.join("notes.txt");
+        std::fs::write(&notes, b"user data").unwrap();
+        // A directory wearing a proxy name must not be treated as a cache entry.
+        let decoy_dir = cache_dir.join("preview_decoy.mp4");
+        std::fs::create_dir_all(&decoy_dir).unwrap();
+        write_aged_cache_file(&cache_dir, "preview_real.mp4", 10, hours(1));
+
+        let policy = PreviewCachePolicy {
+            max_entries: 0,
+            max_total_bytes: u64::MAX,
+            stale_tmp_max_age: hours(6),
+        };
+        let sweep = sweep_preview_proxy_cache(&cache_dir, &policy, None).unwrap();
+
+        assert_eq!(sweep.evicted_entries, 1, "max_entries=0 clears the cache");
+        assert!(notes.exists(), "unrelated files must be untouched");
+        assert!(decoy_dir.is_dir(), "directories must be untouched");
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn sweep_preview_proxy_cache_is_a_noop_without_a_cache_dir() {
+        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_missing_{}", Uuid::new_v4()));
+        let sweep = sweep_preview_proxy_cache(&cache_dir, &PreviewCachePolicy::default(), None).unwrap();
+
+        assert_eq!(sweep, PreviewCacheSweep::default());
+        assert!(!cache_dir.exists(), "a sweep must not create the cache dir");
+    }
+
+    #[test]
+    fn build_preview_proxy_sweeps_stale_cache_before_encoding() {
+        let tmp_dir = std::env::temp_dir().join(format!("tinycut_proxy_sweep_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("source.mp4");
+        let cache_dir = tmp_dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        generate_test_video(&src_mp4, 160, 120, 15, 1);
+
+        // Three orphans from earlier re-encodes, all older than the new proxy will be.
+        for i in 0..3usize {
+            write_aged_cache_file(&cache_dir, &format!("preview_orphan{i:029x}.mp4"), 10, hours(10 - i as u64));
+        }
+        let orphan_tmp = cache_dir.join(".preview_crashed.tmp.mp4");
+        std::fs::write(&orphan_tmp, vec![0u8; 10]).unwrap();
+
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor.probe_media(&src_mp4).expect("probe should succeed");
+        let policy = PreviewCachePolicy {
+            max_entries: 1,
+            max_total_bytes: u64::MAX,
+            stale_tmp_max_age: Duration::ZERO,
+        };
+
+        let proxy = extractor
+            .build_preview_proxy_with_policy(&media, &cache_dir, &policy)
+            .expect("build_preview_proxy_with_policy should succeed");
+
+        assert!(proxy.exists());
+        assert!(!orphan_tmp.exists(), "the orphaned temp file should be reclaimed");
+        // Sweep runs before the encode: 2 of 3 orphans go, then the new proxy lands.
+        assert_eq!(
+            cache_entries(&cache_dir).len(),
+            2,
+            "expected the newest orphan plus the new proxy"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -51,7 +51,7 @@ tinycut/
 ├── crates/
 │   ├── core-domain/       # Shared structs (optional specta derives), InferenceBackend trait, & v1 wire protocol
 │   ├── model-hub/         # Default MIT/Apache-2.0 lightweight model downloader & SHA-256 verifier
-│   ├── media-engine/      # Streaming frame decode/encode, preview proxy cache, waveform peaks, smart proxy builder
+│   ├── media-engine/      # Streaming frame decode/encode, self-pruning preview proxy cache, waveform peaks, smart proxy builder
 │   ├── ai-audio/          # whisper-rs (GGML ASR) + Silero-VAD (ort ONNX) + extensible SubtitleFixer trait
 │   ├── vision-shield/     # Streaming ONNX Runtime (ort) detectors + PP-OCR + ByteTrack/Kalman tracker
 │   ├── gpu-compositor/    # wgpu shaders (Gaussian blur, pixelate, solid mask) with buffer reuse + CPU fallback
