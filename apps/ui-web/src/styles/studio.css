@@ -1614,6 +1614,35 @@ textarea:focus-visible {
   cursor: default;
 }
 
+/* Model cache integrity chip: the digest verdict for one downloaded weights file.
+   `--danger` marks a truncated / bit-rotted cache that must be re-downloaded. */
+.tc-integrity-chip {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: var(--r-full);
+  background: var(--bg-raised);
+  color: var(--fg-2);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.tc-integrity-chip--ok {
+  background: var(--success-tint);
+  color: var(--success);
+}
+
+.tc-integrity-chip--danger {
+  background: var(--danger-tint);
+  color: var(--danger);
+}
+
+.tc-integrity-chip--muted {
+  background: var(--bg-raised);
+  color: var(--fg-3);
+}
+
 /* In-Place Expanded Active Row */
 .tc-row__editor {
   display: flex;

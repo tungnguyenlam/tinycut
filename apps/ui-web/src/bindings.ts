@@ -32,6 +32,13 @@ export const commands = {
 	saveTextFile: (path: string, contents: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("save_text_file", { path, contents }, options),
 	detectPrivacyLocal: (media: MediaRef, config: ShieldConfig, options?: InvokeOptions) => __TAURI_INVOKE<RedactionTrack[]>("detect_privacy_local", { media, config }, options),
 	listModels: (options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("list_models", undefined, options),
+	/**
+	 *  Hash-checks every cached weights file against the digest its catalog entry pins, so a
+	 *  truncated download or a bit-rotted cache shows up as `corrupted` instead of surfacing later
+	 *  as an opaque ONNX/GGML load failure. Runs off the async executor: hashing a full catalog is
+	 *  a whole-disk read.
+	 */
+	verifyModelIntegrity: (options?: InvokeOptions) => __TAURI_INVOKE<ModelIntegrityReport[]>("verify_model_integrity", undefined, options),
 	downloadModel: (task: ModelType, options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("download_model", { task }, options),
 	downloadAllDefaultModels: (options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("download_all_default_models", undefined, options),
 	deleteModel: (task: ModelType, options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("delete_model", { task }, options),
@@ -167,6 +174,41 @@ export type ModelInstallStatus = {
 	local_path: string | null,
 	bytes_on_disk: number,
 };
+
+/**  One row of a local model cache integrity sweep. */
+export type ModelIntegrityReport = {
+	task: ModelType,
+	display_name: string,
+	state: ModelIntegrityState,
+	/**  Digest the catalog (or OTA manifest) pins for this model, when it pins one. */
+	expected_sha256: string | null,
+	/**
+	 *  Digest computed from the file on disk; `None` for `Missing`, `Unpinned`, or an
+	 *  unreadable file.
+	 */
+	actual_sha256: string | null,
+	bytes_on_disk: number,
+};
+
+/**
+ *  Digest verdict for one model file already sitting in the local model cache.
+ * 
+ *  A file can be present yet useless: a download killed by a full disk, a half-copied
+ *  cache folder, or a bit-rotted weights file all still look "installed" to a plain
+ *  existence check, and only surface later as an opaque ONNX/GGML load failure.
+ */
+export type ModelIntegrityState = 
+/**  Nothing usable on disk yet (missing, or below the 1 KiB "installed" floor). */
+"missing" | 
+/**  Present and its SHA-256 matches the digest pinned by the catalog/manifest. */
+"verified" | 
+/**
+ *  Present but the SHA-256 differs from the pinned digest (or the file cannot be
+ *  read/hash at all): re-download to repair.
+ */
+"corrupted" | 
+/**  Present, but the catalog pins no digest for it, so there is nothing to check against. */
+"unpinned";
 
 export type ModelType = 
 /**  Speech-to-text ASR (Whisper GGML). */

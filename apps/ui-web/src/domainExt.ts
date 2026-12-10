@@ -3527,6 +3527,168 @@ export function resolveTelemetryErasureNotice(
 }
 
 // ============================================================================
+// Local Model Cache Integrity (Settings → Models digest sweep)
+// ============================================================================
+
+/** Digest verdict for one cached model file, as returned by `verifyModelIntegrity`. */
+export type ModelIntegrityState =
+  | "missing"
+  | "verified"
+  | "corrupted"
+  | "unpinned";
+
+/** The slice of a `ModelIntegrityReport` the UI actually reads. */
+export interface ModelIntegrityLike {
+  task: string;
+  display_name?: string;
+  state: string;
+  expected_sha256?: string | null;
+  actual_sha256?: string | null;
+  bytes_on_disk?: number;
+}
+
+/** Tally of one integrity sweep, used for the Models header and the result toast. */
+export interface ModelIntegritySummary {
+  verified: number;
+  corrupted: number;
+  unpinned: number;
+  missing: number;
+  /** `task` ids of every corrupt row, so the UI can offer a one-click repair. */
+  corruptedTasks: string[];
+}
+
+/** Badge rendered next to a model row once a sweep has covered it. */
+export interface ModelIntegrityBadge {
+  label: string;
+  tone: "ok" | "danger" | "muted";
+  /** Hover detail: the pinned vs. computed digest when the cache diverged. */
+  detail: string;
+}
+
+/** How loudly the sweep result is reported. */
+export type ModelIntegrityTone = "info" | "warning" | "success";
+
+export interface ModelIntegrityNotice {
+  tone: ModelIntegrityTone;
+  message: string;
+}
+
+const SHORT_SHA = 12;
+
+function shortSha(sha: string | null | undefined): string {
+  const trimmed = (sha ?? "").trim();
+  if (trimmed.length <= SHORT_SHA * 2) return trimmed;
+  return `${trimmed.slice(0, SHORT_SHA)}…${trimmed.slice(-6)}`;
+}
+
+/**
+ * Tallies an integrity sweep.
+ *
+ * Unknown state strings are counted as corrupt rather than silently dropped: a newer host that
+ * adds a verdict this build has never seen must not render a bad cache as healthy.
+ */
+export function summarizeModelIntegrity(
+  reports: readonly ModelIntegrityLike[]
+): ModelIntegritySummary {
+  const summary: ModelIntegritySummary = {
+    verified: 0,
+    corrupted: 0,
+    unpinned: 0,
+    missing: 0,
+    corruptedTasks: [],
+  };
+  for (const report of reports) {
+    switch (report.state) {
+      case "verified":
+        summary.verified += 1;
+        break;
+      case "missing":
+        summary.missing += 1;
+        break;
+      case "unpinned":
+        summary.unpinned += 1;
+        break;
+      default:
+        summary.corrupted += 1;
+        if (report.task && !summary.corruptedTasks.includes(report.task)) {
+          summary.corruptedTasks.push(report.task);
+        }
+        break;
+    }
+  }
+  return summary;
+}
+
+/**
+ * Badge for one model row, or `null` when there is nothing worth showing (no sweep yet, or a
+ * model that is simply not downloaded).
+ */
+export function resolveModelIntegrityBadge(
+  report: ModelIntegrityLike | null | undefined
+): ModelIntegrityBadge | null {
+  if (!report) return null;
+  switch (report.state) {
+    case "verified":
+      return {
+        label: "Digest OK",
+        tone: "ok",
+        detail: `SHA-256 matches the pinned digest (${shortSha(report.expected_sha256)})`,
+      };
+    case "corrupted": {
+      const expected = shortSha(report.expected_sha256);
+      const actual = shortSha(report.actual_sha256);
+      const detail =
+        actual && expected
+          ? `Cache holds ${actual} but the catalog pins ${expected}`
+          : "The cached file could not be read or hashed";
+      return { label: "Corrupt", tone: "danger", detail };
+    }
+    case "unpinned":
+      return {
+        label: "Unpinned",
+        tone: "muted",
+        detail: "The catalog pins no digest for this model, so nothing can be checked",
+      };
+    default:
+      return null;
+  }
+}
+
+/** The single toast line shown after an integrity sweep. */
+export function resolveModelIntegrityNotice(
+  summary: ModelIntegritySummary
+): ModelIntegrityNotice {
+  const plural = summary.corrupted === 1 ? "model" : "models";
+  if (summary.corrupted > 0) {
+    return {
+      tone: "warning",
+      message: `${summary.corrupted} cached ${plural} ${
+        summary.corrupted === 1 ? "failed its" : "failed their"
+      } SHA-256 check — press Repair to re-download ${
+        summary.corrupted === 1 ? "it" : "them"
+      }.`,
+    };
+  }
+  if (summary.verified === 0) {
+    return {
+      tone: "info",
+      message: "No cached models to check yet — download a model first.",
+    };
+  }
+  const tail =
+    summary.unpinned > 0
+      ? ` (${summary.unpinned} unpinned ${
+          summary.unpinned === 1 ? "model" : "models"
+        } skipped)`
+      : "";
+  const body =
+    summary.verified === 1
+      ? "The 1 cached model matches its pinned SHA-256 digest"
+      : `All ${summary.verified} cached models match their pinned SHA-256 digest`;
+  return { tone: "success", message: `${body}${tail}.` };
+}
+
+// ============================================================================
 // Default Lightweight Models Catalog (browser demo fallback; live Tauri uses listModels)
 // ============================================================================
 

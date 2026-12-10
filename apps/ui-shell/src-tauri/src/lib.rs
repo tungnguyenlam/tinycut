@@ -8,10 +8,10 @@ use tinycut_ai_audio::{
 };
 use tinycut_core_domain::{
     AudioRedactRange, CutSpan, EditDiff, GlossaryEntry, InferenceMode, JobProgressUpdate,
-    LabelCorrectionFeedback, LabelCorrectionTelemetryBatch, MediaRef, ModelInstallStatus,
-    ModelType, Project, ProjectWorkspaceState, RedactionTrack, ServerErasureOutcome,
-    ShieldConfig, SubtitleStyle, TelemetryErasureReceipt, TelemetryStatus, TextDiffTelemetryBatch,
-    Transcript, WhitelistedFaceInfo, default_model_spec,
+    LabelCorrectionFeedback, LabelCorrectionTelemetryBatch, MediaRef, ModelIntegrityReport,
+    ModelInstallStatus, ModelType, Project, ProjectWorkspaceState, RedactionTrack,
+    ServerErasureOutcome, ShieldConfig, SubtitleStyle, TelemetryErasureReceipt, TelemetryStatus,
+    TextDiffTelemetryBatch, Transcript, WhitelistedFaceInfo, default_model_spec,
 };
 use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
@@ -1107,6 +1107,21 @@ fn list_models(state: State<'_, AppState>) -> Result<Vec<ModelInstallStatus>, St
     Ok(state.models.list_statuses())
 }
 
+/// Hash-checks every cached weights file against the digest its catalog entry pins, so a
+/// truncated download or a bit-rotted cache shows up as `corrupted` instead of surfacing later
+/// as an opaque ONNX/GGML load failure. Runs off the async executor: hashing a full catalog is
+/// a whole-disk read.
+#[tauri::command]
+#[specta::specta]
+async fn verify_model_integrity(
+    state: State<'_, AppState>,
+) -> Result<Vec<ModelIntegrityReport>, String> {
+    let models = state.models.clone();
+    tokio::task::spawn_blocking(move || models.verify_all())
+        .await
+        .map_err(|e| format!("model integrity sweep failed: {e}"))
+}
+
 #[tauri::command]
 #[specta::specta]
 async fn download_model(
@@ -1114,6 +1129,15 @@ async fn download_model(
     state: State<'_, AppState>,
     task: ModelType,
 ) -> Result<Vec<ModelInstallStatus>, String> {
+    // A cached file may be truncated or bit-rotted; the download paths re-verify digests and
+    // re-fetch on mismatch, so say so before that hash starts (it reads the whole file).
+    emit_progress(
+        &app,
+        "model_download",
+        "download",
+        0,
+        "Checking cached model digest\u{2026}",
+    );
     if let Some(manifest) = state.models.load_cached_manifest() {
         let mut tasks = vec![task];
         if task == ModelType::TextFixer {
@@ -1516,6 +1540,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             save_text_file,
             detect_privacy_local,
             list_models,
+            verify_model_integrity,
             download_model,
             download_all_default_models,
             delete_model,

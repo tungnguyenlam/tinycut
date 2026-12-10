@@ -584,6 +584,42 @@ pub struct ModelInstallStatus {
     pub bytes_on_disk: u64,
 }
 
+/// Digest verdict for one model file already sitting in the local model cache.
+///
+/// A file can be present yet useless: a download killed by a full disk, a half-copied
+/// cache folder, or a bit-rotted weights file all still look "installed" to a plain
+/// existence check, and only surface later as an opaque ONNX/GGML load failure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum ModelIntegrityState {
+    /// Nothing usable on disk yet (missing, or below the 1 KiB "installed" floor).
+    #[default]
+    Missing,
+    /// Present and its SHA-256 matches the digest pinned by the catalog/manifest.
+    Verified,
+    /// Present but the SHA-256 differs from the pinned digest (or the file cannot be
+    /// read/hash at all): re-download to repair.
+    Corrupted,
+    /// Present, but the catalog pins no digest for it, so there is nothing to check against.
+    Unpinned,
+}
+
+/// One row of a local model cache integrity sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ModelIntegrityReport {
+    pub task: ModelType,
+    pub display_name: String,
+    pub state: ModelIntegrityState,
+    /// Digest the catalog (or OTA manifest) pins for this model, when it pins one.
+    pub expected_sha256: Option<String>,
+    /// Digest computed from the file on disk; `None` for `Missing`, `Unpinned`, or an
+    /// unreadable file.
+    pub actual_sha256: Option<String>,
+    pub bytes_on_disk: u64,
+}
+
 /// Returns the verified default lightweight, commercial-safe (MIT / Apache-2.0) model
 /// plugged into each TinyCut local AI task.
 pub fn default_lightweight_models() -> Vec<DefaultModelSpec> {

@@ -4,8 +4,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tinycut_core_domain::{
-    DefaultModelSpec, DomainError, DomainResult, ModelInstallStatus, ModelManifest, ModelType,
-    default_lightweight_models, default_model_manifest, default_model_spec,
+    DefaultModelSpec, DomainError, DomainResult, ModelIntegrityReport, ModelIntegrityState,
+    ModelInstallStatus, ModelManifest, ModelType, default_lightweight_models,
+    default_model_manifest, default_model_spec,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -34,6 +35,24 @@ fn is_safe_download_url(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` when an already-installed model file must be replaced by a fresh download:
+/// the file exists but its SHA-256 differs from `expected_sha256` (a truncated download, a
+/// half-copied cache folder, or bit-rot), or it cannot be read/hashed at all.
+///
+/// An empty `expected_sha256` means the catalog pins no digest, so there is nothing to check
+/// and the file is trusted; `path` pointing at nothing is likewise not stale here (callers use
+/// [`ModelManager::resolve_if_installed`] for that).
+fn installed_file_is_stale(path: &Path, expected_sha256: &str) -> bool {
+    let expected = expected_sha256.trim();
+    if expected.is_empty() || !path.exists() {
+        return false;
+    }
+    match sha256_file_hex(path) {
+        Ok(actual) => !actual.eq_ignore_ascii_case(expected),
+        Err(_) => true,
+    }
+}
+
 fn sha256_file_hex(path: &Path) -> DomainResult<String> {
     let mut file = std::fs::File::open(path).map_err(|e| {
         DomainError::Storage(format!("failed to open {} for sha256 check: {e}", path.display()))
@@ -51,6 +70,10 @@ fn sha256_file_hex(path: &Path) -> DomainResult<String> {
     }
     Ok(format!("{:x}", hasher.finalize()))
 }
+
+/// Files smaller than this are treated as "not installed" everywhere in the hub, so an
+/// integrity sweep uses the same floor rather than reporting a stub file as `Verified`.
+const INSTALLED_MIN_BYTES: u64 = 1024;
 
 /// Returns the process-wide shared ONNX Runtime [`ort::environment::Environment`].
 ///
@@ -144,11 +167,107 @@ impl ModelManager {
     pub fn resolve_if_installed(&self, task: ModelType) -> Option<PathBuf> {
         let path = self.model_path(task)?;
         let meta = std::fs::metadata(&path).ok()?;
-        if meta.is_file() && meta.len() >= 1024 {
+        if meta.is_file() && meta.len() >= INSTALLED_MIN_BYTES {
             Some(path)
         } else {
             None
         }
+    }
+
+    /// Hash-checks one catalogued model file on disk against the digest pinned in `spec`.
+    ///
+    /// Blocking (it streams the whole file), so long-running callers should hop off the
+    /// async executor. Never fails: an unreadable file is reported as [`ModelIntegrityState::Corrupted`]
+    /// with `actual_sha256: None`.
+    pub fn integrity_for_spec(&self, spec: &DefaultModelSpec) -> ModelIntegrityReport {
+        let path = self.models_dir.join(&spec.filename);
+        let expected = spec.sha256.trim().to_string();
+        let on_disk = std::fs::metadata(&path)
+            .ok()
+            .filter(|m| m.is_file() && m.len() >= INSTALLED_MIN_BYTES);
+        let Some(meta) = on_disk else {
+            return ModelIntegrityReport {
+                task: spec.task,
+                display_name: spec.display_name.clone(),
+                state: ModelIntegrityState::Missing,
+                expected_sha256: None,
+                actual_sha256: None,
+                bytes_on_disk: 0,
+            };
+        };
+        if expected.is_empty() {
+            return ModelIntegrityReport {
+                task: spec.task,
+                display_name: spec.display_name.clone(),
+                state: ModelIntegrityState::Unpinned,
+                expected_sha256: None,
+                actual_sha256: None,
+                bytes_on_disk: meta.len(),
+            };
+        }
+        let (state, actual) = match sha256_file_hex(&path) {
+            Ok(actual) if actual.eq_ignore_ascii_case(&expected) => {
+                (ModelIntegrityState::Verified, Some(actual))
+            }
+            Ok(actual) => {
+                tracing::warn!(
+                    model_id = %spec.id,
+                    path = %path.display(),
+                    expected = %expected,
+                    actual = %actual,
+                    "installed model digest does not match the pinned digest"
+                );
+                (ModelIntegrityState::Corrupted, Some(actual))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    model_id = %spec.id,
+                    path = %path.display(),
+                    "could not hash installed model: {e}"
+                );
+                (ModelIntegrityState::Corrupted, None)
+            }
+        };
+        ModelIntegrityReport {
+            task: spec.task,
+            display_name: spec.display_name.clone(),
+            state,
+            expected_sha256: Some(expected),
+            actual_sha256: actual,
+            bytes_on_disk: meta.len(),
+        }
+    }
+
+    /// Integrity report for the model plugged into `task`.
+    pub fn integrity_for(&self, task: ModelType) -> DomainResult<ModelIntegrityReport> {
+        let spec = self
+            .effective_specs()
+            .into_iter()
+            .find(|s| s.task == task)
+            .ok_or_else(|| {
+                DomainError::Storage(format!("no model spec registered for {task:?}"))
+            })?;
+        Ok(self.integrity_for_spec(&spec))
+    }
+
+    /// The specs the download paths would actually honour: the built-in catalog, with any cached
+    /// OTA manifest's overrides applied. Checking a file against the built-in digest alone would
+    /// flag a cache the downloader considers current (or the reverse) once a manifest is cached.
+    fn effective_specs(&self) -> Vec<DefaultModelSpec> {
+        match self.load_cached_manifest() {
+            Some(manifest) => Self::merge_manifest_specs(&manifest),
+            None => default_lightweight_models(),
+        }
+    }
+
+    /// Runs an integrity sweep over every cached weights file, one report per catalogued task.
+    /// Blocking: hashing every model costs a full disk read, so long-running callers should hop
+    /// off the async executor.
+    pub fn verify_all(&self) -> Vec<ModelIntegrityReport> {
+        self.effective_specs()
+            .iter()
+            .map(|spec| self.integrity_for_spec(spec))
+            .collect()
     }
 
     /// Returns the installation status of every default lightweight model in the catalog.
@@ -166,7 +285,7 @@ impl ModelManager {
     fn status_for_spec(&self, spec: DefaultModelSpec) -> ModelInstallStatus {
         let path = self.models_dir.join(&spec.filename);
         match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() >= 1024 => ModelInstallStatus {
+            Ok(meta) if meta.is_file() && meta.len() >= INSTALLED_MIN_BYTES => ModelInstallStatus {
                 spec,
                 installed: true,
                 local_path: Some(path.display().to_string()),
@@ -367,12 +486,14 @@ impl ModelManager {
     where
         F: FnMut(u64, u64),
     {
-        if let Some(existing) = self.resolve_if_installed(task) {
-            return Ok(existing);
-        }
         let spec = default_model_spec(task).ok_or_else(|| {
             DomainError::Storage(format!("no default lightweight model registered for {task:?}"))
         })?;
+        if let Some(existing) = self.resolve_if_installed(task)
+            && !installed_file_is_stale(&existing, &spec.sha256)
+        {
+            return Ok(existing);
+        }
         self.download_spec_with_progress(&spec, on_progress).await
     }
 
@@ -645,6 +766,221 @@ mod tests {
         mgr.delete_model(ModelType::FaceDetector).unwrap();
         assert!(mgr.resolve_if_installed(ModelType::FaceDetector).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinycut_hub_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_model_file(dir: &Path, spec: &DefaultModelSpec, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(&spec.filename);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn integrity_sweep_reports_missing_verified_corrupt_and_unpinned() {
+        let dir = temp_dir("integrity");
+        let mgr = ModelManager::with_dir(&dir);
+        let spec = default_model_spec(ModelType::FaceDetector).unwrap();
+
+        // Nothing on disk yet.
+        let report = mgr.integrity_for(ModelType::FaceDetector).unwrap();
+        assert_eq!(report.state, ModelIntegrityState::Missing);
+        assert_eq!(report.bytes_on_disk, 0);
+        assert!(report.actual_sha256.is_none());
+
+        // A file whose digest matches the pinned one is verified.
+        let payload = vec![0x5A_u8; 4096];
+        let matching = spec.clone();
+        let matching_sha = format!("{:x}", Sha256::digest(&payload));
+        let mut pinned = matching.clone();
+        pinned.sha256 = matching_sha.clone();
+        write_model_file(&dir, &pinned, &payload);
+        let report = mgr.integrity_for_spec(&pinned);
+        assert_eq!(report.state, ModelIntegrityState::Verified);
+        assert_eq!(report.actual_sha256.as_deref(), Some(matching_sha.as_str()));
+        assert_eq!(report.bytes_on_disk, payload.len() as u64);
+
+        // A truncated / bit-rotted file with the same name is corrupt, and the report carries
+        // both digests so the user can see the cache really diverged from the catalog.
+        let mut drifted = matching.clone();
+        drifted.sha256 = "0".repeat(64);
+        write_model_file(&dir, &drifted, &payload);
+        let report = mgr.integrity_for_spec(&drifted);
+        assert_eq!(report.state, ModelIntegrityState::Corrupted);
+        assert_eq!(report.expected_sha256.as_deref(), Some("0000000000000000000000000000000000000000000000000000000000000000"));
+        assert_eq!(
+            report.actual_sha256.as_deref(),
+            Some(format!("{:x}", Sha256::digest(&payload)).as_str())
+        );
+
+        // A catalog entry with no pinned digest cannot be checked, and says so.
+        let mut unpinned = matching.clone();
+        unpinned.sha256 = "   ".into();
+        let report = mgr.integrity_for_spec(&unpinned);
+        assert_eq!(report.state, ModelIntegrityState::Unpinned);
+        assert!(report.expected_sha256.is_none());
+        assert_eq!(report.bytes_on_disk, payload.len() as u64);
+
+        // Stub files below the "installed" floor still count as missing, not verified.
+        let mut tiny_spec = spec.clone();
+        tiny_spec.sha256 = format!("{:x}", Sha256::digest([1u8, 2, 3]));
+        write_model_file(&dir, &tiny_spec, &[1u8, 2, 3]);
+        assert_eq!(
+            mgr.integrity_for_spec(&tiny_spec).state,
+            ModelIntegrityState::Missing
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_all_covers_every_catalogued_model_exactly_once() {
+        let dir = temp_dir("verify_all");
+        let mgr = ModelManager::with_dir(&dir);
+        let reports = mgr.verify_all();
+        assert_eq!(reports.len(), ModelType::ALL_DOWNLOADABLE.len());
+        assert!(reports
+            .iter()
+            .all(|r| r.state == ModelIntegrityState::Missing));
+
+        // Corrupting one cached file flags only that row.
+        let corrupt_spec = default_model_spec(ModelType::Vad).unwrap();
+        write_model_file(&dir, &corrupt_spec, &vec![9u8; 2048]);
+        let reports = mgr.verify_all();
+        let corrupt = reports
+            .iter()
+            .find(|r| r.task == ModelType::Vad)
+            .expect("VAD report");
+        assert_eq!(corrupt.state, ModelIntegrityState::Corrupted);
+        assert_eq!(corrupt.display_name, corrupt_spec.display_name);
+        assert_eq!(
+            reports
+                .iter()
+                .filter(|r| r.state == ModelIntegrityState::Corrupted)
+                .count(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_install_check_only_flags_digest_mismatches() {
+        let dir = temp_dir("stale");
+        let payload = b"silero-vad-like weights".to_vec();
+        let path = write_model_file(&dir, &empty_spec("silero_vad.onnx"), &payload);
+        let digest = format!("{:x}", Sha256::digest(&payload));
+
+        assert!(
+            !installed_file_is_stale(&path, ""),
+            "an unpinned catalog entry must never force a re-download"
+        );
+        assert!(
+            !installed_file_is_stale(&path, &format!("  {}  ", digest.to_uppercase())),
+            "a matching digest (any case / padded) must be trusted"
+        );
+        assert!(
+            installed_file_is_stale(&path, &"f".repeat(64)),
+            "a truncated or bit-rotted file must be re-downloaded"
+        );
+        assert!(
+            !installed_file_is_stale(&dir.join("absent.onnx"), &digest),
+            "a missing file is handled by resolve_if_installed, not the stale check"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sweep has to judge a cached file by the digest the *downloader* would honour: the
+    /// built-in pin, or the cached OTA manifest's override once one exists.
+    #[test]
+    fn integrity_sweep_follows_cached_manifest_pins() {
+        use tinycut_core_domain::{DeviceTier, ModelArtifact};
+
+        let dir = temp_dir("manifest_pins");
+        let mgr = ModelManager::with_dir(&dir);
+        let payload = vec![0x7E_u8; 4096];
+        write_model_file(&dir, &default_model_spec(ModelType::FaceDetector).unwrap(), &payload);
+
+        // No cached manifest: the built-in catalog decides.
+        let builtin_state = mgr.integrity_for(ModelType::FaceDetector).unwrap().state;
+
+        // A cached manifest pinning the bytes actually on disk makes the same file verified.
+        let manifest = ModelManifest {
+            generated_at_unix: 1_700_000_900,
+            models: vec![ModelArtifact {
+                model_type: ModelType::FaceDetector,
+                tier: DeviceTier::Mobile,
+                version: "yunet-2026ota".into(),
+                download_url: "https://example.com/weights/yunet.onnx".into(),
+                sha256: format!("{:x}", Sha256::digest(&payload)),
+                size_bytes: payload.len() as u64,
+            }],
+        };
+        std::fs::write(
+            mgr.cached_manifest_path(),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            mgr.verify_all()
+                .iter()
+                .find(|r| r.task == ModelType::FaceDetector)
+                .expect("FaceDetector report")
+                .state,
+            ModelIntegrityState::Verified,
+            "the sweep must agree with the digest the downloader honours"
+        );
+
+        // ...and a manifest pinning different bytes flips it back to corrupt.
+        let mut drifted = manifest.clone();
+        drifted.models[0].sha256 = "0".repeat(64);
+        std::fs::write(
+            mgr.cached_manifest_path(),
+            serde_json::to_vec(&drifted).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            mgr.verify_all()
+                .iter()
+                .find(|r| r.task == ModelType::FaceDetector)
+                .expect("FaceDetector report")
+                .state,
+            ModelIntegrityState::Corrupted
+        );
+
+        // Sanity: the built-in verdict was not already `Verified` by accident.
+        assert_ne!(builtin_state, ModelIntegrityState::Verified);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn empty_spec(filename: &str) -> DefaultModelSpec {
+        use tinycut_core_domain::DeviceTier;
+        DefaultModelSpec {
+            task: ModelType::Vad,
+            id: "test".into(),
+            display_name: "Test".into(),
+            task_label: "Test".into(),
+            filename: filename.into(),
+            runtime: "ort (ONNX)".into(),
+            license: "MIT".into(),
+            download_url: "https://example.invalid/model.onnx".into(),
+            sha256: String::new(),
+            size_bytes: 0,
+            tier: DeviceTier::Mobile,
+        }
     }
 
     #[test]

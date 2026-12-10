@@ -8,6 +8,7 @@ import type {
   GlossaryEntry,
   LabelCorrectionFeedback,
   MediaRef,
+  ModelIntegrityReport,
   ModelInstallStatus,
   NormalizedBox,
   Project,
@@ -383,6 +384,10 @@ export function createStudioState() {
       bytes_on_disk: 0,
     }))
   );
+  // Digest sweep results, keyed by task. Empty until the user runs "Verify integrity".
+  const [modelIntegrity, setModelIntegrity] = createSignal<
+    Record<string, ModelIntegrityReport>
+  >({});
 
   // Status, Jobs, Progress & Toasts
   const [seekNonce, setSeekNonce] = createSignal<number>(0);
@@ -2075,6 +2080,8 @@ export function createStudioState() {
     // Local Lightweight Models
     models,
     setModels,
+    modelIntegrity,
+    setModelIntegrity,
 
     // Status, Jobs, Progress & Toasts
     busyJob,

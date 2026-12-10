@@ -54,6 +54,9 @@ import {
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
   resolveTelemetryErasureNotice,
+  resolveModelIntegrityBadge,
+  resolveModelIntegrityNotice,
+  summarizeModelIntegrity,
   isCueTooShort,
   resolveTooShortSubtitleDurations,
   RECOMMENDED_MIN_CUE_DURATION_MS,
@@ -84,6 +87,7 @@ import {
   stripFillersText,
 } from "../src/domainExt.ts";
 import type {
+  ModelIntegrityLike,
   RedactionTrack,
   TelemetryErasureReceipt,
   Transcript,
@@ -3657,4 +3661,127 @@ test("resolveTelemetryErasureNotice separates a confirmed server erasure from an
     failed.message,
     /could not confirm server-side erasure .* local data is already gone/
   );
+});
+
+// ============================================================================
+// Local model cache integrity (Settings → Models digest sweep)
+// ============================================================================
+
+function integrityReport(
+  overrides: Partial<ModelIntegrityLike> & { task: string; state: string }
+): ModelIntegrityLike {
+  return {
+    display_name: `${overrides.task} weights`,
+    expected_sha256: "a".repeat(64),
+    actual_sha256: "a".repeat(64),
+    bytes_on_disk: 2048,
+    ...overrides,
+  };
+}
+
+test("summarizeModelIntegrity tallies every verdict without dropping rows", () => {
+  const summary = summarizeModelIntegrity([
+    integrityReport({ task: "asr", state: "verified" }),
+    integrityReport({ task: "vad", state: "verified" }),
+    integrityReport({
+      task: "face_detector",
+      state: "corrupted",
+      actual_sha256: "b".repeat(64),
+    }),
+    integrityReport({
+      task: "face_embedder",
+      state: "corrupted",
+      actual_sha256: "c".repeat(64),
+    }),
+    integrityReport({ task: "plate_detector", state: "unpinned", expected_sha256: null }),
+    integrityReport({ task: "screen_ocr_det", state: "missing", actual_sha256: null }),
+  ]);
+
+  assert.deepEqual(summary, {
+    verified: 2,
+    corrupted: 2,
+    unpinned: 1,
+    missing: 1,
+    corruptedTasks: ["face_detector", "face_embedder"],
+  });
+});
+
+test("summarizeModelIntegrity treats an unknown verdict as corrupt, never as healthy", () => {
+  // A newer host can add a verdict this build has never seen; assuming it is fine would
+  // render a cache we cannot vouch for as verified.
+  const summary = summarizeModelIntegrity([
+    integrityReport({ task: "asr", state: "quarantined" }),
+  ]);
+
+  assert.equal(summary.corrupted, 1);
+  assert.equal(summary.verified, 0);
+  assert.deepEqual(summary.corruptedTasks, ["asr"]);
+});
+
+test("summarizeModelIntegrity on an empty cache reports nothing to check", () => {
+  assert.deepEqual(summarizeModelIntegrity([]), {
+    verified: 0,
+    corrupted: 0,
+    unpinned: 0,
+    missing: 0,
+    corruptedTasks: [],
+  });
+});
+
+test("resolveModelIntegrityBadge shows a verdict only for cached models", () => {
+  assert.equal(resolveModelIntegrityBadge(null), null);
+  // Nothing on disk: there is no digest to have verified, so no chip is drawn.
+  assert.equal(
+    resolveModelIntegrityBadge(
+      integrityReport({ task: "asr", state: "missing", actual_sha256: null })
+    ),
+    null
+  );
+
+  const verified = resolveModelIntegrityBadge(
+    integrityReport({ task: "asr", state: "verified" })
+  );
+  assert.equal(verified?.tone, "ok");
+  assert.equal(verified?.label, "Digest OK");
+
+  const corrupted = resolveModelIntegrityBadge(
+    integrityReport({ task: "asr", state: "corrupted", actual_sha256: "f".repeat(64) })
+  );
+  assert.equal(corrupted?.tone, "danger");
+  assert.equal(corrupted?.label, "Corrupt");
+  // The chip has to name both digests, otherwise "Corrupt" is not actionable.
+  assert.match(corrupted?.detail ?? "", /^Cache holds f{12}…/);
+  assert.match(corrupted?.detail ?? "", /a{12}…/);
+
+  const unpinned = resolveModelIntegrityBadge(
+    integrityReport({ task: "text_fixer", state: "unpinned", expected_sha256: "" })
+  );
+  assert.equal(unpinned?.tone, "muted");
+  assert.match(unpinned?.detail ?? "", /pins no digest/);
+});
+
+test("resolveModelIntegrityNotice never reports a corrupt cache as clean", () => {
+  const clean = resolveModelIntegrityNotice(
+    summarizeModelIntegrity([integrityReport({ task: "asr", state: "verified" })])
+  );
+  assert.equal(clean.tone, "success");
+  assert.match(clean.message, /^The 1 cached model matches its pinned SHA-256 digest\.$/);
+
+  const corrupt = resolveModelIntegrityNotice(
+    summarizeModelIntegrity([
+      integrityReport({ task: "asr", state: "verified" }),
+      integrityReport({
+        task: "face_detector",
+        state: "corrupted",
+        actual_sha256: "b".repeat(64),
+      }),
+    ])
+  );
+  assert.equal(corrupt.tone, "warning");
+  assert.match(corrupt.message, /^1 cached model failed its SHA-256 check/);
+  assert.match(corrupt.message, /press Repair to re-download it\.$/);
+
+  const nothingCached = resolveModelIntegrityNotice(summarizeModelIntegrity([]));
+  assert.equal(nothingCached.tone, "info");
+  assert.match(nothingCached.message, /No cached models to check yet/);
 });

@@ -22,6 +22,11 @@ import {
 } from "../settings";
 import { useStudio } from "../state";
 import {
+  resolveModelIntegrityBadge,
+  resolveModelIntegrityNotice,
+  summarizeModelIntegrity,
+} from "../domainExt";
+import {
   IconArrowLeft,
   IconClose,
   IconCpu,
@@ -242,6 +247,50 @@ export const SettingsPage: Component = () => {
       .filter((m) => m.installed)
       .reduce((acc, m) => acc + (m.bytes_on_disk || m.spec.size_bytes), 0)
   );
+  const integritySummary = createMemo(() =>
+    summarizeModelIntegrity(Object.values(state.modelIntegrity()))
+  );
+  const corruptModelCount = createMemo(() => integritySummary().corrupted);
+
+  /**
+   * Hash-checks every cached weights file against the digest its catalog entry pins, so a
+   * download cut short by a full disk (or a bit-rotted cache) shows up here instead of later
+   * as an opaque model-load failure.
+   */
+  async function onVerifyIntegrity(): Promise<void> {
+    state.setBusyJob("Verifying model digests");
+    try {
+      if (!isTauriRuntime()) {
+        state.notify(
+          "info",
+          "Preview build: model digest verification needs the desktop app"
+        );
+        return;
+      }
+      const reports = await commands.verifyModelIntegrity();
+      const keyed: Record<string, (typeof reports)[number]> = {};
+      for (const report of reports) {
+        keyed[report.task] = report;
+      }
+      state.setModelIntegrity(keyed);
+      const notice = resolveModelIntegrityNotice(summarizeModelIntegrity(reports));
+      state.notify(notice.tone, notice.message);
+    } catch (e) {
+      state.notify("error", `Model integrity check failed: ${String(e)}`);
+    } finally {
+      state.clearBusyJob();
+    }
+  }
+
+  /** Drops one row's verdict so a stale chip never outlives the file it described. */
+  function forgetIntegrityFor(task: string): void {
+    state.setModelIntegrity((prev) => {
+      if (!(task in prev)) return prev;
+      const next = { ...prev };
+      delete next[task];
+      return next;
+    });
+  }
 
   async function onDownloadAll(): Promise<void> {
     state.setBusyJob("Downloading default models");
@@ -273,6 +322,9 @@ export const SettingsPage: Component = () => {
       if (isTauriRuntime()) {
         const updated = await commands.downloadModel(task);
         state.setModels(updated);
+        // The re-downloaded bytes were never covered by the previous sweep, so retire its
+        // verdict for this row instead of leaving a stale chip next to fresh weights.
+        forgetIntegrityFor(task);
         state.notify("success", `Downloaded ${name}`);
       } else {
         state.setModels((prev) =>
@@ -296,6 +348,7 @@ export const SettingsPage: Component = () => {
       if (isTauriRuntime()) {
         const updated = await commands.deleteModel(task);
         state.setModels(updated);
+        forgetIntegrityFor(task);
         state.notify("info", `Removed ${name} from local cache`);
       } else {
         state.setModels((prev) =>
@@ -1975,7 +2028,20 @@ export const SettingsPage: Component = () => {
                     <span class="tc-group__sub tc-mono">
                       {installedModelsCount()}/{state.models().length} ready ·{" "}
                       {formatBytes(installedDiskBytes())}
+                      <Show when={corruptModelCount() > 0}>
+                        {` · ${corruptModelCount()} corrupt`}
+                      </Show>
                     </span>
+                    <button
+                      class="tc-btn tc-btn--ghost tc-btn--sm"
+                      disabled={busy()}
+                      title="Hash every cached model file and compare it with the digest its catalog entry pins"
+                      onClick={() => void onVerifyIntegrity()}
+                    >
+                      {busy() && state.busyJob()?.startsWith("Verifying")
+                        ? "Verifying…"
+                        : "Verify integrity"}
+                    </button>
                     <Show when={installedModelsCount() < state.models().length}>
                       <button
                         class="tc-btn tc-btn--sm"
@@ -2007,7 +2073,15 @@ export const SettingsPage: Component = () => {
                   />
 
                   <For each={state.models()}>
-                    {(model) => (
+                    {(model) => {
+                      // Digest verdict for this row, recomputed when the sweep signal moves.
+                      const report = () => state.modelIntegrity()[model.spec.task];
+                      const badge = () =>
+                        model.installed
+                          ? resolveModelIntegrityBadge(report())
+                          : null;
+                      const isCorrupt = () => report()?.state === "corrupted";
+                      return (
                       <Show
                         when={matchesQuery(
                           model.spec.task_label,
@@ -2020,6 +2094,16 @@ export const SettingsPage: Component = () => {
                           <div class="tc-settings-row__info">
                             <div class="tc-form-row__label">
                               {model.spec.task_label}
+                              <Show when={badge()}>
+                                {(b) => (
+                                  <span
+                                    class={`tc-integrity-chip tc-integrity-chip--${b().tone}`}
+                                    title={b().detail}
+                                  >
+                                    {b().label}
+                                  </span>
+                                )}
+                              </Show>
                             </div>
                             <div class="tc-form-row__sub tc-mono">
                               {model.spec.display_name} ·{" "}
@@ -2048,22 +2132,42 @@ export const SettingsPage: Component = () => {
                               </button>
                             }
                           >
-                            <button
-                              class="tc-btn tc-btn--ghost tc-btn--sm"
-                              disabled={busy()}
-                              onClick={() =>
-                                void onDeleteOne(
-                                  model.spec.task,
-                                  model.spec.display_name
-                                )
+                            <Show
+                              when={isCorrupt()}
+                              fallback={
+                                <button
+                                  class="tc-btn tc-btn--ghost tc-btn--sm"
+                                  disabled={busy()}
+                                  onClick={() =>
+                                    void onDeleteOne(
+                                      model.spec.task,
+                                      model.spec.display_name
+                                    )
+                                  }
+                                >
+                                  Remove
+                                </button>
                               }
                             >
-                              Remove
-                            </button>
+                              <button
+                                class="tc-btn tc-btn--sm"
+                                disabled={busy()}
+                                title="Re-download this model and verify its SHA-256 digest"
+                                onClick={() =>
+                                  void onDownloadOne(
+                                    model.spec.task,
+                                    model.spec.display_name
+                                  )
+                                }
+                              >
+                                Repair
+                              </button>
+                            </Show>
                           </Show>
                         </div>
                       </Show>
-                    )}
+                      );
+                    }}
                   </For>
                 </div>
               </div>

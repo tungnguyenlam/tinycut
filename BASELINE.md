@@ -50,7 +50,7 @@
 tinycut/
 ├── crates/
 │   ├── core-domain/       # Shared structs (optional specta derives), InferenceBackend trait, & v1 wire protocol
-│   ├── model-hub/         # Default MIT/Apache-2.0 lightweight model downloader & SHA-256 verifier
+│   ├── model-hub/         # Default MIT/Apache-2.0 lightweight model downloader, SHA-256 verifier & local cache integrity sweep
 │   ├── media-engine/      # Streaming frame decode/encode, self-pruning preview proxy cache, waveform peaks, smart proxy builder
 │   ├── ai-audio/          # whisper-rs (GGML ASR) + Silero-VAD (ort ONNX) + extensible SubtitleFixer trait
 │   ├── vision-shield/     # Streaming ONNX Runtime (ort) detectors + PP-OCR + ByteTrack/Kalman tracker
@@ -120,7 +120,7 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 ## 6. Client Roadmap
 
 - **v0.1 — Desktop MVP (macOS, Windows, Linux):** English-first local subtitles + Personal Glossary + 1-click Privacy Shield (Plates + Faces + Creator Whitelist) + streaming media/GPU burn-in + Tauri v2 / SolidJS TypeScript (`tauri-specta`) Studio UI.
-- **v0.2 — Cloud Boost Client & OTA Model Manifests:** Wire `CloudBoostBackend` HTTP/SSE transport, Smart Proxy Offloading, and signed manifest model updates against the `v1` protocol.
+- **v0.2 — Cloud Boost Client & OTA Model Manifests:** Wire `CloudBoostBackend` HTTP/SSE transport, Smart Proxy Offloading, and signed manifest model updates against the `v1` protocol. A cached weights file is only reused when its SHA-256 still matches the digest the catalog/manifest pins — a download cut short or a bit-rotted cache is re-fetched instead of failing later as an opaque model-load error — and Studio's model sheet can sweep the whole cache on demand (`verify_model_integrity`), labelling each row *Digest OK / Corrupt / Unpinned* with one-click **Repair**.
 - **v0.3 — Mobile Expansion (iOS, iPadOS, Android):** Thin native SwiftUI & Jetpack Compose shells over the Rust core (`UniFFI`), native AVFoundation / MediaExtractor bindings, and strict single-model-in-RAM swapping.
 - **v0.4 — Pro Integrations:** Screen-Recording PII detector (`PP-OCRv4` + NER/Regex), Spoken PII Auto-Beep, and non-destructive transparent alpha-mask / keyframed XML export for FCP, Premiere, and DaVinci Resolve.
 
