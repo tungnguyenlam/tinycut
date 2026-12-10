@@ -286,8 +286,98 @@ test("timeline subtitle lane offers a discoverable double-click insert affordanc
   );
   assert.match(
     timelineSrc,
-    /title="Double-click an empty spot to add a subtitle line here"/,
+    /title="Double-click an empty spot to add a subtitle line here/,
     "subtitle lane must document the double-click gesture",
+  );
+});
+
+test("timeline subtitle clips expose draggable in / out point handles", () => {
+  // Regression guard: the only way to set a cue's exact in / out point used to
+  // be scrubbing the playhead and pressing `[` / `]`, which is unusable on a
+  // dense transcript. Clips now carry edge handles that resize the cue the
+  // pointer is already on, clamped by the shared pure helper.
+  const handle = rules.find((rule) => rule.selector === ".tc-tl-sub-handle");
+  assert.ok(handle, "missing .tc-tl-sub-handle rule");
+  assert.equal(
+    handle.decls.get("cursor"),
+    "ew-resize",
+    "edge handles must read as a horizontal resize",
+  );
+  assert.equal(
+    handle.decls.get("position"),
+    "absolute",
+    "edge handles must not steal layout width from the cue label",
+  );
+  assert.equal(
+    handle.decls.get("touch-action"),
+    "none",
+    "a touch drag on a handle must not scroll the timeline instead of resizing",
+  );
+  const handleWidth = Number.parseFloat(handle.decls.get("width") ?? "0");
+  assert.ok(
+    handleWidth >= 6,
+    `edge handles need a real grab target, got ${handle.decls.get("width")}`,
+  );
+
+  // Both edges are wired, through the shared helper, not a local copy of the
+  // clamping maths.
+  assert.match(
+    timelineSrc,
+    /beginSubClipEdgeDrag\(e, seg\.id, "in"\)/,
+    "subtitle clips must arm an in-point drag",
+  );
+  assert.match(
+    timelineSrc,
+    /beginSubClipEdgeDrag\(e, seg\.id, "out"\)/,
+    "subtitle clips must arm an out-point drag",
+  );
+  assert.match(
+    timelineSrc,
+    /resizeSubtitleClipEdge\(\{[\s\S]*?segment: drag\.origSeg,[\s\S]*?prevEndMs,[\s\S]*?nextStartMs,/, 
+    "clip-edge resize must go through the shared helper with both neighbour bounds",
+  );
+  assert.match(
+    timelineSrc,
+    /subtitleClipNeighbors\(/,
+    "clip-edge resize must clamp against the adjacent cues",
+  );
+
+  // A resize is one undo step with a name, and the toast says where the edge
+  // landed plus why it stopped when it could not follow the pointer.
+  assert.match(
+    timelineSrc,
+    /state\.pushUndo\(\s*drag\.edge === "in" \? "Resize subtitle in-point" : "Resize subtitle out-point"\s*\)/,
+    "a clip-edge resize must be one named undo step",
+  );
+  assert.match(
+    timelineSrc,
+    /Set subtitle \$\{edgeLabel\}-point to \$\{formatSegTime\(edgeMs\)\}/,
+    "the clip-edge toast must report the new edge time",
+  );
+  for (const note of [
+    "start of the timeline",
+    "end of the media",
+    "neighbouring line",
+    "minimum cue length",
+  ]) {
+    assert.match(
+      timelineSrc,
+      new RegExp(note.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+      `the clip-edge toast must explain why the edge stopped: ${note}`,
+    );
+  }
+
+  // The clip's own gesture hints and the lane tooltip have to teach the new
+  // handles, otherwise they stay invisible on a 16px-wide cue.
+  assert.match(
+    timelineSrc,
+    /drag the edges to trim/,
+    "the clip tooltip and label must mention the edge handles",
+  );
+  assert.match(
+    timelineSrc,
+    /drag its edges to set the in \/ out point/,
+    "the subtitle lane tooltip must mention the edge handles",
   );
 });
 

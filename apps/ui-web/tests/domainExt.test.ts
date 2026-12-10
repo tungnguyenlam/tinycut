@@ -54,6 +54,8 @@ import {
   resolveCmdCopyShortcut,
   resolveEscapeStep,
   resizeSegmentToReadingSpeed,
+  resizeSubtitleClipEdge,
+  subtitleClipNeighbors,
   resolveLineTooLong,
   renderExportLocal,
   resolveExportPreviewWindow,
@@ -2885,6 +2887,222 @@ test("trimTranscriptSegmentEdge trims subtitle in/out points to the playhead", (
   // The source segment is never mutated.
   assert.equal(seg.start_ms, 5_000);
   assert.equal(seg.end_ms, 7_000);
+});
+
+test("resizeSubtitleClipEdge drags a cue's in / out point without crossing its neighbours", () => {
+  const seg = {
+    id: "s1",
+    start_ms: 5_000,
+    end_ms: 7_000,
+    raw_asr: "hello world",
+    llm_draft: null,
+    text: "hello world",
+    speaker: "Host",
+    words: [
+      { word: "hello", start_ms: 5_000, end_ms: 5_800, confidence: 0.9 },
+      { word: "world", start_ms: 6_000, end_ms: 7_000, confidence: 0.8 },
+    ],
+  };
+
+  // Pulling the in-point left lengthens the cue from the front; the out-point
+  // and the trailing word stay put.
+  const growIn = resizeSubtitleClipEdge({ segment: seg, edge: "in", deltaMs: -1_200 });
+  assert.equal(growIn.changed, true);
+  assert.equal(growIn.clamp, null);
+  assert.equal(growIn.appliedDeltaMs, -1_200);
+  assert.equal(growIn.segment.start_ms, 3_800);
+  assert.equal(growIn.segment.end_ms, 7_000);
+
+  // Pushing the in-point right shortens it, and the word timings clamp inside
+  // the new window instead of reporting a word before the cue's own start.
+  const shrinkIn = resizeSubtitleClipEdge({ segment: seg, edge: "in", deltaMs: 600 });
+  assert.equal(shrinkIn.segment.start_ms, 5_600);
+  assert.equal(shrinkIn.segment.end_ms, 7_000);
+  assert.deepEqual(
+    shrinkIn.segment.words.map((w) => [w.start_ms, w.end_ms]),
+    [
+      [5_600, 5_800],
+      [6_000, 7_000],
+    ]
+  );
+
+  // The out-point mirrors it: dragging right extends the tail, dragging left
+  // cuts the trailing word back inside the cue.
+  const growOut = resizeSubtitleClipEdge({ segment: seg, edge: "out", deltaMs: 900 });
+  assert.equal(growOut.appliedDeltaMs, 900);
+  assert.equal(growOut.segment.end_ms, 7_900);
+  assert.equal(growOut.segment.start_ms, 5_000);
+  const shrinkOut = resizeSubtitleClipEdge({ segment: seg, edge: "out", deltaMs: -500 });
+  assert.equal(shrinkOut.segment.end_ms, 6_500);
+  assert.deepEqual(
+    shrinkOut.segment.words.map((w) => [w.start_ms, w.end_ms]),
+    [
+      [5_000, 5_800],
+      [6_000, 6_500],
+    ]
+  );
+
+  // An out-point may never slide past the next cue's start — two captions must
+  // not stack on the same milliseconds.
+  const blockedOut = resizeSubtitleClipEdge({
+    segment: seg,
+    edge: "out",
+    deltaMs: 5_000,
+    nextStartMs: 7_400,
+  });
+  assert.equal(blockedOut.segment.end_ms, 7_400);
+  assert.equal(blockedOut.appliedDeltaMs, 400);
+  assert.equal(blockedOut.clamp, "neighbor");
+
+  // …nor may an in-point slide past the previous cue's end.
+  const blockedIn = resizeSubtitleClipEdge({
+    segment: seg,
+    edge: "in",
+    deltaMs: -5_000,
+    prevEndMs: 4_600,
+  });
+  assert.equal(blockedIn.segment.start_ms, 4_600);
+  assert.equal(blockedIn.appliedDeltaMs, -400);
+  assert.equal(blockedIn.clamp, "neighbor");
+
+  // The source segment is never mutated by a resize.
+  assert.equal(seg.start_ms, 5_000);
+  assert.equal(seg.end_ms, 7_000);
+  assert.equal(seg.words[0].start_ms, 5_000);
+});
+
+test("resizeSubtitleClipEdge stops at the timeline edges and the minimum cue length", () => {
+  const seg = {
+    id: "s1",
+    start_ms: 5_000,
+    end_ms: 7_000,
+    raw_asr: "hello world",
+    llm_draft: null,
+    text: "hello world",
+    speaker: null,
+    words: [
+      { word: "hello", start_ms: 5_000, end_ms: 5_800, confidence: 0.9 },
+      { word: "world", start_ms: 6_000, end_ms: 7_000, confidence: 0.8 },
+    ],
+  };
+
+  // t=0 is the floor for an in-point, however far the pointer is dragged.
+  const atStart = resizeSubtitleClipEdge({
+    segment: seg,
+    edge: "in",
+    deltaMs: -90_000,
+    minStartMs: 0,
+  });
+  assert.equal(atStart.segment.start_ms, 0);
+  assert.equal(atStart.clamp, "start");
+  assert.equal(atStart.appliedDeltaMs, -5_000);
+
+  // …and the end of the media is the ceiling for an out-point.
+  const atEnd = resizeSubtitleClipEdge({
+    segment: seg,
+    edge: "out",
+    deltaMs: 90_000,
+    maxEndMs: 9_000,
+  });
+  assert.equal(atEnd.segment.end_ms, 9_000);
+  assert.equal(atEnd.clamp, "end");
+  assert.equal(atEnd.appliedDeltaMs, 2_000);
+
+  // Neither edge can collapse the cue below the minimum readable length, even
+  // when the opposite edge is nowhere near it.
+  const collapsedIn = resizeSubtitleClipEdge({
+    segment: seg,
+    edge: "in",
+    deltaMs: 10_000,
+    minDurationMs: 500,
+  });
+  assert.equal(collapsedIn.segment.start_ms, seg.end_ms - 500);
+  assert.equal(collapsedIn.clamp, "min-duration");
+  const collapsedOut = resizeSubtitleClipEdge({
+    segment: seg,
+    edge: "out",
+    deltaMs: -10_000,
+    minDurationMs: 500,
+  });
+  assert.equal(collapsedOut.segment.end_ms, seg.start_ms + 500);
+  assert.equal(collapsedOut.clamp, "min-duration");
+
+  // A neighbour that already sits inside the minimum window wins over that
+  // window: the cue keeps its length instead of overlapping its neighbour.
+  const squeezed = resizeSubtitleClipEdge({
+    segment: seg,
+    edge: "out",
+    deltaMs: -10_000,
+    minDurationMs: 5_000,
+    nextStartMs: seg.start_ms + 200,
+  });
+  assert.equal(squeezed.segment.end_ms, seg.start_ms + 200);
+  assert.equal(squeezed.clamp, "neighbor");
+
+  // An edge already pinned where the pointer asks for it is a no-op that still
+  // hands back a detached copy — no history step, no phantom "changed" toast.
+  const pinned = resizeSubtitleClipEdge({
+    segment: { ...seg, start_ms: 0, end_ms: 2_000 },
+    edge: "in",
+    deltaMs: -500,
+  });
+  assert.equal(pinned.changed, false);
+  assert.equal(pinned.appliedDeltaMs, 0);
+  assert.deepEqual(pinned.segment, { ...seg, start_ms: 0, end_ms: 2_000 });
+  assert.notEqual(pinned.segment.words, seg.words);
+
+  // A click that never became a drag (0 / NaN travel from a zero-width timeline)
+  // resizes nothing.
+  for (const delta of [0, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const still = resizeSubtitleClipEdge({ segment: seg, edge: "out", deltaMs: delta });
+    assert.equal(still.changed, false);
+    assert.equal(still.appliedDeltaMs, 0);
+    assert.equal(still.clamp, null);
+    assert.deepEqual(still.segment, seg);
+  }
+});
+
+test("subtitleClipNeighbors resolves the visually adjacent cues of a resize", () => {
+  const cue = (id: string, start: number, end: number) => ({
+    id,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: "",
+    llm_draft: null,
+    text: id,
+    speaker: null,
+    words: [],
+  });
+
+  // Out-of-order input is sorted first, so a cue retimed past its neighbour
+  // still reports the clip actually drawn next to it.
+  const segments = [cue("b", 4_000, 6_000), cue("a", 1_000, 2_000), cue("c", 8_000, 9_000)];
+  assert.deepEqual(subtitleClipNeighbors(segments, "b"), {
+    prevEndMs: 2_000,
+    nextStartMs: 8_000,
+  });
+
+  // The first and last cues have only one neighbour.
+  assert.deepEqual(subtitleClipNeighbors(segments, "a"), {
+    prevEndMs: null,
+    nextStartMs: 4_000,
+  });
+  assert.deepEqual(subtitleClipNeighbors(segments, "c"), {
+    prevEndMs: 6_000,
+    nextStartMs: null,
+  });
+
+  // A cue that is not in the transcript (deleted mid-drag) has no bounds.
+  assert.deepEqual(subtitleClipNeighbors(segments, "gone"), {
+    prevEndMs: null,
+    nextStartMs: null,
+  });
+
+  // Neighbours never mutate the input order.
+  assert.deepEqual(
+    segments.map((s) => s.id),
+    ["b", "a", "c"]
+  );
 });
 
 test("shiftAllTranscriptTimes shifts every line uniformly and clamps at t=0", () => {

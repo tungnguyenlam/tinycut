@@ -10,6 +10,7 @@ import type {
   TelemetryErasureReceipt,
   Transcript,
   TranscriptSegment,
+  WordTiming,
 } from "./bindings";
 
 function pad2(n: number): string {
@@ -1184,26 +1185,211 @@ export function trimTranscriptSegmentEdge(
   const nextStart = start;
   const nextEnd = Math.max(nextStart + 1, end);
   const changed = nextStart !== seg.start_ms || nextEnd !== seg.end_ms;
-  const clampWord = (v: number): number =>
-    Math.min(nextEnd, Math.max(nextStart, v));
   return {
     segment: changed
       ? {
           ...seg,
           start_ms: nextStart,
           end_ms: nextEnd,
-          words: seg.words.map((w) => {
-            const wStart = clampWord(w.start_ms);
-            return {
-              ...w,
-              start_ms: wStart,
-              end_ms: Math.max(wStart, clampWord(w.end_ms)),
-            };
-          }),
+          words: clampWordsToCueWindow(seg.words, nextStart, nextEnd),
         }
       : { ...seg },
     changed,
     clamped,
+  };
+}
+
+/**
+ * Re-clamps word timestamps into a cue window after an edge move, so a trimmed
+ * cue never reports a word starting before its own in-point (or ending after
+ * its out-point). Shared by the `[` / `]` playhead trim and the timeline's
+ * drag-to-resize handles so both agree on what "inside the cue" means.
+ */
+function clampWordsToCueWindow(
+  words: WordTiming[],
+  startMs: number,
+  endMs: number
+): WordTiming[] {
+  const clampWord = (v: number): number =>
+    Math.min(endMs, Math.max(startMs, v));
+  return words.map((w) => {
+    const wStart = clampWord(w.start_ms);
+    return {
+      ...w,
+      start_ms: wStart,
+      end_ms: Math.max(wStart, clampWord(w.end_ms)),
+    };
+  });
+}
+
+// ============================================================================
+// Subtitle Clip Edge Resize (drag a cue's in / out handle on the timeline)
+// ============================================================================
+
+/** Which edge of a timeline subtitle clip the pointer drags (`in` = start). */
+export type SubtitleClipEdge = "in" | "out";
+
+/**
+ * What stopped a clip-edge drag short of the pointer, so the toast can say why
+ * the cue did not follow the cursor:
+ * - `start` / `end`: the start of the timeline / the end of the media.
+ * - `neighbor`: the adjacent cue's edge (captions never stack on each other).
+ * - `min-duration`: the opposite edge is at the minimum cue length.
+ */
+export type SubtitleClipClamp = "start" | "end" | "neighbor" | "min-duration";
+
+export interface ResizeSubtitleClipInput {
+  /** The cue exactly as it was when the drag began (never mutated). */
+  segment: TranscriptSegment;
+  /** Which edge the pointer is pulling. */
+  edge: SubtitleClipEdge;
+  /** Signed timeline delta (ms) the pointer applied to that edge. */
+  deltaMs: number;
+  /** Timeline start bound (t=0 by default). */
+  minStartMs?: number;
+  /** Timeline end bound — the media duration, so no caption hangs off the end. */
+  maxEndMs?: number;
+  /** Hard cue-length floor; defaults to `MIN_SUBTITLE_TRIM_DURATION_MS`. */
+  minDurationMs?: number;
+  /** Previous cue's end: an in-point may never slide past it. */
+  prevEndMs?: number | null;
+  /** Next cue's start: an out-point may never slide past it. */
+  nextStartMs?: number | null;
+}
+
+export interface ResizeSubtitleClipResult {
+  /** The resized cue (the source segment is never mutated). */
+  segment: TranscriptSegment;
+  /** False when the edge is already pinned where the pointer asked for it. */
+  changed: boolean;
+  /** Signed ms the dragged edge actually moved (negative = earlier). */
+  appliedDeltaMs: number;
+  /** Why the drag stopped short, or null when it landed where asked. */
+  clamp: SubtitleClipClamp | null;
+}
+
+/**
+ * Chronological neighbours of one cue, used to keep a resize from stacking two
+ * captions on top of each other. Sorts by `(start_ms, end_ms)` first, so an
+ * out-of-order or overlapping transcript still yields the visually adjacent
+ * clips rather than the array neighbours.
+ */
+export function subtitleClipNeighbors(
+  segments: TranscriptSegment[],
+  segmentId: string
+): { prevEndMs: number | null; nextStartMs: number | null } {
+  const ordered = [...segments].sort(
+    (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+  );
+  const idx = ordered.findIndex((s) => s.id === segmentId);
+  if (idx < 0) return { prevEndMs: null, nextStartMs: null };
+  return {
+    prevEndMs: idx > 0 ? ordered[idx - 1]?.end_ms ?? null : null,
+    nextStartMs: ordered[idx + 1]?.start_ms ?? null,
+  };
+}
+
+/**
+ * Resizes one edge of a timeline subtitle clip by the dragged delta — the
+ * pointer sibling of the `[` / `]` playhead trim, aimed at the edge the creator
+ * is looking at instead of wherever the playhead happens to be.
+ *
+ * The dragged edge may never cross t=0, the end of the media, the neighbouring
+ * cue's edge, or the opposite edge minus `minDurationMs`; `clamp` reports which
+ * of those stopped it. Word timings are re-clamped inside the new window so
+ * reading-speed, auto-beep, and export logic stay consistent.
+ */
+export function resizeSubtitleClipEdge(
+  input: ResizeSubtitleClipInput
+): ResizeSubtitleClipResult {
+  const seg = input.segment;
+  const minMs = Math.max(
+    1,
+    Math.floor(
+      Number.isFinite(input.minDurationMs)
+        ? (input.minDurationMs as number)
+        : MIN_SUBTITLE_TRIM_DURATION_MS
+    )
+  );
+  const delta = Number.isFinite(input.deltaMs) ? Math.round(input.deltaMs) : 0;
+  const timelineStart = Number.isFinite(input.minStartMs)
+    ? Math.max(0, Math.floor(input.minStartMs as number))
+    : 0;
+  const mediaEnd = Number.isFinite(input.maxEndMs)
+    ? Math.floor(input.maxEndMs as number)
+    : Number.POSITIVE_INFINITY;
+
+  let start = seg.start_ms;
+  let end = seg.end_ms;
+  let clamp: SubtitleClipClamp | null = null;
+
+  if (input.edge === "in") {
+    const neighborEnd = Number.isFinite(input.prevEndMs)
+      ? Math.floor(input.prevEndMs as number)
+      : Number.NEGATIVE_INFINITY;
+    // Never earlier than t=0 nor past the previous cue's end.
+    const floorMs = Math.max(timelineStart, neighborEnd);
+    // Never so late that the cue drops below the minimum readable length.
+    let ceilMs = seg.end_ms - minMs;
+    let neighborBound = false;
+    if (ceilMs < floorMs) {
+      ceilMs = floorMs;
+      neighborBound = true;
+    }
+    const raw = seg.start_ms + delta;
+    start = Math.max(floorMs, Math.min(raw, ceilMs));
+    if (start !== raw) {
+      clamp =
+        raw < floorMs
+          ? floorMs > timelineStart
+            ? "neighbor"
+            : "start"
+          : neighborBound
+            ? "neighbor"
+            : "min-duration";
+    }
+  } else {
+    const neighborStart = Number.isFinite(input.nextStartMs)
+      ? Math.floor(input.nextStartMs as number)
+      : Number.POSITIVE_INFINITY;
+    // Never later than the end of the media nor past the next cue's start.
+    const ceilMs = Math.min(mediaEnd, neighborStart);
+    // Never so early that the cue drops below the minimum readable length.
+    let floorMs = seg.start_ms + minMs;
+    let neighborBound = false;
+    if (floorMs > ceilMs) {
+      floorMs = ceilMs;
+      neighborBound = true;
+    }
+    const raw = seg.end_ms + delta;
+    end = Math.max(floorMs, Math.min(raw, ceilMs));
+    if (end !== raw) {
+      clamp =
+        raw < floorMs
+          ? neighborBound
+            ? "neighbor"
+            : "min-duration"
+          : ceilMs === neighborStart && neighborStart < mediaEnd
+            ? "neighbor"
+            : "end";
+    }
+  }
+
+  const changed = start !== seg.start_ms || end !== seg.end_ms;
+  const appliedDeltaMs =
+    input.edge === "in" ? start - seg.start_ms : end - seg.end_ms;
+  return {
+    segment: changed
+      ? {
+          ...seg,
+          start_ms: start,
+          end_ms: end,
+          words: clampWordsToCueWindow(seg.words, start, end),
+        }
+      : { ...seg, words: seg.words.map((w) => ({ ...w })) },
+    changed,
+    appliedDeltaMs,
+    clamp,
   };
 }
 

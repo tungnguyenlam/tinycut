@@ -19,10 +19,14 @@ import {
   msToFrame,
   REDACTION_CLIP_DRAG_THRESHOLD_PX,
   replaceCutSpan,
+  resizeSubtitleClipEdge,
   resolveSpokenPii,
   resolveTimelineInsertClick,
   resolveZoomReset,
+  subtitleClipNeighbors,
   SUBTITLE_CLIP_DRAG_THRESHOLD_PX,
+  type SubtitleClipClamp,
+  type SubtitleClipEdge,
   TIMELINE_HEADER_WIDTH_PX,
   totalEnabledCutMs,
   trackFrameBounds,
@@ -325,6 +329,25 @@ interface SubClipDragState {
   clamped: boolean;
 }
 
+/** In-flight drag-to-resize of one edge (in / out point) of a subtitle clip. */
+interface SubClipEdgeDragState {
+  pointerId: number;
+  segmentId: string;
+  edge: SubtitleClipEdge;
+  /** Client X where the press landed, so the offset stays absolute. */
+  startClientX: number;
+  /** The cue exactly as it was when the drag began (never re-read mid-drag). */
+  origSeg: TranscriptSegment;
+  /** False until the pointer travels past the click threshold. */
+  active: boolean;
+  /** Set once the first real resize landed, so undo captures the pre-drag state. */
+  undoPushed: boolean;
+  /** Signed ms the dragged edge actually moved. */
+  appliedDeltaMs: number;
+  /** Why the edge stopped short of the pointer, when it stopped at all. */
+  clamp: SubtitleClipClamp | null;
+}
+
 export const Timeline: Component = () => {
   const state = useStudio();
   let sectionEl: HTMLElement | undefined;
@@ -385,6 +408,15 @@ export const Timeline: Component = () => {
     null
   );
   let suppressClipClick = false;
+
+  // Drag-to-resize of a subtitle clip's in / out point: the pointer analogue of
+  // the `[` / `]` playhead trim, aimed at the edge the creator is looking at.
+  // Same click-threshold arming as the retime drag, and pointer capture lives on
+  // the (stable) subtitle lane for the same reason.
+  let subClipEdgeDrag: SubClipEdgeDragState | null = null;
+  const [resizingClipKey, setResizingClipKey] = createSignal<string | null>(
+    null
+  );
 
   // Drag-to-retime of a redaction track bar on the Privacy Shield lanes: the
   // press is armed here and only becomes a drag after
@@ -764,6 +796,170 @@ export const Timeline: Component = () => {
   function cancelSubClipDrag(): void {
     subClipDrag = null;
     setDraggingSegmentId(null);
+  }
+
+  /** Human reason a clip-edge drag stopped short of the pointer. */
+  function subClipClampNote(clamp: SubtitleClipClamp | null): string {
+    switch (clamp) {
+      case "start":
+        return " — stopped at the start of the timeline";
+      case "end":
+        return " — stopped at the end of the media";
+      case "neighbor":
+        return " — stopped at the neighbouring line";
+      case "min-duration":
+        return " — kept the minimum cue length";
+      case null:
+        return "";
+    }
+  }
+
+  /**
+   * Arms a drag-to-resize on one edge of a subtitle clip — the pointer analogue
+   * of the `[` / `]` playhead trim. Nothing resizes until the pointer travels
+   * past the click threshold, so a plain click on a handle still selects the cue
+   * and seeks to it.
+   */
+  function beginSubClipEdgeDrag(
+    e: PointerEvent,
+    segmentId: string,
+    edge: SubtitleClipEdge
+  ): void {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    const seg = state.transcript().segments.find((s) => s.id === segmentId);
+    if (!seg) return;
+    suppressClipClick = false;
+    subClipDrag = null;
+    subClipEdgeDrag = {
+      pointerId: e.pointerId,
+      segmentId,
+      edge,
+      startClientX: e.clientX,
+      origSeg: seg,
+      active: false,
+      undoPushed: false,
+      appliedDeltaMs: 0,
+      clamp: null,
+    };
+    setResizingClipKey(`${segmentId}:${edge}`);
+    // Capture on the stable lane, not on the handle: the clip is re-created as
+    // its geometry changes, exactly like the cut-span resize on the audio lane.
+    const lane = (e.currentTarget as HTMLElement).closest(".tc-tl-lane--sub");
+    lane?.setPointerCapture(e.pointerId);
+  }
+
+  function moveSubClipEdgeDrag(e: PointerEvent): void {
+    const drag = subClipEdgeDrag;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dxPx = e.clientX - drag.startClientX;
+    if (!drag.active) {
+      if (Math.abs(dxPx) < SUBTITLE_CLIP_DRAG_THRESHOLD_PX) return;
+      drag.active = true;
+      state.setSelectedSegmentId(drag.segmentId);
+    }
+    e.stopPropagation();
+    e.preventDefault();
+    // Always resize from the segment as it was when the drag started, so
+    // successive pointer moves stay absolute instead of compounding.
+    const frameMs = 1000 / Math.max(1, fps());
+    const rawDeltaMs = dxPx / pxPerMs();
+    const deltaMs = state.timelineSnap()
+      ? Math.round(rawDeltaMs / frameMs) * frameMs
+      : Math.round(rawDeltaMs);
+    const { prevEndMs, nextStartMs } = subtitleClipNeighbors(
+      state.transcript().segments,
+      drag.segmentId
+    );
+    const result = resizeSubtitleClipEdge({
+      segment: drag.origSeg,
+      edge: drag.edge,
+      deltaMs,
+      minStartMs: 0,
+      maxEndMs: durMs(),
+      prevEndMs,
+      nextStartMs,
+    });
+    drag.appliedDeltaMs = result.appliedDeltaMs;
+    drag.clamp = result.clamp;
+    if (!result.changed) return;
+    // Undo is pushed on the first frame that really moves the edge, so a drag
+    // that only bumps into a bound costs no history step.
+    if (!drag.undoPushed) {
+      state.pushUndo(
+        drag.edge === "in" ? "Resize subtitle in-point" : "Resize subtitle out-point"
+      );
+      drag.undoPushed = true;
+    }
+    state.setTranscript((tr) => ({
+      ...tr,
+      segments: tr.segments.map((s) =>
+        s.id === drag.segmentId ? result.segment : s
+      ),
+    }));
+  }
+
+  function endSubClipEdgeDrag(e: PointerEvent): void {
+    const drag = subClipEdgeDrag;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const lane = (e.currentTarget as HTMLElement).closest(".tc-tl-lane--sub");
+    if (lane?.hasPointerCapture?.(e.pointerId)) {
+      lane.releasePointerCapture(e.pointerId);
+    }
+    if (!drag.active) {
+      // A plain click on a handle is a click on the cue: narrow clips are mostly
+      // handle, so it must still select and seek. Suppress the clip's own click
+      // so the browser cannot run the same work twice (or not at all, when the
+      // captured pointer retargets the click to the lane).
+      suppressClipClick = true;
+      state.setSelectedSegmentId(drag.segmentId);
+      const seg = state.transcript().segments.find((s) => s.id === drag.segmentId);
+      if (seg) {
+        state.seekMs(seg.start_ms);
+        state.setMode("subtitles");
+      }
+      subClipEdgeDrag = null;
+      setResizingClipKey(null);
+      return;
+    }
+    // A completed resize must not also fire the clip's click-to-seek.
+    suppressClipClick = true;
+    e.stopPropagation();
+    const seg = state.transcript().segments.find((s) => s.id === drag.segmentId);
+    if (drag.appliedDeltaMs === 0) {
+      state.notify(
+        "info",
+        drag.edge === "in"
+          ? "That line's in-point is already pinned — the cue before it ends right there"
+          : "That line's out-point is already pinned — the next cue starts right there"
+      );
+    } else {
+      const edgeLabel = drag.edge === "in" ? "in" : "out";
+      const sign = drag.appliedDeltaMs > 0 ? "+" : "−";
+      const edgeMs =
+        drag.edge === "in"
+          ? (seg?.start_ms ?? drag.origSeg.start_ms)
+          : (seg?.end_ms ?? drag.origSeg.end_ms);
+      state.notify(
+        "success",
+        `Set subtitle ${edgeLabel}-point to ${formatSegTime(edgeMs)} (${sign}${Math.abs(
+          Math.round(drag.appliedDeltaMs)
+        )} ms)${subClipClampNote(drag.clamp)} — Ctrl/⌘+Z to undo`
+      );
+    }
+    subClipEdgeDrag = null;
+    setResizingClipKey(null);
+  }
+
+  function cancelSubClipEdgeDrag(): void {
+    subClipEdgeDrag = null;
+    setResizingClipKey(null);
+  }
+
+  /** Shared teardown for the subtitle lane's cancel / lost-capture events. */
+  function cancelSubClipDrags(): void {
+    cancelSubClipDrag();
+    cancelSubClipEdgeDrag();
   }
 
   /**
@@ -1965,11 +2161,24 @@ export const Timeline: Component = () => {
             <Show when={state.settings().showTimelineSubtitlesLane}>
               <div
                 class="tc-tl-lane tc-tl-lane--sub"
-                title="Double-click an empty spot to add a subtitle line here"
-                onPointerMove={moveSubClipDrag}
-                onPointerUp={endSubClipDrag}
-                onPointerCancel={cancelSubClipDrag}
-                onLostPointerCapture={cancelSubClipDrag}
+                title="Double-click an empty spot to add a subtitle line here · drag a clip to retime it · drag its edges to set the in / out point"
+                onPointerMove={(e) => {
+                  // An armed edge resize owns the pointer; the retime drag does not.
+                  if (subClipEdgeDrag) {
+                    moveSubClipEdgeDrag(e);
+                    return;
+                  }
+                  moveSubClipDrag(e);
+                }}
+                onPointerUp={(e) => {
+                  if (subClipEdgeDrag) {
+                    endSubClipEdgeDrag(e);
+                    return;
+                  }
+                  endSubClipDrag(e);
+                }}
+                onPointerCancel={cancelSubClipDrags}
+                onLostPointerCapture={cancelSubClipDrags}
                 onDblClick={onSubtitleLaneDblClick}
               >
                 <For each={state.transcript().segments}>
@@ -1982,12 +2191,19 @@ export const Timeline: Component = () => {
                       (state.currentMs() >= seg.start_ms &&
                         state.currentMs() <= seg.end_ms);
                     const isDragging = () => draggingSegmentId() === seg.id;
+                    const isResizingIn = () =>
+                      resizingClipKey() === `${seg.id}:in`;
+                    const isResizingOut = () =>
+                      resizingClipKey() === `${seg.id}:out`;
                     return (
                       <div
                         class={[
                           "tc-tl-sub-clip",
                           isActive() ? "tc-tl-sub-clip--active" : "",
                           isDragging() ? "tc-tl-sub-clip--dragging" : "",
+                          isResizingIn() || isResizingOut()
+                            ? "tc-tl-sub-clip--resizing"
+                            : "",
                         ]
                           .filter(Boolean)
                           .join(" ")}
@@ -1997,10 +2213,10 @@ export const Timeline: Component = () => {
                         }}
                         title={`${seg.text}\n${formatSegTime(seg.start_ms)} → ${formatSegTime(
                           seg.end_ms
-                        )} · drag to retime, click to select`}
+                        )} · drag to retime, drag the edges to trim, click to select`}
                         aria-label={`Subtitle cue ${formatSegTime(seg.start_ms)} to ${formatSegTime(
                           seg.end_ms
-                        )}: ${seg.text}. Drag to retime, click to select.`}
+                        )}: ${seg.text}. Drag to retime, drag its edges to trim, click to select.`}
                         onPointerDown={(e) => beginSubClipDrag(e, seg.id)}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -2017,6 +2233,22 @@ export const Timeline: Component = () => {
                             on the flex clip container itself, so narrow cues used to be
                             sliced mid-word with no truncation cue. */}
                         <span class="tc-tl-sub-clip__text">{seg.text}</span>
+                        {/* Edge handles: drag the in / out point by hand instead of
+                            parking the playhead and pressing `[` / `]`. */}
+                        <span
+                          class="tc-tl-sub-handle tc-tl-sub-handle--in"
+                          title="Drag to set the in-point ( [ trims it at the playhead )"
+                          aria-hidden="true"
+                          onPointerDown={(e) => beginSubClipEdgeDrag(e, seg.id, "in")}
+                        />
+                        <span
+                          class="tc-tl-sub-handle tc-tl-sub-handle--out"
+                          title="Drag to set the out-point ( ] trims it at the playhead )"
+                          aria-hidden="true"
+                          onPointerDown={(e) =>
+                            beginSubClipEdgeDrag(e, seg.id, "out")
+                          }
+                        />
                       </div>
                     );
                   }}
