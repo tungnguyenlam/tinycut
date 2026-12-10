@@ -11,6 +11,13 @@ import {
   collectBlurredShieldTracks,
   computeFollowScrollLeft,
   computeSeekRevealScrollLeft,
+  CUT_SKIP_BRIDGE_MS,
+  hasOverlappingCutSpans,
+  mergeEnabledCutSpans,
+  netNewCutMs,
+  replaceCutSpan,
+  tidyCutSpans,
+  totalEnabledCutMs,
   computeSubtitleCps,
   computeThreeWayDiff,
   computeVideoContentRect,
@@ -87,6 +94,7 @@ import {
   stripFillersText,
 } from "../src/domainExt.ts";
 import type {
+  CutSpan,
   ModelIntegrityLike,
   RedactionTrack,
   TelemetryErasureReceipt,
@@ -100,6 +108,151 @@ import {
   subtitleStyleBinding,
 } from "../src/settings.ts";
 import { DEFAULT_INSERT_CUE_DURATION_MS } from "../src/domainExt.ts";
+
+function cut(
+  start_ms: number,
+  end_ms: number,
+  reason: CutSpan["reason"] = "silence",
+  enabled = true
+): CutSpan {
+  return { start_ms, end_ms, reason, enabled };
+}
+
+test("totalEnabledCutMs counts an overlapping cut region only once, like the exporter", () => {
+  // Silence + bad take + hand-painted cut all cover [3000, 5500]; a naive per-span sum would
+  // report 4.2s here and advertise seconds the Cut EDL never removes.
+  const cuts = [
+    cut(4_000, 5_500, "silence"),
+    cut(3_000, 4_200, "repeated_take"),
+    cut(5_500, 6_000, "manual"),
+    cut(1_000, 2_000, "silence", false),
+    cut(9_000, 12_000, "silence"),
+  ];
+
+  assert.equal(totalEnabledCutMs(cuts), 6_000);
+  // Clamped to the media, only 9s-10s of the over-long span is really cut.
+  assert.equal(totalEnabledCutMs(cuts, 10_000), 4_000);
+  assert.equal(totalEnabledCutMs([], 10_000), 0);
+  assert.equal(totalEnabledCutMs([cut(0, 40_000, "manual")], 10_000), 10_000);
+  // Degenerate and disabled spans remove nothing.
+  assert.equal(totalEnabledCutMs([cut(500, 500), cut(0, 9_000, "silence", false)]), 0);
+
+  // mergeEnabledCutSpans is the same merge the exporter runs.
+  assert.deepEqual(mergeEnabledCutSpans(cuts, { durationMs: 10_000 }), [
+    [3_000, 6_000],
+    [9_000, 10_000],
+  ]);
+  // With no duration the spans are used verbatim.
+  assert.deepEqual(mergeEnabledCutSpans(cuts), [
+    [3_000, 6_000],
+    [9_000, 12_000],
+  ]);
+});
+
+test("CUT_SKIP_BRIDGE_MS bridges neighbouring cuts without changing the exported ranges", () => {
+  const pair = [cut(1_000, 2_000), cut(2_000 + CUT_SKIP_BRIDGE_MS - 1, 3_000)];
+  // Playback skip treats the 19ms sliver as one run so a single seek clears both...
+  assert.deepEqual(mergeEnabledCutSpans(pair, { bridgeMs: CUT_SKIP_BRIDGE_MS }), [
+    [1_000, 3_000],
+  ]);
+  // ...but the exporter still keeps that sliver, so the readout stays honest.
+  assert.deepEqual(mergeEnabledCutSpans(pair), [
+    [1_000, 2_000],
+    [2_019, 3_000],
+  ]);
+  assert.equal(totalEnabledCutMs(pair), 1_000 + 981);
+});
+
+test("netNewCutMs ignores cut time an earlier detection pass already covered", () => {
+  const existing = [cut(1_000, 5_000)];
+
+  // A bad take entirely inside the existing silence adds nothing.
+  assert.equal(netNewCutMs(existing, [cut(2_000, 3_000, "repeated_take")], 10_000), 0);
+  // An overhanging span contributes only its new tail.
+  assert.equal(netNewCutMs(existing, [cut(4_000, 7_000)], 10_000), 2_000);
+  // Re-running a detector on unchanged media never inflates the reported savings.
+  assert.equal(netNewCutMs(existing, existing, 10_000), 0);
+  assert.equal(netNewCutMs([], [cut(0, 2_000)], 10_000), 2_000);
+});
+
+test("tidyCutSpans folds overlapping runs and keeps the strongest provenance", () => {
+  const report = tidyCutSpans([
+    cut(4_000, 5_500, "silence"),
+    cut(3_000, 4_200, "repeated_take"),
+    // Touching the merged [3000, 5500] run, so it folds in too and wins on provenance.
+    cut(5_500, 6_000, "manual"),
+    // Disjoint: untouched.
+    cut(7_000, 8_000, "silence"),
+  ]);
+
+  assert.equal(report.collapsed, 2);
+  assert.deepEqual(report.spans, [
+    cut(3_000, 6_000, "manual"),
+    cut(7_000, 8_000, "silence"),
+  ]);
+  assert.equal(hasOverlappingCutSpans(report.spans), false);
+  // Tidying changes what the list shows, never what the export removes.
+  assert.equal(
+    totalEnabledCutMs(report.spans, 10_000),
+    totalEnabledCutMs(
+      [cut(4_000, 5_500), cut(3_000, 4_200, "repeated_take"), cut(5_500, 6_000, "manual"), cut(7_000, 8_000)],
+      10_000
+    )
+  );
+});
+
+test("tidyCutSpans leaves disabled and degenerate spans intact and is idempotent", () => {
+  const input = [
+    cut(1_000, 2_000, "silence", false),
+    cut(2_500, 2_500, "manual"),
+    cut(3_000, 5_000, "repeated_take"),
+    cut(4_000, 6_000, "silence"),
+  ];
+  assert.equal(hasOverlappingCutSpans(input), true);
+
+  const report = tidyCutSpans(input);
+  assert.equal(report.collapsed, 1);
+  assert.equal(report.spans.length, 3);
+  assert.deepEqual(report.spans, [
+    cut(1_000, 2_000, "silence", false),
+    cut(2_500, 2_500, "manual"),
+    cut(3_000, 6_000, "repeated_take"),
+  ]);
+
+  const again = tidyCutSpans(report.spans);
+  assert.equal(again.collapsed, 0);
+  assert.deepEqual(again.spans, report.spans);
+  assert.equal(hasOverlappingCutSpans([]), false);
+  assert.equal(tidyCutSpans([]).collapsed, 0);
+  // Input is never mutated in place.
+  assert.deepEqual(input[2], cut(3_000, 5_000, "repeated_take"));
+});
+
+test("replaceCutSpan re-resolves the selection after the list re-sorts", () => {
+  const cuts = [cut(1_000, 2_000), cut(5_000, 6_000)];
+
+  // Re-timing the second cut earlier moves it to index 0; the caller must follow it there
+  // instead of keeping index 1, which would now point at the other span.
+  const moved = replaceCutSpan(cuts, 1, cut(5_000, 5_400));
+  assert.deepEqual(
+    moved.spans.map((c) => c.start_ms),
+    [1_000, 5_000]
+  );
+  assert.equal(moved.selectedIndex, 1);
+
+  const jumped = replaceCutSpan(cuts, 0, cut(9_000, 9_500));
+  assert.equal(jumped.selectedIndex, 1);
+  assert.deepEqual(
+    jumped.spans.map((c) => c.start_ms),
+    [5_000, 9_000]
+  );
+
+  // An out-of-range index clears the selection rather than pointing somewhere arbitrary.
+  assert.deepEqual(replaceCutSpan(cuts, 7, cut(0, 100)), {
+    spans: cuts,
+    selectedIndex: null,
+  });
+});
 
 test("computeVideoContentRect maps 16:9, 9:16 vertical, 4:3, and 21:9 accurately", () => {
   // Exact 16:9 fit fills container

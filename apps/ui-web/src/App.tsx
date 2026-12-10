@@ -18,6 +18,8 @@ import {
 import {
   advancePlayheadMs,
   clampSeekMs,
+  CUT_SKIP_BRIDGE_MS,
+  mergeEnabledCutSpans,
   mergeTranscriptSegments,
   pageSeekMs,
   resolveCmdCopyShortcut,
@@ -162,21 +164,11 @@ const StudioWorkspace: Component = () => {
     let lastCutSkipTarget = -1;
 
     const findCutSkipEnd = (posMs: number): number | null => {
-      const enabled = state
-        .cutSpans()
-        .filter((c) => c.enabled && c.end_ms > c.start_ms)
-        .sort((a, b) => a.start_ms - b.start_ms);
-      if (enabled.length === 0) return null;
-      // Merge overlapping/adjacent cut spans so back-to-back cuts jump cleanly in one seek.
-      const merged: Array<[number, number]> = [];
-      for (const c of enabled) {
-        const prev = merged[merged.length - 1];
-        if (prev && c.start_ms <= prev[1] + 20) {
-          prev[1] = Math.max(prev[1], c.end_ms);
-        } else {
-          merged.push([c.start_ms, c.end_ms]);
-        }
-      }
+      // Shared with the cut readouts, but bridged by `CUT_SKIP_BRIDGE_MS` so back-to-back cuts
+      // are jumped in a single seek instead of landing in the sliver between them.
+      const merged = mergeEnabledCutSpans(state.cutSpans(), {
+        bridgeMs: CUT_SKIP_BRIDGE_MS,
+      });
       for (const [s, e] of merged) {
         if (posMs >= s && posMs < e) {
           return e + 1;

@@ -15,13 +15,16 @@ import {
   dragTranscriptSegment,
   formatSegTime,
   frameToMs,
+  hasOverlappingCutSpans,
   msToFrame,
   REDACTION_CLIP_DRAG_THRESHOLD_PX,
+  replaceCutSpan,
   resolveSpokenPii,
   resolveTimelineInsertClick,
   resolveZoomReset,
   SUBTITLE_CLIP_DRAG_THRESHOLD_PX,
   TIMELINE_HEADER_WIDTH_PX,
+  totalEnabledCutMs,
   trackFrameBounds,
 } from "../domainExt";
 import { sampleSilences, useStudio } from "../state";
@@ -32,6 +35,7 @@ import {
   IconEdit,
   IconFace,
   IconMagnet,
+  IconMerge,
   IconMonitor,
   IconPlate,
   IconPlus,
@@ -101,11 +105,13 @@ function mergeCutSpans(
   return [...kept, ...incoming].sort((a, b) => a.start_ms - b.start_ms);
 }
 
-function totalCutSeconds(spans: CutSpan[]): number {
-  const ms = spans
-    .filter((c) => c.enabled && c.end_ms > c.start_ms)
-    .reduce((acc, c) => acc + (c.end_ms - c.start_ms), 0);
-  return ms / 1000;
+/**
+ * Seconds the enabled cut list actually removes, counting a region covered by two overlapping
+ * spans only once. Summing per span would double-count the overlap a detected silence and a bad
+ * take share, advertising savings the exporter never delivers.
+ */
+function totalCutSeconds(spans: CutSpan[], durationMs?: number): number {
+  return totalEnabledCutMs(spans, durationMs) / 1000;
 }
 
 type RedactionLaneKey = "plate" | "face" | "pii";
@@ -479,13 +485,13 @@ export const Timeline: Component = () => {
     if (nextStart === sel.cut.start_ms && nextEnd === sel.cut.end_ms) return;
     const orig = sel.cut;
     state.pushUndo();
-    state.setCutSpans((prev) =>
-      prev
-        .map((c, j) =>
-          j === sel.idx ? { ...c, start_ms: nextStart, end_ms: nextEnd } : c
-        )
-        .sort((a, b) => a.start_ms - b.start_ms)
-    );
+    // Re-time the span in place and re-resolve the selection: the re-sort below can move this
+    // cut to a different index, and keeping the stale index would make the strip show (and
+    // silently re-edit) whichever span the sort landed on instead.
+    const edited: CutSpan = { ...orig, start_ms: nextStart, end_ms: nextEnd };
+    const replaced = replaceCutSpan(state.cutSpans(), sel.idx, edited);
+    state.setCutSpans(replaced.spans);
+    state.setSelectedCutIndex(replaced.selectedIndex);
     state.recordLabelCorrection({
       feature: "auto_cut",
       correction: "adjusted_bounds",
@@ -883,7 +889,12 @@ export const Timeline: Component = () => {
   const enabledCutCount = createMemo(
     () => state.cutSpans().filter((c) => c.enabled).length
   );
-  const enabledCutSec = createMemo(() => totalCutSeconds(state.cutSpans()));
+  const enabledCutSec = createMemo(() =>
+    totalCutSeconds(state.cutSpans(), durMs())
+  );
+  const cutsNeedTidy = createMemo(() =>
+    hasOverlappingCutSpans(state.cutSpans())
+  );
 
   function deriveSilencesFromTranscript(minMs = 400): CutSpan[] {
     const segs = state.transcript().segments;
@@ -940,10 +951,10 @@ export const Timeline: Component = () => {
       state.pushUndo();
       const merged = mergeCutSpans(state.cutSpans(), detected, "silence");
       state.setCutSpans(merged);
-      const savedSec = totalCutSeconds(detected);
+      const savedSec = totalCutSeconds(merged, durMs());
       state.notify(
         "success",
-        `Detected ${detected.length} silence span(s) (${savedSec.toFixed(1)}s saved)`
+        `Detected ${detected.length} silence span(s) — ${savedSec.toFixed(1)}s cut in total`
       );
     } catch (e) {
       state.notify("error", `Silence detection failed: ${String(e)}`);
@@ -975,10 +986,10 @@ export const Timeline: Component = () => {
         "repeated_take"
       );
       state.setCutSpans(merged);
-      const savedSec = totalCutSeconds(detected);
+      const savedSec = totalCutSeconds(merged, durMs());
       state.notify(
         "success",
-        `Detected ${detected.length} repeated take(s) (${savedSec.toFixed(1)}s saved)`
+        `Detected ${detected.length} repeated take(s) — ${savedSec.toFixed(1)}s cut in total`
       );
     } catch (e) {
       state.notify("error", `Bad take detection failed: ${String(e)}`);
@@ -1638,6 +1649,16 @@ export const Timeline: Component = () => {
             >
               Skip Cuts ({enabledCutCount()} · {enabledCutSec().toFixed(1)}s)
             </button>
+            <Show when={cutsNeedTidy()}>
+              <button
+                class="tc-btn tc-btn--ghost tc-btn--sm"
+                title="Merge cut spans that overlap so each region shows one chip and the seconds cut match the export (undoable)"
+                onClick={() => state.tidyAutoCutSpans()}
+              >
+                <IconMerge />
+                Tidy Cuts
+              </button>
+            </Show>
             <button
               class="tc-btn tc-btn--ghost tc-btn--sm"
               title="Clear all Smart Auto-Cut spans (undoable)"

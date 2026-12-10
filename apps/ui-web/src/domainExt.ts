@@ -1,4 +1,5 @@
 import type {
+  CutReason,
   CutSpan,
   DefaultModelSpec,
   MediaRef,
@@ -416,15 +417,64 @@ export function computeVideoContentRect(
 }
 
 // ============================================================================
-// Smart Auto-Cut Transcript Timing Remapper (mirrors tinycut-ai-audio)
+// Smart Auto-Cut Span Hygiene (mirrors tinycut-ai-audio)
 // ============================================================================
 
-function mergeEnabledCuts(cuts: CutSpan[]): [number, number][] {
+/**
+ * How far apart two enabled cut spans may be and still count as one run when playback
+ * *skips* over cuts. Deliberately wider than {@link mergeEnabledCutSpans}' `0`, so a pair of
+ * back-to-back cuts is jumped in a single seek instead of landing in the 8 ms sliver between
+ * them. This is a playback affordance only — it never feeds the exported keep ranges.
+ */
+export const CUT_SKIP_BRIDGE_MS = 20;
+
+/** Provenance order when a tidy pass folds overlapping spans into one: a hand-painted cut
+ * outranks a detected one, mirroring `tinycut_ai_audio::cut_reason_rank`. */
+function cutReasonRank(reason: CutReason): number {
+  switch (reason) {
+    case "silence":
+      return 0;
+    case "repeated_take":
+      return 1;
+    case "manual":
+      return 2;
+  }
+}
+
+function isUsableCut(c: CutSpan): boolean {
+  return (
+    Number.isFinite(c.start_ms) &&
+    Number.isFinite(c.end_ms) &&
+    c.enabled &&
+    c.end_ms > c.start_ms
+  );
+}
+
+/**
+ * Merges enabled [`CutSpan`]s into sorted, non-overlapping `(start_ms, end_ms)` runs, clamped to
+ * `[0, durationMs]` when a duration is given. Mirrors `tinycut_ai_audio::normalize_enabled_cuts`
+ * so every duration readout in the Studio agrees with what the exporter really removes.
+ *
+ * `bridgeMs` widens the merge rule (default `0`: touching spans merge, matching Rust) for the
+ * playback cut-skip, which wants neighbouring cuts jumped in one seek.
+ */
+export function mergeEnabledCutSpans(
+  cuts: CutSpan[],
+  opts?: { durationMs?: number; bridgeMs?: number }
+): [number, number][] {
+  const durationMs = opts?.durationMs;
+  const bridge = Math.max(0, opts?.bridgeMs ?? 0);
   const active: [number, number][] = [];
   for (const c of cuts) {
-    if (c.enabled && c.end_ms > c.start_ms) {
-      active.push([c.start_ms, c.end_ms]);
+    if (!isUsableCut(c)) continue;
+    let start = c.start_ms;
+    let end = c.end_ms;
+    if (durationMs !== undefined) {
+      const limit = Math.max(0, durationMs);
+      start = Math.min(start, limit);
+      end = Math.min(end, limit);
     }
+    if (end > start) active.push([start, end]);
   }
   if (active.length === 0) return [];
   active.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
@@ -432,7 +482,7 @@ function mergeEnabledCuts(cuts: CutSpan[]): [number, number][] {
   const merged: [number, number][] = [];
   for (const [start, end] of active) {
     const last = merged[merged.length - 1];
-    if (last && start <= last[1]) {
+    if (last && start <= last[1] + bridge) {
       last[1] = Math.max(last[1], end);
     } else {
       merged.push([start, end]);
@@ -440,6 +490,110 @@ function mergeEnabledCuts(cuts: CutSpan[]): [number, number][] {
   }
   return merged;
 }
+
+/**
+ * Timeline duration an enabled cut list actually removes, counting a region covered by two
+ * overlapping spans only once. Summing `end_ms - start_ms` per span double-counts the overlap
+ * where a detected silence and a bad take (or a hand-painted cut) cover the same milliseconds,
+ * so the Skip Cuts readout would advertise more saved time than the export removes.
+ */
+export function totalEnabledCutMs(
+  cuts: CutSpan[],
+  durationMs?: number
+): number {
+  return mergeEnabledCutSpans(cuts, { durationMs }).reduce(
+    (acc, [start, end]) => acc + (end - start),
+    0
+  );
+}
+
+/**
+ * How much **new** cut time `added` contributes on top of `existing` — the union of both lists
+ * minus the union `existing` already covered. Re-running a detector over media that already has
+ * cuts therefore never inflates the reported savings.
+ */
+export function netNewCutMs(
+  existing: CutSpan[],
+  added: CutSpan[],
+  durationMs?: number
+): number {
+  const base = totalEnabledCutMs(existing, durationMs);
+  const combined = totalEnabledCutMs([...existing, ...added], durationMs);
+  return Math.max(0, combined - base);
+}
+
+/** Result of {@link tidyCutSpans}. */
+export interface CutTidyResult {
+  /** Sorted by `(start_ms, end_ms)`; disabled and non-overlapping spans are unchanged. */
+  spans: CutSpan[];
+  /** How many spans disappeared into a wider merged span. */
+  collapsed: number;
+}
+
+/**
+ * Folds every run of overlapping or touching **enabled** cut spans into one span, so the timeline
+ * shows a single chip per region the exporter actually removes. Mirrors
+ * `tinycut_ai_audio::tidy_cut_spans`.
+ *
+ * A merged span keeps the strongest provenance in the run (`manual` over `repeated_take` over
+ * `silence`), so a cut the creator painted by hand is never relabelled as machine-detected.
+ * Disabled and degenerate spans are copied through verbatim — the pass is strictly non-destructive.
+ */
+export function tidyCutSpans(cuts: CutSpan[]): CutTidyResult {
+  const enabled = cuts
+    .filter(isUsableCut)
+    .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+
+  const merged: CutSpan[] = [];
+  let collapsed = 0;
+  for (const c of enabled) {
+    const last = merged[merged.length - 1];
+    if (last && c.start_ms <= last.end_ms) {
+      last.end_ms = Math.max(last.end_ms, c.end_ms);
+      if (cutReasonRank(c.reason) > cutReasonRank(last.reason)) {
+        last.reason = c.reason;
+      }
+      collapsed += 1;
+    } else {
+      merged.push({ ...c });
+    }
+  }
+
+  const spans = [
+    ...merged,
+    ...cuts.filter((c) => !c.enabled || c.end_ms <= c.start_ms).map((c) => ({ ...c })),
+  ].sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+
+  return { spans, collapsed };
+}
+
+/** Whether a tidy pass would actually change anything (drives the toolbar button's visibility). */
+export function hasOverlappingCutSpans(cuts: CutSpan[]): boolean {
+  return tidyCutSpans(cuts).collapsed > 0;
+}
+
+/**
+ * Replaces the cut at `index` with `next`, re-sorts the list, and resolves the **new** index of
+ * that same span. Editing a cut's In/Out point moves it in the sorted list, so keeping the old
+ * index left the Auto-Cut strip showing (and about to edit) a different span's timings.
+ */
+export function replaceCutSpan(
+  cuts: CutSpan[],
+  index: number,
+  next: CutSpan
+): { spans: CutSpan[]; selectedIndex: number | null } {
+  if (index < 0 || index >= cuts.length) {
+    return { spans: cuts, selectedIndex: null };
+  }
+  const spans = cuts.map((c, i) => (i === index ? next : c));
+  spans.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  const at = spans.indexOf(next);
+  return { spans, selectedIndex: at >= 0 ? at : null };
+}
+
+// ============================================================================
+// Smart Auto-Cut Transcript Timing Remapper (mirrors tinycut-ai-audio)
+// ============================================================================
 
 function cutTimeBefore(tsMs: number, mergedCuts: [number, number][]): number {
   let removed = 0;
@@ -481,7 +635,7 @@ export function remapTranscriptForCuts(
   transcript: Transcript,
   cuts: CutSpan[]
 ): Transcript {
-  const merged = mergeEnabledCuts(cuts);
+  const merged = mergeEnabledCutSpans(cuts);
   if (merged.length === 0) return transcript;
 
   const segments = [];

@@ -483,6 +483,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "tidy-auto-cut-spans",
+      title: "Merge overlapping Smart Auto-Cut spans",
+      keywords: "auto cut tidy merge overlap overlapping spans silence bad take manual cut clean dedupe regions one chip seconds cut",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.tidyAutoCutSpans();
+      },
+    },
+    {
       id: "undo",
       title: "Undo last edit",
       keywords: "revert rollback history",

@@ -46,6 +46,8 @@ import {
   RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
+  tidyCutSpans,
+  totalEnabledCutMs,
   resolveTelemetryErasureNotice,
   resolveTooFastSubtitleDurations,
   resolveTooShortSubtitleDurations,
@@ -1588,6 +1590,34 @@ export function createStudioState() {
       .sort((a, b) => a.start_ms - b.start_ms);
   }
 
+  /**
+   * Folds every run of overlapping Smart Auto-Cut spans into one span in a single undoable step
+   * — the toolbar's "Tidy Cuts" chip and the command palette. A detected silence and a bad take
+   * (or a hand-painted cut) frequently cover the same milliseconds; the exporter already removes
+   * that region once, so merging only makes the timeline chips, the span count, and the
+   * "seconds cut" readout agree with what the Cut EDL / keep ranges actually do. Merged spans
+   * keep the strongest provenance in the run, so a hand-painted cut is never relabelled.
+   */
+  function tidyAutoCutSpans(): void {
+    const result = tidyCutSpans(cutSpans());
+    if (result.collapsed === 0) {
+      notify("info", "No overlapping Smart Auto-Cut spans to merge");
+      return;
+    }
+    pushUndo();
+    setCutSpans(result.spans);
+    setSelectedCutIndex(null);
+    const n = result.collapsed;
+    const totalSec = totalEnabledCutMs(
+      result.spans,
+      Math.max(1, project().media.duration_ms)
+    );
+    notify(
+      "success",
+      `Merged ${n} overlapping cut span${n === 1 ? "" : "s"} — ${(totalSec / 1000).toFixed(1)}s cut in total; Ctrl/⌘+Z to undo`
+    );
+  }
+
   async function persistWorkspaceNow(silent = false): Promise<void> {
     if (!isTauriRuntime() || isDemoMedia()) {
       setDirty(false);
@@ -1984,6 +2014,7 @@ export function createStudioState() {
     setCutSpans,
     selectedCutIndex,
     setSelectedCutIndex,
+    tidyAutoCutSpans,
     skipCutsOnPlayback,
     setSkipCutsOnPlayback,
 

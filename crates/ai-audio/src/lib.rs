@@ -1303,6 +1303,9 @@ pub fn detect_repeated_takes(transcript: &Transcript, similarity_threshold: f32)
     cuts
 }
 
+/// Clamps enabled, non-degenerate [`CutSpan`]s into `[0, max_duration_ms]` and returns them as
+/// sorted, non-overlapping `(start_ms, end_ms)` intervals. Touching intervals (`start <= last.1`)
+/// count as one run, so the exporter and every duration readout agree on what a cut list removes.
 fn normalize_enabled_cuts(cuts: &[CutSpan], max_duration_ms: Option<u64>) -> Vec<(u64, u64)> {
     let mut intervals: Vec<(u64, u64)> = cuts
         .iter()
@@ -1333,6 +1336,95 @@ fn normalize_enabled_cuts(cuts: &[CutSpan], max_duration_ms: Option<u64>) -> Vec
         }
     }
     merged
+}
+
+/// Timeline duration an enabled [`CutSpan`] list actually removes, counting a region covered by
+/// two overlapping spans only once.
+///
+/// Summing `end_ms - start_ms` per span double-counts the overlap where a detected silence and a
+/// bad take (or a hand-painted cut) cover the same milliseconds, so the Studio would advertise
+/// more saved time than [`compute_keep_ranges`] really removes. Pass `duration_ms` to clamp spans
+/// to the media exactly like the exporter does.
+pub fn total_cut_ms(cuts: &[CutSpan], duration_ms: Option<u64>) -> u64 {
+    normalize_enabled_cuts(cuts, duration_ms)
+        .iter()
+        .map(|&(start, end)| end - start)
+        .sum()
+}
+
+/// How much **new** cut time `added` contributes on top of `existing`, i.e. the union of both
+/// lists minus the union `existing` already covered. Overlapping detections therefore never
+/// inflate the "seconds saved" figure shown after a detection pass.
+pub fn net_new_cut_ms(
+    existing: &[CutSpan],
+    added: &[CutSpan],
+    duration_ms: Option<u64>,
+) -> u64 {
+    let base = total_cut_ms(existing, duration_ms);
+    let mut combined = existing.to_vec();
+    combined.extend_from_slice(added);
+    total_cut_ms(&combined, duration_ms).saturating_sub(base)
+}
+
+/// Provenance order used when a tidy pass folds overlapping spans into one: a cut the creator
+/// painted by hand outranks an auto-detected one, because the label drives both the timeline
+/// chip's reason and whether dismissing it files a false-positive correction.
+fn cut_reason_rank(reason: CutReason) -> u8 {
+    match reason {
+        CutReason::Silence => 0,
+        CutReason::RepeatedTake => 1,
+        CutReason::Manual => 2,
+    }
+}
+
+/// Result of [`tidy_cut_spans`]: the tidied list plus how many spans were folded away.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CutTidyReport {
+    /// Sorted by `(start_ms, end_ms)`; disabled and non-overlapping spans are unchanged.
+    pub spans: Vec<CutSpan>,
+    /// Number of spans that disappeared into a wider merged span.
+    pub collapsed: usize,
+}
+
+/// Folds every run of overlapping or touching **enabled** [`CutSpan`]s into a single span, so the
+/// cut list shows one chip per region the exporter actually removes.
+///
+/// A merged span keeps the strongest provenance in the run — `Manual` over `RepeatedTake` over
+/// `Silence` — so a hand-painted cut is never relabelled as machine-detected. Disabled spans are
+/// copied through verbatim (they remove nothing, so they never join a run and stay re-armable),
+/// and degenerate spans are left alone: the pass is strictly non-destructive, so `Ctrl/⌘+Z` is
+/// the only way spans are lost.
+pub fn tidy_cut_spans(cuts: &[CutSpan]) -> CutTidyReport {
+    let mut enabled: Vec<&CutSpan> = cuts
+        .iter()
+        .filter(|c| c.enabled && c.end_ms > c.start_ms)
+        .collect();
+    enabled.sort_by_key(|c| (c.start_ms, c.end_ms));
+
+    let mut merged: Vec<CutSpan> = Vec::with_capacity(enabled.len());
+    let mut collapsed = 0_usize;
+    for c in enabled {
+        match merged.last_mut() {
+            Some(last) if c.start_ms <= last.end_ms => {
+                last.end_ms = last.end_ms.max(c.end_ms);
+                if cut_reason_rank(c.reason) > cut_reason_rank(last.reason) {
+                    last.reason = c.reason;
+                }
+                collapsed += 1;
+            }
+            _ => merged.push(c.clone()),
+        }
+    }
+
+    let mut spans = merged;
+    spans.extend(
+        cuts.iter()
+            .filter(|c| !c.enabled || c.end_ms <= c.start_ms)
+            .cloned(),
+    );
+    spans.sort_by_key(|c| (c.start_ms, c.end_ms));
+
+    CutTidyReport { spans, collapsed }
 }
 
 /// Computes sorted, non-empty `(start_ms, end_ms)` timeline keep ranges over `[0, duration_ms]`
@@ -1860,6 +1952,115 @@ mod tests {
             enabled: true,
         }];
         assert!(compute_keep_ranges(10_000, &full_cut).is_empty());
+    }
+
+    fn cut(start_ms: u64, end_ms: u64, reason: CutReason, enabled: bool) -> CutSpan {
+        CutSpan {
+            start_ms,
+            end_ms,
+            reason,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn total_cut_ms_counts_an_overlap_once_like_the_exporter() {
+        // Silence + repeated take + manual all cover [3000, 5500]; the exporter keeps
+        // [(0, 3000), (6000, 9000)] out of 10s, so exactly 4s is really removed.
+        let cuts = vec![
+            cut(3_000, 4_200, CutReason::RepeatedTake, true),
+            cut(4_000, 5_500, CutReason::Silence, true),
+            cut(5_500, 6_000, CutReason::Manual, true),
+            cut(1_000, 2_000, CutReason::Silence, false),
+            cut(9_000, 12_000, CutReason::Silence, true),
+        ];
+
+        assert_eq!(total_cut_ms(&cuts, None), 6_000);
+        // Clamped to the media, the 9s–12s span only removes 9s–10s.
+        assert_eq!(total_cut_ms(&cuts, Some(10_000)), 4_000);
+        assert_eq!(total_cut_ms(&[], Some(10_000)), 0);
+        // A cut list that removes everything is reported as the whole media, not more.
+        assert_eq!(
+            total_cut_ms(&[cut(0, 40_000, CutReason::Manual, true)], Some(10_000)),
+            10_000
+        );
+
+        // The union the exporter removes and the union this reports must always agree.
+        let removed_by_export = 10_000
+            - compute_keep_ranges(10_000, &cuts)
+                .iter()
+                .map(|&(s, e)| e - s)
+                .sum::<u64>();
+        assert_eq!(removed_by_export, total_cut_ms(&cuts, Some(10_000)));
+    }
+
+    #[test]
+    fn net_new_cut_ms_ignores_time_already_covered_by_existing_cuts() {
+        let existing = vec![cut(1_000, 5_000, CutReason::Silence, true)];
+
+        // A bad take fully inside the existing silence adds nothing.
+        let covered = vec![cut(2_000, 3_000, CutReason::RepeatedTake, true)];
+        assert_eq!(net_new_cut_ms(&existing, &covered, Some(10_000)), 0);
+
+        // A span that overhangs only contributes its new tail.
+        let overhang = vec![cut(4_000, 7_000, CutReason::Silence, true)];
+        assert_eq!(net_new_cut_ms(&existing, &overhang, Some(10_000)), 2_000);
+
+        // Detection is never made worse by re-running it on the same media.
+        assert_eq!(net_new_cut_ms(&existing, &existing, Some(10_000)), 0);
+    }
+
+    #[test]
+    fn tidy_cut_spans_folds_overlaps_and_keeps_the_strongest_reason() {
+        let report = tidy_cut_spans(&[
+            cut(4_000, 5_500, CutReason::Silence, true),
+            cut(3_000, 4_200, CutReason::RepeatedTake, true),
+            // Touching the merged [3000, 5500] run, so it folds in too.
+            cut(5_500, 6_000, CutReason::Manual, true),
+            // Disjoint: untouched.
+            cut(7_000, 8_000, CutReason::Silence, true),
+        ]);
+
+        assert_eq!(report.collapsed, 2);
+        assert_eq!(
+            report.spans,
+            vec![
+                // Manual outranks RepeatedTake / Silence, so the run keeps it.
+                cut(3_000, 6_000, CutReason::Manual, true),
+                cut(7_000, 8_000, CutReason::Silence, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn tidy_cut_spans_is_non_destructive_for_disabled_and_degenerate_spans() {
+        let input = vec![
+            cut(1_000, 2_000, CutReason::Silence, false),
+            cut(2_500, 2_500, CutReason::Manual, true),
+            cut(3_000, 5_000, CutReason::RepeatedTake, true),
+            cut(4_000, 6_000, CutReason::Silence, true),
+        ];
+        let report = tidy_cut_spans(&input);
+
+        // The disabled span stays re-armable and the zero-length span is not silently dropped.
+        assert_eq!(report.collapsed, 1);
+        assert_eq!(report.spans.len(), 3);
+        assert!(report.spans.contains(&cut(1_000, 2_000, CutReason::Silence, false)));
+        assert!(report.spans.contains(&cut(2_500, 2_500, CutReason::Manual, true)));
+        assert!(report.spans.contains(&cut(3_000, 6_000, CutReason::RepeatedTake, true)));
+
+        // Tidying twice is a no-op, and it never changes what the exporter removes.
+        let again = tidy_cut_spans(&report.spans);
+        assert_eq!(again.collapsed, 0);
+        assert_eq!(again.spans, report.spans);
+        assert_eq!(
+            total_cut_ms(&report.spans, Some(10_000)),
+            total_cut_ms(&input, Some(10_000))
+        );
+        assert_eq!(
+            compute_keep_ranges(10_000, &report.spans),
+            compute_keep_ranges(10_000, &input)
+        );
     }
 
     #[test]
