@@ -1179,6 +1179,175 @@ test("renderExportLocal srt sorts chronologically, renumbers, and guards zero-le
   assert.equal(srt.split("-->").length - 1, 3);
 });
 
+/** Out-of-order, blank, and zero-length cues — what a raw ASR pass can leave. */
+function messyNleTranscript() {
+  return {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 5000,
+        end_ms: 5000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Zero-length cue",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 9000,
+        end_ms: 9500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "   \n \r\n ",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Intro line",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s4",
+        start_ms: 1250,
+        end_ms: 4500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Main & <line>",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+}
+
+function nleMedia(fps: number, durationMs = 10_000) {
+  return {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: durationMs,
+    width: 3840,
+    height: 2160,
+    fps,
+  };
+}
+
+test("renderExportLocal fcpxml sorts titles, skips blanks, and never goes sub-frame", () => {
+  const fcpxml = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(60) as never,
+    "fcpxml"
+  );
+  const titles = fcpxml
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith("<title "));
+  // Blank cue dropped, survivors chronological and numbered 1..3.
+  assert.equal(titles.length, 3);
+  assert.ok(titles[0].includes('name="Sub 1" offset="0/1000s" duration="1000/1000s"'));
+  assert.ok(titles[1].includes('name="Sub 2" offset="1250/1000s" duration="3250/1000s"'));
+  // Zero-length cue held for one whole 60 fps frame (17 ms) instead of 1 ms.
+  assert.ok(titles[2].includes('name="Sub 3" offset="5000/1000s" duration="17/1000s"'));
+  assert.ok(fcpxml.includes("Main &amp; &lt;line&gt;"));
+  assert.ok(!fcpxml.includes("Sub 4"));
+});
+
+test("renderExportLocal fcpxml grows the sequence to cover a bumped title end", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 9990,
+        end_ms: 9990,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Tail cue",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const fcpxml = renderExportLocal(
+    transcript as never,
+    nleMedia(60) as never,
+    "fcpxml"
+  );
+  // 9990 ms + one 60 fps frame lands past the 10 s media, so the subtitle track
+  // grows rather than clipping the tail off.
+  assert.ok(fcpxml.includes('<sequence format="r1" duration="10007/1000s">'));
+});
+
+test("renderExportLocal premiere_xml markers are chronological with out past in", () => {
+  const xml = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(60) as never,
+    "premiere_xml"
+  );
+  const readFrames = (tag: string): number[] =>
+    xml
+      .split("\n")
+      .map((l) => l.trim())
+      .map((l) => l.match(new RegExp(`^<${tag}>(\\d+)</${tag}>$`)))
+      .filter((m): m is RegExpMatchArray => m !== null)
+      .map((m) => Number(m[1]));
+  const ins = readFrames("in");
+  const outs = readFrames("out");
+  assert.equal(ins.length, 3);
+  assert.deepEqual(ins, [...ins].sort((a, b) => a - b));
+  // Zero-length 5 s cue becomes 300 -> 301 at 60 fps; Premiere rejects out == in.
+  assert.equal(ins[2], 300);
+  assert.equal(outs[2], 301);
+  for (let i = 0; i < ins.length; i += 1) {
+    assert.ok(outs[i] > ins[i]);
+  }
+  assert.ok(xml.includes("<duration>600</duration>"));
+  assert.ok(!xml.includes("<name>Sub 4</name>"));
+});
+
+test("renderExportLocal edl events are chronological, numbered, never zero-length", () => {
+  const edl = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(30) as never,
+    "edl"
+  );
+  const events = edl
+    .split("\n")
+    .filter((l) => /^\d{3}  AX/.test(l));
+  assert.equal(events.length, 3);
+  assert.ok(events[0].startsWith("001  AX       V     C        00:00:00:00 00:00:01:00"));
+  assert.ok(events[1].startsWith("002  AX       V     C        00:00:01:07 00:00:04:15"));
+  // Zero-length event held one frame (1/30 s) instead of repeating its IN.
+  assert.ok(events[2].startsWith("003  AX       V     C        00:00:05:00 00:00:05:01"));
+  assert.ok(edl.includes("* FROM CLIP NAME: Zero-length cue"));
+  assert.ok(!edl.includes("004"));
+});
+
+test("renderExportLocal NLE exports fall back to 30 fps for a bogus frame rate", () => {
+  const transcript = messyNleTranscript();
+  const edl = renderExportLocal(transcript as never, nleMedia(0) as never, "edl");
+  assert.ok(edl.includes("00:00:00:00 00:00:01:00"));
+  const xml = renderExportLocal(
+    transcript as never,
+    nleMedia(Number.NaN) as never,
+    "premiere_xml"
+  );
+  assert.ok(xml.includes("<timebase>30</timebase>"));
+  assert.ok(!xml.includes("NaN"));
+  const fcpxml = renderExportLocal(
+    transcript as never,
+    nleMedia(Number.NaN) as never,
+    "fcpxml"
+  );
+  assert.ok(fcpxml.includes("FFVideoFormat2160p30"));
+  assert.ok(!fcpxml.includes("NaN"));
+});
+
 test("renderExportLocal txt emits timecoded chronological lines and skips empty cues", () => {
   const transcript = {
     segments: [

@@ -19,16 +19,63 @@ function pad3(n: number): string {
   return String(Math.floor(n)).padStart(3, "0");
 }
 
-/** Formats milliseconds as SMPTE timecode `HH:MM:SS:FF` for the NLE transport bar. */
-export function formatSmpte(ms: number, fps: number): string {
+/** Formats a whole frame number as SMPTE timecode `HH:MM:SS:FF` at `fps`. */
+function formatSmpteFromFrames(totalFrames: number, fps: number): string {
+  const safeFrames = Math.max(0, Math.floor(totalFrames));
   const fpsInt = Math.max(1, Math.round(fps));
-  const totalFrames = Math.floor((Math.max(0, ms) / 1000) * fpsInt);
-  const frames = totalFrames % fpsInt;
-  const totalSecs = Math.floor(totalFrames / fpsInt);
+  const frames = safeFrames % fpsInt;
+  const totalSecs = Math.floor(safeFrames / fpsInt);
   const secs = totalSecs % 60;
   const mins = Math.floor(totalSecs / 60) % 60;
   const hours = Math.floor(totalSecs / 3600);
   return `${pad2(hours)}:${pad2(mins)}:${pad2(secs)}:${pad2(frames)}`;
+}
+
+/** Formats milliseconds as SMPTE timecode `HH:MM:SS:FF` for the NLE transport bar. */
+export function formatSmpte(ms: number, fps: number): string {
+  const fpsInt = Math.max(1, Math.round(fps));
+  const totalFrames = Math.floor((Math.max(0, ms) / 1000) * fpsInt);
+  return formatSmpteFromFrames(totalFrames, fps);
+}
+
+/**
+ * Frame rate used by an export: a non-finite or non-positive rate falls back to
+ * 30 fps so a media ref without probed metadata cannot emit `NaN` timecodes
+ * into an NLE file (parity with the Rust `safe_fps` helper).
+ */
+function safeExportFps(fps: number): number {
+  return Number.isFinite(fps) && fps > 0 ? fps : 30;
+}
+
+/** A transcript cue normalized for frame-based NLE export. */
+interface NleCue {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+/**
+ * Normalizes a transcript into the cue list every frame-based NLE export shares
+ * (parity with the Rust `ordered_frame_cues` helper): blank-text cues are
+ * dropped, cues are sorted chronologically (stable, so equal start times keep
+ * their original order), and each end is held at least one whole frame past its
+ * start so FCP/Premiere/Resolve never receive a zero-length event they would
+ * drop or reject.
+ */
+function orderedNleCues(transcript: Transcript, fps: number): NleCue[] {
+  const frameMs = Math.max(1, Math.round(1000 / Math.max(1, fps)));
+  const cues: NleCue[] = transcript.segments
+    .map((seg) => ({
+      start_ms: Math.max(0, Math.round(seg.start_ms)),
+      end_ms: Math.max(0, Math.round(seg.end_ms)),
+      text: seg.text.trim(),
+    }))
+    .filter((cue) => cue.text.length > 0)
+    .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  for (const cue of cues) {
+    cue.end_ms = Math.max(cue.end_ms, cue.start_ms + frameMs);
+  }
+  return cues;
 }
 
 /** Formats milliseconds for subtitle rows (`MM:SS.mmm`, or `HH:MM:SS.mmm` if >= 1 hour). */
@@ -3156,37 +3203,67 @@ export function renderExportLocal(
     case "fcpxml": {
       const w = Math.max(media.width, 1920);
       const h = Math.max(media.height, 1080);
-      const fps = Math.max(24, Math.round(media.fps));
-      const dur = Math.max(media.duration_ms, 1000);
+      const fps = Math.max(24, Math.round(safeExportFps(media.fps)));
+      // Parity with Rust `export_fcpxml`: titles are chronological and
+      // renumbered, blank cues are skipped, and each title is held for at least
+      // one whole frame so Final Cut never imports a sub-frame (invisible)
+      // caption. The subtitle track also grows to cover a bumped title end.
+      const cues = orderedNleCues(transcript, fps);
+      const lastCueEnd = cues.reduce((acc, cue) => Math.max(acc, cue.end_ms), 0);
+      const dur = Math.max(media.duration_ms, 1000, lastCueEnd);
       let out = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n<fcpxml version="1.10">\n  <resources>\n    <format id="r1" name="FFVideoFormat${h}p${fps}" frameDuration="1/${fps}s" width="${w}" height="${h}"/>\n  </resources>\n  <library>\n    <event name="TinyCut Export">\n      <project name="TinyCut Subtitles">\n        <sequence format="r1" duration="${dur}/1000s">\n          <spine>\n            <gap name="Subtitle Track" offset="0/1000s" duration="${dur}/1000s">\n`;
-      transcript.segments.forEach((seg, i) => {
-        const d = Math.max(1, seg.end_ms - seg.start_ms);
-        out += `              <title lane="1" name="Sub ${i + 1}" offset="${seg.start_ms}/1000s" duration="${d}/1000s">\n                <text>${escapeXml(seg.text)}</text>\n              </title>\n`;
+      cues.forEach((cue, i) => {
+        out += `              <title lane="1" name="Sub ${i + 1}" offset="${cue.start_ms}/1000s" duration="${cue.end_ms - cue.start_ms}/1000s">\n                <text>${escapeXml(cue.text)}</text>\n              </title>\n`;
       });
       out +=
         "            </gap>\n          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n";
       return out;
     }
     case "premiere_xml": {
-      const tb = Math.max(24, Math.round(media.fps));
-      const totalF = Math.round((media.duration_ms / 1000) * tb);
+      const tb = Math.max(24, Math.round(safeExportFps(media.fps)));
+      // Parity with Rust `export_premiere_xml`: markers are chronological and
+      // renumbered, blank cues are skipped, and a marker's `out` is always held
+      // at least one frame past its `in` — Premiere rejects a marker whose out
+      // point does not pass its in point. The sequence duration also covers the
+      // last marker so nothing is cut off.
+      const markers = orderedNleCues(transcript, tb).map((cue) => {
+        const inFrame = msToFrame(cue.start_ms, tb);
+        return {
+          in: inFrame,
+          out: Math.max(msToFrame(cue.end_ms, tb), inFrame + 1),
+          text: cue.text,
+        };
+      });
+      const mediaFrames = Math.round((media.duration_ms / 1000) * tb);
+      const totalF = markers.reduce(
+        (acc, marker) => Math.max(acc, marker.out),
+        mediaFrames
+      );
       let out = `<?xml version="1.0" encoding="UTF-8"?>\n<xmeml version="5">\n  <sequence>\n    <name>TinyCut Subtitles</name>\n    <duration>${totalF}</duration>\n    <rate><timebase>${tb}</timebase><ntsc>FALSE</ntsc></rate>\n`;
-      transcript.segments.forEach((seg, i) => {
-        const inf = Math.round((seg.start_ms / 1000) * tb);
-        const outf = Math.round((seg.end_ms / 1000) * tb);
-        out += `    <marker>\n      <name>Sub ${i + 1}</name>\n      <comment>${escapeXml(seg.text)}</comment>\n      <in>${inf}</in>\n      <out>${outf}</out>\n    </marker>\n`;
+      markers.forEach((marker, i) => {
+        out += `    <marker>\n      <name>Sub ${i + 1}</name>\n      <comment>${escapeXml(marker.text)}</comment>\n      <in>${marker.in}</in>\n      <out>${marker.out}</out>\n    </marker>\n`;
       });
       out += "  </sequence>\n</xmeml>\n";
       return out;
     }
     case "edl": {
+      // Parity with Rust `export_edl`: events are chronological and numbered
+      // from 1 in that order, blank cues are skipped, and each OUT timecode is
+      // held at least one frame past its IN so no conform sees a zero-length
+      // event. Source IN/OUT doubles as the record IN/OUT (a same-as-source
+      // conform of the subtitle track).
       let out = "TITLE: TinyCut Subtitles\nFCM: NON-DROP FRAME\n\n";
-      const fps = Math.max(24, media.fps);
-      transcript.segments.forEach((seg, i) => {
-        const s = formatSmpte(seg.start_ms, fps);
-        const e = formatSmpte(seg.end_ms, fps);
-        out += `${pad3(i + 1)}  AX       V     C        ${s} ${e} ${s} ${e}\n* FROM CLIP NAME: ${seg.text.replace(/\n/g, " ")}\n\n`;
-      });
+      const fps = Math.max(24, safeExportFps(media.fps));
+      let eventIdx = 0;
+      for (const cue of orderedNleCues(transcript, fps)) {
+        eventIdx += 1;
+        const inFrame = msToFrame(cue.start_ms, fps);
+        const outFrame = Math.max(msToFrame(cue.end_ms, fps), inFrame + 1);
+        const s = formatSmpteFromFrames(inFrame, fps);
+        const e = formatSmpteFromFrames(outFrame, fps);
+        const clipName = cue.text.replace(/\s+/g, " ");
+        out += `${pad3(eventIdx)}  AX       V     C        ${s} ${e} ${s} ${e}\n* FROM CLIP NAME: ${clipName}\n\n`;
+      }
       return out;
     }
     case "txt": {

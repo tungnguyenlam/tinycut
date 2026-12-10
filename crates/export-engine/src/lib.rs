@@ -1,7 +1,7 @@
 use std::path::Path;
 use tinycut_core_domain::{
     BlurStyle, MediaRef, NormalizedBox, RedactionKeyframe, RedactionKind, RedactionTrack,
-    ShieldConfig, SubtitleStyle, Transcript, WordTiming,
+    ShieldConfig, SubtitleStyle, Transcript, TranscriptSegment, WordTiming,
 };
 
 fn format_srt_timestamp(ms: u64) -> String {
@@ -36,17 +36,28 @@ fn format_smpte_frames(total_frames: u64, fps_int: u64) -> String {
     format!("{hours:02}:{mins:02}:{secs:02}:{frames:02}")
 }
 
-fn format_smpte_timecode(ms: u64, fps: f32) -> String {
-    let fps_f = if fps.is_finite() && fps > 0.0 {
+/// Frame rate used for timecode math: any non-finite or non-positive rate falls
+/// back to 30 fps so a bogus `MediaRef::fps` cannot produce `NaN` timecodes.
+fn safe_fps(fps: f32) -> f32 {
+    if fps.is_finite() && fps > 0.0 {
         fps
     } else {
         30.0
-    };
-    let fps_int = fps_f.round().max(1.0) as u64;
-    // Count real frames at the true rate (e.g. 29.97) and label them with the nominal NDF base
-    // (30) so NTSC timecodes don't drift ~3.6 s/hour ahead of the actual media.
-    let total_frames = ms_to_frames_f(ms, fps_f);
-    format_smpte_frames(total_frames, fps_int)
+    }
+}
+
+/// Nominal whole-number frame rate a timecode is labelled with (30 for 29.97),
+/// so NTSC timecodes count real frames without drifting ~3.6 s/hour.
+fn fps_int_of(fps: f32) -> u64 {
+    safe_fps(fps).round().max(1.0) as u64
+}
+
+/// Duration of one frame in milliseconds (rounded, never 0), e.g. ~33 ms at
+/// 30 fps. NLE timelines are frame-granular, so this is the floor for the
+/// duration of an exported title or marker.
+fn frame_duration_ms(fps: f32) -> u64 {
+    let fps = safe_fps(fps) as f64;
+    (1000.0 / fps).round().max(1.0) as u64
 }
 
 fn is_ntsc_fps(fps: f32) -> bool {
@@ -90,12 +101,8 @@ fn path_to_file_uri(raw_path: &str) -> String {
 fn media_dims_and_fps(media: &MediaRef) -> (u32, u32, f32, u64) {
     let width = if media.width > 0 { media.width } else { 1920 };
     let height = if media.height > 0 { media.height } else { 1080 };
-    let fps_f = if media.fps.is_finite() && media.fps > 0.0 {
-        media.fps
-    } else {
-        30.0
-    };
-    let fps_int = fps_f.round().max(1.0) as u64;
+    let fps_f = safe_fps(media.fps);
+    let fps_int = fps_int_of(fps_f);
     (width, height, fps_f, fps_int)
 }
 
@@ -187,6 +194,42 @@ fn padded_track_keyframes(
     }
 
     sorted
+}
+
+/// Normalizes a transcript into the cue list every frame-based NLE export
+/// shares: blank-text cues are dropped, `map_text` produces each cue's
+/// display text, and the result is sorted chronologically (stable, so equal
+/// start times keep their original order).
+///
+/// FCPXML, Premiere/Resolve XMEML, and EDL consumers all walk their events top
+/// to bottom and renumber them, so an ASR or hand-edited transcript that is not
+/// already sorted would otherwise import out of order with mismatched numbers.
+fn ordered_cues<'a>(
+    transcript: &'a Transcript,
+    map_text: impl Fn(&'a TranscriptSegment) -> String,
+) -> Vec<(u64, u64, String)> {
+    let mut cues: Vec<(u64, u64, String)> = Vec::new();
+    for seg in &transcript.segments {
+        let text = map_text(seg);
+        if text.trim().is_empty() {
+            continue;
+        }
+        cues.push((seg.start_ms, seg.end_ms, text));
+    }
+    cues.sort_by_key(|(start, end, _)| (*start, *end));
+    cues
+}
+
+/// The [`ordered_cues`] list for subtitle-text exports, with cue ends held at
+/// least one whole frame past their start so no NLE sees a zero-length event.
+fn ordered_frame_cues(transcript: &Transcript, fps: f32) -> Vec<(u64, u64, String)> {
+    let min_dur_ms = frame_duration_ms(fps);
+    ordered_cues(transcript, |seg| seg.text.trim().to_string())
+        .into_iter()
+        .map(|(start_ms, end_ms, text)| {
+            (start_ms, end_ms.max(start_ms.saturating_add(min_dur_ms)), text)
+        })
+        .collect()
 }
 
 fn escape_xml(input: &str) -> String {
@@ -543,12 +586,19 @@ pub fn export_ass_with_style(transcript: &Transcript, style: &SubtitleStyle) -> 
 }
 
 /// Exports a `Transcript` to Final Cut Pro XML (`.fcpxml` v1.10) with rational millisecond timebases.
+///
+/// Titles are emitted in chronological order and renumbered sequentially, blank
+/// cues are skipped, and each title is held for at least one whole frame so FCP
+/// never imports a sub-frame (and therefore invisible) caption. The sequence
+/// duration grows to cover a bumped title end, so a zero-length cue parked at
+/// the very end of the media still fits inside the timeline.
 pub fn export_fcpxml(transcript: &Transcript, media: &MediaRef) -> String {
     let (width, height, fps_f, fps_int) = media_dims_and_fps(media);
     let frame_duration = fcpxml_frame_duration(fps_f, fps_int);
+    let cues = ordered_frame_cues(transcript, fps_f);
     let total_ms = media
         .duration_ms
-        .max(transcript.segments.iter().map(|s| s.end_ms).max().unwrap_or(0));
+        .max(cues.iter().map(|(_, end, _)| *end).max().unwrap_or(0));
 
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -567,18 +617,18 @@ pub fn export_fcpxml(transcript: &Transcript, media: &MediaRef) -> String {
         height, fps_int, frame_duration, width, height, total_ms, total_ms
     );
 
-    for (idx, seg) in transcript.segments.iter().enumerate() {
-        let dur_ms = seg.end_ms.saturating_sub(seg.start_ms).max(1);
-        let escaped = escape_xml(seg.text.trim());
+    for (idx, (start_ms, end_ms, text)) in cues.iter().enumerate() {
+        let dur_ms = end_ms.saturating_sub(*start_ms);
+        let escaped = escape_xml(text);
         out.push_str(&format!(
             "                       <title ref=\"r2\" lane=\"1\" name=\"Sub {}\" offset=\"{}/1000s\" duration=\"{}/1000s\" start=\"{}/1000s\">\n\
                                      <text><text-style ref=\"ts{}\">{}</text-style></text>\n\
                                      <text-style-def id=\"ts{}\"><text-style font=\"Inter\" fontSize=\"48\" alignment=\"center\"/></text-style-def>\n\
                                    </title>\n",
             idx + 1,
-            seg.start_ms,
+            start_ms,
             dur_ms,
-            seg.start_ms,
+            start_ms,
             idx + 1,
             escaped,
             idx + 1
@@ -598,13 +648,32 @@ pub fn export_fcpxml(transcript: &Transcript, media: &MediaRef) -> String {
 }
 
 /// Exports a `Transcript` to Premiere Pro / DaVinci Resolve XMEML v5 (`.xml`) marker track.
+///
+/// Markers are chronological, renumbered from 1, blank cues are skipped, and a
+/// marker's `out` is always held at least one frame past its `in` — Premiere
+/// rejects a marker whose out point does not pass its in point. The sequence
+/// duration covers the last marker as well as the media, so nothing is cut off.
 pub fn export_premiere_xml(transcript: &Transcript, media: &MediaRef) -> String {
     let (_width, _height, fps_f, timebase) = media_dims_and_fps(media);
     let ntsc_flag = if is_ntsc_fps(fps_f) { "TRUE" } else { "FALSE" };
-    let total_ms = media
-        .duration_ms
-        .max(transcript.segments.iter().map(|s| s.end_ms).max().unwrap_or(0));
-    let total_frames = ms_to_frames_f(total_ms, fps_f);
+
+    let markers: Vec<(u64, u64, String)> = ordered_frame_cues(transcript, fps_f)
+        .into_iter()
+        .map(|(start_ms, end_ms, text)| {
+            let in_frame = ms_to_frames_f(start_ms, fps_f);
+            // A cue can be shorter than one frame in milliseconds yet still round
+            // to the same frame at both ends, so guard in frame space too.
+            let out_frame = ms_to_frames_f(end_ms, fps_f).max(in_frame.saturating_add(1));
+            (in_frame, out_frame, text)
+        })
+        .collect();
+
+    let total_frames = markers
+        .iter()
+        .map(|(_, out_frame, _)| *out_frame)
+        .max()
+        .unwrap_or(0)
+        .max(ms_to_frames_f(media.duration_ms, fps_f));
 
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -615,10 +684,8 @@ pub fn export_premiere_xml(transcript: &Transcript, media: &MediaRef) -> String 
              <rate><timebase>{timebase}</timebase><ntsc>{ntsc_flag}</ntsc></rate>\n"
     );
 
-    for (idx, seg) in transcript.segments.iter().enumerate() {
-        let in_frame = ms_to_frames_f(seg.start_ms, fps_f);
-        let out_frame = ms_to_frames_f(seg.end_ms, fps_f);
-        let escaped = escape_xml(seg.text.trim());
+    for (idx, (in_frame, out_frame, text)) in markers.iter().enumerate() {
+        let escaped = escape_xml(text);
         out.push_str(&format!(
             "             <marker>\n\
                            <name>Sub {}</name>\n\
@@ -638,24 +705,27 @@ pub fn export_premiere_xml(transcript: &Transcript, media: &MediaRef) -> String 
 }
 
 /// Exports a `Transcript` to CMX 3600 EDL (`.edl`) for DaVinci Resolve and Premiere Pro.
+///
+/// Events are chronological and numbered from 1 in that order, blank cues are
+/// skipped, and each event's OUT timecode is held at least one frame past its
+/// IN so no conforming tool sees a zero-length event.
 pub fn export_edl(transcript: &Transcript, fps: f32) -> String {
+    let fps_f = safe_fps(fps);
+    let fps_int = fps_int_of(fps_f);
+
     let mut out = String::from("TITLE: TinyCut Subtitles\nFCM: NON-DROP FRAME\n\n");
-    for (idx, seg) in transcript.segments.iter().enumerate() {
-        let start_tc = format_smpte_timecode(seg.start_ms, fps);
-        let end_tc = format_smpte_timecode(seg.end_ms, fps);
-        let clip_comment: String = seg
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+    let mut event_idx = 0_usize;
+    for (start_ms, end_ms, clip_comment) in
+        ordered_cues(transcript, |seg| seg.text.split_whitespace().collect::<Vec<_>>().join(" "))
+    {
+        event_idx += 1;
+        let src_in_frames = ms_to_frames_f(start_ms, fps_f);
+        let src_out_frames = ms_to_frames_f(end_ms, fps_f).max(src_in_frames.saturating_add(1));
+        let src_in_tc = format_smpte_frames(src_in_frames, fps_int);
+        let src_out_tc = format_smpte_frames(src_out_frames, fps_int);
         out.push_str(&format!(
             "{:03}  AX       V     C        {} {} {} {}\n* FROM CLIP NAME: {}\n\n",
-            idx + 1,
-            start_tc,
-            end_tc,
-            start_tc,
-            end_tc,
-            clip_comment
+            event_idx, src_in_tc, src_out_tc, src_in_tc, src_out_tc, clip_comment
         ));
     }
     out
@@ -1037,12 +1107,8 @@ pub fn render_alpha_mask_frame_rgba(
 /// Exports Smart Auto-Cut keep ranges `(start_ms, end_ms)` as a CMX 3600 EDL with source IN/OUT
 /// timecodes and contiguous record IN/OUT timecodes for DaVinci Resolve and Premiere Pro.
 pub fn export_cut_edl(keep_ranges_ms: &[(u64, u64)], fps: f32) -> String {
-    let fps_f = if fps.is_finite() && fps > 0.0 {
-        fps
-    } else {
-        30.0
-    };
-    let fps_int = fps_f.round().max(1.0) as u64;
+    let fps_f = safe_fps(fps);
+    let fps_int = fps_int_of(fps_f);
 
     let mut out = String::from("TITLE: TinyCut Auto-Cut\nFCM: NON-DROP FRAME\n\n");
     let mut record_cursor_frames = 0_u64;
@@ -1618,6 +1684,147 @@ mod tests {
         assert!(edl.contains("001  AX       V     C        00:00:01:08 00:00:04:15"));
     }
 
+    fn seg(start_ms: u64, end_ms: u64, text: &str) -> TranscriptSegment {
+        TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms,
+            end_ms,
+            raw_asr: text.into(),
+            llm_draft: None,
+            text: text.into(),
+            speaker: None,
+            words: vec![],
+        }
+    }
+
+    /// The mess a raw ASR pass or a hand-edited timeline can leave behind: cues
+    /// out of order, a blank cue, and a zero-length cue.
+    fn messy_transcript() -> Transcript {
+        Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![
+                seg(5_000, 5_000, "Zero-length cue"),
+                seg(9_000, 9_500, "   \n \t "),
+                seg(0, 1_000, "Intro line"),
+                seg(1_250, 4_500, "Main line"),
+            ],
+        }
+    }
+
+    /// Reads every `<tag>value</tag>` frame number out of an XMEML export, in
+    /// document order.
+    fn xmeml_frame_values(xml: &str, tag: &str) -> Vec<u64> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        xml.lines()
+            .map(str::trim)
+            .filter_map(|line| {
+                let value = line.strip_prefix(&open)?.strip_suffix(&close)?;
+                value.parse().ok()
+            })
+            .collect()
+    }
+
+    fn fcpxml_titles(xml: &str) -> Vec<String> {
+        xml.lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("<title "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn fcpxml_titles_are_chronological_skip_blanks_and_never_sub_frame() {
+        let xml = export_fcpxml(&messy_transcript(), &sample_media());
+        let titles = fcpxml_titles(&xml);
+        // The blank cue is dropped and the survivors are numbered 1..3 in
+        // chronological order, not the transcript's raw order.
+        assert_eq!(titles.len(), 3);
+        assert!(titles[0].contains(
+            "name=\"Sub 1\" offset=\"0/1000s\" duration=\"1000/1000s\""
+        ));
+        assert!(titles[1].contains(
+            "name=\"Sub 2\" offset=\"1250/1000s\" duration=\"3250/1000s\""
+        ));
+        // Zero-length cue held for one whole 60 fps frame (17 ms) instead of 1 ms,
+        // so Final Cut actually renders the title.
+        assert!(titles[2].contains(
+            "name=\"Sub 3\" offset=\"5000/1000s\" duration=\"17/1000s\""
+        ));
+        assert!(!xml.contains("Sub 4"));
+    }
+
+    #[test]
+    fn fcpxml_sequence_duration_covers_a_bumped_title_end() {
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![seg(9_990, 9_990, "Tail cue")],
+        };
+        let xml = export_fcpxml(&tr, &sample_media());
+        // 9990 ms + one 60 fps frame lands past the 10 s media, so the subtitle
+        // track grows to hold it rather than clipping the tail off.
+        assert!(xml.contains("<sequence format=\"r1\" duration=\"10007/1000s\">"));
+    }
+
+    #[test]
+    fn premiere_markers_are_chronological_and_out_always_passes_in() {
+        let xml = export_premiere_xml(&messy_transcript(), &sample_media());
+        let ins = xmeml_frame_values(&xml, "in");
+        let outs = xmeml_frame_values(&xml, "out");
+        assert_eq!(ins.len(), 3);
+        assert_eq!(outs.len(), 3);
+        // Chronological even though the transcript was not.
+        let mut sorted = ins.clone();
+        sorted.sort_unstable();
+        assert_eq!(ins, sorted);
+        // Premiere rejects a marker whose out does not pass its in: the
+        // zero-length 5 s cue becomes 300 -> 301 at 60 fps, not 300 -> 300.
+        assert_eq!(ins[2], 300);
+        assert_eq!(outs[2], 301);
+        assert!(outs.iter().zip(ins.iter()).all(|(o, i)| o > i));
+        // Sequence duration still covers the whole media.
+        assert!(xml.contains("<duration>600</duration>"));
+    }
+
+    #[test]
+    fn edl_events_are_chronological_numbered_and_never_zero_length() {
+        let edl = export_edl(&messy_transcript(), 30.0);
+        let events: Vec<&str> = edl.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).collect();
+        assert_eq!(events.len(), 3);
+        assert!(events[0].starts_with("001  AX       V     C        00:00:00:00 00:00:01:00"));
+        assert!(events[1].starts_with("002  AX       V     C        00:00:01:08 00:00:04:15"));
+        // Zero-length event held one frame (1/30 s) instead of repeating its IN.
+        assert!(events[2].starts_with("003  AX       V     C        00:00:05:00 00:00:05:01"));
+        assert!(edl.contains("* FROM CLIP NAME: Zero-length cue"));
+        // The blank cue is gone entirely rather than exported as an empty clip.
+        assert!(!edl.contains("004"));
+    }
+
+    #[test]
+    fn nle_exports_fall_back_to_30fps_for_a_bogus_frame_rate() {
+        let tr = messy_transcript();
+        assert!(export_edl(&tr, 0.0).contains("00:00:01:00"));
+        assert!(export_edl(&tr, f32::NAN).contains("00:00:01:00"));
+
+        let mut media = sample_media();
+        media.fps = 0.0;
+        let fcp = export_fcpxml(&tr, &media);
+        // 30 fps nominal base, and one frame is ~33 ms.
+        assert!(fcp.contains("FFVideoFormat2160p30"));
+        assert!(fcp.contains("offset=\"5000/1000s\" duration=\"33/1000s\""));
+
+        let prem = export_premiere_xml(&tr, &media);
+        assert!(prem.contains("<timebase>30</timebase>"));
+        let ins = xmeml_frame_values(&prem, "in");
+        let outs = xmeml_frame_values(&prem, "out");
+        assert_eq!(ins[2], 150);
+        assert_eq!(outs[2], 151);
+    }
+
     fn sample_tracks() -> Vec<RedactionTrack> {
         vec![
             RedactionTrack {
@@ -1931,3 +2138,4 @@ mod tests {
         assert!(cut_fcp.contains("src=\"file:///C:/Users/Creator/My%20Video.mp4\""));
     }
 }
+
