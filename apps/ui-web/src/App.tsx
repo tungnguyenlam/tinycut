@@ -107,10 +107,18 @@ const StudioWorkspace: Component = () => {
         })
         .catch(() => {});
 
+      // Resume-last-session needs both the stored pointer (Studio settings) and
+      // the project library: the pointer is only meaningful once we can check the
+      // project it names still exists. If the library read fails we skip the
+      // resume rather than mistake an unanswered store for a deleted project — but
+      // settings still load on their own path either way.
+      const settingsReady = state.refreshStudioSettings();
       void commands
         .listRecentProjects()
-        .then((projects) => {
+        .then(async (projects) => {
           if (projects.length > 0) state.setRecentProjects(projects);
+          await settingsReady;
+          await state.restoreLastSession(true);
         })
         .catch(() => {});
 
@@ -128,7 +136,6 @@ const StudioWorkspace: Component = () => {
         })
         .catch(() => {});
 
-      void state.refreshStudioSettings();
       void state.refreshTelemetryStatus();
 
       void listenJobProgress((payload) => {

@@ -3843,6 +3843,112 @@ export function resolveModelIntegrityNotice(
 }
 
 // ============================================================================
+// Session Restore (resume where you left off)
+// ============================================================================
+
+/** Why a launch did — or did not — reopen the project from the previous session. */
+export type SessionRestoreReason =
+  | "restored"
+  | "disabled"
+  | "no-desktop"
+  | "no-session"
+  | "library-unavailable"
+  | "demo-session"
+  | "session-gone";
+
+export interface SessionRestoreCandidate {
+  id: string;
+  title: string;
+  mediaPath: string;
+}
+
+export interface SessionRestoreInput {
+  /** Studio → General & Workspace "Resume last session" toggle. */
+  restoreEnabled: boolean;
+  /** Project id recorded when a project was last opened; null when never set. */
+  lastProjectId: string | null;
+  /** Projects the local store still knows about (most recently saved first). */
+  knownProjects: SessionRestoreCandidate[];
+  /** Media path of the bundled demo workspace, which needs no restore. */
+  demoMediaPath: string;
+  /** Only the desktop host has a project store to reopen from. */
+  desktop: boolean;
+  /**
+   * Whether the project library actually loaded. When the store did not answer we
+   * must not conclude the remembered project is gone, or a transient read failure
+   * would throw the pointer away.
+   */
+  libraryReady: boolean;
+}
+
+export interface SessionRestoreDecision {
+  reason: SessionRestoreReason;
+  projectId: string | null;
+  projectTitle: string | null;
+  /** Toast copy for the launch; null keeps the launch silent. */
+  message: string | null;
+}
+
+/**
+ * Decides whether launching TinyCut should reopen the project the user was last
+ * editing. The workspace itself is already persisted per project; this only
+ * resolves *which* project to come back to, and never resurrects a stale pointer:
+ * a project the store no longer knows about falls back to the demo with an
+ * explanation instead of failing later as an opaque media-load error.
+ */
+export function resolveSessionRestore(
+  input: SessionRestoreInput
+): SessionRestoreDecision {
+  const silent: SessionRestoreDecision = {
+    reason: "no-session",
+    projectId: null,
+    projectTitle: null,
+    message: null,
+  };
+
+  if (!input.desktop) {
+    // The browser preview has no project store, so there is nothing to resume.
+    return { ...silent, reason: "no-desktop" };
+  }
+  if (!input.restoreEnabled) {
+    // Turned off on purpose — a launch that explains itself is just noise.
+    return { ...silent, reason: "disabled" };
+  }
+
+  const pointer = (input.lastProjectId ?? "").trim();
+  if (pointer.length === 0) {
+    return silent;
+  }
+  if (!input.libraryReady) {
+    // Unknown, not missing: keep the pointer for the next launch.
+    return { ...silent, reason: "library-unavailable" };
+  }
+
+  const match = input.knownProjects.find((p) => p.id === pointer);
+  if (!match) {
+    // Deleted, or the library was reset: say why the launch landed on the demo.
+    return {
+      reason: "session-gone",
+      projectId: null,
+      projectTitle: null,
+      message:
+        "Your last project is no longer in the library — starting from the TinyCut demo",
+    };
+  }
+  if (match.mediaPath === input.demoMediaPath) {
+    // The demo is what a cold launch shows anyway; don't claim to have resumed it.
+    return { ...silent, reason: "demo-session" };
+  }
+
+  return {
+    reason: "restored",
+    projectId: match.id,
+    projectTitle: match.title,
+    message: `Resumed “${match.title}” — picking up where you left off`,
+  };
+}
+
+// ============================================================================
 // Default Lightweight Models Catalog (browser demo fallback; live Tauri uses listModels)
 // ============================================================================
 

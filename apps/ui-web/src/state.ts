@@ -53,6 +53,7 @@ import {
   resolveTooShortSubtitleDurations,
   toggleSpokenPiiMarker,
   resolveSegmentPreview,
+  resolveSessionRestore,
   resolveZoomToFit,
   scrubPiiLocal,
   shiftAllTranscriptTimes,
@@ -508,6 +509,66 @@ export function createStudioState() {
       if (isTauriRuntime() && !isDemoMedia()) {
         void commands.saveProject(updated).catch(() => {});
       }
+    }
+  }
+
+  /**
+   * Records the resume-session pointer without touching any live session state,
+   * so switching projects never trips the Cloud Boost kill-switch side effect that
+   * `updateSettings` owns. Passing null (demo workspace) clears the pointer.
+   */
+  function setLastProjectId(projectId: string | null): void {
+    if (settings().lastProjectId === projectId) return;
+    const next = normalizeStudioSettings({
+      ...settings(),
+      lastProjectId: projectId,
+    });
+    setSettings(next);
+    saveWebStudioSettings(next);
+    if (isTauriRuntime()) {
+      void commands.saveStudioSettings(JSON.stringify(next)).catch(() => {});
+    }
+  }
+
+  /**
+   * Reopens the project the user was last editing so a restart lands back in that
+   * workspace (transcript, cuts, shield tracks) instead of the demo. A stale or
+   * deleted pointer falls back to the demo with a short explanation.
+   */
+  async function restoreLastSession(libraryReady: boolean): Promise<void> {
+    const s = settings();
+    const decision = resolveSessionRestore({
+      restoreEnabled: s.restoreLastSession,
+      lastProjectId: s.lastProjectId,
+      knownProjects: recentProjects().map((p) => ({
+        id: p.id,
+        title: p.title,
+        mediaPath: p.media.path,
+      })),
+      demoMediaPath: DEMO_MEDIA_PATH,
+      desktop: isTauriRuntime(),
+      libraryReady,
+    });
+    if (decision.reason !== "restored" || !decision.projectId) {
+      // A pointer to a project the library no longer knows about is reported once
+      // and then dropped, so a deleted project cannot nag on every launch.
+      if (decision.reason === "session-gone") setLastProjectId(null);
+      if (decision.message) notify("info", decision.message);
+      return;
+    }
+    const proj = recentProjects().find((p) => p.id === decision.projectId);
+    if (!proj) return;
+    try {
+      const restoredWorkspace = await loadProjectWorkspace(proj);
+      notify(
+        "success",
+        restoredWorkspace
+          ? `Resumed “${proj.title}” — transcript, cuts, and shield tracks restored from your last session`
+          : (decision.message ?? `Resumed ${proj.title}`)
+      );
+    } catch (e) {
+      // Media may be offline or unreadable; the demo workspace stays usable.
+      notify("warning", `Could not resume ${proj.title}: ${String(e)}`);
     }
   }
 
@@ -1651,13 +1712,19 @@ export function createStudioState() {
     }
   }
 
-  async function loadProjectWorkspace(proj: Project): Promise<void> {
+  /**
+   * Loads a project's workspace. Resolves `true` only when a workspace was really
+   * read back from the local store, so a resume toast can tell the user whether
+   * their edits came back or they landed on a fresh workspace.
+   */
+  async function loadProjectWorkspace(proj: Project): Promise<boolean> {
     if (dirty() && !isDemoMedia() && isTauriRuntime() && project().id !== proj.id) {
       await persistWorkspaceNow(true);
     }
     setProject(proj);
     const isDemo = proj.media.path === DEMO_MEDIA_PATH;
     setIsDemoMedia(isDemo);
+    setLastProjectId(isDemo ? null : proj.id);
     setCurrentMs(0);
     setPlaying(false);
     setDrawingMaskKind(null);
@@ -1667,7 +1734,7 @@ export function createStudioState() {
     if (isDemo) {
       setPreviewProxyPath(null);
       setWaveformPeaks(sampleWaveformPeaks());
-      return;
+      return false;
     }
 
     hydrateMediaAssets(proj.media);
@@ -1696,7 +1763,7 @@ export function createStudioState() {
           setSelectedSegmentId(saved.transcript.segments[0]?.id ?? null);
           setSelectedTrackId(saved.tracks[0]?.track_id ?? null);
           setDirty(false);
-          return;
+          return true;
         }
       } catch {
         // Fresh workspace if none persisted yet
@@ -1720,6 +1787,7 @@ export function createStudioState() {
     setSelectedSegmentId(null);
     setSelectedTrackId(null);
     setDirty(false);
+    return false;
   }
 
   async function openMediaPath(path: string, isNdaPrivate: boolean): Promise<boolean> {
@@ -1904,6 +1972,9 @@ export function createStudioState() {
     const trk = sampleTracks();
     setProject(proj);
     setIsDemoMedia(true);
+    // The demo is not a real project: drop the resume pointer so the next launch
+    // does not try to reopen a workspace that only exists in memory.
+    setLastProjectId(null);
     setPreviewProxyPath(null);
     setWaveformPeaks(sampleWaveformPeaks());
     setTranscript(tr);
@@ -1973,6 +2044,8 @@ export function createStudioState() {
     setTheme,
     settings,
     updateSettings,
+    setLastProjectId,
+    restoreLastSession,
     refreshStudioSettings,
     resetAllSettings,
     showExportDrawer,

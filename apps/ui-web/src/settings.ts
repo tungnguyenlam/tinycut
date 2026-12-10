@@ -102,6 +102,14 @@ export interface StudioSettings {
   enableSingleKeyShortcuts: boolean;
   enableToastNotifications: boolean;
   showStatusBar: boolean;
+  /** Reopen the project you were last editing on launch instead of the demo. */
+  restoreLastSession: boolean;
+  /**
+   * Resume-session pointer: the project id opened most recently, recorded in the
+   * persisted settings blob (SQLite `studio_settings` / browser localStorage) so a
+   * restart can reopen that workspace. Null when nothing has been opened yet.
+   */
+  lastProjectId: string | null;
 
   // Stage & Inspector Interface
   showTrackBoxes: boolean;
@@ -262,6 +270,8 @@ export function createDefaultStudioSettings(): StudioSettings {
     enableSingleKeyShortcuts: true,
     enableToastNotifications: true,
     showStatusBar: true,
+    restoreLastSession: true,
+    lastProjectId: null,
 
     // Stage & Inspector Interface
     showTrackBoxes: true,
@@ -373,6 +383,13 @@ function asLocale(v: unknown, fallback: string): string {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : fallback;
 }
 
+/** Trims a persisted project pointer; anything unusable reads as "no session". */
+function asProjectPointer(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const trimmed = v.trim();
+  return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : null;
+}
+
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 function asHexColor(v: unknown, fallback: string): string {
@@ -430,6 +447,8 @@ export function normalizeStudioSettings(raw: unknown): StudioSettings {
     enableSingleKeyShortcuts: asBool(obj.enableSingleKeyShortcuts, d.enableSingleKeyShortcuts),
     enableToastNotifications: asBool(obj.enableToastNotifications, d.enableToastNotifications),
     showStatusBar: asBool(obj.showStatusBar, d.showStatusBar),
+    restoreLastSession: asBool(obj.restoreLastSession, d.restoreLastSession),
+    lastProjectId: asProjectPointer(obj.lastProjectId),
 
     showTrackBoxes: asBool(obj.showTrackBoxes, d.showTrackBoxes),
     showTrackActionPill: asBool(obj.showTrackActionPill, d.showTrackActionPill),

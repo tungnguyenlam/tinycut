@@ -164,6 +164,18 @@ export const SettingsPage: Component = () => {
     return activeCat() === "all" || activeCat() === cat;
   };
 
+  /**
+   * Title of the project the resume-session pointer names, so the toggle can say
+   * what it will actually reopen instead of promising something abstract. Empty
+   * when nothing is remembered, the pointer is stale, or resume is off.
+   */
+  const lastSessionLabel = (): string => {
+    if (!s().restoreLastSession) return "";
+    const id = s().lastProjectId;
+    if (!id) return "";
+    return state.recentProjects().find((p) => p.id === id)?.title ?? "";
+  };
+
   function persistProject(updated: Project): void {
     state.setProject(updated);
     state.setRecentProjects((rec) =>
@@ -702,6 +714,20 @@ export const SettingsPage: Component = () => {
                       }
                     />
                   </Show>
+
+                  <SwitchRow
+                    title="Resume last session"
+                    desc={
+                      lastSessionLabel()
+                        ? `Reopen “${lastSessionLabel()}” on launch instead of the demo workspace — turn off to always start from the demo`
+                        : "Reopen the project you were last editing on launch instead of the demo workspace — turn off to always start from the demo"
+                    }
+                    checked={s().restoreLastSession}
+                    keywords="resume session restore reopen launch startup last project"
+                    onToggle={(v) =>
+                      state.updateSettings({ restoreLastSession: v })
+                    }
+                  />
 
                   <SwitchRow
                     title="Single-key NLE shortcuts"
