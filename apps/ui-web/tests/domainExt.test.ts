@@ -973,6 +973,78 @@ test("detectSpokenPii flags email addresses spoken word by word", () => {
   );
 });
 
+test("detectSpokenPii flags numbers dictated digit by digit", () => {
+  // Plain dictation, including "triple" repetition and the VN trunk pack.
+  assert.equal(
+    detectSpokenPii("call me zero nine one two triple four five six seven eight nine"),
+    "Phone #"
+  );
+  // Spoken separators and the "oh" reading of zero.
+  assert.equal(
+    detectSpokenPii("zero nine zero one dash two three four five six seven"),
+    "Phone #"
+  );
+  assert.equal(
+    detectSpokenPii("oh nine one two three four five six seven eight nine oh"),
+    "Phone #"
+  );
+  // Underscore-joined digit runs some ASR engines emit.
+  assert.equal(
+    detectSpokenPii("zero_nine_one_two_three_four_five_six_seven_eight_nine"),
+    "Phone #"
+  );
+  // "plus" marks a spoken dial-in: +1 415 555 0132.
+  assert.equal(
+    detectSpokenPii("call plus one four one five five five five zero one three two"),
+    "Phone #"
+  );
+  // A dictated Luhn-valid PAN earns Card # via "double" repetition.
+  assert.equal(
+    detectSpokenPii(
+      "charge five five five five double five double five double five double five four four four four"
+    ),
+    "Card #"
+  );
+  // A 9+ digit dictated run that is not phone- or card-shaped is an identifier.
+  assert.equal(
+    detectSpokenPii("reference nine two zero four five six seven eight nine"),
+    "ID / Number"
+  );
+
+  // Ordinary sentences never false-positive: short runs, breaks in the run,
+  // and "ten" (not a single digit) all stop dictation.
+  assert.equal(detectSpokenPii("I counted one two three items and re-read four five"), null);
+  assert.equal(
+    detectSpokenPii("zero nine one two dash the five six seven eight nine zero"),
+    null
+  );
+  assert.equal(
+    detectSpokenPii("one two three four five six seven eight ten one"),
+    null
+  );
+
+  // The per-category toggles govern dictated numbers like written digits.
+  assert.equal(
+    detectSpokenPii("call me zero nine one two three four five six seven eight", { phone: false }),
+    null
+  );
+  assert.equal(
+    detectSpokenPii(
+      "charge five five five five double five double five double five double five four four four four",
+      { card: false }
+    ),
+    null
+  );
+  assert.equal(
+    detectSpokenPii("reference nine two zero four five six seven eight nine", { idNumber: false }),
+    null
+  );
+  assert.equal(
+    detectSpokenPii("call me zero nine one two three four five six seven eight", { enabled: false }),
+    null
+  );
+});
+
 test("detectSpokenPii labels NANP, UK, AU/NZ, and international phone shapes as Phone #", () => {
   // US / Canada (NANP): area code and exchange both start 2-9, incl. toll-free.
   assert.equal(detectSpokenPii("call me at 415 555 0132 tomorrow"), "Phone #");

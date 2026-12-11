@@ -2811,6 +2811,160 @@ function detectSpokenEmail(text: string): boolean {
   return SPOKEN_EMAIL_RE.test(normalized);
 }
 
+/**
+ * Single spoken digits, including the "oh" / "o" readings ASR transcribes for
+ * zero in phone and card dictation. "ten" is deliberately absent: it is not a
+ * single digit, so it always breaks a dictation run.
+ */
+const SPOKEN_DIGIT_WORDS: Record<string, string> = {
+  zero: "0",
+  oh: "0",
+  o: "0",
+  one: "1",
+  two: "2",
+  three: "3",
+  four: "4",
+  five: "5",
+  six: "6",
+  seven: "7",
+  eight: "8",
+  nine: "9",
+};
+
+/** "double nine" → 99, "triple four" → 444, the way people dictate numbers. */
+const SPOKEN_DIGIT_REPETITIONS: Record<string, number> = {
+  double: 2,
+  triple: 3,
+};
+
+/**
+ * Words that may sit inside a dictation run without breaking it: written
+ * separators spoken aloud, or underscores some ASR engines emit between
+ * digits (normalized to spaces before tokenizing).
+ */
+const SPOKEN_RUN_SEPARATORS: ReadonlySet<string> = new Set([
+  "dash",
+  "hyphen",
+  "separator",
+  "pause",
+]);
+
+/** Minimum collapsed length before a spoken-digit run counts as an identifier. */
+const SPOKEN_DIGIT_RUN_MIN_DIGITS = 9;
+
+function spokenDigitValue(token: string): string | undefined {
+  return SPOKEN_DIGIT_WORDS[token];
+}
+
+/**
+ * Collapses a run of spoken digit words — "zero nine one two triple four five
+ * six seven eight nine", "double oh", "plus one four one five …" — into the
+ * digit string they dictate. Only runs of at least
+ * `SPOKEN_DIGIT_RUN_MIN_DIGITS` collapsed digits count, so ordinary sentences
+ * like "I counted one two three items" are never flagged. Any token that is
+ * not a digit word, repetition, or separator ends the run; the longest run in
+ * the text wins.
+ */
+function collapseSpokenDigitRun(
+  text: string
+): { digits: string; international: boolean } | null {
+  const normalized = text.toLowerCase().replace(/_+/g, " ");
+  const tokens = normalized.match(/[a-z0-9]+/g) ?? [];
+  let best: { digits: string; international: boolean } | null = null;
+  let digits = "";
+  let international = false;
+  let pendingRepetition = 0;
+  let active = false;
+
+  const flush = () => {
+    if (
+      digits.length >= SPOKEN_DIGIT_RUN_MIN_DIGITS &&
+      (best === null || digits.length > best.digits.length)
+    ) {
+      best = { digits, international };
+    }
+    digits = "";
+    international = false;
+    pendingRepetition = 0;
+    active = false;
+  };
+
+  let i = 0;
+  while (i < tokens.length) {
+    const token = tokens[i] as string;
+    if (pendingRepetition > 0) {
+      const digit = spokenDigitValue(token);
+      if (digit !== undefined) {
+        digits += digit.repeat(pendingRepetition);
+        pendingRepetition = 0;
+        i += 1;
+        continue;
+      }
+      flush();
+      continue;
+    }
+    if (!active) {
+      if (token === "plus") {
+        active = true;
+        international = true;
+        i += 1;
+        continue;
+      }
+      if (
+        spokenDigitValue(token) !== undefined ||
+        SPOKEN_DIGIT_REPETITIONS[token] !== undefined ||
+        SPOKEN_RUN_SEPARATORS.has(token)
+      ) {
+        // Start the run on this token; the active branch consumes it.
+        active = true;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    const digit = spokenDigitValue(token);
+    if (digit !== undefined) {
+      digits += digit;
+      i += 1;
+      continue;
+    }
+    const repetition = SPOKEN_DIGIT_REPETITIONS[token];
+    if (repetition !== undefined) {
+      pendingRepetition = repetition;
+      i += 1;
+      continue;
+    }
+    if (SPOKEN_RUN_SEPARATORS.has(token)) {
+      i += 1;
+      continue;
+    }
+    flush();
+    i += 1;
+  }
+  flush();
+  return best;
+}
+
+/**
+ * Maps a spoken-digit run's kind to its Spoken PII label, honoring the same
+ * per-category disable options as the written-digit path: a disabled category
+ * never falls through to `ID / Number` for its own span.
+ */
+function labelSpokenNumber(
+  digits: string,
+  international: boolean,
+  options?: SpokenPiiDetectOptions
+): string | null {
+  const kind = classifyNumericSpan(digits, international);
+  if (kind === "card") {
+    return options?.card !== false ? "Card #" : null;
+  }
+  if (kind === "phone") {
+    return options?.phone !== false ? "Phone #" : null;
+  }
+  return options?.idNumber !== false ? "ID / Number" : null;
+}
+
 export function detectSpokenPii(
   text: string,
   options?: SpokenPiiDetectOptions
@@ -2862,6 +3016,20 @@ export function detectSpokenPii(
     }
     if (options?.idNumber !== false) {
       return "ID / Number";
+    }
+  }
+  // No written digits left: try numbers dictated digit by digit ("zero nine
+  // one two …", "double oh", "plus one four one five …"), which ASR writes as
+  // plain words rather than numerals.
+  const spokenRun = collapseSpokenDigitRun(text);
+  if (spokenRun !== null) {
+    const label = labelSpokenNumber(
+      spokenRun.digits,
+      spokenRun.international,
+      options
+    );
+    if (label !== null) {
+      return label;
     }
   }
   return null;
