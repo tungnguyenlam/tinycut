@@ -2,6 +2,7 @@ import type {
   CutReason,
   CutSpan,
   DefaultModelSpec,
+  GlossaryEntry,
   MediaRef,
   NormalizedBox,
   RedactionTrack,
@@ -5358,4 +5359,208 @@ export function defaultLightweightModels(): DefaultModelSpec[] {
       tier: "mobile",
     },
   ];
+}
+
+// ============================================================================
+// Personal Glossary transfer (export / import)
+// ============================================================================
+
+/** Maximum number of terms a single glossary import file may contribute. */
+export const GLOSSARY_IMPORT_MAX_TERMS = 1000;
+
+/** One spoken-variant → preferred-term mapping in a transfer file. */
+export interface GlossaryTransferTerm {
+  spoken_variant: string;
+  preferred_term: string;
+}
+
+export interface GlossaryImportPlan {
+  /** True when the file parsed into at least one usable term. */
+  ok: boolean;
+  /** Fatal reason the file could not be read (invalid JSON, wrong shape…); null when the file itself was readable. */
+  error: string | null;
+  /** Terms to upsert, trimmed and de-duplicated case-insensitively (a later term in the file wins over an earlier one with the same spoken variant). */
+  accepted: GlossaryTransferTerm[];
+  /** Accepted terms whose spoken variant is new to the glossary. */
+  added: GlossaryTransferTerm[];
+  /** Accepted terms whose spoken variant already exists and will be re-pointed. */
+  updated: GlossaryTransferTerm[];
+  /** Entries dropped for being blank, malformed, or non-string. */
+  skipped: number;
+  /** True when the file held more usable terms than `GLOSSARY_IMPORT_MAX_TERMS` allows. */
+  truncated: boolean;
+}
+
+/** Serializes glossary terms into the portable `tinycut-glossary` JSON file. */
+export function buildGlossaryExport(terms: GlossaryEntry[]): string {
+  // De-duplicate case-insensitively with the same rule as import: when the
+  // same spoken variant appears twice, the later row wins but keeps its slot.
+  const out: GlossaryTransferTerm[] = [];
+  const indexByKey = new Map<string, number>();
+  for (const t of terms) {
+    const spoken = (t.spoken_variant ?? "").trim();
+    const preferred = (t.preferred_term ?? "").trim();
+    if (!spoken || !preferred) continue;
+    const key = spoken.toLowerCase();
+    const prev = indexByKey.get(key);
+    if (prev !== undefined) {
+      out[prev] = { spoken_variant: spoken, preferred_term: preferred };
+      continue;
+    }
+    indexByKey.set(key, out.length);
+    out.push({ spoken_variant: spoken, preferred_term: preferred });
+  }
+  return `${JSON.stringify(
+    { format: "tinycut-glossary", version: 1, terms: out },
+    null,
+    2
+  )}\n`;
+}
+
+/**
+ * Validates and plans a glossary import file against the current glossary.
+ * Accepts the canonical `{ format, version, terms }` object or a bare array
+ * of terms; malformed entries are counted as skipped instead of failing the
+ * whole file, and the plan separates genuinely new terms from re-pointed ones.
+ */
+export function planGlossaryImport(
+  raw: string,
+  existing: GlossaryEntry[]
+): GlossaryImportPlan {
+  const empty: GlossaryImportPlan = {
+    ok: false,
+    error: null,
+    accepted: [],
+    added: [],
+    updated: [],
+    skipped: 0,
+    truncated: false,
+  };
+  const text = (raw ?? "").trim();
+  if (!text) {
+    return { ...empty, error: "The glossary file is empty." };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ...empty, error: "The glossary file is not valid JSON." };
+  }
+  let rawTerms: unknown;
+  if (Array.isArray(parsed)) {
+    rawTerms = parsed;
+  } else if (parsed !== null && typeof parsed === "object") {
+    const candidate = (parsed as Record<string, unknown>).terms;
+    if (candidate !== undefined && !Array.isArray(candidate)) {
+      return { ...empty, error: "The glossary file's \"terms\" field is not a list." };
+    }
+    rawTerms = candidate;
+  } else {
+    return { ...empty, error: "The glossary file does not contain a terms list." };
+  }
+  if (!Array.isArray(rawTerms) || rawTerms.length === 0) {
+    return { ...empty, error: "The glossary file does not contain any terms." };
+  }
+
+  // De-duplicate case-insensitively; a later term in the file wins.
+  const byKey = new Map<string, GlossaryTransferTerm>();
+  let skipped = 0;
+  for (const entry of rawTerms) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      skipped += 1;
+      continue;
+    }
+    const spokenRaw = (entry as Record<string, unknown>).spoken_variant;
+    const preferredRaw = (entry as Record<string, unknown>).preferred_term;
+    if (typeof spokenRaw !== "string" || typeof preferredRaw !== "string") {
+      skipped += 1;
+      continue;
+    }
+    const spoken = spokenRaw.trim();
+    const preferred = preferredRaw.trim();
+    if (!spoken || !preferred) {
+      skipped += 1;
+      continue;
+    }
+    byKey.set(spoken.toLowerCase(), { spoken_variant: spoken, preferred_term: preferred });
+  }
+
+  const existingKeys = new Set(
+    existing.map((e) => (e.spoken_variant ?? "").trim().toLowerCase()).filter(Boolean)
+  );
+  let truncated = false;
+  const accepted: GlossaryTransferTerm[] = [];
+  const added: GlossaryTransferTerm[] = [];
+  const updated: GlossaryTransferTerm[] = [];
+  for (const term of byKey.values()) {
+    if (accepted.length >= GLOSSARY_IMPORT_MAX_TERMS) {
+      truncated = true;
+      break;
+    }
+    accepted.push(term);
+    if (existingKeys.has(term.spoken_variant.toLowerCase())) {
+      updated.push(term);
+    } else {
+      added.push(term);
+    }
+  }
+
+  return {
+    ok: accepted.length > 0,
+    error:
+      accepted.length > 0
+        ? null
+        : skipped > 0
+          ? "The glossary file holds no usable terms (both a spoken variant and a preferred term are required on every row)."
+          : "The glossary file does not contain any terms.",
+    accepted,
+    added,
+    updated,
+    skipped,
+    truncated,
+  };
+}
+
+/** Merges an accepted import plan into the in-memory glossary (browser demo path). */
+export function mergeGlossaryImport(
+  existing: GlossaryEntry[],
+  plan: GlossaryImportPlan
+): GlossaryEntry[] {
+  let next = [...existing];
+  for (const term of plan.accepted) {
+    const key = term.spoken_variant.toLowerCase();
+    const idx = next.findIndex(
+      (e) => (e.spoken_variant ?? "").trim().toLowerCase() === key
+    );
+    if (idx >= 0) {
+      next = next.map((e, i) =>
+        i === idx ? { ...e, preferred_term: term.preferred_term } : e
+      );
+    } else {
+      next = [...next, { ...term, hit_count: 1 }];
+    }
+  }
+  return next;
+}
+
+/** One-line summary of an import plan for the toast that follows it. */
+export function formatGlossaryImportToast(plan: GlossaryImportPlan): string {
+  if (!plan.ok) return "";
+  const parts: string[] = [];
+  if (plan.added.length > 0) {
+    parts.push(`${plan.added.length} new`);
+  }
+  if (plan.updated.length > 0) {
+    parts.push(`${plan.updated.length} updated`);
+  }
+  let msg = `Imported ${parts.join(" and ")} glossary term${
+    plan.accepted.length === 1 ? "" : "s"
+  }.`;
+  if (plan.skipped > 0) {
+    msg += ` ${plan.skipped} malformed row${plan.skipped === 1 ? "" : "s"} skipped.`;
+  }
+  if (plan.truncated) {
+    msg += ` Capped at ${GLOSSARY_IMPORT_MAX_TERMS} terms.`;
+  }
+  return msg;
 }

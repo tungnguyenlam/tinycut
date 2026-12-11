@@ -1,6 +1,12 @@
 import { For, Show, createMemo, createSignal, type Component } from "solid-js";
-import { commands, isTauriRuntime } from "../bridge";
+import { commands, downloadTextWeb, isTauriRuntime } from "../bridge";
 import { useStudio } from "../state";
+import {
+  buildGlossaryExport,
+  formatGlossaryImportToast,
+  mergeGlossaryImport,
+  planGlossaryImport,
+} from "../domainExt";
 import {
   IconCheck,
   IconClose,
@@ -20,6 +26,7 @@ export const GlossaryInspector: Component = () => {
   const [editingKey, setEditingKey] = createSignal<string | null>(null);
   const [editSpoken, setEditSpoken] = createSignal("");
   const [editPreferred, setEditPreferred] = createSignal("");
+  let importInput: HTMLInputElement | undefined;
 
   const filtered = createMemo(() => {
     const q = search().trim().toLowerCase();
@@ -130,6 +137,58 @@ export const GlossaryInspector: Component = () => {
     state.notify("success", `Updated Glossary: ${nextSpoken} → ${nextPreferred}`);
   }
 
+  async function onExport(): Promise<void> {
+    const terms = state.glossary();
+    if (terms.length === 0) {
+      state.notify("warning", "Nothing to export — the glossary has no terms yet");
+      return;
+    }
+    const payload = buildGlossaryExport(terms);
+    if (isTauriRuntime()) {
+      try {
+        const picked = await commands.pickSavePath("tinycut-glossary.json", "json");
+        if (!picked) return;
+        const saved = await commands.saveTextFile(picked, payload);
+        state.notify("success", `Exported ${terms.length} glossary term${terms.length === 1 ? "" : "s"} → ${saved}`);
+      } catch (e) {
+        state.notify("error", `Glossary export failed: ${String(e)}`);
+      }
+      return;
+    }
+    downloadTextWeb("tinycut-glossary.json", payload);
+    state.notify("success", `Exported ${terms.length} glossary term${terms.length === 1 ? "" : "s"}`);
+  }
+
+  async function onImportFile(file: File): Promise<void> {
+    let raw: string;
+    try {
+      raw = await file.text();
+    } catch (e) {
+      state.notify("error", `Could not read the glossary file: ${String(e)}`);
+      return;
+    }
+    const plan = planGlossaryImport(raw, state.glossary());
+    if (!plan.ok) {
+      state.notify("error", `Glossary import failed: ${plan.error ?? "unknown error"}`);
+      return;
+    }
+    if (isTauriRuntime()) {
+      try {
+        let list = state.glossary();
+        for (const term of plan.accepted) {
+          list = await commands.upsertGlossaryTerm(term.spoken_variant, term.preferred_term);
+        }
+        state.setGlossary(list);
+      } catch (e) {
+        state.notify("error", `Glossary import failed: ${String(e)}`);
+        return;
+      }
+    } else {
+      state.setGlossary((prev) => mergeGlossaryImport(prev, plan));
+    }
+    state.notify("success", formatGlossaryImportToast(plan));
+  }
+
   return (
     <>
       <div class="tc-insp-header">
@@ -176,6 +235,32 @@ export const GlossaryInspector: Component = () => {
             onInput={(e) => setSearch(e.currentTarget.value)}
           />
         </div>
+        <button
+          class="tc-btn tc-btn--ghost tc-btn--sm"
+          title="Export all glossary terms to a JSON file"
+          onClick={() => void onExport()}
+        >
+          Export
+        </button>
+        <button
+          class="tc-btn tc-btn--ghost tc-btn--sm"
+          title="Import glossary terms from a tinycut-glossary JSON file"
+          onClick={() => importInput?.click()}
+        >
+          Import
+        </button>
+        <input
+          ref={importInput}
+          type="file"
+          accept=".json,application/json"
+          style="display:none"
+          aria-label="Import glossary terms from a JSON file"
+          onChange={(e) => {
+            const file = e.currentTarget.files?.[0];
+            e.currentTarget.value = "";
+            if (file) void onImportFile(file);
+          }}
+        />
       </div>
 
       <div class="tc-insp-body">
