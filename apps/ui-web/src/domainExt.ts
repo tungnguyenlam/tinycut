@@ -4229,6 +4229,370 @@ export function resolveHistoryAffordance(
 }
 
 // ============================================================================
+// Workspace Save State & Autosave Recovery
+// ============================================================================
+
+/**
+ * Everything the save indicator can honestly say about the workspace.
+ *
+ * `unsaved` is quiet (the debounced autosave is on its way); `saving` is in
+ * flight; `retrying` and `failed` are the two states a user has to *see*,
+ * because until now a single failed SQLite write left the app pulsing a green
+ * or amber dot forever while nothing was ever written again.
+ */
+export type SaveState = "saved" | "unsaved" | "saving" | "retrying" | "failed";
+
+/**
+ * Backoff between autosave retries, indexed by the consecutive failure that just
+ * happened. Bounded on purpose: a store that is genuinely wedged must not be
+ * hammered every 1.5 s for the rest of the session.
+ */
+export const AUTOSAVE_RETRY_DELAYS_MS: readonly number[] = [1_500, 4_000, 10_000];
+
+/** Shortcut strings the save copy quotes, matching the toolbar and toasts. */
+const SAVE_SHORTCUT = "Ctrl/⌘+S";
+
+/**
+ * Delay before the next automatic autosave attempt, or `null` once we have tried
+ * `AUTOSAVE_RETRY_DELAYS_MS.length` times in a row and only a manual save can
+ * recover. `consecutiveFailures` counts the failure that just happened, so the
+ * first failure retries after the shortest delay.
+ */
+export function resolveAutosaveRetry(consecutiveFailures: number): number | null {
+  const failures = Math.max(0, Math.floor(consecutiveFailures));
+  if (failures === 0 || failures > AUTOSAVE_RETRY_DELAYS_MS.length) return null;
+  return AUTOSAVE_RETRY_DELAYS_MS[failures - 1];
+}
+
+export interface SaveSettleInput {
+  /** Save generation captured when this attempt started. */
+  startedAtGeneration: number;
+  /** Generation right now — bumped by every edit, including mid-save ones. */
+  currentGeneration: number;
+  /** Whether the write actually reached the local store. */
+  ok: boolean;
+  /** Consecutive failures recorded before this attempt. */
+  consecutiveFailures?: number;
+}
+
+export interface SaveSettleResult {
+  state: SaveState;
+  /**
+   * Whether the caller may clear the "unsaved" flag. False when an edit landed
+   * while the write was in flight, or when the write failed.
+   */
+  clearDirty: boolean;
+  /** Failure count to carry into the next attempt. */
+  consecutiveFailures: number;
+  /** Delay before the automatic retry, or null when retries are exhausted. */
+  retryInMs: number | null;
+}
+
+/**
+ * Decides what a finished save attempt means.
+ *
+ * The generation check is the important half: `persistWorkspace` snapshots the
+ * transcript and awaits the store, so an edit made during that await is *not* in
+ * the bytes just written. Clearing the dirty flag anyway is the exact lie that
+ * loses work — the dot flips to "Saved" while the newest cut or retimed line only
+ * exists in memory.
+ */
+export function resolveSaveSettle(input: SaveSettleInput): SaveSettleResult {
+  const prior = Math.max(0, Math.floor(input.consecutiveFailures ?? 0));
+  const stale = input.startedAtGeneration !== input.currentGeneration;
+
+  if (input.ok) {
+    if (stale) {
+      // The write landed, but newer work arrived after its snapshot.
+      return {
+        state: "unsaved",
+        clearDirty: false,
+        consecutiveFailures: 0,
+        retryInMs: null,
+      };
+    }
+    return {
+      state: "saved",
+      clearDirty: true,
+      consecutiveFailures: 0,
+      retryInMs: null,
+    };
+  }
+
+  const failures = prior + 1;
+  const retryInMs = resolveAutosaveRetry(failures);
+  return {
+    state: retryInMs === null ? "failed" : "retrying",
+    clearDirty: false,
+    consecutiveFailures: failures,
+    retryInMs,
+  };
+}
+
+/**
+ * Coarse, human "…ago" for the save indicator. Subtitle-precise stamps would
+ * make the pill jitter every frame of playback, so the first minute is just
+ * "just now" — and flooring only ever starts at a whole minute, so the label can
+ * never read "0 min ago".
+ */
+export function formatSaveAgoLabel(msAgo: number): string {
+  const ms = Math.max(0, Math.floor(Number.isFinite(msAgo) ? msAgo : 0));
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return "just now";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} hr ago`;
+  const days = Math.floor(hours / 24);
+  return `${days} day${days === 1 ? "" : "s"} ago`;
+}
+
+export type SaveIndicatorTone = "muted" | "success" | "warning" | "danger";
+
+export interface SaveIndicatorInput {
+  state: SaveState;
+  /** Autosave toggle from Settings → General & Workspace. */
+  autoSaveEnabled: boolean;
+  /**
+   * False in the browser demo and any build without the Tauri store: there is no
+   * local database, so claiming a save happened would be a lie.
+   */
+  desktop: boolean;
+  /** Consecutive autosave failures. */
+  consecutiveFailures?: number;
+  /** Milliseconds until the next automatic retry. */
+  retryInMs?: number | null;
+  /**
+   * The most recent store error, verbatim. Optional so existing callers keep
+   * compiling; when present it replaces the generic "free disk space" guess with
+   * what the store actually said.
+   */
+  lastError?: string | null;
+  /** Epoch ms of the last successful save for this project; null = never yet. */
+  lastSavedAt?: number | null;
+  /** Epoch ms the "ago" label ages against (injected so it stays testable). */
+  nowMs?: number;
+}
+
+export interface SaveIndicator {
+  tone: SaveIndicatorTone;
+  /** Short label inside the pill. */
+  label: string;
+  /** Accessible name for the control. */
+  ariaLabel: string;
+  /** Tooltip: what happened, and what the user can do about it. */
+  title: string;
+  /** Whether clicking it can do anything (a real store, and not mid-write). */
+  interactive: boolean;
+}
+
+/** Whole seconds, rounded up, for a retry countdown that never reads "0s". */
+function retrySecondsLabel(retryInMs: number): string {
+  const seconds = Math.max(1, Math.ceil(retryInMs / 1000));
+  return `${seconds}s`;
+}
+
+/** Longest reason we will put in front of a user before clipping it. */
+const SAVE_ERROR_MAX_CHARS = 120;
+
+/**
+ * Reduces a thrown store error to one readable line.
+ *
+ * The Tauri bridge hands back `Error` objects whose `toString()` is
+ * `"Error: <message>"`, and a driver's message can be a multi-line SQLite trace
+ * or `"null"` for a panic-less abort. Neither belongs in a tooltip: collapse
+ * whitespace, drop the redundant prefix, and clip on a word boundary so the
+ * pill still ends on something a user can act on.
+ *
+ * Returns `null` when there is nothing worth saying, so callers can fall back to
+ * their generic copy rather than printing "undefined".
+ */
+export function formatSaveErrorReason(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const stripped = raw
+    .replace(/^\s*(?:uncaught\s*)?(?:error|panic)\s*:\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (stripped.length === 0) return null;
+  if (stripped.length <= SAVE_ERROR_MAX_CHARS) return stripped;
+  const clipped = stripped.slice(0, SAVE_ERROR_MAX_CHARS);
+  // Prefer the last space so we do not cut a word (or a path) in half.
+  const boundary = clipped.lastIndexOf(" ");
+  const cut = boundary > SAVE_ERROR_MAX_CHARS * 0.6 ? clipped.slice(0, boundary) : clipped;
+  return `${cut.trimEnd()}…`;
+}
+
+/** " — disk full" style clause, or an empty string when there is no reason. */
+function saveReasonClause(reason: string | null): string {
+  return reason === null ? "" : ` Reason: ${reason}`;
+}
+
+/**
+ * Builds the save indicator's copy from one resolver shared by the toolbar pill,
+ * so the dot colour, the visible label, the tooltip and the screen-reader name
+ * can never disagree — and so a failed autosave always tells the user which key
+ * saves by hand instead of leaving an amber dot as the only clue.
+ */
+export function resolveSaveIndicator(input: SaveIndicatorInput): SaveIndicator {
+  const failures = Math.max(0, Math.floor(input.consecutiveFailures ?? 0));
+  const now = Number.isFinite(input.nowMs ?? NaN) ? (input.nowMs as number) : Date.now();
+
+  if (!input.desktop) {
+    return {
+      tone: "muted",
+      label: "Demo — not saved",
+      ariaLabel: "Browser demo: edits are not written to a local store",
+      title:
+        "Browser demo — this build has no local store, so nothing is persisted. " +
+        "Run the desktop app to save your workspace.",
+      interactive: false,
+    };
+  }
+
+  switch (input.state) {
+    case "saving":
+      return {
+        tone: "success",
+        label: "Saving…",
+        ariaLabel: "Saving the workspace to the local store",
+        title: "Writing the workspace to the local store…",
+        interactive: false,
+      };
+
+    case "retrying": {
+      const retryInMs = input.retryInMs ?? null;
+      const countdown = retryInMs === null ? "shortly" : retrySecondsLabel(retryInMs);
+      const reason = formatSaveErrorReason(input.lastError);
+      return {
+        tone: "warning",
+        label: "Autosave failed",
+        ariaLabel: `Autosave failed, retrying in ${countdown}. Press ${SAVE_SHORTCUT} to save now`,
+        title:
+          `Autosave could not write the workspace — retrying in ${countdown}. ` +
+          `Your edits are still here; click to save now (${SAVE_SHORTCUT}).` +
+          saveReasonClause(reason),
+        interactive: true,
+      };
+    }
+
+    case "failed": {
+      // Once the ladder is exhausted only the user can recover, so the reason is
+      // the difference between guessing and knowing: "disk full" needs a
+      // different fix from "database is locked".
+      const reason = formatSaveErrorReason(input.lastError);
+      return {
+        tone: "danger",
+        label: "Autosave stopped",
+        ariaLabel: `Autosave stopped after ${failures} attempts. Press ${SAVE_SHORTCUT} to save now`,
+        title:
+          `Autosave gave up after ${failures} failed attempt${failures === 1 ? "" : "s"}, ` +
+          `so nothing is being written. Click to save now (${SAVE_SHORTCUT}) — ` +
+          (reason === null
+            ? "free disk space or restart the app if it keeps failing."
+            : `the store said: ${reason}`),
+        interactive: true,
+      };
+    }
+
+    case "unsaved":
+      return input.autoSaveEnabled
+        ? {
+            tone: "warning",
+            label: "Unsaved",
+            ariaLabel: "Unsaved edits — autosaving shortly",
+            title: `Unsaved edits — autosaving shortly. Click to save now (${SAVE_SHORTCUT}).`,
+            interactive: true,
+          }
+        : {
+            tone: "warning",
+            label: "Unsaved",
+            ariaLabel: "Unsaved edits — autosave is off",
+            title:
+              `Unsaved edits — autosave is off, so nothing will be written on its own. ` +
+              `Click to save now (${SAVE_SHORTCUT}) or re-enable it in Settings.`,
+            interactive: true,
+          };
+
+    case "saved":
+    default: {
+      const at = input.lastSavedAt ?? null;
+      const ago = at === null ? null : formatSaveAgoLabel(now - at);
+      const label = ago === null ? "Saved" : `Saved ${ago}`;
+      return {
+        tone: "success",
+        label,
+        ariaLabel:
+          ago === null
+            ? "Workspace saved to the local store"
+            : `Workspace saved to the local store, ${ago}`,
+        title:
+          ago === null
+            ? `Workspace saved locally. ${SAVE_SHORTCUT} saves again.`
+            : `Workspace saved locally, ${ago}. ${SAVE_SHORTCUT} saves again.`,
+        interactive: true,
+      };
+    }
+  }
+}
+
+export interface AutosaveNoticeInput {
+  /** Consecutive failures after the attempt that just finished. */
+  failures: number;
+  /** Delay before the automatic retry; null when retries are exhausted. */
+  retryInMs: number | null;
+  /** True when this attempt succeeded after at least one earlier failure. */
+  recovered: boolean;
+  /** The store's last error, quoted verbatim in the give-up toast. */
+  lastError?: string | null;
+}
+
+export interface AutosaveNotice {
+  tone: "warning" | "success";
+  message: string;
+}
+
+/**
+ * Toast copy for autosave health. A retry loop that toasts every 1.5 s is worse
+ * than no feedback at all, so the user hears about it exactly twice: once when
+ * autosave first fails, and once when it recovers (or gives up for good).
+ */
+export function resolveAutosaveNotice(
+  input: AutosaveNoticeInput
+): AutosaveNotice | null {
+  const failures = Math.max(0, Math.floor(input.failures));
+
+  if (input.recovered) {
+    return {
+      tone: "success",
+      message: "Autosave recovered — your edits are saved again",
+    };
+  }
+
+  if (failures === 1) {
+    const countdown =
+      input.retryInMs === null ? "shortly" : retrySecondsLabel(input.retryInMs);
+    return {
+      tone: "warning",
+      message: `Autosave failed — retrying in ${countdown}. ${SAVE_SHORTCUT} saves by hand`,
+    };
+  }
+
+  if (failures > AUTOSAVE_RETRY_DELAYS_MS.length) {
+    const reason = formatSaveErrorReason(input.lastError);
+    return {
+      tone: "warning",
+      message:
+        `Autosave stopped after ${failures} attempts — nothing is being written. ` +
+        (reason === null ? "" : `${reason}. `) +
+        `Save now (${SAVE_SHORTCUT}) from the project bar`,
+    };
+  }
+
+  // Still retrying and we already said so: stay quiet.
+  return null;
+}
+
+// ============================================================================
 // Default Lightweight Models Catalog (browser demo fallback; live Tauri uses listModels)
 // ============================================================================
 

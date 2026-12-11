@@ -48,6 +48,8 @@ import {
   RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
+  resolveAutosaveNotice,
+  resolveSaveSettle,
   tidyCutSpans,
   totalEnabledCutMs,
   resolveTelemetryErasureNotice,
@@ -60,6 +62,7 @@ import {
   scrubPiiLocal,
   shiftAllTranscriptTimes,
   TIMELINE_HEADER_WIDTH_PX,
+  type SaveState,
 } from "./domainExt";
 import {
   applyThemeToDocument,
@@ -263,7 +266,100 @@ export function createStudioState() {
   const [recentProjects, setRecentProjects] = createSignal<Project[]>([demoProject]);
   const [isDemoMedia, setIsDemoMedia] = createSignal<boolean>(true);
   const [videoReady, setVideoReady] = createSignal<boolean>(false);
-  const [dirty, setDirty] = createSignal<boolean>(false);
+  const [dirty, setDirtyRaw] = createSignal<boolean>(false);
+
+  // --- Save state & autosave recovery -------------------------------------
+  // A failed SQLite write used to be swallowed: `dirty` stayed true, and the
+  // debounced autosave effect in App.tsx tracked `dirty`, so it never re-ran and
+  // autosave stayed dead for the rest of the session after one transient error.
+  // The generation counter, the leading-edge latch, and the retry ladder below
+  // fix both halves — and keep an edit that lands mid-write from being reported
+  // as saved.
+  const [saveState, setSaveState] = createSignal<SaveState>("saved");
+  const [saveGeneration, setSaveGeneration] = createSignal<number>(0);
+  const [saveFailures, setSaveFailures] = createSignal<number>(0);
+  const [saveRetryInMs, setSaveRetryInMs] = createSignal<number | null>(null);
+  const [saveError, setSaveError] = createSignal<string | null>(null);
+  const [lastSavedAt, setLastSavedAt] = createSignal<number | null>(null);
+  let saveRetryTimer: number | null = null;
+  let autosaveTimer: number | null = null;
+
+  function cancelSaveRetry(): void {
+    if (saveRetryTimer !== null) {
+      window.clearTimeout(saveRetryTimer);
+      saveRetryTimer = null;
+    }
+    setSaveRetryInMs(null);
+  }
+
+  function cancelAutosave(): void {
+    if (autosaveTimer !== null) {
+      window.clearTimeout(autosaveTimer);
+      autosaveTimer = null;
+    }
+  }
+
+  /**
+   * Arms the debounced autosave. Latched: while a write is already pending the
+   * call is a no-op, so a burst of edits cannot keep pushing the save further
+   * away — the first edit of the burst decides when it lands.
+   */
+  function scheduleAutosave(): void {
+    if (autosaveTimer !== null) return;
+    if (!settings().autoSaveWorkspace) return;
+    if (isDemoMedia()) return;
+    autosaveTimer = window.setTimeout(() => {
+      autosaveTimer = null;
+      void persistWorkspaceNow(true);
+    }, settings().autoSaveDelayMs);
+  }
+
+  function scheduleSaveRetry(delayMs: number): void {
+    cancelSaveRetry();
+    setSaveRetryInMs(delayMs);
+    saveRetryTimer = window.setTimeout(() => {
+      saveRetryTimer = null;
+      setSaveRetryInMs(null);
+      void persistWorkspaceNow(true);
+    }, delayMs);
+  }
+
+  /** Marks the workspace edited and re-arms the autosave debounce. */
+  function markDirty(): void {
+    setSaveGeneration((g) => g + 1);
+    // A fresh edit supersedes any pending retry; the next attempt restarts the
+    // backoff ladder from the first failure.
+    cancelSaveRetry();
+    // Never downgrade an in-flight write to "unsaved": it settles either way.
+    if (saveState() !== "saving") setSaveState("unsaved");
+    setDirtyRaw(true);
+    scheduleAutosave();
+  }
+
+  /**
+   * Public dirty setter kept for callers that flag a manual edit. `true` routes
+   * through `markDirty` so the edit is counted in the save generation; `false`
+   * clears the flag together with every autosave failure breadcrumb.
+   */
+  function setDirty(next: boolean): void {
+    if (next) markDirty();
+    else resetSaveState();
+  }
+
+  /** Clears the unsaved flag and every autosave failure breadcrumb. */
+  function resetSaveState(): void {
+    cancelSaveRetry();
+    cancelAutosave();
+    // Bumping (not zeroing) the generation retires any write still in flight
+    // from the previous project.
+    setSaveGeneration((g) => g + 1);
+    setSaveFailures(0);
+    setSaveError(null);
+    setLastSavedAt(null);
+    setSaveState("saved");
+    setDirtyRaw(false);
+  }
+
   const [previewProxyPath, setPreviewProxyPath] = createSignal<string | null>(null);
   const [waveformPeaks, setWaveformPeaks] = createSignal<number[] | null>(
     sampleWaveformPeaks()
@@ -444,7 +540,7 @@ export function createStudioState() {
       return next.length > 50 ? next.slice(next.length - 50) : next;
     });
     setRedoStack([]);
-    setDirty(true);
+    markDirty();
   }
 
   function undo(): void {
@@ -463,7 +559,7 @@ export function createStudioState() {
     setSpokenPiiOverrides(prev.spokenPiiOverrides);
     setManualTrackIds(new Set(prev.manualTrackIds));
     setSelectedCutIndex(null);
-    setDirty(true);
+    markDirty();
     notify("info", formatHistoryToast("undo", prev.label));
   }
 
@@ -482,7 +578,7 @@ export function createStudioState() {
     setSpokenPiiOverrides(next.spokenPiiOverrides);
     setManualTrackIds(new Set(next.manualTrackIds));
     setSelectedCutIndex(null);
-    setDirty(true);
+    markDirty();
     notify("info", formatHistoryToast("redo", next.label));
   }
 
@@ -1606,7 +1702,7 @@ export function createStudioState() {
           delete next[matchingTrackId];
           return next;
         });
-        setDirty(true);
+        markDirty();
       }
     };
 
@@ -1701,10 +1797,20 @@ export function createStudioState() {
     );
   }
 
-  async function persistWorkspaceNow(silent = false): Promise<void> {
+  /**
+   * Writes the workspace to the local store.
+   *
+   * Returns whether the bytes on disk now match the workspace in memory. A
+   * failure is no longer silent: it records the error, escalates the save
+   * indicator, and schedules a bounded backoff retry, because a single wedged
+   * SQLite write otherwise stopped autosave for the whole session.
+   */
+  async function persistWorkspaceNow(silent = false): Promise<boolean> {
+    cancelSaveRetry();
+    cancelAutosave();
     if (!isTauriRuntime() || isDemoMedia()) {
-      setDirty(false);
-      return;
+      resetSaveState();
+      return true;
     }
     const proj = project();
     const overrideList: SpokenPiiOverride[] = Object.entries(
@@ -1720,17 +1826,68 @@ export function createStudioState() {
       spoken_pii_overrides: overrideList,
       manual_track_ids: Array.from(manualTrackIds()),
     };
+    // Snapshot the generation *before* the await: any edit landing during the
+    // write bumps it, and the write must then leave the unsaved flag alone.
+    const startedAtGeneration = saveGeneration();
+    const recovered = saveFailures() > 0;
+    setSaveState("saving");
     try {
       await commands.saveProject(proj);
       await commands.saveWorkspaceState(workspace);
-      setDirty(false);
+      const settle = resolveSaveSettle({
+        startedAtGeneration,
+        currentGeneration: saveGeneration(),
+        ok: true,
+      });
+      setSaveFailures(0);
+      setSaveError(null);
+      setSaveRetryInMs(null);
+      if (settle.clearDirty) {
+        setDirtyRaw(false);
+        setLastSavedAt(Date.now());
+        setSaveState("saved");
+      } else {
+        // Newer edits arrived mid-write; the debounced autosave picks them up.
+        setSaveState("unsaved");
+      }
+      const notice = resolveAutosaveNotice({
+        failures: 0,
+        retryInMs: null,
+        recovered,
+      });
+      // A manual save reports its own outcome; only the silent autosave path
+      // spends a toast on the recovery it just achieved.
       if (!silent) {
         notify("success", `Saved workspace for ${proj.title}`);
+      } else if (notice) {
+        notify(notice.tone, notice.message);
       }
+      return settle.clearDirty;
     } catch (e) {
-      if (!silent) {
-        notify("error", `Save failed: ${String(e)}`);
-      }
+      const settle = resolveSaveSettle({
+        startedAtGeneration,
+        currentGeneration: saveGeneration(),
+        ok: false,
+        consecutiveFailures: saveFailures(),
+      });
+      const failureText = String(e);
+      setSaveFailures(settle.consecutiveFailures);
+      setSaveError(failureText);
+      setSaveState(settle.state);
+      if (settle.retryInMs !== null) scheduleSaveRetry(settle.retryInMs);
+      const notice = resolveAutosaveNotice({
+        failures: settle.consecutiveFailures,
+        retryInMs: settle.retryInMs,
+        recovered: false,
+        // Pass the reason so the give-up toast tells the user what to fix
+        // instead of only that something broke.
+        lastError: failureText,
+      });
+      if (notice) notify(notice.tone, notice.message);
+      // A manual save reports its own error verbatim; the silent autosave path
+      // only speaks up on the first failure and when it gives up for good.
+      if (!silent) notify("error", `Save failed: ${String(e)}`);
+      return false;
     }
   }
 
@@ -1784,7 +1941,7 @@ export function createStudioState() {
           setTrackVerdicts(verdicts);
           setSelectedSegmentId(saved.transcript.segments[0]?.id ?? null);
           setSelectedTrackId(saved.tracks[0]?.track_id ?? null);
-          setDirty(false);
+          resetSaveState();
           return true;
         }
       } catch {
@@ -1808,7 +1965,7 @@ export function createStudioState() {
     setSelectedCutIndex(null);
     setSelectedSegmentId(null);
     setSelectedTrackId(null);
-    setDirty(false);
+    resetSaveState();
     return false;
   }
 
@@ -1945,7 +2102,7 @@ export function createStudioState() {
     setPlaying(false);
     setUndoStack([]);
     setRedoStack([]);
-    setDirty(false);
+    resetSaveState();
     notify(
       "success",
       `Loaded '${title}' (${meta.width}×${meta.height} browser preview)`
@@ -2015,7 +2172,7 @@ export function createStudioState() {
     setPlaying(false);
     setUndoStack([]);
     setRedoStack([]);
-    setDirty(false);
+    resetSaveState();
     notify("info", "Loaded TinyCut composite demo project");
   }
 
@@ -2030,7 +2187,18 @@ export function createStudioState() {
     videoReady,
     setVideoReady,
     dirty,
+    // Inspector forms and the shield tweak path call `setDirty(true)` directly;
+    // routing it through `markDirty` keeps their edits inside the same generation
+    // accounting as the undo stack, so a save in flight can never claim work it
+    // snapshotted before it happened.
     setDirty,
+    markDirty,
+    saveState,
+    saveGeneration,
+    saveFailures,
+    saveRetryInMs,
+    saveError,
+    lastSavedAt,
     previewProxyPath,
     setPreviewProxyPath,
     waveformPeaks,

@@ -1,7 +1,11 @@
-import { For, Show, createMemo, type Component } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, type Component } from "solid-js";
 import type { Project } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
-import { formatSegTime, resolveHistoryAffordance } from "../domainExt";
+import {
+  formatSegTime,
+  resolveHistoryAffordance,
+  resolveSaveIndicator,
+} from "../domainExt";
 import { useStudio } from "../state";
 import {
   IconBrand,
@@ -45,6 +49,34 @@ export const StudioBar: Component = () => {
     if (w > 0) return "HD";
     return "Audio";
   };
+
+  // The "Saved 3 min ago" label has to age on its own; a 20 s tick is far below
+  // what a human reads as "just now" turning stale, and it only runs when there
+  // is a real store to age against.
+  const hasLocalStore = isTauriRuntime() && !state.isDemoMedia();
+  const [nowMs, setNowMs] = createSignal<number>(Date.now());
+  createEffect(() => {
+    if (!hasLocalStore) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 20_000);
+    onCleanup(() => window.clearInterval(timer));
+  });
+
+  // One resolver feeds the dot colour, the visible label, the tooltip and the
+  // accessible name, so the pill can never claim a save that did not happen.
+  const saveIndicator = createMemo(() =>
+    resolveSaveIndicator({
+      state: state.saveState(),
+      autoSaveEnabled: state.settings().autoSaveWorkspace,
+      desktop: hasLocalStore,
+      consecutiveFailures: state.saveFailures(),
+      retryInMs: state.saveRetryInMs(),
+      // The store's own words, so a wedged disk says "disk full" instead of
+      // making the user guess.
+      lastError: state.saveError(),
+      lastSavedAt: state.lastSavedAt(),
+      nowMs: nowMs(),
+    })
+  );
 
   const modeTitle = () => {
     switch (state.mode()) {
@@ -92,10 +124,6 @@ export const StudioBar: Component = () => {
               state.setShowProjectMenu(next);
             }}
           >
-            <span
-              class={state.dirty() ? "tc-saved-dot tc-saved-dot--dirty" : "tc-saved-dot"}
-              title={state.dirty() ? "Unsaved edits" : "Saved locally"}
-            />
             <span class="tc-proj-trigger__name">{state.project().title}</span>
             <span class="tc-proj-trigger__meta tc-mono">
               {resLabel()} · {Math.round(state.project().media.fps)}fps
@@ -103,6 +131,20 @@ export const StudioBar: Component = () => {
             <span class="tc-muted">
               <IconChevronDown />
             </span>
+          </button>
+          {/* Save state, beside the project it describes. A failed autosave used
+              to be a silent amber dot; now it says so and offers the way out. */}
+          <button
+            class={`tc-save-pill tc-save-pill--${saveIndicator().tone}`}
+            title={saveIndicator().title}
+            aria-label={saveIndicator().ariaLabel}
+            disabled={!saveIndicator().interactive}
+            onClick={() => {
+              void state.persistWorkspaceNow(false);
+            }}
+          >
+            <span class="tc-save-pill__dot" />
+            <span class="tc-save-pill__label">{saveIndicator().label}</span>
           </button>
         </div>
 

@@ -428,7 +428,7 @@ textarea:focus-visible {
   align-items: center;
   gap: var(--s2);
   height: var(--h-md);
-  padding: 0 10px 0 8px;
+  padding: 0 10px;
   border-radius: var(--r-full);
   color: var(--fg-1);
   transition: background-color 120ms ease;
@@ -452,16 +452,92 @@ textarea:focus-visible {
   color: var(--fg-3);
 }
 
-.tc-saved-dot {
+/* Save-state pill: dot + short label, sitting beside the project it describes.
+   It is the only place the app admits that a workspace write failed, so every
+   tone has to read at a glance and stay legible when truncated. */
+.tc-save-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--h-md);
+  max-width: 190px;
+  padding: 0 10px;
+  border-radius: var(--r-full);
+  font-size: var(--t-xs);
+  color: var(--fg-2);
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.tc-save-pill:not(:disabled):hover {
+  background: var(--bg-hover);
+  color: var(--fg-1);
+}
+
+.tc-save-pill:disabled {
+  cursor: default;
+}
+
+.tc-save-pill__dot {
   width: 6px;
   height: 6px;
   border-radius: var(--r-full);
-  background: var(--success);
+  background: var(--fg-3);
   flex-shrink: 0;
 }
 
-.tc-saved-dot--dirty {
+/* The label truncates on a block-level child, never on the flex container. */
+.tc-save-pill__label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tc-save-pill--success .tc-save-pill__dot {
+  background: var(--success);
+}
+
+/* Muted: a storeless build (browser demo) where "saved" would be a lie. */
+.tc-save-pill--muted {
+  color: var(--fg-3);
+}
+
+.tc-save-pill--muted .tc-save-pill__dot {
+  background: var(--fg-3);
+}
+
+.tc-save-pill--warning {
+  color: var(--warning);
+}
+
+.tc-save-pill--warning .tc-save-pill__dot {
   background: var(--warning);
+}
+
+.tc-save-pill--danger {
+  color: var(--danger);
+}
+
+.tc-save-pill--danger .tc-save-pill__dot {
+  background: var(--danger);
+  animation: tc-save-pill-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes tc-save-pill-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tc-save-pill--danger .tc-save-pill__dot {
+    animation: none;
+  }
 }
 
 .tc-privacy-btn {

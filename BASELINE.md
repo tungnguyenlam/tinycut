@@ -80,6 +80,8 @@ pub trait InferenceBackend: Send + Sync {
 
 - **Resume Last Session:** the project opened most recently is recorded as a resume pointer in the persisted Studio settings (`studio_settings`), so a restart reopens that workspace — transcript, cuts, shield tracks, and spoken-PII arms — instead of the demo. Toggle off in *Settings → General & Workspace* to always cold-start on the demo.
 - **No stale-pointer resurrection:** a pointer to a project the library no longer knows about is reported once ("no longer in the library") and then dropped; a project library that failed to load is treated as *unknown*, never *missing*, so a transient store read cannot discard a good pointer. The bundled demo never becomes a pointer.
+- **Autosave survives a failed write:** autosave is scheduled by the store, not by an effect keyed on the dirty flag, so one transient SQLite error no longer disables it for the rest of the session. Failures retry on a bounded ladder (1.5 s → 4 s → 10 s); the user is told twice, not once per retry, and the store's own error text is quoted in the give-up notice instead of a generic guess.
+- **No save is claimed that did not happen:** a write snapshots the workspace, then awaits the store. Edits landing during that await bump a save generation, so the unsaved flag is only cleared when the bytes on disk really match memory. The toolbar save pill renders one resolver's copy — tone, label, tooltip, and accessible name — and stays inert in a storeless browser demo rather than showing "Saved".
 
 ### Studio Undo History
 

@@ -81,18 +81,10 @@ const StudioWorkspace: Component = () => {
     })
   );
 
-  // Debounced auto-save of workspace state to SQLite whenever edits occur
-  createEffect(() => {
-    const isDirty = state.dirty();
-    const isDemo = state.isDemoMedia();
-    const autoSave = state.settings().autoSaveWorkspace;
-    const delayMs = state.settings().autoSaveDelayMs;
-    if (!autoSave || !isDirty || isDemo || !isTauriRuntime()) return;
-    const timer = window.setTimeout(() => {
-      void state.persistWorkspaceNow(true);
-    }, delayMs);
-    onCleanup(() => window.clearTimeout(timer));
-  });
+  // Autosave is scheduled inside the store (`markDirty` → `scheduleAutosave`),
+  // not by an effect keyed on `dirty`: `dirty` stays true across a failed write,
+  // so a reactive effect never re-ran and autosave died for the rest of the
+  // session after a single transient store error.
 
   onMount(() => {
     let unlistenProgress: (() => void) | null = null;
