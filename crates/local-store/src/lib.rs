@@ -278,6 +278,12 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Lists every readable project, newest first.
+    ///
+    /// A single bit-rotted or hand-corrupted row (an unparsable UUID, a column of the
+    /// wrong SQL type, …) is **skipped, not fatal**: the rest of the library still
+    /// loads so one bad row can never lock the user out of every other project.
+    /// Use [`Self::count_unreadable_project_rows`] to detect that such rows exist.
     pub fn list_projects(&self) -> DomainResult<Vec<Project>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
@@ -289,54 +295,79 @@ impl SqliteStore {
             .map_err(|e| DomainError::Storage(format!("failed to query projects: {e}")))?;
 
         let rows = stmt
-            .query_map([], |row| {
-                let id_str: String = row.get(0)?;
-                let media_id_str: String = row.get(2)?;
-                let mode_str: String = row.get(9)?;
-                let id = Uuid::parse_str(&id_str).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                let media_id = Uuid::parse_str(&media_id_str).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                Ok(Project {
-                    id,
-                    title: row.get(1)?,
-                    media: MediaRef {
-                        id: media_id,
-                        path: row.get(3)?,
-                        duration_ms: row.get::<_, i64>(4)?.max(0) as u64,
-                        width: row.get::<_, i64>(5)?.max(0) as u32,
-                        height: row.get::<_, i64>(6)?.max(0) as u32,
-                        fps: row.get::<_, f64>(7)? as f32,
-                    },
-                    is_nda_private: row.get::<_, i64>(8)? != 0,
-                    inference_mode: if mode_str == "cloud_boost" {
-                        InferenceMode::CloudBoost
-                    } else {
-                        InferenceMode::Local
-                    },
-                    locale: row.get(10)?,
-                    content_domain: row.get(11)?,
-                })
-            })
+            .query_map([], Self::project_from_row)
             .map_err(|e| DomainError::Storage(format!("failed to map projects: {e}")))?;
 
         let mut projects = Vec::new();
         for row in rows {
-            projects.push(
-                row.map_err(|e| DomainError::Storage(format!("failed to read project row: {e}")))?,
-            );
+            match row {
+                Ok(project) => projects.push(project),
+                // Unreadable rows are skipped so the healthy library stays usable.
+                Err(_unreadable) => continue,
+            }
         }
         Ok(projects)
+    }
+
+    /// Counts project rows that [`Self::list_projects`] had to skip because they
+    /// cannot be decoded (corrupt UUIDs, wrong-typed columns). Non-zero means the
+    /// library holds rows the Studio can neither show nor reopen; the rows remain
+    /// in the database untouched until the store file is repaired or removed.
+    pub fn count_unreadable_project_rows(&self) -> DomainResult<usize> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, media_id, media_path, duration_ms, width, height, fps,
+                        is_nda_private, inference_mode, locale, content_domain
+                 FROM projects",
+            )
+            .map_err(|e| DomainError::Storage(format!("failed to query projects: {e}")))?;
+        let rows = stmt
+            .query_map([], Self::project_from_row)
+            .map_err(|e| DomainError::Storage(format!("failed to map projects: {e}")))?;
+
+        let mut unreadable = 0usize;
+        for row in rows {
+            if row.is_err() {
+                unreadable += 1;
+            }
+        }
+        Ok(unreadable)
+    }
+
+    /// Decodes one `projects` row into a [`Project`], failing if any field is
+    /// bit-rotted or of the wrong SQL type. Shared by [`Self::list_projects`]
+    /// (which skips failures) and [`Self::count_unreadable_project_rows`].
+    fn project_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+        let id_str: String = row.get(0)?;
+        let media_id_str: String = row.get(2)?;
+        let mode_str: String = row.get(9)?;
+        let id = Uuid::parse_str(&id_str).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        let media_id = Uuid::parse_str(&media_id_str).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        Ok(Project {
+            id,
+            title: row.get(1)?,
+            media: MediaRef {
+                id: media_id,
+                path: row.get(3)?,
+                duration_ms: row.get::<_, i64>(4)?.max(0) as u64,
+                width: row.get::<_, i64>(5)?.max(0) as u32,
+                height: row.get::<_, i64>(6)?.max(0) as u32,
+                fps: row.get::<_, f64>(7)? as f32,
+            },
+            is_nda_private: row.get::<_, i64>(8)? != 0,
+            inference_mode: if mode_str == "cloud_boost" {
+                InferenceMode::CloudBoost
+            } else {
+                InferenceMode::Local
+            },
+            locale: row.get(10)?,
+            content_domain: row.get(11)?,
+        })
     }
 
     /// Saves (upserts) the full editable Studio workspace state for a project.
@@ -392,9 +423,9 @@ impl SqliteStore {
     pub fn delete_project(&self, project_id: Uuid) -> DomainResult<()> {
         let id_str = project_id.to_string();
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| DomainError::Storage(format!("failed to begin delete transaction: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            DomainError::Storage(format!("failed to begin delete transaction: {e}"))
+        })?;
         tx.execute(
             "DELETE FROM project_workspaces WHERE project_id = ?1",
             params![id_str],
@@ -555,10 +586,7 @@ impl SqliteStore {
     /// Rows whose payload can no longer be decoded (e.g. written by an older `EditDiff` schema)
     /// can never be sent, so they are purged instead of failing the read; otherwise a single
     /// corrupt row would block the opt-in queue from ever flushing.
-    pub fn list_pending_telemetry(
-        &self,
-        limit: usize,
-    ) -> DomainResult<Vec<QueuedTelemetry>> {
+    pub fn list_pending_telemetry(&self, limit: usize) -> DomainResult<Vec<QueuedTelemetry>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -605,7 +633,9 @@ impl SqliteStore {
             for id in &corrupt_ids {
                 conn.execute("DELETE FROM telemetry_queue WHERE id = ?1", params![id])
                     .map_err(|e| {
-                        DomainError::Storage(format!("failed purging corrupt telemetry row {id}: {e}"))
+                        DomainError::Storage(format!(
+                            "failed purging corrupt telemetry row {id}: {e}"
+                        ))
                     })?;
             }
             offset -= corrupt_ids.len() as i64;
@@ -622,9 +652,9 @@ impl SqliteStore {
             return Ok(0);
         }
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| DomainError::Storage(format!("failed to begin telemetry delete tx: {e}")))?;
+        let tx = conn.transaction().map_err(|e| {
+            DomainError::Storage(format!("failed to begin telemetry delete tx: {e}"))
+        })?;
         let mut total = 0usize;
         for &id in ids {
             total += tx
@@ -633,8 +663,9 @@ impl SqliteStore {
                     DomainError::Storage(format!("failed deleting telemetry row {id}: {e}"))
                 })?;
         }
-        tx.commit()
-            .map_err(|e| DomainError::Storage(format!("failed committing telemetry delete: {e}")))?;
+        tx.commit().map_err(|e| {
+            DomainError::Storage(format!("failed committing telemetry delete: {e}"))
+        })?;
         Ok(total)
     }
 
@@ -647,9 +678,7 @@ impl SqliteStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| {
-                DomainError::Storage(format!("failed to read preference '{key}': {e}"))
-            })
+            .map_err(|e| DomainError::Storage(format!("failed to read preference '{key}': {e}")))
     }
 
     /// Persists an arbitrary preference value into `app_preferences`.
@@ -663,9 +692,7 @@ impl SqliteStore {
                      updated_at = unixepoch()",
                 params![key, value],
             )
-            .map_err(|e| {
-                DomainError::Storage(format!("failed to save preference '{key}': {e}"))
-            })?;
+            .map_err(|e| DomainError::Storage(format!("failed to save preference '{key}': {e}")))?;
         Ok(())
     }
 
@@ -685,10 +712,7 @@ impl SqliteStore {
 
     /// Enqueues a PII-scrubbed manual label correction into the offline opt-in queue.
     /// The feedback payload already carries its own locale/content-domain context.
-    pub fn enqueue_label_correction(
-        &self,
-        feedback: &LabelCorrectionFeedback,
-    ) -> DomainResult<()> {
+    pub fn enqueue_label_correction(&self, feedback: &LabelCorrectionFeedback) -> DomainResult<()> {
         let feature = serde_json::to_string(&feedback.feature).map_err(|e| {
             DomainError::Storage(format!("failed to serialize correction feature: {e}"))
         })?;
@@ -711,9 +735,7 @@ impl SqliteStore {
                 payload
             ],
         )
-        .map_err(|e| {
-            DomainError::Storage(format!("failed to enqueue label correction: {e}"))
-        })?;
+        .map_err(|e| DomainError::Storage(format!("failed to enqueue label correction: {e}")))?;
         Self::evict_oldest_beyond_cap(
             &tx,
             "label_correction_queue",
@@ -731,9 +753,7 @@ impl SqliteStore {
             .query_row("SELECT COUNT(*) FROM label_correction_queue", [], |r| {
                 r.get(0)
             })
-            .map_err(|e| {
-                DomainError::Storage(format!("failed to count label corrections: {e}"))
-            })?;
+            .map_err(|e| DomainError::Storage(format!("failed to count label corrections: {e}")))?;
         Ok(count.max(0) as usize)
     }
 
@@ -844,7 +864,9 @@ impl GlossaryStore for SqliteStore {
     fn list_preferred_terms(&self) -> DomainResult<Vec<String>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare("SELECT DISTINCT preferred_term FROM glossary_entries ORDER BY preferred_term ASC")
+            .prepare(
+                "SELECT DISTINCT preferred_term FROM glossary_entries ORDER BY preferred_term ASC",
+            )
             .map_err(|e| DomainError::Storage(format!("failed to query preferred terms: {e}")))?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -852,9 +874,7 @@ impl GlossaryStore for SqliteStore {
 
         let mut terms = Vec::new();
         for row in rows {
-            terms.push(
-                row.map_err(|e| DomainError::Storage(format!("failed to read term: {e}")))?,
-            );
+            terms.push(row.map_err(|e| DomainError::Storage(format!("failed to read term: {e}")))?);
         }
         Ok(terms)
     }
@@ -879,9 +899,8 @@ impl GlossaryStore for SqliteStore {
 
         let mut entries = Vec::new();
         for row in rows {
-            entries.push(
-                row.map_err(|e| DomainError::Storage(format!("failed to read entry: {e}")))?,
-            );
+            entries
+                .push(row.map_err(|e| DomainError::Storage(format!("failed to read entry: {e}")))?);
         }
         Ok(entries)
     }
@@ -1288,6 +1307,74 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_project_rows_are_skipped_without_blocking_the_library() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let healthy = Project {
+            id: Uuid::new_v4(),
+            title: "Healthy Vlog".into(),
+            media: MediaRef {
+                id: Uuid::new_v4(),
+                path: "/videos/vlog.mp4".into(),
+                duration_ms: 60_000,
+                width: 3840,
+                height: 2160,
+                fps: 30.0,
+            },
+            is_nda_private: false,
+            inference_mode: InferenceMode::Local,
+            locale: "en-US".into(),
+            content_domain: None,
+        };
+        store.save_project(&healthy).unwrap();
+        assert_eq!(store.count_unreadable_project_rows().unwrap(), 0);
+
+        // A row whose ids are not UUIDs (bit-rot / partial legacy write).
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO projects (
+                    id, title, media_id, media_path, duration_ms, width, height, fps,
+                    is_nda_private, inference_mode, locale, content_domain, updated_at
+                ) VALUES (
+                    'not-a-uuid', 'Broken A', 'also-not-a-uuid', '/videos/a.mp4',
+                    1000, 1920, 1080, 30.0, 0, 'local', 'en-US', NULL, 1
+                )",
+                [],
+            )
+            .unwrap();
+        // A row whose fps column holds text instead of a number.
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO projects (
+                    id, title, media_id, media_path, duration_ms, width, height, fps,
+                    is_nda_private, inference_mode, locale, content_domain, updated_at
+                ) VALUES (
+                    ?1, 'Broken B', ?2, '/videos/b.mp4',
+                    1000, 1920, 1080, 'thirty fps', 0, 'local', 'en-US', NULL, 1
+                )",
+                params![Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+
+        // The two corrupt rows are skipped; the healthy project still loads,
+        // and the corruption is visible via the counter instead of being fatal.
+        let listed = store.list_projects().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, healthy.id);
+        assert_eq!(listed[0].title, "Healthy Vlog");
+        assert_eq!(store.count_unreadable_project_rows().unwrap(), 2);
+
+        // Deleting the healthy project leaves the corrupt rows untouched and
+        // still counts them — the library read never hard-fails.
+        store.delete_project(healthy.id).unwrap();
+        assert!(store.list_projects().unwrap().is_empty());
+        assert_eq!(store.count_unreadable_project_rows().unwrap(), 2);
+    }
+
+    #[test]
     fn corrupt_telemetry_rows_are_purged_instead_of_blocking_the_queue() {
         let store = SqliteStore::open_in_memory().unwrap();
         let diff = |i: usize| EditDiff {
@@ -1347,14 +1434,16 @@ mod tests {
             .unwrap();
             conn.execute(
                 "INSERT INTO telemetry_queue (payload_json) VALUES (?1)",
-                params![serde_json::to_string(&EditDiff {
-                    raw_asr: "legacy raw".into(),
-                    llm_draft: None,
-                    user_final: "legacy final".into(),
-                    edit_type: EditType::WordFix,
-                    audio_clip_ref: None,
-                })
-                .unwrap()],
+                params![
+                    serde_json::to_string(&EditDiff {
+                        raw_asr: "legacy raw".into(),
+                        llm_draft: None,
+                        user_final: "legacy final".into(),
+                        edit_type: EditType::WordFix,
+                        audio_clip_ref: None,
+                    })
+                    .unwrap()
+                ],
             )
             .unwrap();
         }
@@ -1463,10 +1552,7 @@ mod tests {
         assert_eq!(items[1].1.feature, FeatureArea::AutoCut);
         assert_eq!(store.pending_label_correction_count().unwrap(), 2);
 
-        assert_eq!(
-            store.delete_label_correction_ids(&[items[0].0]).unwrap(),
-            1
-        );
+        assert_eq!(store.delete_label_correction_ids(&[items[0].0]).unwrap(), 1);
         assert_eq!(store.pending_label_correction_count().unwrap(), 1);
 
         assert_eq!(store.clear_label_correction_queue().unwrap(), 1);
@@ -1482,10 +1568,16 @@ mod tests {
         assert_eq!(store.get_preference("studio_settings_v1").unwrap(), None);
 
         store
-            .set_preference("studio_settings_v1", r#"{"theme":"light","autoSave":false}"#)
+            .set_preference(
+                "studio_settings_v1",
+                r#"{"theme":"light","autoSave":false}"#,
+            )
             .unwrap();
         assert_eq!(
-            store.get_preference("studio_settings_v1").unwrap().as_deref(),
+            store
+                .get_preference("studio_settings_v1")
+                .unwrap()
+                .as_deref(),
             Some(r#"{"theme":"light","autoSave":false}"#)
         );
 
@@ -1493,7 +1585,10 @@ mod tests {
             .set_preference("studio_settings_v1", r#"{"theme":"dark","autoSave":true}"#)
             .unwrap();
         assert_eq!(
-            store.get_preference("studio_settings_v1").unwrap().as_deref(),
+            store
+                .get_preference("studio_settings_v1")
+                .unwrap()
+                .as_deref(),
             Some(r#"{"theme":"dark","autoSave":true}"#)
         );
     }
