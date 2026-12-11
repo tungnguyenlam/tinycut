@@ -106,6 +106,58 @@ pub struct JobProgressEvent {
     pub message: String,
 }
 
+/// Lifecycle state of a Cloud Boost job, as reported by the `GET /v1/jobs/{job_id}` snapshot.
+///
+/// This is the point-in-time companion to the streamed [`JobProgressEvent`]: a client that
+/// missed the SSE feed — a dropped connection, an app restart, or a job another device started —
+/// can poll the snapshot to learn where a `job_id` stands without re-running the job. The wire
+/// strings (`queued`, `processing`, `succeeded`, `failed`) are part of the published contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudBoostJobState {
+    /// Reserved, waiting for a worker to claim it.
+    Queued,
+    /// A worker is actively processing the proxy.
+    Processing,
+    /// Finished successfully; the final result is delivered through the stream.
+    Succeeded,
+    /// Ended in failure; [`CloudBoostJobStatus::error`] explains why.
+    Failed,
+}
+
+impl CloudBoostJobState {
+    /// `true` for a state that ends the job, so no further progress will arrive.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed)
+    }
+}
+
+/// Point-in-time snapshot of a Cloud Boost job, returned by `GET /v1/jobs/{job_id}`.
+///
+/// A compact status a client can poll when it is not (or no longer) reading the SSE stream. It
+/// carries the same `stage` / `percent` / `message` as a [`JobProgressEvent`] frame plus the
+/// terminal `status` and `error`, so one type describes "where is this job" on both the live and
+/// the recovered path. The `job_id` is the same one [`CreateCloudBoostJobResponse`] handed back,
+/// so the id is enough to recover a job after a dropped stream or an app restart.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct CloudBoostJobStatus {
+    pub job_id: Uuid,
+    pub task: CloudBoostTaskKind,
+    pub status: CloudBoostJobState,
+    pub stage: String,
+    pub percent: u8,
+    pub message: String,
+    /// Populated only when `status` is [`CloudBoostJobState::Failed`].
+    ///
+    /// Serialized as an explicit `null` when absent rather than omitted, matching the snapshot
+    /// the control plane has always emitted; deserialization tolerates a missing key too, so a
+    /// server that omits it stays readable.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 /// Response wrapper for `GET /v1/models/manifest`.
 pub type ModelManifestResponse = ModelManifest;
 
@@ -426,5 +478,84 @@ mod tests {
                 .detail("anything")
                 .is_none()
         );
+    }
+
+    /// The exact bodies `tinycut-cloud`'s `GET /v1/jobs/{job_id}` handler renders, transcribed
+    /// as golden fixtures. The control plane builds them from a server-side `Job`; these strings
+    /// pin the shape both sides agree on so a re-worded server field fails one of the two suites.
+    const GOLDEN_JOB_STATUS_PROCESSING: &str = r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","task":"fix_subtitles","status":"processing","stage":"fixing","percent":50,"message":"llm rewriting","error":null}"#;
+    const GOLDEN_JOB_STATUS_FAILED: &str = r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","task":"transcribe","status":"failed","stage":"failed","percent":100,"message":"worker lost the lease","error":"gpu out of memory"}"#;
+
+    #[test]
+    fn golden_job_status_snapshots_deserialize_into_the_typed_body() {
+        let processing: CloudBoostJobStatus =
+            serde_json::from_str(GOLDEN_JOB_STATUS_PROCESSING).unwrap();
+        assert_eq!(processing.status, CloudBoostJobState::Processing);
+        assert_eq!(processing.task, CloudBoostTaskKind::FixSubtitles);
+        assert_eq!(processing.percent, 50);
+        assert_eq!(processing.error, None);
+        assert!(
+            !processing.status.is_terminal(),
+            "a running job is not terminal"
+        );
+
+        let failed: CloudBoostJobStatus =
+            serde_json::from_str(GOLDEN_JOB_STATUS_FAILED).unwrap();
+        assert_eq!(failed.status, CloudBoostJobState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("gpu out of memory"));
+        assert!(failed.status.is_terminal());
+    }
+
+    #[test]
+    fn golden_job_status_snapshots_round_trip_through_json() {
+        for golden in [GOLDEN_JOB_STATUS_PROCESSING, GOLDEN_JOB_STATUS_FAILED] {
+            let status: CloudBoostJobStatus =
+                serde_json::from_str(golden).expect("golden snapshot must decode");
+            let rendered = serde_json::to_string(&status).unwrap();
+            let again: CloudBoostJobStatus = serde_json::from_str(&rendered).unwrap();
+            assert_eq!(status, again, "round trip changed {golden}");
+        }
+    }
+
+    #[test]
+    fn job_status_state_codes_are_stable_snake_case() {
+        // The `status` strings on the wire are identifiers a client may branch on, so each one is
+        // pinned to the snake_case form the server emits — never camelCase, never spaced.
+        let cases = [
+            (CloudBoostJobState::Queued, json!("queued")),
+            (CloudBoostJobState::Processing, json!("processing")),
+            (CloudBoostJobState::Succeeded, json!("succeeded")),
+            (CloudBoostJobState::Failed, json!("failed")),
+        ];
+        for (state, expected) in cases {
+            assert_eq!(serde_json::to_value(state).unwrap(), expected);
+        }
+        assert!(!CloudBoostJobState::Queued.is_terminal());
+        assert!(!CloudBoostJobState::Processing.is_terminal());
+        assert!(CloudBoostJobState::Succeeded.is_terminal());
+        assert!(CloudBoostJobState::Failed.is_terminal());
+    }
+
+    #[test]
+    fn job_status_error_is_an_explicit_null_and_tolerates_absence() {
+        // A non-failed job carries `error: null` on the wire — the same shape the untyped
+        // snapshot has always had — so the typed DTO never silently drops the key.
+        let ok: CloudBoostJobStatus =
+            serde_json::from_str(GOLDEN_JOB_STATUS_PROCESSING).unwrap();
+        let rendered = serde_json::to_value(&ok).unwrap();
+        assert_eq!(
+            rendered["error"],
+            Value::Null,
+            "the snapshot keeps an explicit null error: {rendered}"
+        );
+
+        // A server that omits the key entirely still parses, so the field is forward/backward
+        // tolerant on the read side even though it is always written.
+        let omitted: CloudBoostJobStatus = serde_json::from_str(
+            r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","task":"transcribe","status":"succeeded","stage":"complete","percent":100,"message":"done"}"#,
+        )
+        .unwrap();
+        assert_eq!(omitted.error, None);
+        assert_eq!(omitted.status, CloudBoostJobState::Succeeded);
     }
 }

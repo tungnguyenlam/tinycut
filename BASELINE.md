@@ -123,6 +123,7 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | `GET /v1/models/manifest` | `ModelManifest` | Versioned local model catalog URLs + SHA-256 checksums |
 | `POST /v1/jobs/cloud-boost` | `CreateCloudBoostJobRequest` → `CreateCloudBoostJobResponse` | Request ephemeral proxy upload slot + `job_id` |
 | `GET /v1/jobs/{job_id}/stream` | SSE `JobProgressEvent` + final JSON | Stream progress and final `Transcript` / `Vec<RedactionTrack>` |
+| `GET /v1/jobs/{job_id}` | `CloudBoostJobStatus` | Point-in-time status snapshot for a job the client is not (or no longer) streaming |
 | `POST /v1/telemetry/text-diffs` | `TextDiffTelemetryBatch` | Strictly opt-in, locally PII-scrubbed subtitle diffs |
 | `POST /v1/telemetry/label-corrections` | `LabelCorrectionTelemetryBatch` | Strictly opt-in, locally PII-scrubbed manual label corrections across all features (missing labels, false positives, reclassifications, bound adjustments) |
 | `POST /v1/telemetry/vision-negatives` | `VisionHardNegativeRequest` → `VisionHardNegativeUploadResponse` | Strictly opt-in false-positive crops (`<= 256x256px`) |
@@ -137,6 +138,11 @@ bare status. Two details are worth pinning because they surprise:
 - **`/v1/jobs/{job_id}/stream` validates the id before looking it up.** A non-UUID `job_id` is
   `validation_failed` (`400`), not `job_not_found` (`404`); only a well-formed but unknown id is
   `404`.
+- **`GET /v1/jobs/{job_id}` is the recoverable companion to the stream.** When the SSE feed drops,
+  the app restarts mid-job, or a job was started on another device, the client polls this
+  endpoint with the `job_id` it already holds and reads a `CloudBoostJobStatus` (`status`,
+  `stage`, `percent`, `message`, and an `error` that is `null` until the job fails) instead of
+  re-running the job. It answers the same failure envelope as every other `/v1` row.
 
 ### Failure envelope
 

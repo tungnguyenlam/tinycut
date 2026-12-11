@@ -16,8 +16,9 @@ use tinycut_core_domain::{
 };
 #[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
-    CloudBoostTaskKind, CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, InferenceBackend,
-    JobProgressEvent, MediaRef, ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript,
+    CloudBoostJobStatus, CloudBoostTaskKind, CreateCloudBoostJobRequest,
+    CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent, MediaRef, ModelManifestResponse,
+    RedactionTrack, ShieldConfig, Transcript, Uuid,
 };
 use tinycut_core_domain::{LabelCorrectionFeedback, Project};
 #[cfg(feature = "cloud-boost")]
@@ -942,6 +943,34 @@ impl CloudBoostBackend {
             .map_err(|e| DomainError::Inference(format!("invalid model manifest JSON: {e}")))
     }
 
+    /// Fetches the point-in-time status of a Cloud Boost job via `GET /v1/jobs/{job_id}`.
+    ///
+    /// Use this to recover a job whose SSE stream was dropped, an app that restarted mid-job, or
+    /// a job another device started: the `job_id` from [`CreateCloudBoostJobResponse`] (or a
+    /// persisted one) is enough to learn `stage`, `percent`, the terminal `status`, and any
+    /// `error` without re-running the job. A well-formed but unknown id is `job_not_found`; the
+    /// server validates the id, so this never needs a client-side UUID check.
+    pub async fn fetch_job_status(&self, job_id: Uuid) -> DomainResult<CloudBoostJobStatus> {
+        let url = self.endpoint.endpoint(&format!("/v1/jobs/{job_id}"));
+        let resp = with_optional_auth(
+            self.client.get(&url),
+            self.endpoint.auth_token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| DomainError::Inference(format!("job status request {url} failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(rejection_error("job status endpoint", &url, resp).await);
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| DomainError::Inference(format!("failed reading job status body: {e}")))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| DomainError::Inference(format!("invalid job status JSON: {e}")))
+    }
+
     /// Runs Cloud Boost transcription with live SSE `JobProgressEvent` callbacks after verifying
     /// the project's NDA privacy lock.
     pub async fn transcribe_for_project<F>(
@@ -1598,6 +1627,65 @@ mod tests {
 
         let body = buf[header_end..header_end + content_length].to_vec();
         (method, path, header_str, body)
+    }
+
+    /// `GET /v1/jobs/{job_id}` decodes into the typed [`CloudBoostJobStatus`] the cloud emits,
+    /// so a client can recover a job it is no longer streaming without re-running it.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn fetch_job_status_decodes_the_point_in_time_snapshot() {
+        use tinycut_core_domain::CloudBoostJobState;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let job_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, headers, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-token")
+            );
+
+            let snapshot = CloudBoostJobStatus {
+                job_id,
+                task: CloudBoostTaskKind::FixSubtitles,
+                status: CloudBoostJobState::Processing,
+                stage: "fixing".into(),
+                percent: 50,
+                message: "llm rewriting".into(),
+                error: None,
+            };
+            let body = serde_json::to_string(&snapshot).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, Some("test-token".into()));
+        let status = backend.fetch_job_status(job_id).await.unwrap();
+        assert_eq!(status.job_id, job_id);
+        assert_eq!(status.task, CloudBoostTaskKind::FixSubtitles);
+        assert_eq!(status.status, CloudBoostJobState::Processing);
+        assert_eq!(status.stage, "fixing");
+        assert_eq!(status.percent, 50);
+        assert_eq!(status.error, None);
+        assert!(
+            !status.status.is_terminal(),
+            "a processing job is still running"
+        );
+
+        server.await.unwrap();
     }
 
     #[cfg(feature = "cloud-boost")]
