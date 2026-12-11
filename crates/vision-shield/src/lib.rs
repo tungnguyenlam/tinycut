@@ -196,6 +196,7 @@ impl ActiveTrackState {
         }
     }
 
+    /// Mean identity embedding across every keyframe that carried one.
     fn mean_embedding(&self) -> Option<Vec<f32>> {
         let first = self.embeddings.first()?;
         let dim = first.len();
@@ -220,17 +221,30 @@ impl ActiveTrackState {
 }
 
 /// Pure-Rust ByteTrack-style multi-object tracker with two-pass (high/low confidence)
-/// IoU association and velocity prediction.
+/// IoU association, velocity prediction, and identity-gated face re-identification.
 ///
 /// A track that loses its detections keeps emitting its last confirmed box for every frame it
 /// stays alive (`max_lost_frames`), so the keyframe list is contiguous across the whole recovery
 /// window and [`interpolate_boxes_for_frame`] never resolves an empty box mid-occlusion.
+///
+/// When both a track and a candidate detection carry identity embeddings (SFace 128-dim face
+/// vectors), a match whose cosine similarity to the track's mean embedding falls below
+/// `identity_gate` is refused: a bystander walking into the creator's last-seen spot during a
+/// brief occlusion spawns its own track instead of silently re-pointing the creator's track.
+/// Without this gate the bystander's embeddings would pollute the track mean, which the
+/// Creator Face Whitelist scores — and a polluted mean can leak an unwhitelisted bystander's
+/// face unblurred (or wrongly blur the creator's).
 #[derive(Debug, Clone)]
 pub struct ByteTracker {
     pub high_conf_thresh: f32,
     pub low_conf_thresh: f32,
     pub iou_thresh: f32,
     pub max_lost_frames: u64,
+    /// Minimum cosine similarity between a face detection's embedding and the track's mean
+    /// embedding for the two to associate. Only enforced when both embeddings exist and have
+    /// the same dimension; plates, PII, and QR tracks carry no embeddings and associate by
+    /// IoU alone.
+    pub identity_gate: f32,
     next_id: u64,
     active: Vec<ActiveTrackState>,
     finished: Vec<ActiveTrackState>,
@@ -243,6 +257,7 @@ impl Default for ByteTracker {
             low_conf_thresh: 0.08,
             iou_thresh: 0.25,
             max_lost_frames: 15,
+            identity_gate: 0.30,
             next_id: 1,
             active: Vec::new(),
             finished: Vec::new(),
@@ -251,6 +266,22 @@ impl Default for ByteTracker {
 }
 
 impl ByteTracker {
+    /// `true` when a candidate detection may associate with `track` on identity, not just IoU.
+    /// Detections without embeddings (motion-blur recoveries, plates, QR) are always allowed,
+    /// so the gate never costs recall where identity information simply is not available.
+    fn identity_compatible(&self, track: &ActiveTrackState, det: &FrameDetection) -> bool {
+        let Some(det_emb) = det.embedding.as_ref() else {
+            return true;
+        };
+        let Some(track_mean) = track.mean_embedding() else {
+            return true;
+        };
+        if det_emb.is_empty() || det_emb.len() != track_mean.len() {
+            return true;
+        }
+        cosine_similarity(det_emb, &track_mean) >= self.identity_gate
+    }
+
     pub fn update_frame(&mut self, frame_index: u64, detections: &[FrameDetection]) {
         let mut high_dets = Vec::new();
         let mut low_dets = Vec::new();
@@ -274,7 +305,7 @@ impl ByteTracker {
         let mut high_pairs: Vec<(usize, usize, f32)> = Vec::new();
         for (d_idx, det) in high_dets.iter().enumerate() {
             for (t_idx, track) in self.active.iter().enumerate() {
-                if track.kind != det.kind {
+                if track.kind != det.kind || !self.identity_compatible(track, det) {
                     continue;
                 }
                 let iou = box_iou(track.predict_bbox(frame_index), det.bbox);
@@ -298,6 +329,9 @@ impl ByteTracker {
         for (d_idx, det) in low_dets.iter().enumerate() {
             for (t_idx, track) in self.active.iter().enumerate() {
                 if matched_tracks[t_idx] || track.kind != det.kind {
+                    continue;
+                }
+                if !self.identity_compatible(track, det) {
                     continue;
                 }
                 let iou = box_iou(track.predict_bbox(frame_index), det.bbox);
@@ -1089,6 +1123,97 @@ mod tests {
                 "padded track leaks frame {f}"
             );
         }
+    }
+
+    #[test]
+    fn bytetracker_identity_gate_stops_a_bystander_from_hijacking_the_creators_track() {
+        // The Creator Face Whitelist scores each track's MEAN embedding. Without an identity
+        // gate, a bystander who steps into the creator's held box during a brief occlusion
+        // re-matches to the creator's track and pollutes that mean — polluting it enough to
+        // whitelist (i.e. leave unblurred) a face that is not the creator.
+        let mut tracker = ByteTracker::default();
+        let face = |f: u64, x: f32, emb: Vec<f32>| FrameDetection {
+            frame_index: f,
+            kind: RedactionKind::Face,
+            bbox: NormalizedBox { x, y: 0.20, w: 0.10, h: 0.15 },
+            confidence: 0.9,
+            embedding: Some(emb),
+        };
+
+        // Frame 0: the creator (embedding [0.6, 0.8]) is detected.
+        tracker.update_frame(0, &[face(0, 0.40, vec![0.6, 0.8])]);
+        // Frame 5: brief occlusion (a passing shoulder) — the track holds its box alive.
+        tracker.update_frame(5, &[]);
+        // Frame 10: a BYSTANDER (embedding [-0.8, 0.6]) stands exactly where the held box is.
+        tracker.update_frame(10, &[face(10, 0.40, vec![-0.8, 0.6])]);
+
+        let (tracks, embs) = tracker.finish();
+        assert_eq!(
+            tracks.len(),
+            2,
+            "the bystander must spawn its own track, not re-point the creator's"
+        );
+
+        // The creator track keeps a clean identity: its mean stays the creator's embedding.
+        let creator = tracks.iter().find(|t| t.track_id == 1).unwrap();
+        let creator_emb = &embs[&creator.track_id];
+        assert!(cosine_similarity(creator_emb, &[0.6, 0.8]) > 0.99);
+        // The bystander track carries the bystander's identity.
+        let bystander = tracks.iter().find(|t| t.track_id == 2).unwrap();
+        let bystander_emb = &embs[&bystander.track_id];
+        assert!(cosine_similarity(bystander_emb, &[-0.8, 0.6]) > 0.99);
+
+        // End-to-end: the Creator Face Whitelist disables exactly the creator track, and the
+        // bystander remains blurred. Without the gate the polluted mean whitelists BOTH.
+        let mut tracks = tracks;
+        apply_creator_whitelist(&mut tracks, &embs, &[vec![0.6, 0.8]], 0.45);
+        let whitelisted: Vec<_> = tracks.iter().filter(|t| t.whitelisted).collect();
+        let active: Vec<_> = tracks.iter().filter(|t| t.enabled && !t.whitelisted).collect();
+        assert_eq!(whitelisted.len(), 1);
+        assert_eq!(whitelisted[0].track_id, 1);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].track_id, 2);
+    }
+
+    #[test]
+    fn bytetracker_identity_gate_never_blocks_matches_without_comparable_embeddings() {
+        let mut tracker = ByteTracker::default();
+        let face = |f: u64, x: f32, emb: Option<Vec<f32>>| FrameDetection {
+            frame_index: f,
+            kind: RedactionKind::Face,
+            bbox: NormalizedBox { x, y: 0.30, w: 0.12, h: 0.16 },
+            confidence: 0.9,
+            embedding: emb,
+        };
+
+        // Track at x=0.40 built from an embedding-less detection (motion blur, embedder
+        // offline): later detections match by IoU alone, however their embeddings look.
+        // Track at x=0.70 whose stored mean has a different dimension than the detection's
+        // embedding: the gate is skipped instead of refusing the match.
+        tracker.update_frame(
+            0,
+            &[face(0, 0.40, None), face(0, 0.70, Some(vec![1.0, 0.0, 0.0]))],
+        );
+        tracker.update_frame(
+            1,
+            &[face(1, 0.40, Some(vec![1.0, 0.0])), face(1, 0.70, Some(vec![1.0, 0.0]))],
+        );
+
+        let (tracks, _) = tracker.finish();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].keyframes.len(), 2, "embedding-less recovery still matched");
+        assert_eq!(
+            tracks[1].keyframes.len(),
+            2,
+            "dimension mismatch must not block association"
+        );
+
+        // A confident same-box detection of a DIFFERENT person is still refused.
+        let mut tracker = ByteTracker::default();
+        tracker.update_frame(0, &[face(0, 0.40, Some(vec![1.0, 0.0]))]);
+        tracker.update_frame(1, &[face(1, 0.40, Some(vec![-1.0, 0.0]))]);
+        let (tracks, _) = tracker.finish();
+        assert_eq!(tracks.len(), 2, "an opposite-identity face must spawn a new track");
     }
 
     #[test]
