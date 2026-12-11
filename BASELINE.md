@@ -97,6 +97,7 @@ pub trait InferenceBackend: Send + Sync {
 
 ### Toast Notifications
 
+- **One-click reversal:** a toast whose text promises a history gesture ("… — Ctrl/⌘+Z to undo") carries an **Undo** / **Redo** button for exactly that gesture — every bulk cleanup, deletion, beep or history step can be reversed from the notification itself, and a promise backed by an empty stack never renders a dead button.
 - **Pausable auto-dismiss:** a notification lingers longest when it asks for action — errors 8 s, warnings 6 s, info/success 4 s — and its countdown **freezes while the pointer rests on the toast or one of its controls holds keyboard focus**, resuming on leave, so a long error is never dismissed mid-read (WCAG 2.2.1 *Timing Adjustable*). Holds are tracked per toast, so moving between stacked toasts never flickers the pause back on, a toast that leaves the stack releases its hold with it, and a quiet "Auto-dismiss paused" cue appears only while something is held.
 
 ### Platform Hardware & Memory Matrix

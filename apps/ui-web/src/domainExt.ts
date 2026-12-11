@@ -4722,6 +4722,51 @@ export function toastTtlMs(severity: ToastTtlSeverity): number {
   return TOAST_TTL_MS[severity];
 }
 
+/**
+ * The one-click history action a toast can carry: reversing the edit the toast
+ * just reported, with the label and shortcut the message already promises.
+ */
+export interface ToastActionOffer {
+  direction: HistoryDirection;
+  /** Button label: "Undo" or "Redo". */
+  label: string;
+  /** The shortcut the message quotes, repeated in the tooltip / a11y name. */
+  shortcut: string;
+}
+
+/**
+ * Resolves the one-click action a toast should carry, or `null` for none.
+ *
+ * A toast whose message promises a reversal gesture ("… — Ctrl/⌘+Z to undo",
+ * "… — Ctrl/⌘+Shift+Z to redo") earns a button for exactly that gesture, so a
+ * deletion or a bulk cleanup can be reversed from the notification itself
+ * instead of by hunting for the key while the toast fades. A toast that
+ * promises nothing never grows a button, and a promise backed by an empty
+ * stack never offers a dead control — the shortcut text still stands as the
+ * fallback affordance.
+ */
+export function resolveToastAction(
+  message: string,
+  undoDepth: number,
+  redoDepth: number
+): ToastActionOffer | null {
+  if (message.includes(`${HISTORY_SHORTCUTS.undo} to undo`) && undoDepth > 0) {
+    return {
+      direction: "undo",
+      label: "Undo",
+      shortcut: HISTORY_SHORTCUTS.undo,
+    };
+  }
+  if (message.includes(`${HISTORY_SHORTCUTS.redo} to redo`) && redoDepth > 0) {
+    return {
+      direction: "redo",
+      label: "Redo",
+      shortcut: HISTORY_SHORTCUTS.redo,
+    };
+  }
+  return null;
+}
+
 /** The two fields the auto-dismiss countdown cares about on a queued toast. */
 export interface HasToastCountdown {
   id: number;

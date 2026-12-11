@@ -129,6 +129,26 @@ export const ToastStack: Component = () => {
                 </Show>
               </span>
               <span>{t.message}</span>
+              {/* A toast whose message promises a reversal gesture carries a
+                  one-click button for it: no need to find the keyboard
+                  shortcut while the notification fades. Dismissing first keeps
+                  the click from resurrecting a toast that is on its way out. */}
+              <Show when={t.action}>
+                {(action) => (
+                  <button
+                    class="tc-btn tc-btn--sm tc-toast__action"
+                    title={`${action().label} (${action().shortcut})`}
+                    aria-label={`${action().label} (${action().shortcut})`}
+                    onClick={() => {
+                      state.dismissToast(t.id);
+                      if (action().direction === "undo") state.undo();
+                      else state.redo();
+                    }}
+                  >
+                    {action().label}
+                  </button>
+                )}
+              </Show>
               <button
                 class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
                 title="Dismiss notification"

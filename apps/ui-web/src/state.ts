@@ -66,6 +66,7 @@ import {
   resolveABLoopRegion,
   resolveSegmentPreview,
   resolveSessionRestore,
+  resolveToastAction,
   setABLoopPoint,
   describeABLoopRegion,
   type ABLoopPoints,
@@ -76,6 +77,7 @@ import {
   toastTtlMs,
   TIMELINE_HEADER_WIDTH_PX,
   type SaveState,
+  type ToastActionOffer,
 } from "./domainExt";
 import {
   applyThemeToDocument,
@@ -130,6 +132,12 @@ export interface ToastItem {
   id: number;
   severity: ToastSeverity;
   message: string;
+  /**
+   * One-click reversal this toast offers when its message promises one
+   * ("… Ctrl/⌘+Z to undo" → an Undo button). Resolved once at notify time,
+   * when the stack depths were still known; absent for every other toast.
+   */
+  action?: ToastActionOffer;
 }
 
 export interface UndoSnapshot {
@@ -764,8 +772,12 @@ export function createStudioState() {
     if (!settings().enableToastNotifications) return;
     const id = nextToastId++;
     toastRemaining.set(id, toastTtlMs(severity));
+    // A toast that quotes a reversal gesture carries a button for it, so the
+    // promise in the text and the control on screen can never disagree; the
+    // depths are read now because a click may land after later edits.
+    const action = resolveToastAction(message, undoStack().length, redoStack().length);
     setToasts((prev) => {
-      const next = [...prev, { id, severity, message }];
+      const next = [...prev, { id, severity, message, ...(action ? { action } : {}) }];
       // Keep at most the newest 3; drop the countdown and hold state for any
       // that fall off the end so nothing lingers for a toast no longer shown.
       const kept = next.length > 3 ? next.slice(next.length - 3) : next;

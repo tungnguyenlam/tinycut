@@ -3208,6 +3208,23 @@ textarea:focus-visible {
   flex-shrink: 0;
 }
 
+/* One-click reversal button on toasts that promise one ("… to undo"). Sits
+   between the message and the dismiss X, styled as the accent-filled action
+   it is so it reads as the primary escape hatch of the notification. */
+.tc-toast__action {
+  flex-shrink: 0;
+  margin-left: 2px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-full);
+}
+
+.tc-toast__action:hover {
+  filter: brightness(1.08);
+}
+
 .tc-toast__icon--info    { color: var(--accent); }
 .tc-toast__icon--success { color: var(--success); }
 .tc-toast__icon--warning { color: var(--warning); }
