@@ -78,7 +78,8 @@ pub trait InferenceBackend: Send + Sync {
 ```
 - `LocalBackend`: Runs consolidated 2-runtime local inference (`whisper-rs` GGML + `ort` ONNX Runtime) plus deterministic Personal Glossary post-processing.
 - `CloudBoostBackend` *(feature `cloud-boost`)*: Builds a lightweight smart proxy (48kbps Opus audio or 720p@10–15fps video — never raw 4K source files), uploads to a presigned ephemeral URL, streams SSE progress, and returns identical domain structs to render locally at native 4K 60fps via `wgpu`.
-- **Bounded Cloud Boost stream (`SseStreamLimits`):** the `/v1/jobs/{id}/stream` reader is driven by a remote server, so it is capped at 4 MiB per unfinished SSE frame, 4,096 payload frames per job (`:` heartbeats are free), and 120 s of total silence. A wedged or runaway job fails with an actionable error instead of growing the client's heap or hanging the Studio; override via `CloudBoostBackend::with_sse_limits`.
+- **Bounded, self-recovering Cloud Boost stream (`SseStreamLimits`):** the `/v1/jobs/{id}/stream` reader is driven by a remote server, so it is capped at 4 MiB per unfinished SSE frame, 4,096 payload frames per job (`:` heartbeats are free), and 120 s of total silence. A wedged or runaway job fails with an actionable error instead of growing the client's heap or hanging the Studio; override via `CloudBoostBackend::with_sse_limits`.
+- **Dropped-stream recovery:** a transient stream drop (silence, transport error, or a close without the result) no longer kills the job — the client reads the `GET /v1/jobs/{id}` snapshot and reconnects within a bounded attempt budget (3 by default, with a 1 s backoff), announcing the reconnect through the progress channel. A snapshot reporting `failed` ends the job immediately with the server's own error text; protocol violations (runaway frames, a rejected stream request) stay fatal and never retry.
 
 ### Studio Session Persistence
 

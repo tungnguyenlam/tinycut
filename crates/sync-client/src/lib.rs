@@ -16,7 +16,7 @@ use tinycut_core_domain::{
 };
 #[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
-    CloudBoostJobStatus, CloudBoostTaskKind, CreateCloudBoostJobRequest,
+    CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind, CreateCloudBoostJobRequest,
     CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent, MediaRef, ModelManifestResponse,
     RedactionTrack, ShieldConfig, Transcript, Uuid,
 };
@@ -856,8 +856,16 @@ pub struct SseStreamLimits {
     /// Largest number of payload-bearing SSE frames one job may produce. SSE keep-alive comments
     /// (`:`-prefixed lines) are dropped without counting, so chatty heartbeats stay free.
     pub max_frames: usize,
-    /// How long the stream may stay completely silent before the client abandons the job.
+    /// How long the stream may stay completely silent before the client treats the connection as
+    /// interrupted and consults the job-status endpoint before reconnecting.
     pub idle_timeout: Duration,
+    /// Total number of SSE connections one job may use. A transient drop (silence, transport
+    /// error, or a close that carried no result) is recoverable: the client checks
+    /// `GET /v1/jobs/{id}` and reconnects within this budget instead of failing the whole job.
+    /// Protocol violations (a runaway frame, a rejected stream request) stay fatal regardless.
+    pub max_stream_attempts: usize,
+    /// Pause before each reconnect so a flapping server is not hammered in a tight loop.
+    pub stream_retry_backoff: Duration,
 }
 
 #[cfg(feature = "cloud-boost")]
@@ -867,8 +875,24 @@ impl Default for SseStreamLimits {
             max_frame_bytes: 4 * 1024 * 1024,
             max_frames: 4_096,
             idle_timeout: Duration::from_secs(120),
+            max_stream_attempts: 3,
+            stream_retry_backoff: Duration::from_secs(1),
         }
     }
+}
+
+/// Outcome of one `/v1/jobs/{id}/stream` connection attempt.
+///
+/// A [`Transient`](SseAttempt::Transient) failure means the *connection* broke, not the job:
+/// the worker may still be running, so the caller consults `GET /v1/jobs/{id}` and reconnects
+/// within the attempt budget. A [`Fatal`](SseAttempt::Fatal) failure is a server protocol
+/// violation (runaway frame, rejected stream request, undecodable result) that no reconnect can
+/// repair.
+#[cfg(feature = "cloud-boost")]
+enum SseAttempt<T> {
+    Completed(T),
+    Transient(DomainError),
+    Fatal(DomainError),
 }
 
 #[cfg(feature = "cloud-boost")]
@@ -1171,65 +1195,180 @@ impl CloudBoostBackend {
         } else {
             None
         };
-        let sse_resp = with_optional_auth(
+
+        // Step 3 (retried): stream SSE progress and the final JSON result from `stream_path`.
+        // A transient drop — a silent worker behind a load balancer, a reset connection, a close
+        // that never carried the result — does not kill the job: the server keeps it alive, so the
+        // client checks the recoverable `GET /v1/jobs/{id}` snapshot and reconnects within the
+        // `max_stream_attempts` budget. Protocol violations (runaway frames, a rejected stream
+        // request) fail immediately.
+        let limits = self.sse_limits;
+        let attempts = limits.max_stream_attempts.max(1);
+        let mut last_transient: Option<DomainError> = None;
+
+        for attempt in 1..=attempts {
+            if attempt > 1 {
+                let prior = last_transient
+                    .take()
+                    .expect("an interruption always precedes a reconnect");
+                // Consult the status snapshot first: a job the server has already marked Failed
+                // ends here with the server's own explanation, and a snapshot that cannot be read
+                // means reconnecting cannot help either.
+                match self.fetch_job_status(job.job_id).await {
+                    Ok(status) if status.status == CloudBoostJobState::Failed => {
+                        return Err(DomainError::Inference(format!(
+                            "cloud boost job {} failed: {} (stream attempt {} of {attempts} dropped: {prior})",
+                            job.job_id,
+                            status.error.unwrap_or_else(|| status.message.clone()),
+                            attempt - 1
+                        )));
+                    }
+                    Ok(status) => {
+                        on_progress(JobProgressEvent {
+                            job_id: job.job_id,
+                            stage: status.stage.clone(),
+                            percent: status.percent,
+                            message: format!(
+                                "stream interrupted ({}); reconnecting, attempt {attempt} of {attempts}",
+                                status.message
+                            ),
+                        });
+                    }
+                    Err(status_err) => {
+                        return Err(DomainError::Inference(format!(
+                            "{prior}; the job {} status snapshot could not be read either, so the stream is not reopened: {status_err}",
+                            job.job_id
+                        )));
+                    }
+                }
+                if limits.stream_retry_backoff > Duration::ZERO {
+                    tokio::time::sleep(limits.stream_retry_backoff).await;
+                }
+            }
+
+            match self
+                .stream_job_connection::<T, F>(
+                    job.job_id,
+                    &stream_url,
+                    stream_auth,
+                    limits,
+                    attempt,
+                    attempts,
+                    &mut on_progress,
+                )
+                .await
+            {
+                SseAttempt::Completed(res) => return Ok(res),
+                SseAttempt::Transient(e) => last_transient = Some(e),
+                SseAttempt::Fatal(e) => return Err(e),
+            }
+        }
+
+        Err(last_transient.unwrap_or_else(|| {
+            DomainError::Inference(format!(
+                "cloud boost SSE stream for job {} closed without a result payload",
+                job.job_id
+            ))
+        }))
+    }
+
+    /// Opens one `/v1/jobs/{id}/stream` connection and reads it to completion under
+    /// [`SseStreamLimits`]. Classifies every failure so the caller can tell a *connection* that
+    /// broke (transient: the job may still be running, reconnect within the budget) from a
+    /// *protocol* violation (fatal: reconnecting cannot repair it).
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_job_connection<T, F>(
+        &self,
+        job_id: Uuid,
+        stream_url: &str,
+        stream_auth: Option<&str>,
+        limits: SseStreamLimits,
+        attempt: usize,
+        attempts: usize,
+        on_progress: &mut F,
+    ) -> SseAttempt<T>
+    where
+        T: serde::de::DeserializeOwned,
+        F: FnMut(JobProgressEvent),
+    {
+        let sse_resp = match with_optional_auth(
             self.client
-                .get(&stream_url)
+                .get(stream_url)
                 .header("accept", "text/event-stream"),
             stream_auth,
         )
         .send()
         .await
-        .map_err(|e| {
-            DomainError::Inference(format!("cloud boost SSE stream {stream_url} failed: {e}"))
-        })?;
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                return SseAttempt::Transient(DomainError::Inference(format!(
+                    "cloud boost SSE stream {stream_url} failed on attempt {attempt} of {attempts}: {e}"
+                )));
+            }
+        };
 
         if !sse_resp.status().is_success() {
-            return Err(rejection_error("cloud boost SSE stream", &stream_url, sse_resp).await);
+            return SseAttempt::Fatal(
+                rejection_error("cloud boost SSE stream", stream_url, sse_resp).await,
+            );
         }
 
-        let limits = self.sse_limits;
         let mut accumulator = SseFrameAccumulator::default();
         let mut byte_stream = sse_resp.bytes_stream();
 
         loop {
             // A remote job can stall mid-flight (worker died, a load balancer silently dropped the
             // idle connection). Waiting forever on `next()` would hang the Studio with no way out,
-            // so every read is raced against the idle deadline and the job fails fast instead.
+            // so every read is raced against the idle deadline and the connection is treated as
+            // interrupted instead.
             let chunk = match tokio::time::timeout(limits.idle_timeout, byte_stream.next()).await {
                 Err(_elapsed) => {
-                    return Err(DomainError::Inference(format!(
-                        "cloud boost SSE stream for job {} went silent for {}s; abandoning the job",
-                        job.job_id,
+                    return SseAttempt::Transient(DomainError::Inference(format!(
+                        "cloud boost SSE stream for job {} went silent for {}s on attempt {attempt} of {attempts}",
+                        job_id,
                         limits.idle_timeout.as_secs()
                     )));
                 }
                 Ok(None) => break,
                 Ok(Some(Err(e))) => {
-                    return Err(DomainError::Inference(format!(
-                        "SSE stream read error for job {}: {e}",
-                        job.job_id
+                    return SseAttempt::Transient(DomainError::Inference(format!(
+                        "SSE stream read error for job {} on attempt {attempt} of {attempts}: {e}",
+                        job_id
                     )));
                 }
                 Ok(Some(Ok(bytes))) => bytes,
             };
 
-            for block in accumulator.push(&chunk, limits)? {
+            let blocks = match accumulator.push(&chunk, limits) {
+                Ok(blocks) => blocks,
+                Err(e) => return SseAttempt::Fatal(e),
+            };
+            for block in blocks {
                 let block_text = String::from_utf8_lossy(&block).replace("\r\n", "\n");
-                if let Some(res) = handle_sse_block::<T, _>(&block_text, &mut on_progress)? {
-                    return Ok(res);
+                match handle_sse_block::<T, _>(&block_text, on_progress) {
+                    Ok(Some(res)) => return SseAttempt::Completed(res),
+                    Ok(None) => {}
+                    Err(e) => return SseAttempt::Fatal(e),
                 }
             }
         }
 
-        if let Some(tail) = accumulator.finish(limits)?
-            && let Some(res) = handle_sse_block::<T, _>(&tail, &mut on_progress)?
-        {
-            return Ok(res);
+        let tail = match accumulator.finish(limits) {
+            Ok(tail) => tail,
+            Err(e) => return SseAttempt::Fatal(e),
+        };
+        if let Some(tail) = tail {
+            match handle_sse_block::<T, _>(&tail, on_progress) {
+                Ok(Some(res)) => return SseAttempt::Completed(res),
+                Ok(None) => {}
+                Err(e) => return SseAttempt::Fatal(e),
+            }
         }
 
-        Err(DomainError::Inference(format!(
-            "cloud boost SSE stream for job {} closed without a result payload",
-            job.job_id
+        SseAttempt::Transient(DomainError::Inference(format!(
+            "cloud boost SSE stream for job {} closed without a result payload on attempt {attempt} of {attempts}",
+            job_id
         )))
     }
 }
@@ -1415,9 +1554,15 @@ impl InferenceBackend for CloudBoostBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinycut_core_domain::{EditType, InferenceMode, MediaRef};
+    // Only the cloud-boost and telemetry paths build projects; edit diffs are telemetry-only.
+    // An air-gapped build compiles neither, so the helper and imports stay out of its way.
+    #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+    use tinycut_core_domain::{InferenceMode, MediaRef};
+    #[cfg(feature = "telemetry")]
+    use tinycut_core_domain::EditType;
     use uuid::Uuid;
 
+    #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
     fn sample_project(is_nda_private: bool) -> Project {
         Project {
             id: Uuid::new_v4(),
@@ -2082,14 +2227,18 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1_500)).await;
         });
 
+        // One attempt keeps this test on the pure "abandon" path: the stub server has no
+        // status endpoint or second stream to recover through.
         let backend = CloudBoostBackend::new(&base_url, None).with_sse_limits(SseStreamLimits {
             idle_timeout: Duration::from_millis(300),
+            max_stream_attempts: 1,
             ..SseStreamLimits::default()
         });
         assert_eq!(
             backend.sse_limits().idle_timeout,
             Duration::from_millis(300)
         );
+        assert_eq!(backend.sse_limits().max_stream_attempts, 1);
 
         let raw = Transcript {
             locale: "en-US".into(),
@@ -2108,6 +2257,249 @@ mod tests {
         assert!(err.contains(&job_id.to_string()), "{err}");
         // Abandoned on the idle deadline, not after the stub finally closes at 1.5 s.
         assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
+    /// A stream that drops before the result arrives is recoverable: the client reads the
+    /// `GET /v1/jobs/{id}` snapshot, sees the job still running, and reconnects to collect the
+    /// result instead of failing the whole job.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cloud_boost_recovers_a_dropped_sse_stream_via_the_job_status_endpoint() {
+        use tinycut_core_domain::{CloudBoostJobState, TranscriptSegment};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let job_id = Uuid::new_v4();
+
+        let expected = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "cloud-v1".into(),
+            llm_model_version: None,
+            segments: vec![TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 0,
+                end_ms: 1200,
+                raw_asr: "hello world".into(),
+                llm_draft: None,
+                text: "Hello world.".into(),
+                speaker: None,
+                words: Vec::new(),
+            }],
+        };
+        let result_frame = format!(
+            "event: result\ndata: {}\n\n",
+            serde_json::to_string(&expected).unwrap()
+        );
+
+        let server = tokio::spawn(async move {
+            // Handshake, then a stream that delivers progress and dies before any result.
+            let mut sock = accept_cloud_boost_handshake(&listener, job_id).await;
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            let ev = serde_json::to_string(&JobProgressEvent {
+                job_id,
+                stage: "asr".into(),
+                percent: 40,
+                message: "decoding".into(),
+            })
+            .unwrap();
+            sock.write_all(format!("event: progress\ndata: {ev}\n\n").as_bytes())
+                .await
+                .unwrap();
+            drop(sock); // The connection resets / closes without ever sending a result.
+
+            // The recoverable status endpoint reports the job still processing.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}"));
+            let snapshot = CloudBoostJobStatus {
+                job_id,
+                task: CloudBoostTaskKind::FixSubtitles,
+                status: CloudBoostJobState::Processing,
+                stage: "llm".into(),
+                percent: 60,
+                message: "rewriting subtitles".into(),
+                error: None,
+            };
+            let body = serde_json::to_string(&snapshot).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // The reconnected stream replays the result.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}/stream"));
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(result_frame.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None).with_sse_limits(SseStreamLimits {
+            max_stream_attempts: 3,
+            stream_retry_backoff: Duration::from_millis(1),
+            ..SseStreamLimits::default()
+        });
+        let raw = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "whisper-base".into(),
+            llm_model_version: None,
+            segments: vec![],
+        };
+        let mut messages = Vec::new();
+        let recovered: Transcript = backend
+            .fix_subtitles_with_progress(&raw, &[], |ev| messages.push(ev.message))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(recovered.segments.len(), 1);
+        assert_eq!(recovered.segments[0].text, "Hello world.");
+        // The reconnect was announced through the progress channel with the snapshot's stage.
+        assert!(
+            messages.iter().any(|m| m.contains("reconnecting, attempt 2 of 3")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("rewriting subtitles")),
+            "{messages:?}"
+        );
+    }
+
+    /// When the snapshot says the job already failed, the client stops reconnecting and quotes
+    /// the server's own error instead of burning the attempt budget on a dead job.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cloud_boost_stops_recovering_when_the_job_status_reports_failure() {
+        use tinycut_core_domain::CloudBoostJobState;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let job_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            let mut sock = accept_cloud_boost_handshake(&listener, job_id).await;
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            drop(sock); // Stream dies before any frame.
+
+            // The status snapshot reports a terminal failure.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}"));
+            let snapshot = CloudBoostJobStatus {
+                job_id,
+                task: CloudBoostTaskKind::FixSubtitles,
+                status: CloudBoostJobState::Failed,
+                stage: "llm".into(),
+                percent: 0,
+                message: "job failed".into(),
+                error: Some("worker crashed: gpu out of memory".into()),
+            };
+            let body = serde_json::to_string(&snapshot).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            // No further connection is served: if the client reopened the stream, this task
+            // would block on `accept` and the test would time out instead of passing.
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None).with_sse_limits(SseStreamLimits {
+            max_stream_attempts: 3,
+            stream_retry_backoff: Duration::from_millis(1),
+            ..SseStreamLimits::default()
+        });
+        let raw = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "whisper-base".into(),
+            llm_model_version: None,
+            segments: vec![],
+        };
+        let outcome = backend.fix_subtitles_with_progress(&raw, &[], |_| {}).await;
+        server.await.unwrap();
+
+        let err = outcome.unwrap_err().to_string();
+        assert!(err.contains("worker crashed: gpu out of memory"), "{err}");
+        assert!(err.contains("cloud boost job") && err.contains(&job_id.to_string()), "{err}");
+    }
+
+    /// A stream that keeps dropping without the job ever failing exhausts the attempt budget and
+    /// fails with the last interruption quoted — it never hovers past the cap.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cloud_boost_gives_up_once_the_stream_attempt_budget_is_exhausted() {
+        use tinycut_core_domain::CloudBoostJobState;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let job_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            let mut sock = accept_cloud_boost_handshake(&listener, job_id).await;
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            // Attempt 1: closes with nothing.
+            sock.write_all(head.as_bytes()).await.unwrap();
+            drop(sock);
+
+            // Status still says processing, so the client reconnects ...
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_m, _p, _, _) = read_http_request(&mut sock).await;
+            let snapshot = CloudBoostJobStatus {
+                job_id,
+                task: CloudBoostTaskKind::FixSubtitles,
+                status: CloudBoostJobState::Processing,
+                stage: "asr".into(),
+                percent: 40,
+                message: "decoding".into(),
+                error: None,
+            };
+            let body = serde_json::to_string(&snapshot).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Attempt 2: closes with nothing again — and the budget is now spent.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_m, _p, _, _) = read_http_request(&mut sock).await;
+            sock.write_all(head.as_bytes()).await.unwrap();
+            drop(sock);
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None).with_sse_limits(SseStreamLimits {
+            max_stream_attempts: 2,
+            stream_retry_backoff: Duration::from_millis(1),
+            ..SseStreamLimits::default()
+        });
+        let raw = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "whisper-base".into(),
+            llm_model_version: None,
+            segments: vec![],
+        };
+        let outcome = backend.fix_subtitles_with_progress(&raw, &[], |_| {}).await;
+        server.await.unwrap();
+
+        let err = outcome.unwrap_err().to_string();
+        assert!(err.contains("attempt 2 of 2"), "{err}");
+        assert!(err.contains(&job_id.to_string()), "{err}");
+        assert!(err.contains("closed without a result payload"), "{err}");
     }
 
     #[cfg(feature = "cloud-boost")]
@@ -2501,7 +2893,7 @@ mod tests {
     }
 
     /// Serves one rejected request and answers with the caller-supplied status and body.
-    #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+    #[cfg(feature = "telemetry")]
     async fn serve_one_rejection(
         status_line: &'static str,
         content_type: &'static str,
