@@ -5564,3 +5564,171 @@ export function formatGlossaryImportToast(plan: GlossaryImportPlan): string {
   }
   return msg;
 }
+
+// ============================================================================
+// Subtitle import (SRT / WebVTT) — bring an existing transcript into Studio
+// ============================================================================
+
+/** One cue recovered from an imported SubRip or WebVTT file. */
+export interface SubtitleImportCue {
+  start_ms: number;
+  end_ms: number;
+  /** Cue text with inline tags stripped, lines kept, blank lines dropped. */
+  text: string;
+}
+
+export interface SubtitleImportResult {
+  ok: boolean;
+  /** Detected source format; `null` when the file has no recognizable content. */
+  format: "srt" | "vtt" | null;
+  cues: SubtitleImportCue[];
+  /** Blocks that could not become a cue (no/bad timing, end before start). */
+  skipped: number;
+  error: string | null;
+}
+
+/**
+ * Parses one SubRip/WebVTT timestamp into milliseconds. Accepts the SRT
+ * `HH:MM:SS,mmm` shape, the WebVTT `HH:MM:SS.mmm` shape, and WebVTT's
+ * hour-optional `MM:SS.mmm`. Returns `null` for anything else.
+ */
+function parseSubtitleTimestamp(raw: string): number | null {
+  const m =
+    /^(\d{1,2}):(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/.exec(raw) ??
+    /^(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/.exec(raw);
+  if (!m) return null;
+  let hours: number;
+  let minutes: number;
+  let seconds: number;
+  let millis: number;
+  if (m.length === 5) {
+    hours = Number(m[1]);
+    minutes = Number(m[2]);
+    seconds = Number(m[3]);
+    millis = Number(m[4].padEnd(3, "0"));
+  } else {
+    hours = 0;
+    minutes = Number(m[1]);
+    seconds = Number(m[2]);
+    millis = Number(m[3].padEnd(3, "0"));
+  }
+  if (minutes > 59 || seconds > 59 || millis > 999) return null;
+  return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
+}
+
+/** `HH:MM:SS[,.]mmm` or `MM:SS[,.]mmm` on both sides of a `-->` separator. */
+const SUBTITLE_TIMING_RE =
+  /^(\d{1,2}:\d{1,2}:\d{1,2}[,.]\d{1,3}|\d{1,2}:\d{1,2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{1,2}:\d{1,2}[,.]\d{1,3}|\d{1,2}:\d{1,2}[,.]\d{1,3})/;
+
+/** Inline presentation tags (`<i>`, `<v Name>`, `<c.yellow>`) are dropped; the words stay. */
+function stripSubtitleMarkup(text: string): string {
+  return text
+    .replace(/<[^<>\n]*>/g, "")
+    .replace(/\u00a0/g, " ");
+}
+
+/** Cue text of a block: markup stripped, blank lines dropped, lines joined with `\n`. */
+function subtitleBlockText(lines: string[]): string {
+  return lines
+    .map((l) => stripSubtitleMarkup(l).trim())
+    .filter((l) => l.length > 0)
+    .join("\n")
+    .trim();
+}
+
+/**
+ * Parses an SRT or WebVTT document into importable cues.
+ *
+ * Detection: a document whose first non-empty line is `WEBVTT` is read as
+ * WebVTT (header options, `NOTE` / `STYLE` / `REGION` blocks and cue
+ * identifiers are skipped); anything else is read as SubRip (an optional
+ * numeric index line per block). Both accept comma or dot milliseconds and
+ * WebVTT's hour-optional timestamps; positioning directives after the end
+ * timestamp (`X1:…`, `align:…`) are ignored. Cues come back sorted
+ * chronologically (stable, so equal starts keep file order); blocks with no
+ * parseable timing or an end at/before their start are counted in `skipped`,
+ * and blocks whose text is empty are dropped silently. The transcript's ASR
+ * record stays honest downstream: the importer stores the cue text as both
+ * `raw_asr` and `text` with no word timings.
+ */
+export function parseSubtitleImport(raw: string): SubtitleImportResult {
+  const empty: SubtitleImportResult = {
+    ok: false,
+    format: null,
+    cues: [],
+    skipped: 0,
+    error: null,
+  };
+  const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const blocks = normalized
+    .split(/\n[ \t]*\n/)
+    .map((b) => b.split("\n"))
+    .filter((lines) => lines.some((l) => l.trim().length > 0));
+  if (blocks.length === 0) {
+    return { ...empty, error: "The subtitle file is empty." };
+  }
+
+  const isVtt = /^WEBVTT([\s]|$)/.test(blocks[0][0]?.trim() ?? "");
+  const format: "srt" | "vtt" = isVtt ? "vtt" : "srt";
+
+  const cues: SubtitleImportCue[] = [];
+  let skipped = 0;
+  for (const lines of blocks) {
+    const first = (lines[0] ?? "").trim();
+    if (
+      isVtt &&
+      (/^WEBVTT([\s]|$)/.test(first) ||
+        /^NOTE\b/.test(first) ||
+        /^STYLE\b/.test(first) ||
+        /^REGION\b/.test(first))
+    ) {
+      continue; // header / annotation blocks are not cues and not errors
+    }
+    const timingIdx = lines.findIndex((l) => SUBTITLE_TIMING_RE.test(l.trim()));
+    if (timingIdx === -1) {
+      skipped += 1;
+      continue;
+    }
+    const m = SUBTITLE_TIMING_RE.exec(lines[timingIdx].trim())!;
+    const start = parseSubtitleTimestamp(m[1]);
+    const end = parseSubtitleTimestamp(m[2]);
+    if (start === null || end === null || end <= start) {
+      skipped += 1;
+      continue;
+    }
+    const text = subtitleBlockText(lines.slice(timingIdx + 1));
+    if (text.length === 0) {
+      continue; // empty cue: dropped without counting as malformed
+    }
+    cues.push({ start_ms: start, end_ms: end, text });
+  }
+
+  if (cues.length === 0) {
+    return {
+      ok: false,
+      format,
+      cues: [],
+      skipped,
+      error:
+        skipped > 0
+          ? "No usable cues: every block in the file had a missing or invalid timing line."
+          : "No subtitle cues found in that file.",
+    };
+  }
+
+  cues.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  return { ok: true, format, cues, skipped, error: null };
+}
+
+/** One-line summary of a subtitle import for the toast that follows it. */
+export function describeSubtitleImport(
+  result: SubtitleImportResult,
+  fileName: string
+): string {
+  const n = result.cues.length;
+  let msg = `Imported ${n} subtitle ${n === 1 ? "cue" : "cues"} from ${fileName}.`;
+  if (result.skipped > 0) {
+    msg += ` ${result.skipped} malformed block${result.skipped === 1 ? "" : "s"} skipped.`;
+  }
+  return msg;
+}

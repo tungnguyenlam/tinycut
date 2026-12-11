@@ -1,0 +1,229 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  describeSubtitleImport,
+  parseSubtitleImport,
+} from "../src/domainExt.ts";
+
+// ---------------------------------------------------------------------------
+// SRT
+// ---------------------------------------------------------------------------
+
+test("parses a well-formed SRT file with comma milliseconds", () => {
+  const raw = [
+    "1",
+    "00:00:01,000 --> 00:00:04,000",
+    "Xin chào,",
+    "chúng ta bắt đầu.",
+    "",
+    "2",
+    "00:00:05,250 --> 00:00:07,000",
+    "Hello world.",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "srt");
+  assert.equal(result.error, null);
+  assert.equal(result.skipped, 0);
+  assert.deepEqual(result.cues, [
+    { start_ms: 1000, end_ms: 4000, text: "Xin chào,\nchúng ta bắt đầu." },
+    { start_ms: 5250, end_ms: 7000, text: "Hello world." },
+  ]);
+});
+
+test("accepts dot milliseconds and single-digit hours in SRT", () => {
+  const raw = "1\n1:02:03.500 --> 1:02:05.000\nDot millis fine.\n";
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues.length, 1);
+  assert.equal(result.cues[0].start_ms, (3600 + 120 + 3) * 1000 + 500);
+  assert.equal(result.cues[0].end_ms, (3600 + 120 + 5) * 1000);
+});
+
+test("sorts cues chronologically even when the file is out of order", () => {
+  const raw = [
+    "1",
+    "00:00:10,000 --> 00:00:12,000",
+    "Third",
+    "",
+    "2",
+    "00:00:00,000 --> 00:00:02,000",
+    "First",
+    "",
+    "3",
+    "00:00:05,000 --> 00:00:07,000",
+    "Second",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    result.cues.map((c) => c.text),
+    ["First", "Second", "Third"]
+  );
+});
+
+test("strips inline tags, keeps words and line breaks", () => {
+  const raw = "1\n00:00:01,000 --> 00:00:03,000\n<i>Hi</i> <v Alex>there\nsecond line\n";
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues[0].text, "Hi there\nsecond line");
+});
+
+test("counts malformed blocks as skipped without failing the good ones", () => {
+  const raw = [
+    "1",
+    "00:00:01,000 --> 00:00:03,000",
+    "Good cue",
+    "",
+    "no timing here at all",
+    "",
+    "3",
+    "not a timestamp --> 00:00:09,000",
+    "Bad timing",
+    "",
+    "4",
+    "00:00:20,000 --> 00:00:15,000",
+    "End before start",
+    "",
+    "5",
+    "00:00:30,000 --> 00:00:32,000",
+    "00:00:32,000",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues.length, 2);
+  // "no timing", "bad timing", and "end before start" are skipped; the first
+  // and last blocks become valid cues (the last one's extra timestamp-looking
+  // line is just more text).
+  assert.equal(result.skipped, 3);
+});
+
+test("drops empty-text cues silently", () => {
+  const raw = "1\n00:00:01,000 --> 00:00:02,000\n\n2\n00:00:03,000 --> 00:00:04,000\nReal text\n";
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues.length, 1);
+  assert.equal(result.cues[0].text, "Real text");
+  assert.equal(result.skipped, 0);
+});
+
+test("rejects an SRT file whose every block is malformed", () => {
+  const result = parseSubtitleImport("just some prose\n\nand more prose\n");
+  assert.equal(result.ok, false);
+  assert.equal(result.format, "srt");
+  assert.equal(result.skipped, 2);
+  assert.match(result.error ?? "", /timing/);
+});
+
+test("rejects an empty file", () => {
+  const result = parseSubtitleImport("  \n\n \n");
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /empty/i);
+});
+
+test("strips a UTF-8 BOM before parsing", () => {
+  const raw = "\uFEFF1\n00:00:01,000 --> 00:00:02,000\nBOM'd file\n";
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues[0].text, "BOM'd file");
+});
+
+test("normalizes CRLF line endings", () => {
+  const raw =
+    "1\r\n00:00:01,000 --> 00:00:03,000\r\nLine one\r\nLine two\r\n\r\n";
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues[0].text, "Line one\nLine two");
+});
+
+// ---------------------------------------------------------------------------
+// WebVTT
+// ---------------------------------------------------------------------------
+
+test("parses a WebVTT file with header, cue identifiers and NOTE blocks", () => {
+  const raw = [
+    "WEBVTT",
+    "language:vi-VN",
+    "",
+    "NOTE annotation blocks are not cues",
+    "",
+    "intro",
+    "00:00:01.000 --> 00:00:03.000 align:start position:10%",
+    "<v Host>Intro line",
+    "",
+    "00:01:05.500 --> 00:01:08.000",
+    "Full hour form cue.",
+    "",
+    "01:09.000 --> 01:11.000",
+    "Hour-optional cue",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "vtt");
+  assert.equal(result.skipped, 0);
+  assert.deepEqual(result.cues, [
+    { start_ms: 1000, end_ms: 3000, text: "Intro line" },
+    { start_ms: 65500, end_ms: 68000, text: "Full hour form cue." },
+    { start_ms: 69000, end_ms: 71000, text: "Hour-optional cue" },
+  ]);
+});
+
+test("ignores STYLE and REGION blocks in WebVTT", () => {
+  const raw = [
+    "WEBVTT",
+    "",
+    "STYLE",
+    "::cue { color: yellow }",
+    "",
+    "REGION id=top",
+    "",
+    "00:00:02.000 --> 00:00:04.000",
+    "Only real cue",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "vtt");
+  assert.equal(result.cues.length, 1);
+  assert.equal(result.skipped, 0);
+});
+
+test("rejects a VTT file with no usable cues", () => {
+  const result = parseSubtitleImport("WEBVTT\n\nNOTE just a note\n");
+  assert.equal(result.ok, false);
+  assert.equal(result.format, "vtt");
+  assert.match(result.error ?? "", /No subtitle cues/);
+});
+
+test("rejects nonsense timestamps in either side", () => {
+  const bad = parseSubtitleImport("WEBVTT\n\n99:99:99.000 --> 00:00:02.000\nX\n");
+  assert.equal(bad.ok, false);
+  const badEnd = parseSubtitleImport("WEBVTT\n\n00:00:01.000 --> abc\nX\n");
+  assert.equal(badEnd.ok, false);
+});
+
+// ---------------------------------------------------------------------------
+// Toast summary
+// ---------------------------------------------------------------------------
+
+test("describeSubtitleImport counts cues and skipped blocks", () => {
+  const result = parseSubtitleImport(
+    "1\n00:00:01,000 --> 00:00:02,000\nOne\n\ngarbage\n"
+  );
+  assert.equal(
+    describeSubtitleImport(result, "talk.srt"),
+    "Imported 1 subtitle cue from talk.srt. 1 malformed block skipped."
+  );
+});
+
+test("describeSubtitleImport pluralizes a single cue", () => {
+  const result = parseSubtitleImport("1\n00:00:01,000 --> 00:00:02,000\nOne\n");
+  assert.equal(
+    describeSubtitleImport(result, "a.srt"),
+    "Imported 1 subtitle cue from a.srt."
+  );
+});

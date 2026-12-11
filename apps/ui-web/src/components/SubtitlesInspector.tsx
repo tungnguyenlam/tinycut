@@ -24,9 +24,11 @@ import {
   countTooFastSubtitles,
   countSearchMatches,
   countTooShortSubtitles,
+  describeSubtitleImport,
   findSearchMatches,
   formatSegTime,
   mergeTranscriptSegments,
+  parseSubtitleImport,
   resizeSegmentToReadingSpeed,
   RECOMMENDED_MAX_CPS,
   RECOMMENDED_MAX_LINE_CHARS,
@@ -50,6 +52,7 @@ import {
   IconSearch,
   IconSparkle,
   IconSubtitles,
+  IconUpload,
   IconVolumeOff,
 } from "./Icons";
 import { EmptyState } from "./EmptyState";
@@ -374,6 +377,7 @@ export const SubtitlesInspector: Component = () => {
 
   let undoPushedForSegId: string | null = null;
   let searchInputEl: HTMLInputElement | undefined;
+  let subtitleImportInput: HTMLInputElement | undefined;
 
   const segments = () => state.transcript().segments;
   const busy = () => state.busyJob() !== null;
@@ -497,6 +501,56 @@ export const SubtitlesInspector: Component = () => {
     } finally {
       state.clearBusyJob();
     }
+  }
+
+  async function onImportSubtitleFile(file: File): Promise<void> {
+    let raw: string;
+    try {
+      raw = await file.text();
+    } catch (e) {
+      state.notify("error", `Could not read the subtitle file: ${String(e)}`);
+      return;
+    }
+    const result = parseSubtitleImport(raw);
+    if (!result.ok) {
+      state.notify(
+        "error",
+        `Subtitle import failed: ${result.error ?? "no usable cues"}`
+      );
+      return;
+    }
+    const segs: TranscriptSegment[] = result.cues.map((c) => ({
+      id: newUuid(),
+      start_ms: c.start_ms,
+      end_ms: c.end_ms,
+      raw_asr: c.text,
+      llm_draft: null,
+      text: c.text,
+      speaker: null,
+      words: [],
+    }));
+    const cfg = state.settings();
+    const opts = spokenPiiOptionsFromSettings(cfg);
+    const armed = new Set<string>();
+    if (cfg.autoArmSpokenPii) {
+      for (const s of segs) {
+        if (resolveSpokenPii(s.id, s.text, {}, opts).kind !== null) {
+          armed.add(s.id);
+        }
+      }
+    }
+    state.pushUndo("Import subtitle file");
+    state.setTranscript({
+      locale: state.project().locale,
+      asr_model_version: "subtitle-import",
+      llm_model_version: null,
+      segments: segs,
+    });
+    state.setBeepedSegments(armed);
+    state.setSpokenPiiOverrides({});
+    state.setSelectedSegmentId(segs[0].id);
+    state.seekMs(segs[0].start_ms);
+    state.notify("success", describeSubtitleImport(result, file.name));
   }
 
   function onAddSegment(recordAsMissing = false): void {
@@ -726,6 +780,27 @@ export const SubtitlesInspector: Component = () => {
             <IconPlus />
             Add
           </button>
+          <button aria-label="Import an existing SRT or WebVTT subtitle file as the transcript"
+            class="tc-btn tc-btn--ghost tc-btn--sm"
+            disabled={busy()}
+            title="Import an existing SRT or WebVTT subtitle file as the transcript"
+            onClick={() => subtitleImportInput?.click()}
+          >
+            <IconUpload />
+            Import
+          </button>
+          <input
+            ref={subtitleImportInput}
+            type="file"
+            accept=".srt,.vtt,text/plain"
+            style="display:none"
+            aria-label="Import an existing SRT or WebVTT subtitle file"
+            onChange={(e) => {
+              const file = e.currentTarget.files?.[0];
+              e.currentTarget.value = "";
+              if (file) void onImportSubtitleFile(file);
+            }}
+          />
           <button aria-label="Run local Qwen2.5 + Glossary subtitle polish"
             class="tc-btn tc-btn--ghost tc-btn--sm"
             disabled={busy() || segments().length === 0}
@@ -1080,14 +1155,25 @@ export const SubtitlesInspector: Component = () => {
               }
               action={
                 segments().length === 0 ? (
-                  <button
-                    class="tc-btn tc-btn--primary"
-                    disabled={busy()}
-                    onClick={() => void onTranscribe()}
-                  >
-                    <IconSparkle />
-                    Transcribe & Clean
-                  </button>
+                  <div class="tc-flex-row tc-gap-1">
+                    <button
+                      class="tc-btn tc-btn--primary"
+                      disabled={busy()}
+                      onClick={() => void onTranscribe()}
+                    >
+                      <IconSparkle />
+                      Transcribe & Clean
+                    </button>
+                    <button
+                      class="tc-btn"
+                      disabled={busy()}
+                      title="Import an existing SRT or WebVTT subtitle file as the transcript"
+                      onClick={() => subtitleImportInput?.click()}
+                    >
+                      <IconUpload />
+                      Import SRT / VTT…
+                    </button>
+                  </div>
                 ) : (
                   <button
                     class="tc-btn"
