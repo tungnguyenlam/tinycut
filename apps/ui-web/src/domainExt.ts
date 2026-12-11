@@ -2125,6 +2125,128 @@ export function findSearchMatches(
 }
 
 /**
+ * Counts the non-overlapping, case-insensitive occurrences of `query` in
+ * `text`. Mirrors `findSearchMatches` exactly, so the number shown on a
+ * "Replace all" button always equals the `<mark>` highlights on screen.
+ */
+export function countSearchMatches(text: string, query: string): number {
+  return findSearchMatches(text, query).length;
+}
+
+/**
+ * Replaces every non-overlapping, case-insensitive occurrence of the
+ * already-trimmed/lowercased query `q` in `text`, returning the new text and
+ * the number of occurrences swapped. The scan runs over lowercased copies
+ * while splicing the *original* text, so a replacement that re-contains the
+ * query (`"a" → "ab"`) is never re-replaced, and UTF-16 offsets stay aligned
+ * with the `<mark>` highlighting.
+ */
+export function replaceSearchTermInText(
+  text: string,
+  q: string,
+  replacement: string
+): { text: string; count: number } {
+  if (!q) return { text, count: 0 };
+  const hay = text.toLowerCase();
+  if (hay.indexOf(q) === -1) return { text, count: 0 };
+  let out = "";
+  let from = 0;
+  let count = 0;
+  for (;;) {
+    const at = hay.indexOf(q, from);
+    if (at === -1) break;
+    out += text.slice(from, at) + replacement;
+    from = at + q.length;
+    count += 1;
+  }
+  out += text.slice(from);
+  return { text: out, count };
+}
+
+export interface SubtitleSearchReplacement {
+  /** The rewritten transcript (new object; untouched segments keep identity). */
+  transcript: Transcript;
+  /** Occurrences replaced in the visible `text` of the scoped lines. */
+  replacements: number;
+  /** Scoped lines whose text actually changed. */
+  linesChanged: number;
+}
+
+/**
+ * Plans a find & replace over subtitle lines: every case-insensitive
+ * occurrence of `query` inside `text` is swapped for `replacement` (an empty
+ * replacement deletes the term). The LLM draft is updated in lockstep when it
+ * contains the term, so the inline diff view stays consistent, while
+ * `raw_asr` and word-level timestamps are left untouched — they are the ASR
+ * record, exactly like the glossary re-apply path.
+ *
+ * `segmentIds` scopes the pass to the rows the search box currently shows;
+ * `null` means the whole transcript. Returns `null` when the query is empty
+ * or nothing matched, so callers can skip pushing an empty undo step.
+ */
+export function planSubtitleSearchReplacement(
+  transcript: Transcript,
+  segmentIds: string[] | null,
+  query: string,
+  replacement: string
+): SubtitleSearchReplacement | null {
+  const q = query.trim().toLowerCase();
+  if (!q) return null;
+  const scope = segmentIds ? new Set(segmentIds) : null;
+  let replacements = 0;
+  let linesChanged = 0;
+  let touched = false;
+  const segments = transcript.segments.map((seg) => {
+    if (scope && !scope.has(seg.id)) return seg;
+    const inText = replaceSearchTermInText(seg.text, q, replacement);
+    let llmDraft = seg.llm_draft;
+    if (llmDraft !== null) {
+      const inDraft = replaceSearchTermInText(llmDraft, q, replacement);
+      if (inDraft.count > 0) llmDraft = inDraft.text;
+    }
+    if (inText.count === 0) return seg;
+    touched = true;
+    replacements += inText.count;
+    linesChanged += 1;
+    return { ...seg, text: inText.text, llm_draft: llmDraft };
+  });
+  if (!touched) return null;
+  return {
+    transcript: { ...transcript, segments },
+    replacements,
+    linesChanged,
+  };
+}
+
+/**
+ * The named undo step for a find & replace, e.g.
+ * `Replace "uh" with ""` — the empty replacement reads as `(delete)` so the
+ * history panel never shows a blank target.
+ */
+export function subtitleReplaceUndoLabel(
+  query: string,
+  replacement: string
+): string {
+  const q = query.trim();
+  const r = replacement.trim();
+  return `Replace "${q}" with ${r ? `"${r}"` : "(delete)"}`;
+}
+
+/**
+ * The toast quoted after a "Replace all": how many occurrences went away, on
+ * how many lines, and how to take it back.
+ */
+export function formatReplaceAllToast(
+  query: string,
+  plan: { replacements: number; linesChanged: number }
+): string {
+  const q = query.trim();
+  const occ = `${plan.replacements} occurrence${plan.replacements === 1 ? "" : "s"}`;
+  const lines = `${plan.linesChanged} line${plan.linesChanged === 1 ? "" : "s"}`;
+  return `Replaced ${occ} of "${q}" across ${lines} — Ctrl/⌘+Z to undo`;
+}
+
+/**
  * Steps a match cursor over `total` matches with wrap-around, used by
  * Enter / Shift+Enter "next / previous search match" navigation.
  * Returns -1 when there are no matches at all.

@@ -383,8 +383,14 @@ test("the panel behaves like every other overlay", () => {
   const state = readSrc("state.ts");
 
   // Escape / ⌘K and friends dismiss it with the rest of the modal surfaces.
-  assert.match(state, /showRetimeSheet\(\) \|\|\s*\n\s*showHistorySheet\(\);/);
-  assert.match(state, /setShowHistorySheet\(false\);\s*\n\s*return wasOpen;/);
+  assert.match(
+    state,
+    /showRetimeSheet\(\) \|\|\s*\n\s*showHistorySheet\(\) \|\|\s*\n\s*showSubtitleReplace\(\);/
+  );
+  assert.match(
+    state,
+    /setShowHistorySheet\(false\);\s*\n\s*setShowSubtitleReplace\(false\);\s*\n\s*return wasOpen;/
+  );
   // Clicking a row dismisses the panel before the workspace changes under it.
   assert.match(
     sheet,

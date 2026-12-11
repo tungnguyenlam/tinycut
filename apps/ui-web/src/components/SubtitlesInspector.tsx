@@ -22,6 +22,7 @@ import {
   countLongSubtitleLines,
   countOverlappingSubtitles,
   countTooFastSubtitles,
+  countSearchMatches,
   countTooShortSubtitles,
   findSearchMatches,
   formatSegTime,
@@ -604,6 +605,50 @@ export const SubtitlesInspector: Component = () => {
   const [matchIdx, setMatchIdx] = createSignal(-1);
   createEffect(on(filterQ, () => setMatchIdx(-1)));
 
+  // Find & replace row (⌘⌥F or the toolbar toggle). The replacement text is
+  // kept while the row is open so a multi-line sweep does not retype it.
+  const [replaceText, setReplaceText] = createSignal("");
+  let replaceInputEl: HTMLInputElement | undefined;
+  createEffect(
+    on(filterQ, (q) => {
+      if (!q) state.setShowSubtitleReplace(false);
+    })
+  );
+
+  /** Occurrences of the query across the currently visible (filtered) lines. */
+  const replaceAllCount = createMemo(() => {
+    const q = filterQ();
+    if (!q) return 0;
+    let total = 0;
+    for (const id of visibleSegmentIds()) {
+      const seg = segmentLookup().get(id)?.seg;
+      if (seg) total += countSearchMatches(seg.text, q);
+    }
+    return total;
+  });
+
+  function closeSubtitleReplace(): void {
+    state.setShowSubtitleReplace(false);
+    requestAnimationFrame(() => searchInputEl?.focus());
+  }
+
+  /** Replaces the first occurrence in the focused match's line (Enter). */
+  function onReplaceOne(): void {
+    const ids = visibleSegmentIds();
+    if (ids.length === 0) return;
+    const target =
+      (matchIdx() >= 0 ? ids[matchIdx()] : undefined) ?? ids[0] ?? null;
+    state.replaceFirstSubtitleSearch(replaceText(), target);
+    setMatchIdx(-1);
+  }
+
+  /** Replaces every occurrence on the visible lines in one undo step. */
+  function onReplaceAll(): void {
+    if (visibleSegmentIds().length === 0) return;
+    state.replaceAllSubtitleSearch(replaceText(), visibleSegmentIds());
+    setMatchIdx(-1);
+  }
+
   /** Browser-style search affordance: clear the query and keep focus in the box. */
   function clearSubtitleSearch(): void {
     state.setSubFilter("");
@@ -773,6 +818,27 @@ export const SubtitlesInspector: Component = () => {
               <IconChevronDown />
             </button>
           </Show>
+          <Show when={filterQ().length > 0}>
+            <button
+              class={
+                state.showSubtitleReplace()
+                  ? "tc-filter-btn tc-filter-btn--active"
+                  : "tc-filter-btn"
+              }
+              aria-pressed={state.showSubtitleReplace()}
+              aria-label="Toggle find and replace row (⌘⌥F)"
+              title="Replace (⌘⌥F)"
+              onClick={() => {
+                const next = !state.showSubtitleReplace();
+                state.setShowSubtitleReplace(next);
+                requestAnimationFrame(() =>
+                  (next ? replaceInputEl : searchInputEl)?.focus()
+                );
+              }}
+            >
+              Replace
+            </button>
+          </Show>
           <Show when={state.subFilter().length > 0}>
             <button
               class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
@@ -784,6 +850,63 @@ export const SubtitlesInspector: Component = () => {
             </button>
           </Show>
         </div>
+
+        <Show when={state.showSubtitleReplace() && filterQ().length > 0}>
+          <div class="tc-replace-row" role="group" aria-label="Find and replace in subtitles">
+            <input
+              id="subtitle-replace-input"
+              class="tc-search-input tc-replace-row__input"
+              placeholder={`Replace “${filterQ()}” with…`}
+              aria-label="Replacement text"
+              value={replaceText()}
+              ref={(el) => (replaceInputEl = el)}
+              onInput={(e) => setReplaceText(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  // Close the replace row and hand focus back to the search
+                  // box; never reach the global Esc handler's deselect step.
+                  e.preventDefault();
+                  e.stopPropagation();
+                  closeSubtitleReplace();
+                  return;
+                }
+                if (e.key !== "Enter" || e.isComposing) return;
+                e.preventDefault();
+                if (e.shiftKey) onReplaceAll();
+                else onReplaceOne();
+              }}
+            />
+            <span class="tc-search-count tc-mono" aria-live="polite">
+              {replaceAllCount()} match{replaceAllCount() === 1 ? "" : "es"}
+            </span>
+            <button
+              class="tc-btn tc-btn--sm"
+              disabled={replaceAllCount() === 0}
+              aria-label="Replace this match (Enter)"
+              title="Replace this match (Enter)"
+              onClick={onReplaceOne}
+            >
+              Replace
+            </button>
+            <button
+              class="tc-btn tc-btn--sm tc-btn--primary"
+              disabled={replaceAllCount() === 0}
+              aria-label="Replace all visible matches (Shift+Enter)"
+              title="Replace all visible matches (Shift+Enter) — one Ctrl/⌘+Z to undo"
+              onClick={onReplaceAll}
+            >
+              All ({replaceAllCount()})
+            </button>
+            <button
+              class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+              aria-label="Close replace row (Esc)"
+              title="Close replace row (Esc)"
+              onClick={closeSubtitleReplace}
+            >
+              <IconClose />
+            </button>
+          </div>
+        </Show>
 
         <button aria-label="Insert a new subtitle line at the playhead (I)"
           class="tc-btn tc-btn--sm tc-btn--icon"

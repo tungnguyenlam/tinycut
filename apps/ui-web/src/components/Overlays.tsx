@@ -173,6 +173,8 @@ const SHORTCUTS: [string, string][] = [
   ["Search Subtitles", "⌘F"],
   ["Next / Prev Search Match", "Enter / ⇧Enter in search"],
   ["Clear Subtitle Search", "Esc in search"],
+  ["Find & Replace in Subtitles", "⌘⌥F"],
+  ["Replace Match / All Visible", "Enter / ⇧Enter in replace"],
   ["Toggle Inline Diff", "D"],
   ["Toggle Blur Masks", "M"],
   ["Whitelist Selected Face", "W"],

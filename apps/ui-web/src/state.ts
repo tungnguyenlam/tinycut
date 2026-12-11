@@ -41,12 +41,15 @@ import {
   duplicateTranscriptSegment,
   formatHistoryJumpToast,
   formatHistoryToast,
+  formatReplaceAllToast,
   frameToMs,
   insertSubtitleCueAtMs,
   moveTranscriptSegment,
   normalizeUndoLabel,
   planFillerCleanup,
   planHistoryJump,
+  planSubtitleSearchReplacement,
+  subtitleReplaceUndoLabel,
   RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
@@ -420,6 +423,8 @@ export function createStudioState() {
   const [showShortcutsModal, setShowShortcutsModal] = createSignal<boolean>(false);
   const [showCommandPalette, setShowCommandPalette] = createSignal<boolean>(false);
   const [showRetimeSheet, setShowRetimeSheet] = createSignal<boolean>(false);
+  const [showSubtitleReplace, setShowSubtitleReplace] =
+    createSignal<boolean>(false);
   const [showHistorySheet, setShowHistorySheet] = createSignal<boolean>(false);
   const [editingText, setEditingText] = createSignal<boolean>(false);
 
@@ -1470,6 +1475,77 @@ export function createStudioState() {
     });
   }
 
+  /**
+   * Opens the find & replace row under the subtitle filter (⌘⌥F / Ctrl+Alt+F
+   * and the command palette): switches to the Subtitles editor when needed and
+   * focuses the replace field on the next frame.
+   */
+  function openSubtitleReplace(): void {
+    if (mode() !== "subtitles") {
+      setMode("subtitles");
+    }
+    setShowSubtitleReplace(true);
+    requestAnimationFrame(() => {
+      const el = document.getElementById("subtitle-replace-input");
+      if (el instanceof HTMLInputElement) {
+        el.focus();
+        el.select();
+      }
+    });
+  }
+
+  /**
+   * Replaces every occurrence of the current filter query across the given
+   * (visible) subtitle rows in one named undo step. The scope keeps the swap
+   * identical to the matches the search box highlights, so "Replace all" can
+   * never rewrite a line the user could not see.
+   */
+  function replaceAllSubtitleSearch(replacement: string, scopeIds: string[]): void {
+    const q = subFilter().trim();
+    if (!q) {
+      notify("info", "Type a search term in the subtitle filter first (⌘F)");
+      return;
+    }
+    const plan = planSubtitleSearchReplacement(transcript(), scopeIds, q, replacement);
+    if (!plan || plan.replacements === 0) {
+      notify("info", `No occurrence of "${q}" in the visible subtitle lines`);
+      return;
+    }
+    pushUndo(subtitleReplaceUndoLabel(q, replacement));
+    setTranscript(plan.transcript);
+    notify("success", formatReplaceAllToast(q, plan));
+  }
+
+  /**
+   * Replaces the first occurrence of the current filter query in one subtitle
+   * line (the focused search match, or the first matching line). Falls back to
+   * the first matching line when `segmentId` no longer contains the term, and
+   * is a single named undo step like "Replace all".
+   */
+  function replaceFirstSubtitleSearch(replacement: string, segmentId: string | null): void {
+    const q = subFilter().trim();
+    if (!q) {
+      notify("info", "Type a search term in the subtitle filter first (⌘F)");
+      return;
+    }
+    const hay = q.toLowerCase();
+    const target =
+      segmentId &&
+      transcript().segments.some((s) => s.id === segmentId && s.text.toLowerCase().includes(hay))
+        ? segmentId
+        : transcript().segments.find((s) => s.text.toLowerCase().includes(hay))?.id ?? null;
+    if (!target) {
+      notify("info", `No occurrence of "${q}" left to replace`);
+      return;
+    }
+    const plan = planSubtitleSearchReplacement(transcript(), [target], q, replacement);
+    if (!plan) return;
+    pushUndo(subtitleReplaceUndoLabel(q, replacement));
+    setTranscript(plan.transcript);
+    setSelectedSegmentId(target);
+    notify("info", `Replaced "${q}" in one subtitle line — Ctrl/⌘+Z to undo`);
+  }
+
   function duplicateSegmentById(segmentId: string): void {
     const result = duplicateTranscriptSegment(transcript(), segmentId, newUuid());
     if (!result) return;
@@ -1900,7 +1976,8 @@ export function createStudioState() {
       showShortcutsModal() ||
       showCommandPalette() ||
       showRetimeSheet() ||
-      showHistorySheet();
+      showHistorySheet() ||
+      showSubtitleReplace();
     setShowExportDrawer(false);
     setShowProjectMenu(false);
     setShowPrivacyMenu(false);
@@ -1909,6 +1986,7 @@ export function createStudioState() {
     setShowCommandPalette(false);
     setShowRetimeSheet(false);
     setShowHistorySheet(false);
+    setShowSubtitleReplace(false);
     return wasOpen;
   }
 
@@ -2510,6 +2588,11 @@ export function createStudioState() {
     moveSegmentById,
     copySelectedSegmentText,
     focusSubtitleFilter,
+    openSubtitleReplace,
+    replaceAllSubtitleSearch,
+    replaceFirstSubtitleSearch,
+    showSubtitleReplace,
+    setShowSubtitleReplace,
     shiftAllSubtitles,
     showRetimeSheet,
     setShowRetimeSheet,

@@ -300,11 +300,18 @@ const StudioWorkspace: Component = () => {
           state.setMode("media");
           return;
         }
-        if (lower === "f") {
-          // Browser-style find: jump to the subtitle filter box (⌘F / Ctrl+F).
+        // Option+F types "ƒ" on macOS layouts, so the replace modifier is
+        // detected by physical key (Code) rather than the produced character.
+        if (lower === "f" || (evt.altKey && evt.code === "KeyF")) {
+          // Browser-style find (⌘F / Ctrl+F) jumps to the subtitle filter box;
+          // ⌘⌥F / Ctrl+Alt+F additionally opens the find & replace row.
           evt.preventDefault();
           state.closeOverlays();
-          state.focusSubtitleFilter();
+          if (evt.altKey) {
+            state.openSubtitleReplace();
+          } else {
+            state.focusSubtitleFilter();
+          }
           return;
         }
         if (key === ",") {

@@ -278,6 +278,17 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "replace-in-subtitles",
+      title: "Find & replace in subtitles…",
+      keywords: "replace find swap swap text search filter subtitle typo rename one click undo",
+      section: "Edit",
+      hint: "⌘⌥F",
+      run: () => {
+        state.closeOverlays();
+        state.openSubtitleReplace();
+      },
+    },
+    {
       id: "toggle-subtitle-beep",
       title: "Toggle audio beep/mute on selected subtitle",
       keywords: "beep censor mute redact pii spoken audio bleep bleeped segment privacy",
