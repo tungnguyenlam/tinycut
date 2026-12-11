@@ -324,6 +324,28 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "jump-next-spoken-pii",
+      title: "Jump to next spoken-PII line",
+      keywords: "jump next spoken pii flag flagged sensitive line seek playhead review beep cue forward p",
+      section: "Edit",
+      hint: "P",
+      run: () => {
+        state.closeOverlays();
+        state.jumpToAdjacentSpokenPii(1);
+      },
+    },
+    {
+      id: "jump-prev-spoken-pii",
+      title: "Jump to previous spoken-PII line",
+      keywords: "jump previous back spoken pii flag flagged sensitive line seek playhead review beep cue backward shift p",
+      section: "Edit",
+      hint: "⇧P",
+      run: () => {
+        state.closeOverlays();
+        state.jumpToAdjacentSpokenPii(-1);
+      },
+    },
+    {
       id: "blur-all-shield-tracks",
       title: "Blur all privacy tracks that are not blurred yet",
       keywords: "blur all redact shield privacy track face plate pii qr unblurred one click undo vision",

@@ -39,6 +39,7 @@ import {
   dedupeTranscriptSegments,
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
+  findAdjacentSpokenPiiSegment,
   formatHistoryJumpToast,
   formatHistoryToast,
   formatReplaceAllToast,
@@ -53,6 +54,7 @@ import {
   RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
+  resolveSpokenPii,
   resolveAutosaveNotice,
   resolveSaveSettle,
   tidyCutSpans,
@@ -1723,6 +1725,45 @@ export function createStudioState() {
   }
 
   /**
+   * Jumps the playhead and selection to the nearest subtitle line that still
+   * speaks PII aloud (`P` / `⇧P` and the command palette): review each flagged
+   * cue in turn instead of scrubbing the timeline hunting for the red dots.
+   * The target is selected, the playhead seeks to its start, and the toast
+   * names the PII kind so the ear knows what to listen for. Stops with an
+   * explanatory toast at either end of the transcript instead of wrapping.
+   */
+  function jumpToAdjacentSpokenPii(direction: 1 | -1): void {
+    const target = findAdjacentSpokenPiiSegment(
+      transcript().segments,
+      spokenPiiOverrides(),
+      currentMs(),
+      direction,
+      spokenPiiOptionsFromSettings(settings())
+    );
+    if (!target) {
+      notify(
+        "info",
+        direction === 1
+          ? "No spoken PII line after the playhead (P jumps forward)"
+          : "No spoken PII line before the playhead (⇧P jumps backward)"
+      );
+      return;
+    }
+    if (mode() !== "subtitles") setMode("subtitles");
+    setSelectedSegmentId(target.id);
+    seekMs(target.start_ms);
+    const kind =
+      resolveSpokenPii(target.id, target.text, spokenPiiOverrides(), spokenPiiOptionsFromSettings(settings())).kind ??
+      "PII";
+    notify(
+      "info",
+      `Jumped to ${direction === 1 ? "next" : "previous"} spoken ${kind} line — B ${
+        audioRedactMode() === "beep" ? "beeps" : "mutes"
+      } it, Enter previews it`
+    );
+  }
+
+  /**
    * Moves a subtitle line up or down past its neighbour (Alt+↑ / Alt+↓ and the
    * command palette). The line keeps its selection; the transcript stays sorted
    * because the whole line swaps with the adjacent one.
@@ -2609,6 +2650,7 @@ export function createStudioState() {
     toggleBeepForSelectedSegment,
     armAllSpokenPii,
     disarmAllSpokenPii,
+    jumpToAdjacentSpokenPii,
     moveSegmentById,
     copySelectedSegmentText,
     focusSubtitleFilter,

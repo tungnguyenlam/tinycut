@@ -36,6 +36,7 @@ import {
   findOverlappingSubtitlePairs,
   deleteTranscriptSegment,
   detectSpokenPii,
+  findAdjacentSpokenPiiSegment,
   duplicateTranscriptSegment,
   findSearchMatches,
   formatTransportTimecode,
@@ -607,6 +608,82 @@ test("collectArmedSpokenPii mirrors Beep-all for the one-click Disarm-all revers
 
   // An empty transcript is a no-op.
   assert.deepEqual(collectArmedSpokenPii([], {}, ["a"]), []);
+});
+
+test("findAdjacentSpokenPiiSegment jumps between lines that still speak PII", () => {
+  const seg = (
+    id: string,
+    start: number,
+    end: number,
+    text: string
+  ): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: text,
+    llm_draft: null,
+    text,
+    speaker: null,
+    words: [],
+  });
+  const segments = [
+    seg("a", 0, 2_000, "Call me at 0901 234 567"), // Phone #
+    seg("b", 2_000, 4_000, "and the price is 12 dong"), // clean
+    seg("c", 4_000, 6_000, "gửi mail alice@tinycut.dev"), // Email
+    seg("d", 6_000, 8_000, "see you tomorrow"), // clean
+    seg("e", 8_000, 10_000, "4111 1111 1111 1111"), // Card #
+  ];
+
+  // A cue that has already started — even at t=0 — is the "current" line, so
+  // forward skips it and lands on the next flagged line after it.
+  assert.equal(findAdjacentSpokenPiiSegment(segments, {}, 0, 1)?.id, "c");
+  assert.equal(findAdjacentSpokenPiiSegment(segments, {}, 1_000, 1)?.id, "c");
+  assert.equal(findAdjacentSpokenPiiSegment(segments, {}, 3_000, 1)?.id, "c");
+  assert.equal(findAdjacentSpokenPiiSegment(segments, {}, 6_500, 1)?.id, "e");
+  // From before the first flag (a later-starting transcript) forward lands on it.
+  const lateFirstFlag = [
+    seg("z", 0, 1_000, "see you tomorrow"),
+    seg("a", 1_000, 3_000, "Call me at 0901 234 567"),
+  ];
+  assert.equal(findAdjacentSpokenPiiSegment(lateFirstFlag, {}, 0, 1)?.id, "a");
+  // Forward stops (never wraps) once the last flag is behind the playhead.
+  assert.equal(findAdjacentSpokenPiiSegment(segments, {}, 9_000, 1), null);
+
+  // Backward finds the nearest earlier flag, excluding the cue being played
+  // (one that is still sounding when the key is pressed).
+  assert.equal(findAdjacentSpokenPiiSegment(segments, {}, 5_000, -1)?.id, "a");
+  assert.equal(findAdjacentSpokenPiiSegment(segments, {}, 7_000, -1)?.id, "c");
+  assert.equal(findAdjacentSpokenPiiSegment(segments, {}, 10_000, -1)?.id, "e");
+  // A cue ending exactly at the playhead counts as "before" it.
+  assert.equal(findAdjacentSpokenPiiSegment(segments, {}, 2_000, -1)?.id, "a");
+  // Backward stops at the top instead of wrapping to the end.
+  assert.equal(findAdjacentSpokenPiiSegment(segments, {}, 0, -1), null);
+
+  // Dismissed false positives are never jumped to, armed or not.
+  assert.equal(
+    findAdjacentSpokenPiiSegment(segments, { a: null, e: null }, 0, 1)?.id,
+    "c"
+  );
+  // Manually flagged lines become jump targets too.
+  assert.equal(
+    findAdjacentSpokenPiiSegment(segments, { d: "Address / Name" }, 5_500, 1)?.id,
+    "d"
+  );
+  // Detector settings are honoured: an off detector hides its line, so forward
+  // from the gap skips the (now-invisible) email and lands on the card.
+  assert.equal(
+    findAdjacentSpokenPiiSegment(segments, {}, 2_500, 1, { email: false })?.id,
+    "e"
+  );
+  // With the email detector on, the same playhead lands on the email line.
+  assert.equal(
+    findAdjacentSpokenPiiSegment(segments, {}, 2_500, 1)?.id,
+    "c"
+  );
+
+  // An empty transcript is a no-op.
+  assert.equal(findAdjacentSpokenPiiSegment([], {}, 0, 1), null);
+  assert.equal(findAdjacentSpokenPiiSegment([], {}, 0, -1), null);
 });
 
 test("scrubPiiLocal redacts emails, URLs, API keys, and spaced phone numbers", () => {

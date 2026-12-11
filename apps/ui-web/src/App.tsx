@@ -477,6 +477,12 @@ const StudioWorkspace: Component = () => {
         // Arm/disarm spoken-PII audio censorship on the selected line (BEEP, B).
         evt.preventDefault();
         state.toggleBeepForSelectedSegment();
+      } else if (lower === "p") {
+        // Jump to the nearest spoken-PII flagged line: P forward, ⇧P backward
+        // (PII NAV, like a marker-skip gesture in an NLE transport). `F` stays
+        // on fullscreen preview, so the flag-nav pair takes the free P.
+        evt.preventDefault();
+        state.jumpToAdjacentSpokenPii(evt.shiftKey ? -1 : 1);
       } else if (lower === "c") {
         // Copy the selected subtitle line text to the clipboard (COPY, C).
         evt.preventDefault();

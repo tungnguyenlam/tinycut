@@ -169,6 +169,7 @@ const SHORTCUTS: [string, string][] = [
   ["Duplicate Selected Subtitle", "Ctrl/⌘+D"],
   ["Copy Selected Subtitle Text", "C / ⌘C"],
   ["Beep / Censor Selected Subtitle", "B"],
+  ["Jump to Next / Previous Spoken-PII Line", "P / ⇧P"],
   ["Fullscreen Preview", "F"],
   ["Search Subtitles", "⌘F"],
   ["Next / Prev Search Match", "Enter / ⇧Enter in search"],

@@ -2886,6 +2886,44 @@ export function collectArmedSpokenPii(
 }
 
 /**
+ * Finds the nearest subtitle line that still speaks PII aloud (`P` / `⇧P`, or the
+ * palette's "Jump to next/previous spoken-PII flag"): the first flagged cue that
+ * starts strictly after the playhead (`direction: 1`) or the last one that ends
+ * at or before it (`direction: -1`). A cue the playhead is currently inside is
+ * never returned by `next`, so repeated presses sweep forward past it instead of
+ * re-selecting it; `prev` skips a cue that is still sounding at the playhead.
+ * Only
+ * lines carrying an effective Spoken PII label count — dismissed false
+ * positives (`override === null`) and unflagged lines are skipped, whether the
+ * redaction is armed or not, because reviewing an armed line is as much a part
+ * of the pass as arming it. Returns `null` when no flagged line remains in that
+ * direction (no wrap: the transport stops and says so instead of looping).
+ */
+export function findAdjacentSpokenPiiSegment(
+  segments: readonly TranscriptSegment[],
+  overrides: Record<string, string | null>,
+  fromMs: number,
+  direction: 1 | -1,
+  options?: SpokenPiiDetectOptions
+): TranscriptSegment | null {
+  const flagged = segments.filter(
+    (seg) => resolveSpokenPii(seg.id, seg.text, overrides, options).kind !== null
+  );
+  if (direction >= 0) {
+    for (const seg of flagged) {
+      if (seg.start_ms > fromMs) return seg;
+    }
+    return null;
+  }
+  let best: TranscriptSegment | null = null;
+  for (const seg of flagged) {
+    if (seg.end_ms > fromMs) continue;
+    if (best === null || seg.start_ms > best.start_ms) best = seg;
+  }
+  return best;
+}
+
+/**
  * Armor markers of a PEM-style block, matched case-insensitively against a lowercased haystack.
  */
 const ARMOR_BEGIN = "-----begin";
