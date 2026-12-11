@@ -221,6 +221,53 @@ export function stepUiTextScaleWithReport(
   };
 }
 
+/** The icon / state tier the transport volume control renders. */
+export type PreviewVolumeTier = "muted" | "low" | "full";
+
+/** Volume below this level renders the "low" tier icon. */
+export const PREVIEW_VOLUME_LOW_TIER = 0.5;
+
+/**
+ * Maps the persisted volume + the manual mute flag to the single tier the
+ * transport icon and accessible name describe: mute always wins (a muted
+ * player is muted no matter where the slider sits), then a non-zero volume
+ * under the low tier reads "low", and everything else reads "full".
+ */
+export function resolvePreviewVolumeTier(
+  volume: unknown,
+  muted: boolean
+): PreviewVolumeTier {
+  if (muted) return "muted";
+  const v = typeof volume === "number" && Number.isFinite(volume) ? volume : 1;
+  if (v <= 0) return "muted";
+  return v < PREVIEW_VOLUME_LOW_TIER ? "low" : "full";
+}
+
+/** Whole-number percent for tooltips, toasts, and accessible names. */
+export function previewVolumePercent(volume: unknown): number {
+  const v = typeof volume === "number" && Number.isFinite(volume) ? volume : 1;
+  return Math.round(Math.max(0, Math.min(1, v)) * 100);
+}
+
+/**
+ * Nudges the preview volume by one keyboard/step notch (the slider is the
+ * pointer path; this is the exact-step path), quantized to hundredths so
+ * repeated nudges never drift into `0.30000000000000004`. At an edge it
+ * reports `unchanged` instead of clamping silently past the boundary.
+ */
+export function stepPreviewVolume(
+  current: unknown,
+  dir: 1 | -1,
+  step = 0.1
+): { value: number; unchanged: boolean } {
+  const v =
+    typeof current === "number" && Number.isFinite(current)
+      ? Math.max(0, Math.min(1, current))
+      : 1;
+  const next = Math.max(0, Math.min(1, Math.round((v + dir * step) * 100) / 100));
+  return { value: next, unchanged: next === v };
+}
+
 export interface StudioSettings {
   // General & Workspace
   autoSaveWorkspace: boolean;
@@ -232,6 +279,12 @@ export interface StudioSettings {
   uiTextScale: UiTextScaleId;
   /** Reopen the project you were last editing on launch instead of the demo. */
   restoreLastSession: boolean;
+  /**
+   * Preview playback volume, 0..1. Persisted so the level you last mixed at
+   * is the level the next session opens at. Independent of the mute toggle
+   * (V) — mute silences, volume sets the level unmuted playback returns to.
+   */
+  previewVolume: number;
   /**
    * Most-recently-run command palette ids, newest first. Persisted so the
    * palette can offer a "Recent" section instead of making every command a
@@ -406,6 +459,7 @@ export function createDefaultStudioSettings(): StudioSettings {
     showStatusBar: true,
     uiTextScale: DEFAULT_UI_TEXT_SCALE,
     restoreLastSession: true,
+    previewVolume: 1,
     lastProjectId: null,
     recentCommandIds: [],
 
@@ -726,6 +780,9 @@ export function normalizeStudioSettings(raw: unknown): StudioSettings {
     // to the shipped default instead of writing `NaN` into every font size.
     uiTextScale: normalizeUiTextScale(obj.uiTextScale),
     restoreLastSession: asBool(obj.restoreLastSession, d.restoreLastSession),
+    // A corrupt or hand-edited volume must not silence the preview: anything
+    // non-numeric falls back to full volume rather than 0.
+    previewVolume: asClampedNum(obj.previewVolume, d.previewVolume, 0, 1),
     lastProjectId: asProjectPointer(obj.lastProjectId),
     recentCommandIds: normalizeRecentCommandIds(obj.recentCommandIds),
 

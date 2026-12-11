@@ -1400,6 +1400,61 @@ textarea:focus-visible {
   color: var(--accent);
 }
 
+/* Preview volume slider: a compact track beside the mute button. The native
+   range input keeps full keyboard support (focus + arrows step by 1%); the
+   styling only tames its default chrome so it matches the transport row. */
+.tc-transport__volume {
+  display: flex;
+  align-items: center;
+  padding: 0 4px;
+}
+
+.tc-volume-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 72px;
+  height: 4px;
+  border-radius: var(--r-full);
+  background: rgba(255, 255, 255, 0.18);
+  outline-offset: 4px;
+  cursor: pointer;
+}
+
+.tc-volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: var(--r-full);
+  background: var(--stage-fg-1);
+  border: none;
+  transition: background-color 120ms ease;
+}
+
+.tc-volume-slider:hover::-webkit-slider-thumb,
+.tc-volume-slider:focus-visible::-webkit-slider-thumb {
+  background: var(--accent);
+}
+
+.tc-volume-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--r-full);
+  background: var(--stage-fg-1);
+  border: none;
+}
+
+.tc-volume-slider:hover::-moz-range-thumb,
+.tc-volume-slider:focus-visible::-moz-range-thumb {
+  background: var(--accent);
+}
+
+.tc-volume-slider::-moz-range-track {
+  height: 4px;
+  border-radius: var(--r-full);
+  background: rgba(255, 255, 255, 0.18);
+}
+
 /* A/B loop chip: appears once a loop point is placed, shows the armed span
    and clears the pair with one click. */
 .tc-transport__ab {

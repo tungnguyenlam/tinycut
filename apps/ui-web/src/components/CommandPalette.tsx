@@ -23,6 +23,7 @@ import { useFocusTrap } from "../focus";
 import {
   normalizeRecentCommandIds,
   orderPaletteEntries,
+  previewVolumePercent,
 } from "../settings";
 import { newUuid, useStudio, type StudioState } from "../state";
 import { IconClose } from "./Icons";
@@ -660,10 +661,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       run: () => {
         state.closeOverlays();
         const next = !state.previewMuted();
+        if (!next && state.settings().previewVolume <= 0) {
+          // Unmuting into a zeroed slider would stay silent; restore full level.
+          state.setPreviewVolume(1);
+        }
         state.setPreviewMuted(next);
         state.notify(
           "info",
-          next ? "Preview audio muted" : "Preview audio on"
+          next
+            ? "Preview audio muted"
+            : `Preview audio on at ${previewVolumePercent(state.settings().previewVolume)}%`
         );
       },
     },

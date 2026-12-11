@@ -28,6 +28,10 @@ import {
   type TransportTimecodeFormat,
   type VideoContentRect,
 } from "../domainExt";
+import {
+  previewVolumePercent,
+  resolvePreviewVolumeTier,
+} from "../settings";
 import { DEMO_MEDIA_PATH, useStudio } from "../state";
 import {
   IconChevronDown,
@@ -173,6 +177,11 @@ export const Stage: Component = () => {
   let dragState: CanvasDragState | null = null;
   const [canvasCursor, setCanvasCursor] = createSignal<string>("pointer");
   const [videoLoadError, setVideoLoadError] = createSignal<boolean>(false);
+  // In-flight drag value for the transport volume slider (null when idle).
+  // The slider commits to the persisted setting on release; while dragging we
+  // track the raw value here so the element volume follows every input event
+  // without a settings write (and Tauri round-trip) per pixel of drag.
+  const [dragVolume, setDragVolume] = createSignal<number | null>(null);
   // Fullscreen cinema preview (F key / transport button / Esc to exit).
   const [isFullscreen, setIsFullscreen] = createSignal<boolean>(false);
 
@@ -299,15 +308,22 @@ export const Stage: Component = () => {
   });
 
   // Live preview muting: manual mute (V / transport button) plus the armed
-  // Spoken PII Auto-Beep / Mute segments.
+  // Spoken PII Auto-Beep / Mute segments. Volume rides the same effect: the
+  // element volume is the persisted setting (or the in-flight drag value),
+  // and the element mute flag stays the single source for audibility so the
+  // PII auto-mute can never be bypassed by the slider.
   createEffect(() => {
     const src = activeVideoSrc();
     const muted =
       state.previewMuted() ||
       (state.settings().muteAudioOnBeepPreview && isActiveBeeped());
+    const volume = dragVolume() ?? state.settings().previewVolume;
     if (!src || !videoEl) return;
     if (videoEl.muted !== muted) {
       videoEl.muted = muted;
+    }
+    if (Math.abs(videoEl.volume - volume) > 0.001) {
+      videoEl.volume = volume;
     }
   });
 
@@ -1546,19 +1562,69 @@ export const Stage: Component = () => {
               title={state.previewMuted() ? "Unmute preview audio (V)" : "Mute preview audio (V)"}
               onClick={() => {
                 const next = !state.previewMuted();
+                if (!next && state.settings().previewVolume <= 0) {
+                  // Unmuting into a zeroed slider would stay silent and look
+                  // broken; bring the level back to full with the mute.
+                  state.setPreviewVolume(1);
+                }
                 state.setPreviewMuted(next);
                 state.notify(
                   "info",
                   next
                     ? "Preview audio muted (V)"
-                    : "Preview audio on (V)"
+                    : `Preview audio on at ${previewVolumePercent(state.settings().previewVolume)}% (V)`
                 );
               }}
             >
-              <Show when={state.previewMuted()} fallback={<IconVolume />}>
+              <Show
+                when={resolvePreviewVolumeTier(
+                  state.settings().previewVolume,
+                  state.previewMuted()
+                ) === "muted"}
+                fallback={<IconVolume />}
+              >
                 <IconVolumeOff />
               </Show>
             </button>
+            <div class="tc-transport__volume">
+              <input
+                type="range"
+                class="tc-volume-slider"
+                min="0"
+                max="1"
+                step="0.01"
+                value={dragVolume() ?? state.settings().previewVolume}
+                aria-label={`Preview volume, ${previewVolumePercent(
+                  dragVolume() ?? state.settings().previewVolume
+                )} percent`}
+                title={
+                  state.previewMuted()
+                    ? `Preview audio muted (V) — volume ${previewVolumePercent(
+                        dragVolume() ?? state.settings().previewVolume
+                      )}% — drag to unmute at this level`
+                    : `Preview volume ${previewVolumePercent(
+                        dragVolume() ?? state.settings().previewVolume
+                      )}%`
+                }
+                onInput={(e) => {
+                  const v = Number((e.currentTarget as HTMLInputElement).value);
+                  const next = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : null;
+                  setDragVolume(next);
+                  // Dragging away from silence means "play this at this level":
+                  // a slider moved while muted unmutes, so the preview never
+                  // stays silent against the user's intent.
+                  if (next !== null && next > 0 && state.previewMuted()) {
+                    state.setPreviewMuted(false);
+                  }
+                }}
+                onChange={(e) => {
+                  const v = Number((e.currentTarget as HTMLInputElement).value);
+                  const next = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : null;
+                  setDragVolume(null);
+                  if (next !== null) state.setPreviewVolume(next);
+                }}
+              />
+            </div>
             <button aria-label={isFullscreen() ? "Exit fullscreen preview (F)" : "Fullscreen preview (F)"}
               class={
                 isFullscreen()

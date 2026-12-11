@@ -172,6 +172,7 @@ const SHORTCUTS: [string, string][] = [
   ["Toggle Loop Playback", "R"],
   ["Set A/B Loop Points (repeat a passage)", "{ / }"],
   ["Mute / Unmute Preview Audio", "V"],
+  ["Preview Volume", "transport slider"],
   ["Prev / Next Subtitle", "↑ / ↓"],
   ["Switch Inspector Panel", "1 / 2 / 3 / 4"],
   ["Move Subtitle Up / Down", "Alt+↑ / Alt+↓"],

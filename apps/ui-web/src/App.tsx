@@ -47,6 +47,7 @@ import { Stage } from "./components/Stage";
 import { StudioBar } from "./components/StudioBar";
 import { SubtitlesInspector } from "./components/SubtitlesInspector";
 import { Timeline } from "./components/Timeline";
+import { previewVolumePercent } from "./settings";
 import { StudioContext, createStudioState, newUuid } from "./state";
 
 const StudioWorkspace: Component = () => {
@@ -476,12 +477,19 @@ const StudioWorkspace: Component = () => {
         // PII auto-mute at beeped segments.
         evt.preventDefault();
         const nextMuted = !state.previewMuted();
+        if (!nextMuted && state.settings().previewVolume <= 0) {
+          // Unmuting into a zeroed slider would stay silent and look broken;
+          // bring the level back to full with the mute.
+          state.setPreviewVolume(1);
+        }
         state.setPreviewMuted(nextMuted);
         state.notify(
           "info",
           nextMuted
             ? "Preview audio muted (V)"
-            : "Preview audio on (V)"
+            : `Preview audio on at ${previewVolumePercent(
+                state.settings().previewVolume
+              )}% (V)`
         );
       } else if (lower === "b") {
         // Arm/disarm spoken-PII audio censorship on the selected line (BEEP, B).

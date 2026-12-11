@@ -455,6 +455,17 @@ export function createStudioState() {
   // Manual preview mute (V key / transport button), independent of the
   // Spoken PII auto-mute that fires at beeped segments.
   const [previewMuted, setPreviewMuted] = createSignal<boolean>(false);
+  // Preview volume (0..1), persisted in the settings blob so the level you
+  // last mixed at is the level the next session opens at. Mute (V) stays an
+  // independent toggle — this only sets the level unmuted playback returns to.
+  function setPreviewVolume(volume: number): void {
+    const clamped = Math.max(
+      0,
+      Math.min(1, Number.isFinite(volume) ? volume : 1)
+    );
+    if (Math.abs(settings().previewVolume - clamped) < 0.005) return;
+    updateSettings((prev) => ({ ...prev, previewVolume: clamped }));
+  }
   const [selectedSegmentId, setSelectedSegmentId] = createSignal<string | null>(firstSeg);
   // Non-null while an NLE-style "preview selected subtitle" run is armed:
   // playback auto-stops when the playhead reaches this timestamp. Any manual
@@ -2588,6 +2599,7 @@ export function createStudioState() {
     clearABLoop,
     previewMuted,
     setPreviewMuted,
+    setPreviewVolume,
     selectedSegmentId,
     setSelectedSegmentId,
     selectedTrackId,
