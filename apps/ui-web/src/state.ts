@@ -89,6 +89,7 @@ import {
   createDefaultStudioSettings,
   getExportFormatInfo,
   normalizeStudioSettings,
+  recordRecentCommandId,
   spokenPiiOptionsFromSettings,
   stepUiTextScaleWithReport,
   type ExportFormat,
@@ -812,6 +813,28 @@ export function createStudioState() {
     } catch (e) {
       // Media may be offline or unreadable; the demo workspace stays usable.
       notify("warning", `Could not resume ${proj.title}: ${String(e)}`);
+    }
+  }
+
+  /**
+   * Records that a command palette entry just ran, so the next time the palette
+   * opens it can offer the command in a "Recent" section instead of hiding it
+   * behind a search. Like `setLastProjectId`, it persists the settings blob
+   * without replaying `updateSettings`' Cloud Boost kill-switch side effect.
+   */
+  function recordCommandUsage(commandId: string): void {
+    const trimmed = commandId.trim();
+    if (trimmed.length === 0) return;
+    const prev = settings();
+    const nextIds = recordRecentCommandId(prev.recentCommandIds, trimmed);
+    if (nextIds.length === prev.recentCommandIds.length && nextIds.every((id, i) => id === prev.recentCommandIds[i])) {
+      return;
+    }
+    const next = normalizeStudioSettings({ ...prev, recentCommandIds: nextIds });
+    setSettings(next);
+    saveWebStudioSettings(next);
+    if (isTauriRuntime()) {
+      void commands.saveStudioSettings(JSON.stringify(next)).catch(() => {});
     }
   }
 
@@ -2469,6 +2492,7 @@ export function createStudioState() {
     setTheme,
     settings,
     updateSettings,
+    recordCommandUsage,
     setLastProjectId,
     restoreLastSession,
     refreshStudioSettings,

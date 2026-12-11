@@ -20,6 +20,10 @@ import {
   splitTranscriptSegmentAtMs,
 } from "../domainExt";
 import { useFocusTrap } from "../focus";
+import {
+  normalizeRecentCommandIds,
+  orderPaletteEntries,
+} from "../settings";
 import { newUuid, useStudio, type StudioState } from "../state";
 import { IconClose } from "./Icons";
 
@@ -775,20 +779,6 @@ function buildCommands(state: StudioState): PaletteCommand[] {
   ];
 }
 
-/** Ranks commands against the query: title prefix > title substring > keyword match. */
-function scoreCommand(cmd: PaletteCommand, q: string): number {
-  if (!q) return 1;
-  const title = cmd.title.toLowerCase();
-  if (title.startsWith(q)) return 100;
-  if (title.includes(q)) return 90 - Math.min(title.indexOf(q), 40);
-  const words = q.split(/\s+/).filter(Boolean);
-  if (words.length > 1 && words.every((w) => title.includes(w))) return 70;
-  const hay = `${cmd.keywords} ${cmd.section}`.toLowerCase();
-  if (words.length > 0 && words.every((w) => hay.includes(w))) return 40;
-  if (hay.includes(q)) return 30;
-  return 0;
-}
-
 export const CommandPalette: Component = () => {
   const state = useStudio();
   const trapFocus = useFocusTrap();
@@ -799,20 +789,20 @@ export const CommandPalette: Component = () => {
   // the ranked match list, so keyboard navigation matches the visible order.
   const rows = createMemo<PaletteRow[]>(() => {
     const q = query().trim().toLowerCase();
-    const matches = buildCommands(state)
-      .map((cmd) => ({ cmd, score: scoreCommand(cmd, q) }))
-      .filter((row) => row.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .map((row) => row.cmd);
+    const recentIds = normalizeRecentCommandIds(state.settings().recentCommandIds);
+    const ordered = orderPaletteEntries(buildCommands(state), q, recentIds);
 
     const out: PaletteRow[] = [];
-    let lastSection = "";
-    for (const [index, cmd] of matches.entries()) {
-      if (cmd.section !== lastSection) {
-        out.push({ kind: "section", section: cmd.section });
-        lastSection = cmd.section;
+    let lastSection: string | null = null;
+    for (const [index, row] of ordered.entries()) {
+      // `row.section` is only set for the Recent-section override; otherwise the
+      // command's own section header is used.
+      const section = row.section ?? row.entry.section;
+      if (section !== lastSection) {
+        out.push({ kind: "section", section });
+        lastSection = section;
       }
-      out.push({ kind: "cmd", cmd, index });
+      out.push({ kind: "cmd", cmd: row.entry, index });
     }
     return out;
   });
@@ -845,6 +835,7 @@ export const CommandPalette: Component = () => {
 
   function runCommand(cmd: PaletteCommand): void {
     setQuery("");
+    state.recordCommandUsage(cmd.id);
     cmd.run();
   }
 

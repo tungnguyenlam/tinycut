@@ -233,6 +233,12 @@ export interface StudioSettings {
   /** Reopen the project you were last editing on launch instead of the demo. */
   restoreLastSession: boolean;
   /**
+   * Most-recently-run command palette ids, newest first. Persisted so the
+   * palette can offer a "Recent" section instead of making every command a
+   * search away. Ids that no longer exist are ignored at read time.
+   */
+  recentCommandIds: string[];
+  /**
    * Resume-session pointer: the project id opened most recently, recorded in the
    * persisted settings blob (SQLite `studio_settings` / browser localStorage) so a
    * restart can reopen that workspace. Null when nothing has been opened yet.
@@ -401,6 +407,7 @@ export function createDefaultStudioSettings(): StudioSettings {
     uiTextScale: DEFAULT_UI_TEXT_SCALE,
     restoreLastSession: true,
     lastProjectId: null,
+    recentCommandIds: [],
 
     // Stage & Inspector Interface
     showTrackBoxes: true,
@@ -519,6 +526,145 @@ function asProjectPointer(v: unknown): string | null {
   return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : null;
 }
 
+// ============================================================================
+// Command Palette recency (recently used commands)
+// ============================================================================
+
+/** Most command ids remembered; older runs fall off the end. */
+export const MAX_RECENT_COMMAND_IDS = 12;
+
+/** How many recent commands the palette shows in its "Recent" section. */
+export const RECENT_PALETTE_ROWS = 6;
+
+/** Ranking bonus the newest recent command gets while a query is active. */
+export const RECENT_COMMAND_BOOST = 5;
+
+/**
+ * Coerces a persisted recency list into a valid command-id list: keeps only
+ * plausible ids, drops duplicates and empties, and caps the list length. A
+ * missing or corrupt blob simply reads as "no recency yet".
+ */
+export function normalizeRecentCommandIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const v of raw) {
+    if (typeof v !== "string") continue;
+    const trimmed = v.trim();
+    if (trimmed.length === 0 || trimmed.length > 64) continue;
+    if (out.includes(trimmed)) continue;
+    out.push(trimmed);
+    if (out.length >= MAX_RECENT_COMMAND_IDS) break;
+  }
+  return out;
+}
+
+/**
+ * Records one command run: newest first, deduped, capped at
+ * {@link MAX_RECENT_COMMAND_IDS}. Never mutates the input list, and a blank id
+ * is a no-op copy so callers can persist unconditionally.
+ */
+export function recordRecentCommandId(
+  ids: readonly string[],
+  commandId: string
+): string[] {
+  const trimmed = commandId.trim();
+  if (trimmed.length === 0) return [...ids];
+  return [trimmed, ...ids.filter((id) => id !== trimmed)].slice(
+    0,
+    MAX_RECENT_COMMAND_IDS
+  );
+}
+
+/**
+ * Ranking bonus for a recently used command while the palette has a query:
+ * the newest recent command gets the full {@link RECENT_COMMAND_BOOST}, older
+ * runs decay one point each, and anything not recent (or not ranked in the
+ * remembered list) gets 0 so the text match still decides the order.
+ */
+export function paletteRecencyBoost(
+  recents: readonly string[],
+  commandId: string
+): number {
+  const rank = recents.indexOf(commandId);
+  if (rank < 0) return 0;
+  return Math.max(0, RECENT_COMMAND_BOOST - rank);
+}
+
+/** The fields {@link rankPaletteCommand} ranks a palette entry on. */
+export interface PaletteRankFields {
+  id: string;
+  title: string;
+  keywords: string;
+  section: string;
+}
+
+/**
+ * Ranks a command against a query: title prefix > title substring > keyword
+ * match. Lives here (not in the component) so the ranking, including the
+ * recency boost applied on top of it, is unit-testable without SolidJS.
+ */
+export function scorePaletteCommand(cmd: PaletteRankFields, q: string): number {
+  if (!q) return 1;
+  const title = cmd.title.toLowerCase();
+  if (title.startsWith(q)) return 100;
+  if (title.includes(q)) return 90 - Math.min(title.indexOf(q), 40);
+  const words = q.split(/\s+/).filter(Boolean);
+  if (words.length > 1 && words.every((w) => title.includes(w))) return 70;
+  const hay = `${cmd.keywords} ${cmd.section}`.toLowerCase();
+  if (words.length > 0 && words.every((w) => hay.includes(w))) return 40;
+  if (hay.includes(q)) return 30;
+  return 0;
+}
+
+/** Combined palette score: text match plus a decaying recency bonus. */
+export function rankPaletteCommand(
+  cmd: PaletteRankFields,
+  q: string,
+  recents: readonly string[]
+): number {
+  const base = scorePaletteCommand(cmd, q);
+  if (base <= 0) return 0;
+  return base + paletteRecencyBoost(recents, cmd.id);
+}
+
+/** Header the palette shows above the remembered commands. */
+export const RECENT_PALETTE_SECTION = "Recent";
+
+/**
+ * Orders palette entries for the current query:
+ * - Empty query: the remembered commands lead in a `Recent` section (newest
+ *   first, stale ids skipped, capped at {@link RECENT_PALETTE_ROWS}) and every
+ *   other entry keeps its definition order underneath, de-duplicated.
+ * - Non-empty query: the text match decides, with a decaying bonus for recent
+ *   entries, and no section override is attached.
+ * The returned `section` is only the Recent-section override; the caller falls
+ * back to the entry's own section otherwise.
+ */
+export function orderPaletteEntries<T extends PaletteRankFields>(
+  all: readonly T[],
+  q: string,
+  recentIds: readonly string[]
+): { entry: T; section?: string }[] {
+  if (!q) {
+    const recent: T[] = [];
+    for (const id of recentIds) {
+      const found = all.find((entry) => entry.id === id);
+      if (found && !recent.includes(found)) recent.push(found);
+      if (recent.length >= RECENT_PALETTE_ROWS) break;
+    }
+    const rest = all.filter((entry) => !recent.includes(entry));
+    return [
+      ...recent.map((entry) => ({ entry, section: RECENT_PALETTE_SECTION })),
+      ...rest.map((entry) => ({ entry })),
+    ];
+  }
+  return all
+    .map((entry) => ({ entry, score: rankPaletteCommand(entry, q, recentIds) }))
+    .filter((row) => row.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((row) => ({ entry: row.entry }));
+}
+
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 function asHexColor(v: unknown, fallback: string): string {
@@ -581,6 +727,7 @@ export function normalizeStudioSettings(raw: unknown): StudioSettings {
     uiTextScale: normalizeUiTextScale(obj.uiTextScale),
     restoreLastSession: asBool(obj.restoreLastSession, d.restoreLastSession),
     lastProjectId: asProjectPointer(obj.lastProjectId),
+    recentCommandIds: normalizeRecentCommandIds(obj.recentCommandIds),
 
     showTrackBoxes: asBool(obj.showTrackBoxes, d.showTrackBoxes),
     showTrackActionPill: asBool(obj.showTrackActionPill, d.showTrackActionPill),
