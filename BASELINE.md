@@ -123,7 +123,17 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | `POST /v1/telemetry/text-diffs` | `TextDiffTelemetryBatch` | Strictly opt-in, locally PII-scrubbed subtitle diffs |
 | `POST /v1/telemetry/label-corrections` | `LabelCorrectionTelemetryBatch` | Strictly opt-in, locally PII-scrubbed manual label corrections across all features (missing labels, false positives, reclassifications, bound adjustments) |
 | `POST /v1/telemetry/vision-negatives` | `VisionHardNegativeRequest` → `VisionHardNegativeUploadResponse` | Strictly opt-in false-positive crops (`<= 256x256px`) |
-| `DELETE /v1/telemetry/me` | `204 No Content` | One-click erasure of all data tied to `anonymous_client_id` |
+| `DELETE /v1/telemetry/me` | `200 OK` → `{ "erased": bool, "records_deleted": usize }` | One-click erasure of all data tied to `anonymous_client_id` |
+
+Every row above answers a rejection with the shared failure envelope described below rather than a
+bare status. Two details are worth pinning because they surprise:
+
+- **Erasure is idempotent and reports a receipt.** A second `DELETE /v1/telemetry/me` for the same
+  id succeeds with `erased: false, records_deleted: 0` instead of `404`, so a client that retries an
+  erasure it never saw confirmed cannot wedge. The body is a receipt, not `204 No Content`.
+- **`/v1/jobs/{job_id}/stream` validates the id before looking it up.** A non-UUID `job_id` is
+  `validation_failed` (`400`), not `job_not_found` (`404`); only a well-formed but unknown id is
+  `404`.
 
 ### Failure envelope
 

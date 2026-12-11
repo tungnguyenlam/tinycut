@@ -223,9 +223,16 @@ mod tests {
 
     /// The exact bodies `tinycut-cloud`'s control plane renders, transcribed as golden fixtures.
     /// Both sides must agree on these byte-for-byte: the client parses them, the server emits
-    /// them, and neither may silently change the shape.
+    /// them, and neither may silently change the shape. Each one below is copied from a passing
+    /// assertion in `tinycut-cloud/control-plane/tests/`, so re-wording a server message without
+    /// updating both sides fails one of the two suites.
+    ///
+    /// `GOLDEN_NO_DETAILS` is the server's real `validation.rs` wording for an empty `locale`,
+    /// emitted without `details`; the control plane also renders it with
+    /// `details: {"field": "locale"}`, which is what `GOLDEN_WITH_FIELD` covers.
     const GOLDEN_NO_DETAILS: &str =
-        r#"{"error":{"code":"validation_failed","message":"locale must be a BCP-47 tag"}}"#;
+        r#"{"error":{"code":"validation_failed","message":"locale must be non-empty"}}"#;
+    const GOLDEN_WITH_FIELD: &str = r#"{"error":{"code":"validation_failed","message":"locale must be non-empty","details":{"field":"locale"}}}"#;
     const GOLDEN_WITH_DETAILS: &str = r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 26214400 byte limit","details":{"limit_bytes":26214400}}}"#;
     const GOLDEN_JOB_NOT_FOUND: &str = r#"{"error":{"code":"job_not_found","message":"unknown or expired Cloud Boost job","details":{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"}}}"#;
     const GOLDEN_UNAVAILABLE: &str = r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
@@ -277,7 +284,7 @@ mod tests {
     fn golden_envelopes_deserialize_into_the_typed_body() {
         let bare: ApiErrorEnvelope = serde_json::from_str(GOLDEN_NO_DETAILS).unwrap();
         assert_eq!(bare.error.code, ERROR_CODE_VALIDATION_FAILED);
-        assert_eq!(bare.error.message, "locale must be a BCP-47 tag");
+        assert_eq!(bare.error.message, "locale must be non-empty");
         assert_eq!(bare.error.details, None);
 
         let oversized: ApiErrorEnvelope = serde_json::from_str(GOLDEN_WITH_DETAILS).unwrap();
@@ -295,12 +302,26 @@ mod tests {
             missing.error.detail("job_id").and_then(Value::as_str),
             Some("9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e")
         );
+
+        // A `details` object the client has never seen before still parses: the schema is the
+        // server's to own, and `detail(key)` is the only way in.
+        let with_field: ApiErrorEnvelope = serde_json::from_str(GOLDEN_WITH_FIELD).unwrap();
+        assert_eq!(with_field.error.code, ERROR_CODE_VALIDATION_FAILED);
+        assert_eq!(
+            with_field.error.detail("field").and_then(Value::as_str),
+            Some("locale")
+        );
+        assert!(
+            !with_field.error.is_retryable(),
+            "a rejected payload stays rejected on repeat"
+        );
     }
 
     #[test]
     fn golden_envelopes_round_trip_through_json() {
-        let cases: [(&str, &str); 4] = [
+        let cases: [(&str, &str); 5] = [
             (GOLDEN_NO_DETAILS, ERROR_CODE_VALIDATION_FAILED),
+            (GOLDEN_WITH_FIELD, ERROR_CODE_VALIDATION_FAILED),
             (GOLDEN_WITH_DETAILS, ERROR_CODE_PAYLOAD_TOO_LARGE),
             (GOLDEN_JOB_NOT_FOUND, ERROR_CODE_JOB_NOT_FOUND),
             (GOLDEN_UNAVAILABLE, ERROR_CODE_SERVICE_UNAVAILABLE),
