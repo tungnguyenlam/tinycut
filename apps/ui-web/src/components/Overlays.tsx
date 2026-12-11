@@ -2,7 +2,7 @@ import { For, Show, createSignal, type Component } from "solid-js";
 import { msToFrame } from "../domainExt";
 import { useFocusTrap } from "../focus";
 import { useStudio, type ToastSeverity } from "../state";
-import { IconAlert, IconCheck, IconClose } from "./Icons";
+import { IconAlert, IconCheck, IconClose, IconPause } from "./Icons";
 
 function statusMsgClass(sev: ToastSeverity): string {
   switch (sev) {
@@ -104,9 +104,25 @@ export const ToastStack: Component = () => {
   return (
     <Show when={state.toasts().length > 0}>
       <div class="tc-toasts" role="status" aria-live="polite">
+        {/* A quiet cue that the countdown is frozen while a toast is held, so
+            the pause reads as intentional rather than a stuck notification.
+            Decorative: hidden from assistive tech, which already benefits from
+            the toast simply staying put. */}
+        <Show when={state.toastPaused()}>
+          <div class="tc-toasts__paused" aria-hidden="true">
+            <IconPause />
+            <span>Auto-dismiss paused</span>
+          </div>
+        </Show>
         <For each={state.toasts()}>
           {(t) => (
-            <div class="tc-toast tc-glass-thick">
+            <div
+              class="tc-toast tc-glass-thick"
+              onMouseEnter={() => state.holdToast(t.id)}
+              onMouseLeave={() => state.releaseToast(t.id)}
+              onFocusIn={() => state.holdToast(t.id)}
+              onFocusOut={() => state.releaseToast(t.id)}
+            >
               <span class={toastIconClass(t.severity)}>
                 <Show when={t.severity === "success"} fallback={<IconAlert />}>
                   <IconCheck />

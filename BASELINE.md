@@ -87,6 +87,10 @@ pub trait InferenceBackend: Send + Sync {
 
 - **Named Undo / Redo:** every undoable edit snapshots a short action name ("Blur every privacy track", "Retime cut span"), so the toast, the toolbar tooltip and the command palette all say what `Ctrl/⌘+Z` is about to take back instead of an anonymous "last edit". The Undo / Redo buttons resolve their accessible name and tooltip from the step at the top of their own stack, so they also state how many steps are left in that direction.
 
+### Toast Notifications
+
+- **Pausable auto-dismiss:** a notification lingers longest when it asks for action — errors 8 s, warnings 6 s, info/success 4 s — and its countdown **freezes while the pointer rests on the toast or one of its controls holds keyboard focus**, resuming on leave, so a long error is never dismissed mid-read (WCAG 2.2.1 *Timing Adjustable*). Holds are tracked per toast, so moving between stacked toasts never flickers the pause back on, a toast that leaves the stack releases its hold with it, and a quiet "Auto-dismiss paused" cue appears only while something is held.
+
 ### Platform Hardware & Memory Matrix
 - **Hardware Acceleration:**
   - macOS / iOS / iPadOS → **Metal** & **CoreML** (audio/video via AVFoundation)

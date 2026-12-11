@@ -61,6 +61,8 @@ import {
   resolveZoomToFit,
   scrubPiiLocal,
   shiftAllTranscriptTimes,
+  stepToastCountdown,
+  toastTtlMs,
   TIMELINE_HEADER_WIDTH_PX,
   type SaveState,
 } from "./domainExt";
@@ -507,6 +509,77 @@ export function createStudioState() {
   const [toasts, setToasts] = createSignal<ToastItem[]>([]);
   let nextToastId = 1;
 
+  // Auto-dismiss is paused while the pointer rests on a toast or one of its
+  // controls has keyboard focus, so a long error is not yanked away mid-read.
+  // Holds are tracked per toast id (a Set, not a bool) so moving between two
+  // stacked toasts never flickers the countdown back on, and a toast that
+  // leaves the stack releases its hold with it.
+  const heldToastIds = new Set<number>();
+  // The live countdown lives here, not on the reactive list: a toast's item
+  // keeps its identity until it is added or removed, so draining a countdown
+  // never rebuilds the toast DOM (which would restart its entrance animation
+  // and drop focus). `toastRemainingMs` exposes it for inspection.
+  const toastRemaining = new Map<number, number>();
+  const [toastPaused, setToastPaused] = createSignal(false);
+  let toastTicker: number | null = null;
+  let lastTickAt = 0;
+
+  function stopToastTicker(): void {
+    if (toastTicker !== null) {
+      window.clearInterval(toastTicker);
+      toastTicker = null;
+    }
+  }
+
+  /** Remaining auto-dismiss time for a toast, in ms (0 once it is gone). */
+  function toastRemainingMs(id: number): number {
+    return toastRemaining.get(id) ?? 0;
+  }
+
+  /** Drop a toast's countdown and hold state; used whenever it leaves the stack. */
+  function forgetToast(id: number): void {
+    toastRemaining.delete(id);
+    heldToastIds.delete(id);
+  }
+
+  // A single 250 ms ticker drains every toast's countdown. It keeps ticking
+  // while paused (refreshing `lastTickAt`) so the paused gap is never charged
+  // against the countdown on resume, and it stops itself once the stack empties.
+  function ensureToastTicker(): void {
+    if (toastTicker !== null) return;
+    lastTickAt = Date.now();
+    toastTicker = window.setInterval(() => {
+      const now = Date.now();
+      const dt = Math.max(0, now - lastTickAt);
+      lastTickAt = now;
+      // Frozen while held: keep `lastTickAt` fresh so the paused gap is not
+      // charged on resume, and leave every countdown untouched.
+      if (toastPaused()) return;
+      const current = toasts();
+      const entries = current.map((t) => ({ id: t.id, remainingMs: toastRemainingMs(t.id) }));
+      const next = stepToastCountdown(entries, dt, false);
+      const nextIds = new Set(next.map((e) => e.id));
+      const elapsed = entries.filter((e) => !nextIds.has(e.id)).map((e) => e.id);
+      for (const e of next) toastRemaining.set(e.id, e.remainingMs);
+      if (elapsed.length === 0) return;
+      for (const id of elapsed) forgetToast(id);
+      setToasts((prev) => prev.filter((t) => !elapsed.includes(t.id)));
+      setToastPaused(heldToastIds.size > 0);
+      if (toasts().length === 0) stopToastTicker();
+    }, 250);
+  }
+
+  function holdToast(id: number): void {
+    if (heldToastIds.has(id)) return;
+    heldToastIds.add(id);
+    setToastPaused(true);
+  }
+
+  function releaseToast(id: number): void {
+    if (!heldToastIds.delete(id)) return;
+    setToastPaused(heldToastIds.size > 0);
+  }
+
   function clearBusyJob(): void {
     setBusyJob(null);
     setJobProgress(null);
@@ -586,16 +659,20 @@ export function createStudioState() {
     setStatusMsg([severity, message]);
     if (!settings().enableToastNotifications) return;
     const id = nextToastId++;
+    toastRemaining.set(id, toastTtlMs(severity));
     setToasts((prev) => {
       const next = [...prev, { id, severity, message }];
-      return next.length > 3 ? next.slice(next.length - 3) : next;
+      // Keep at most the newest 3; drop the countdown and hold state for any
+      // that fall off the end so nothing lingers for a toast no longer shown.
+      const kept = next.length > 3 ? next.slice(next.length - 3) : next;
+      for (const t of next) {
+        if (!kept.some((k) => k.id === t.id)) forgetToast(t.id);
+      }
+      return kept;
     });
-    // Auto-dismiss toasts so they never pile up over the workspace.
-    // Errors linger longer; dismissToast() also removes any stale timer entry.
-    const ttlMs = severity === "error" ? 8000 : severity === "warning" ? 6000 : 4000;
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, ttlMs);
+    // Auto-dismiss so toasts never pile up over the workspace; the countdown
+    // freezes while a toast is hovered or focused (see holdToast / stepToastCountdown).
+    ensureToastTicker();
   }
 
   function applySettingsToLiveSession(s: StudioSettings): void {
@@ -732,7 +809,13 @@ export function createStudioState() {
   }
 
   function dismissToast(id: number): void {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+    forgetToast(id);
+    setToastPaused(heldToastIds.size > 0);
+    setToasts((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      if (next.length === 0) stopToastTicker();
+      return next;
+    });
   }
 
   function seekMs(ms: number): void {
@@ -2386,6 +2469,10 @@ export function createStudioState() {
     statusMsg,
     setStatusMsg,
     toasts,
+    toastPaused,
+    toastRemainingMs,
+    holdToast,
+    releaseToast,
     dismissToast,
     notify,
 

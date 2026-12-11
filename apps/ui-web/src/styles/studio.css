@@ -2993,6 +2993,28 @@ textarea:focus-visible {
 .tc-toast__icon--warning { color: var(--warning); }
 .tc-toast__icon--error   { color: var(--danger); }
 
+/* Quiet "auto-dismiss paused" cue shown above the stack while a toast is held
+   (hovered or keyboard-focused). Decorative: never intercepts pointer events
+   (the stack is pointer-events:none) and is hidden from assistive tech. */
+.tc-toasts__paused {
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: var(--r-full);
+  font-size: var(--t-xs);
+  font-weight: 500;
+  color: var(--fg-2);
+  background: var(--bg-raised);
+  border: 1px solid var(--stroke);
+}
+
+.tc-toasts__paused svg {
+  width: 12px;
+  height: 12px;
+}
+
 /* ============================================================================
  * Path A Additions — 60fps Canvas Redaction Overlay & Burn-In Video Export
  * ============================================================================ */

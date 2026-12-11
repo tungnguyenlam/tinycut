@@ -4183,6 +4183,65 @@ export function formatHistoryToast(
     : `Redid ${target} — Ctrl/⌘+Z to undo`;
 }
 
+// ---------------------------------------------------------------------------
+// Toast auto-dismiss timing
+// ---------------------------------------------------------------------------
+
+/**
+ * Per-severity auto-dismiss lifetimes for toast notifications, in ms. Errors
+ * linger longest so a failure the user must act on can be read (and copied);
+ * warnings get a little more room than the 4 s an info / success toast gives.
+ * This object is the single source of truth for the notification stack's
+ * countdown, so the reducer, the Studio state and the tests agree on one number
+ * instead of each hard-coding its own.
+ */
+export const TOAST_TTL_MS = {
+  info: 4_000,
+  success: 4_000,
+  warning: 6_000,
+  error: 8_000,
+} as const;
+
+/** Severity keys the toast TTL table covers. */
+export type ToastTtlSeverity = keyof typeof TOAST_TTL_MS;
+
+/** How long a toast of `severity` stays on screen before auto-dismissing. */
+export function toastTtlMs(severity: ToastTtlSeverity): number {
+  return TOAST_TTL_MS[severity];
+}
+
+/** The two fields the auto-dismiss countdown cares about on a queued toast. */
+export interface HasToastCountdown {
+  id: number;
+  /** Milliseconds of auto-dismiss time still left (frozen while paused). */
+  remainingMs: number;
+}
+
+/**
+ * Advance every toast's countdown by `dtMs` and drop the ones that elapsed.
+ *
+ * While `paused` is true — the pointer is over a toast, or one of its controls
+ * has keyboard focus — the countdown freezes and the list comes back unchanged,
+ * so a message a slow reader or a screen reader is still on is never yanked
+ * away mid-sentence (WCAG 2.2.1, Timing Adjustable). `dtMs` is clamped to be
+ * non-negative so a backwards clock or a re-entrant tick can never add time.
+ * Any extra fields on each item (severity, message) ride along untouched.
+ */
+export function stepToastCountdown<T extends HasToastCountdown>(
+  toasts: readonly T[],
+  dtMs: number,
+  paused: boolean
+): T[] {
+  if (paused) return toasts.slice();
+  const elapsed = Math.max(0, dtMs);
+  const next: T[] = [];
+  for (const t of toasts) {
+    const remainingMs = t.remainingMs - elapsed;
+    if (remainingMs > 0) next.push({ ...t, remainingMs });
+  }
+  return next;
+}
+
 export interface HistoryAffordanceInput {
   direction: HistoryDirection;
   /** Name of the step at the top of the stack; null / empty = unnamed step. */

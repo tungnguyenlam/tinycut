@@ -186,6 +186,10 @@ if (HOOKS_AVAILABLE) {
     globals.window = {
       setTimeout: () => 0,
       clearTimeout: () => {},
+      // Toast auto-dismiss is driven by a single interval ticker; a no-op keeps
+      // these history assertions free of wall-clock waits and stray timers.
+      setInterval: () => 0,
+      clearInterval: () => {},
       localStorage: {
         getItem: (key: string) => memory.get(key) ?? null,
         setItem: (key: string, value: string) => {
