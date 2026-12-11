@@ -3919,6 +3919,43 @@ export function renderExportLocal(
       }
       return out;
     }
+    case "markdown": {
+      // Markdown transcript (parity with Rust `export_markdown_transcript`):
+      // a `# Transcript` heading followed by one `- \`[HH:MM:SS]\` text` bullet
+      // per cue, chronological, empty cues skipped, embedded line breaks
+      // collapsed to spaces, and a bold `**Speaker:**` label when the cue
+      // carries a non-blank speaker. An empty transcript is the heading alone.
+      const cues = transcript.segments
+        .map((seg) => ({
+          start_ms: seg.start_ms,
+          end_ms: seg.end_ms,
+          speaker: (seg.speaker ?? "").split(/\s+/).filter(Boolean).join(" "),
+          text: seg.text
+            .replace(/\r\n?/g, "\n")
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l.length > 0)
+            .join(" "),
+        }))
+        .filter((c) => c.text.length > 0)
+        .sort(
+          (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
+        );
+      if (cues.length === 0) return "# Transcript\n";
+      let out = "# Transcript\n\n";
+      for (const c of cues) {
+        const totalSecs = Math.floor(c.start_ms / 1000);
+        const hh = Math.floor(totalSecs / 3600);
+        const mm = Math.floor((totalSecs % 3600) / 60);
+        const ss = totalSecs % 60;
+        const tc = `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`;
+        out +=
+          c.speaker.length > 0
+            ? `- \`[${tc}]\` **${c.speaker}:** ${c.text}\n`
+            : `- \`[${tc}]\` ${c.text}\n`;
+      }
+      return out;
+    }
     case "vtt": {
       // WebVTT export (parity with Rust `export_webvtt`): WEBVTT header with
       // an optional `language:` annotation when the transcript carries a safe

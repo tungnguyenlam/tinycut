@@ -3,7 +3,17 @@ import type { SpokenPiiDetectOptions } from "./domainExt";
 
 export type StageHudMode = "hover" | "always" | "hidden";
 export type StudioTheme = "light" | "dark";
-export type ExportFormat = "srt" | "ass" | "fcpxml" | "premiere_xml" | "edl" | "txt" | "vtt" | "csv" | "json";
+export type ExportFormat =
+  | "srt"
+  | "ass"
+  | "fcpxml"
+  | "premiere_xml"
+  | "edl"
+  | "txt"
+  | "markdown"
+  | "vtt"
+  | "csv"
+  | "json";
 
 /** Creator-configurable subtitle typography persisted with Studio settings. */
 export interface SubtitleStyleSettings {
@@ -57,6 +67,12 @@ export const EXPORT_FORMATS: ExportFormatInfo[] = [
     label: "Plain Text",
     hint: "Timecoded transcript for docs & notes",
     extension: "txt",
+  },
+  {
+    id: "markdown",
+    label: "Markdown",
+    hint: "Show notes & docs bullets with speakers",
+    extension: "md",
   },
   {
     id: "vtt",
@@ -562,6 +578,7 @@ function asExportFormat(v: unknown, fallback: ExportFormat): ExportFormat {
     v === "premiere_xml" ||
     v === "edl" ||
     v === "txt" ||
+    v === "markdown" ||
     v === "vtt" ||
     v === "csv" ||
     v === "json"

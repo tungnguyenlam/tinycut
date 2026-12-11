@@ -15,7 +15,7 @@ use tinycut_core_domain::{
 };
 use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
-    export_plain_text,
+    export_markdown_transcript, export_plain_text,
     export_premiere_xml,
     export_redaction_fcpxml, export_redaction_premiere_xml, export_csv, export_json, export_srt,
     export_webvtt,
@@ -775,6 +775,7 @@ fn export_subtitles(
                 "premiere_xml" => Ok(export_premiere_xml(&effective, &media)),
                 "edl" => Ok(export_edl(&effective, effective_fps)),
                 "txt" => Ok(export_plain_text(&effective)),
+                "markdown" => Ok(export_markdown_transcript(&effective)),
                 "vtt" => Ok(export_webvtt(&effective)),
                 "csv" => Ok(export_csv(&effective)),
                 "json" => Ok(export_json(&effective)),

@@ -1441,6 +1441,83 @@ test("renderExportLocal srt sorts chronologically, renumbers, and guards zero-le
   assert.equal(srt.split("-->").length - 1, 3);
 });
 
+test("renderExportLocal markdown emits headed speaker bullets, chronological, empty-safe", () => {
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 6000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const md = renderExportLocal(
+    {
+      segments: [
+        {
+          id: "s1",
+          start_ms: 1250,
+          end_ms: 4500,
+          raw_asr: "",
+          llm_draft: null,
+          text: "Main  \r\nline here",
+          speaker: "  Guest   Host ",
+          words: [],
+        },
+        {
+          id: "s2",
+          start_ms: 0,
+          end_ms: 1000,
+          raw_asr: "",
+          llm_draft: null,
+          text: "Intro line",
+          speaker: null,
+          words: [],
+        },
+        {
+          id: "s3",
+          start_ms: 5000,
+          end_ms: 5500,
+          raw_asr: "",
+          llm_draft: null,
+          text: "   \n ",
+          speaker: "   ",
+          words: [],
+        },
+        {
+          id: "s4",
+          start_ms: 5600,
+          end_ms: 6000,
+          raw_asr: "",
+          llm_draft: null,
+          text: "Whisper-only cue",
+          speaker: "   ",
+          words: [],
+        },
+      ],
+    } as never,
+    media as never,
+    "markdown"
+  );
+  // Chronological, empty cues skipped, embedded breaks collapsed to spaces,
+  // speaker label bolded and whitespace-collapsed, blank speakers render plain.
+  assert.equal(
+    md,
+    "# Transcript\n\n" +
+      "- `[00:00:00]` Intro line\n" +
+      "- `[00:00:01]` **Guest Host:** Main line here\n" +
+      "- `[00:00:05]` Whisper-only cue\n"
+  );
+  // A transcript with nothing speakable exports the heading alone.
+  assert.equal(
+    renderExportLocal(
+      { segments: [] } as never,
+      media as never,
+      "markdown"
+    ),
+    "# Transcript\n"
+  );
+});
+
 /** Out-of-order, blank, and zero-length cues — what a raw ASR pass can leave. */
 function messyNleTranscript() {
   return {

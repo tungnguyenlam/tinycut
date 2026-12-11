@@ -768,6 +768,66 @@ pub fn export_plain_text(transcript: &Transcript) -> String {
     out
 }
 
+/// Exports a `Transcript` as a Markdown (`.md`) transcript for show notes, docs, and
+/// README snippets: a `# Transcript` heading followed by one bullet per cue in
+/// chronological order — `` - `[HH:MM:SS]` **Speaker:** text `` — with the bold speaker
+/// label only when the cue carries one.
+///
+/// Empty cues are skipped and embedded line breaks are collapsed to spaces (a hard
+/// break would split a bullet into a stray paragraph), mirroring the chronological
+/// hygiene of [`export_plain_text`]. A transcript with no speakable cues exports the
+/// heading alone, never a dangling list.
+pub fn export_markdown_transcript(transcript: &Transcript) -> String {
+    // (start_ms, end_ms, speaker, text)
+    let mut cues: Vec<(u64, u64, String, String)> = Vec::new();
+    for seg in &transcript.segments {
+        let text: String = seg
+            .text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.is_empty() {
+            continue;
+        }
+        // Collapse speaker whitespace so a multi-word name never splits the bullet
+        // or smuggles a stray newline into the bold label.
+        let speaker: String = seg
+            .speaker
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        cues.push((seg.start_ms, seg.end_ms, speaker, text));
+    }
+    // `sort_by_key` is stable, so equal start times keep their original order.
+    cues.sort_by_key(|(start, end, _, _)| (*start, *end));
+
+    let mut out = String::from("# Transcript\n");
+    if cues.is_empty() {
+        return out;
+    }
+    out.push('\n');
+    for (start_ms, _, speaker, text) in cues {
+        let total_secs = start_ms / 1_000;
+        let hours = total_secs / 3_600;
+        let minutes = (total_secs % 3_600) / 60;
+        let seconds = total_secs % 60;
+        if speaker.is_empty() {
+            out.push_str(&format!("- `[{hours:02}:{minutes:02}:{seconds:02}]` {text}\n"));
+        } else {
+            out.push_str(&format!(
+                "- `[{hours:02}:{minutes:02}:{seconds:02}]` **{speaker}:** {text}\n"
+            ));
+        }
+    }
+    out
+}
+
 /// Exports non-destructive privacy redaction overlays as Final Cut Pro XML (`.fcpxml` v1.10)
 /// with keyframed `adjust-crop` and `filter-video` Gaussian Blur / Pixellate / Shape Mask clips.
 ///
@@ -1567,6 +1627,64 @@ mod tests {
             txt,
             "[00:00:00] Intro line here\n[00:00:01] Hôm nay mình trên tay con MacBook & Air.\n"
         );
+    }
+
+    #[test]
+    fn markdown_exports_headed_bullets_with_speakers_chronologically() {
+        let mut tr = sample_transcript();
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            end_ms: 1_000,
+            raw_asr: "intro".into(),
+            llm_draft: None,
+            text: "Intro\r\nline here".into(),
+            speaker: Some("  Guest   Host ".into()),
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 2_000,
+            end_ms: 2_500,
+            raw_asr: "voice".into(),
+            llm_draft: None,
+            text: "Unlabeled voice".into(),
+            speaker: Some("   ".into()),
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 6_000,
+            end_ms: 6_500,
+            raw_asr: "blank".into(),
+            llm_draft: None,
+            text: "   \r\n ".into(),
+            speaker: None,
+            words: vec![],
+        });
+        let md = export_markdown_transcript(&tr);
+        // Chronological order, empty cues skipped, embedded newlines collapsed,
+        // speaker label bolded and whitespace-collapsed, plain bullets without one.
+        assert_eq!(
+            md,
+            concat!(
+                "# Transcript\n\n",
+                "- `[00:00:00]` **Guest Host:** Intro line here\n",
+                "- `[00:00:01]` **Host:** Hôm nay mình trên tay con MacBook & Air.\n",
+                "- `[00:00:02]` Unlabeled voice\n"
+            )
+        );
+    }
+
+    #[test]
+    fn markdown_exports_heading_only_for_empty_transcript() {
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "whisper-v3-turbo".into(),
+            llm_model_version: None,
+            segments: vec![],
+        };
+        assert_eq!(export_markdown_transcript(&tr), "# Transcript\n");
     }
 
     #[test]
