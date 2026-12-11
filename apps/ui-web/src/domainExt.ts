@@ -3673,6 +3673,23 @@ export function sanitizeFileTitle(title: string): string {
   return capped.length > 0 ? capped : "untitled";
 }
 
+/** Longest project title kept when renaming; longer input is capped. */
+export const MAX_PROJECT_TITLE_CHARS = 120;
+
+/**
+ * Normalizes a project title typed in the rename flow: strips surrounding
+ * whitespace, collapses inner runs of whitespace to single spaces, and caps
+ * the length at `MAX_PROJECT_TITLE_CHARS`. When nothing survives trimming the
+ * current title is kept, so a rename can never blank out the name the export
+ * filenames are derived from.
+ */
+export function normalizeProjectTitle(raw: string, fallback: string): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length === 0) return fallback;
+  if (collapsed.length <= MAX_PROJECT_TITLE_CHARS) return collapsed;
+  return collapsed.slice(0, MAX_PROJECT_TITLE_CHARS).replace(/[\s\-]+$/, "");
+}
+
 /** Converts `#RRGGBB` / `#RGB` to ASS `&HAABBGGRR`, falling back to opaque black. */
 export function hexToAssColor(raw: string): string {
   const hex = raw

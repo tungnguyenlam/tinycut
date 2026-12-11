@@ -2843,6 +2843,18 @@ textarea:focus-visible {
   line-height: 1.45;
 }
 
+/* Inline rename form inside the project popover */
+.tc-popover__rename {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: 4px 8px 8px;
+}
+
+.tc-popover__rename .tc-search-input {
+  width: 100%;
+}
+
 /* Centered Floating Glass Sheet (Export & Shortcuts) */
 .tc-sheet {
   position: fixed;

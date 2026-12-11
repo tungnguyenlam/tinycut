@@ -4,6 +4,7 @@ import { commands, isTauriRuntime } from "../bridge";
 import {
   formatSegTime,
   HISTORY_PANEL_SHORTCUT,
+  normalizeProjectTitle,
   resolveHistoryAffordance,
   resolveSaveIndicator,
 } from "../domainExt";
@@ -12,6 +13,7 @@ import {
   IconBrand,
   IconCheck,
   IconChevronDown,
+  IconEdit,
   IconExport,
   IconHistory,
   IconLock,
@@ -119,6 +121,32 @@ export const StudioBar: Component = () => {
     if (isTauriRuntime() && !state.isDemoMedia()) {
       void commands.saveProject(updated).catch(() => {});
     }
+  }
+
+  // Inline rename inside the project popover: the title seeds the export
+  // filenames, so it used to be fixed at import time. Enter or Save commits,
+  // Escape cancels, and closing the popover always leaves rename mode.
+  const [renamingProject, setRenamingProject] = createSignal(false);
+  const [renameDraft, setRenameDraft] = createSignal("");
+  createEffect(() => {
+    if (!state.showProjectMenu()) setRenamingProject(false);
+  });
+
+  const renamePreview = () =>
+    normalizeProjectTitle(renameDraft(), state.project().title);
+
+  function startProjectRename(): void {
+    setRenameDraft(state.project().title);
+    setRenamingProject(true);
+  }
+
+  function commitProjectRename(): void {
+    const current = state.project();
+    const next = renamePreview();
+    setRenamingProject(false);
+    if (next === current.title) return;
+    persistProject({ ...current, title: next });
+    state.notify("success", `Renamed project to “${next}”`);
   }
 
   return (
@@ -276,6 +304,9 @@ export const StudioBar: Component = () => {
           onClick={() => state.setShowProjectMenu(false)}
         />
         <div class="tc-popover tc-popover--project tc-glass-thick">
+          <Show
+            when={renamingProject()}
+            fallback={<>
           <div class="tc-popover__heading">Recent Projects</div>
           <For each={state.recentProjects()}>
             {(proj) => {
@@ -312,6 +343,18 @@ export const StudioBar: Component = () => {
           <div class="tc-popover__sep" />
           <button
             class="tc-popover__item"
+            onClick={() => startProjectRename()}
+          >
+            <span class="tc-flex-row">
+              <IconEdit />
+              Rename project…
+            </span>
+            <span class="tc-muted">
+              {state.project().title}
+            </span>
+          </button>
+          <button
+            class="tc-popover__item"
             onClick={() => {
               state.setMode("media");
               state.setShowProjectMenu(false);
@@ -335,6 +378,61 @@ export const StudioBar: Component = () => {
               Reload TinyCut Demo
             </span>
           </button>
+            </>}
+          >
+            <div class="tc-popover__heading">Rename Project</div>
+            <div class="tc-popover__rename">
+              <input
+                class="tc-search-input"
+                type="text"
+                aria-label="Project title"
+                placeholder="Project title"
+                maxlength="200"
+                value={renameDraft()}
+                ref={(el) => {
+                  // The popover is not a focus trap, so pull focus (and select
+                  // the old title) as soon as the rename form mounts.
+                  queueMicrotask(() => {
+                    el.focus();
+                    el.select();
+                  });
+                }}
+                onInput={(e) => setRenameDraft(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.isComposing) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    commitProjectRename();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setRenamingProject(false);
+                  }
+                }}
+              />
+              <div class="tc-flex-row tc-gap-1">
+                <button
+                  class="tc-btn tc-btn--primary tc-btn--sm"
+                  disabled={renamePreview() === state.project().title}
+                  onClick={() => commitProjectRename()}
+                >
+                  Rename
+                </button>
+                <button
+                  class="tc-btn tc-btn--ghost tc-btn--sm"
+                  onClick={() => setRenamingProject(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+              <div class="tc-form-row__sub">
+                The title also seeds export filenames
+                {renamePreview() !== state.project().title
+                  ? ` — exports will start with “${renamePreview()}”.`
+                  : "."}
+              </div>
+            </div>
+          </Show>
         </div>
       </Show>
 

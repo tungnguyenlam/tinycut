@@ -85,6 +85,8 @@ import {
   stepMatchCursor,
   trimTranscriptSegmentEdge,
   MAX_FILE_TITLE_CHARS,
+  MAX_PROJECT_TITLE_CHARS,
+  normalizeProjectTitle,
   MIN_SUBTITLE_TRIM_DURATION_MS,
   SUBTITLE_CLIP_DRAG_THRESHOLD_PX,
   TIMELINE_HEADER_WIDTH_PX,
@@ -1109,6 +1111,30 @@ test("sanitizeFileTitle neutralizes reserved filename characters and pathologica
   assert.ok(!/[-. ]$/.test(long));
   // Capping never strips the whole title down to the fallback.
   assert.ok(long.startsWith("xxx"));
+});
+
+test("normalizeProjectTitle trims, collapses whitespace, caps length, and never blanks the title", () => {
+  // Ordinary typed titles pass through untouched.
+  assert.equal(normalizeProjectTitle("My Vlog Ep 3", "old"), "My Vlog Ep 3");
+  // Surrounding whitespace is trimmed and inner runs collapse to one space.
+  assert.equal(
+    normalizeProjectTitle("  street   vlog\t final \n cut ", "old"),
+    "street vlog final cut"
+  );
+  // Whitespace-only or empty input keeps the current title — the rename can
+  // never blank out the name export filenames are derived from.
+  assert.equal(normalizeProjectTitle("", "tinycut_demo"), "tinycut_demo");
+  assert.equal(normalizeProjectTitle("   \t ", "tinycut_demo"), "tinycut_demo");
+  // Overlong input is capped without a trailing space or dash.
+  const long = normalizeProjectTitle(
+    `${"y".repeat(MAX_PROJECT_TITLE_CHARS + 30)} tail`,
+    "old"
+  );
+  assert.equal(long.length, MAX_PROJECT_TITLE_CHARS);
+  assert.ok(!/[\s\-]$/.test(long));
+  assert.ok(long.startsWith("yyy"));
+  // A capped title is never reduced to the fallback.
+  assert.notEqual(long, "old");
 });
 
 test("resolveExportPreviewWindow caps the preview but reports the full totals", () => {
