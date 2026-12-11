@@ -141,6 +141,110 @@ export function resolveTimelineEndMs(durationMs: number): number {
   return Math.max(1, Math.round(durationMs));
 }
 
+// ---------------------------------------------------------------------------
+// A/B loop review points (`{` / `}`)
+// ---------------------------------------------------------------------------
+
+/** The two review points of an A/B loop, each unset until placed. */
+export interface ABLoopPoints {
+  aMs: number | null;
+  bMs: number | null;
+}
+
+/**
+ * Shortest span an A/B region may have (100 ms, matching the minimum cue
+ * length): a tighter "region" would strobe the playhead instead of looping a
+ * reviewable passage, so it is refused rather than armed.
+ */
+export const AB_LOOP_MIN_SPAN_MS = 100;
+
+/**
+ * Places the A or B point at the playhead. A point placed across its partner
+ * swaps the pair so A always stays the earlier edge — setting B before A is
+ * as valid as the reverse, and neither press silently destroys the range the
+ * other press defined. Points are clamped to `>= 0`; a non-finite playhead is
+ * ignored so a not-yet-measured project cannot poison the region with NaN.
+ */
+export function setABLoopPoint(
+  points: ABLoopPoints,
+  playheadMs: number,
+  which: "a" | "b"
+): ABLoopPoints {
+  if (!Number.isFinite(playheadMs)) return points;
+  const ms = Math.max(0, Math.round(playheadMs));
+  const next: ABLoopPoints =
+    which === "a" ? { ...points, aMs: ms } : { ...points, bMs: ms };
+  if (next.aMs !== null && next.bMs !== null && next.bMs < next.aMs) {
+    // Crossed placement: swap so the earlier edge is always A.
+    return { aMs: next.bMs, bMs: next.aMs };
+  }
+  return next;
+}
+
+/** Drops both A/B points (palette command, chip × button, project switch). */
+export function clearABLoopPoints(): ABLoopPoints {
+  return { aMs: null, bMs: null };
+}
+
+/** A resolved, playable A/B region. */
+export interface ABLoopRegion {
+  startMs: number;
+  endMs: number;
+}
+
+/**
+ * Resolves the loop points into a playable region, or `null` when no loop is
+ * armed (a point missing, both at the same instant, or a span shorter than
+ * [`AB_LOOP_MIN_SPAN_MS`]). The end is clamped to the media duration so a
+ * region recorded against a longer cut still loops on a trimmed timeline.
+ */
+export function resolveABLoopRegion(
+  points: ABLoopPoints,
+  durationMs: number
+): ABLoopRegion | null {
+  if (points.aMs === null || points.bMs === null) return null;
+  if (!Number.isFinite(points.aMs) || !Number.isFinite(points.bMs)) {
+    return null;
+  }
+  const dur = Math.max(0, Math.round(durationMs));
+  const startMs = Math.max(0, Math.round(points.aMs));
+  const endMs = Math.min(dur, Math.round(points.bMs));
+  if (endMs - startMs < AB_LOOP_MIN_SPAN_MS) return null;
+  return { startMs, endMs };
+}
+
+/**
+ * Wraps a playhead that ran past the loop's end back to its start — the
+ * single rule both the demo RAF ticker and the real-video player apply, so a
+ * looped passage sounds identical with and without a media file loaded.
+ */
+export function wrapPlayheadInABLoop(
+  currentMs: number,
+  region: ABLoopRegion | null
+): number {
+  if (region === null) return currentMs;
+  return currentMs >= region.endMs ? region.startMs : currentMs;
+}
+
+/** Human span for toasts and the transport chip: `5.6s`, `850ms`, `1m 04s`. */
+export function formatABLoopSpan(spanMs: number): string {
+  const safe = Math.max(0, Math.round(spanMs));
+  if (safe < 1_000) return `${safe}ms`;
+  if (safe < 60_000) {
+    const secs = safe / 1_000;
+    return `${secs >= 10 ? Math.round(secs) : secs.toFixed(1)}s`;
+  }
+  const mins = Math.floor(safe / 60_000);
+  const secs = Math.floor((safe % 60_000) / 1_000);
+  return `${mins}m ${pad2(secs)}s`;
+}
+
+/** Label for the transport chip: `00:04.200 → 00:09.800 · 5.6s`. */
+export function describeABLoopRegion(region: ABLoopRegion): string {
+  const span = formatABLoopSpan(region.endMs - region.startMs);
+  return `${formatSegTime(region.startMs)} \u2192 ${formatSegTime(region.endMs)} \u00b7 ${span}`;
+}
+
 /** Timeline zoom slider bounds, in px per second (shared with SettingsPage). */
 export const TIMELINE_ZOOM_MIN = 32;
 export const TIMELINE_ZOOM_MAX = 240;

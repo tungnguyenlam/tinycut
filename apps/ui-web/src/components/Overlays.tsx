@@ -150,6 +150,7 @@ const SHORTCUTS: [string, string][] = [
   ["Play / Pause", "Space"],
   ["Reverse / Pause / Forward", "J / K / L"],
   ["Toggle Loop Playback", "R"],
+  ["Set A/B Loop Points (repeat a passage)", "{ / }"],
   ["Mute / Unmute Preview Audio", "V"],
   ["Prev / Next Subtitle", "↑ / ↓"],
   ["Switch Inspector Panel", "1 / 2 / 3 / 4"],

@@ -1,4 +1,4 @@
-import { createEffect, createContext, createSignal, useContext } from "solid-js";
+import { createEffect, createContext, createMemo, createSignal, useContext } from "solid-js";
 import type {
   AudioRedactMode,
   AudioRedactRange,
@@ -63,8 +63,12 @@ import {
   resolveTooFastSubtitleDurations,
   resolveTooShortSubtitleDurations,
   toggleSpokenPiiMarker,
+  resolveABLoopRegion,
   resolveSegmentPreview,
   resolveSessionRestore,
+  setABLoopPoint,
+  describeABLoopRegion,
+  type ABLoopPoints,
   resolveZoomToFit,
   scrubPiiLocal,
   shiftAllTranscriptTimes,
@@ -397,6 +401,49 @@ export function createStudioState() {
   );
   // Loop playback: wrap the playhead back to the start instead of stopping at the end.
   const [loopPlayback, setLoopPlayback] = createSignal<boolean>(false);
+  // A/B loop review points (`{` / `}`): a passage the playhead keeps repeating,
+  // independent of whole-timeline loop playback.
+  const [loopPointAMs, setLoopPointAMs] = createSignal<number | null>(null);
+  const [loopPointBMs, setLoopPointBMs] = createSignal<number | null>(null);
+  const abLoopRegion = createMemo(() =>
+    resolveABLoopRegion(
+      { aMs: loopPointAMs(), bMs: loopPointBMs() },
+      project().media.duration_ms
+    )
+  );
+
+  /** Places the A or B loop point at the playhead and toasts the outcome. */
+  function setABLoopPointAtPlayhead(which: "a" | "b"): void {
+    const prev: ABLoopPoints = { aMs: loopPointAMs(), bMs: loopPointBMs() };
+    const next = setABLoopPoint(prev, currentMs(), which);
+    setLoopPointAMs(next.aMs);
+    setLoopPointBMs(next.bMs);
+    const region = resolveABLoopRegion(
+      next,
+      project().media.duration_ms
+    );
+    if (region === null) {
+      notify(
+        "info",
+        which === "a"
+          ? `Loop point A set \u2014 press } to set point B`
+          : `Loop point B set \u2014 press { to set point A`
+      );
+      return;
+    }
+    notify(
+      "info",
+      `A/B loop armed: ${describeABLoopRegion(region)} \u2014 playback repeats the passage`
+    );
+  }
+
+  /** Drops both A/B loop points (palette command, chip \u00d7, project switch). */
+  function clearABLoop(): void {
+    if (loopPointAMs() === null && loopPointBMs() === null) return;
+    setLoopPointAMs(null);
+    setLoopPointBMs(null);
+    notify("info", "A/B loop cleared");
+  }
   // Manual preview mute (V key / transport button), independent of the
   // Spoken PII auto-mute that fires at beeped segments.
   const [previewMuted, setPreviewMuted] = createSignal<boolean>(false);
@@ -2208,6 +2255,10 @@ export function createStudioState() {
     setDrawingMaskKind(null);
     setUndoStack([]);
     setRedoStack([]);
+    // A/B loop points are absolute timestamps of the previous media; carrying
+    // them into another project would loop an unrelated passage.
+    setLoopPointAMs(null);
+    setLoopPointBMs(null);
 
     if (isDemo) {
       setPreviewProxyPath(null);
@@ -2518,6 +2569,11 @@ export function createStudioState() {
     setPlaybackRate,
     loopPlayback,
     setLoopPlayback,
+    loopPointAMs,
+    loopPointBMs,
+    abLoopRegion,
+    setABLoopPointAtPlayhead,
+    clearABLoop,
     previewMuted,
     setPreviewMuted,
     selectedSegmentId,

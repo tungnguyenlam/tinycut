@@ -620,6 +620,38 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "set-loop-point-a",
+      title: "Set A/B loop point A at playhead",
+      keywords: "loop ab region passage repeat review beep pii check set in mark a",
+      section: "Playback",
+      hint: "{",
+      run: () => {
+        state.closeOverlays();
+        state.setABLoopPointAtPlayhead("a");
+      },
+    },
+    {
+      id: "set-loop-point-b",
+      title: "Set A/B loop point B at playhead",
+      keywords: "loop ab region passage repeat review beep pii check set out mark b",
+      section: "Playback",
+      hint: "}",
+      run: () => {
+        state.closeOverlays();
+        state.setABLoopPointAtPlayhead("b");
+      },
+    },
+    {
+      id: "clear-ab-loop",
+      title: "Clear A/B loop",
+      keywords: "loop ab region clear remove cancel reset stop repeating passage",
+      section: "Playback",
+      run: () => {
+        state.closeOverlays();
+        state.clearABLoop();
+      },
+    },
+    {
       id: "toggle-preview-mute",
       title: "Mute / unmute preview audio",
       keywords: "mute unmute volume audio sound silent v playback preview",

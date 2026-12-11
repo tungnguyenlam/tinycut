@@ -31,6 +31,7 @@ import {
   splitTranscriptSegmentAtMs,
   stepFrameSeek,
   trimTranscriptSegmentEdge,
+  wrapPlayheadInABLoop,
 } from "./domainExt";
 import { CommandPalette } from "./components/CommandPalette";
 import { ExportDrawer } from "./components/ExportDrawer";
@@ -207,6 +208,15 @@ const StudioWorkspace: Component = () => {
             state.setPlaying(false);
           } else {
             state.setCurrentMs(next);
+          }
+          // A/B loop review points: wrap the demo playhead back to A whenever
+          // it runs past B, mirroring the real-video player's wrap.
+          if (state.playing()) {
+            const region = state.abLoopRegion();
+            const wrapped = wrapPlayheadInABLoop(state.currentMs(), region);
+            if (wrapped !== state.currentMs()) {
+              state.setCurrentMs(wrapped);
+            }
           }
         } else if (state.skipCutsOnPlayback()) {
           const cur = state.currentMs();
@@ -496,6 +506,11 @@ const StudioWorkspace: Component = () => {
         state.setShowDiffs(!state.showDiffs());
       } else if (lower === "m") {
         state.setShowMasks(!state.showMasks());
+      } else if (key === "{" || key === "}") {
+        // A/B loop review points: `{` sets A, `}` sets B at the playhead; the
+        // passage between them repeats until the points are cleared.
+        evt.preventDefault();
+        state.setABLoopPointAtPlayhead(key === "{" ? "a" : "b");
       } else if (key === "?") {
         const cur = state.showShortcutsModal();
         state.closeOverlays();

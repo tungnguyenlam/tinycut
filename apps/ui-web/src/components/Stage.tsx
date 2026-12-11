@@ -16,11 +16,14 @@ import type {
 import { convertFileSrc } from "../bridge";
 import {
   computeVideoContentRect,
+  describeABLoopRegion,
+  formatABLoopSpan,
   formatTransportTimecode,
   frameToMs,
   interpolateTrackAt,
   msToFrame,
   resolveTimelineEndMs,
+  wrapPlayheadInABLoop,
   type InterpolatedBox,
   type TransportTimecodeFormat,
   type VideoContentRect,
@@ -28,6 +31,7 @@ import {
 import { DEMO_MEDIA_PATH, useStudio } from "../state";
 import {
   IconChevronDown,
+  IconClose,
   IconExpand,
   IconLock,
   IconLoop,
@@ -583,7 +587,14 @@ export const Stage: Component = () => {
         !videoEl.ended;
       // If real video is playing (and not mid-seek), pull its smooth timestamp into state
       if (isActiveVideoPlaying && videoEl && !videoEl.seeking) {
-        const ms = Math.round(videoEl.currentTime * 1000);
+        const rawMs = Math.round(videoEl.currentTime * 1000);
+        // A/B loop review points: when the video runs past B, jump the element
+        // back to A so the passage repeats (the state playhead follows below).
+        const region = state.abLoopRegion();
+        const ms = wrapPlayheadInABLoop(rawMs, region);
+        if (ms !== rawMs && videoEl) {
+          videoEl.currentTime = ms / 1000;
+        }
         if (Math.abs(ms - state.currentMs()) >= 8) {
           state.setCurrentMs(ms);
         }
@@ -1429,6 +1440,49 @@ export const Stage: Component = () => {
             >
               <IconLoop />
             </button>
+            <Show when={state.loopPointAMs() !== null || state.loopPointBMs() !== null}>
+              <div class="tc-transport__ab" role="group" aria-label="A/B loop">
+                <button
+                  class="tc-transport__ab-seek tc-mono"
+                  aria-label={
+                    state.abLoopRegion() !== null
+                      ? `Jump to loop point A (A/B loop: ${describeABLoopRegion(state.abLoopRegion()!)})`
+                      : "A/B loop incomplete — press { then } at the playhead"
+                  }
+                  title={
+                    state.abLoopRegion() !== null
+                      ? `A/B loop: ${describeABLoopRegion(state.abLoopRegion()!)} — click to jump to A`
+                      : "A/B loop incomplete — place both points with { and }"
+                  }
+                  disabled={state.abLoopRegion() === null}
+                  onClick={() => {
+                    const region = state.abLoopRegion();
+                    if (region !== null) {
+                      state.seekMs(region.startMs);
+                    }
+                  }}
+                >
+                  <span class="tc-transport__ab-pt" data-set={state.loopPointAMs() !== null ? "true" : "false"}>A</span>
+                  <span class="tc-transport__ab-dash" aria-hidden="true">–</span>
+                  <span class="tc-transport__ab-pt" data-set={state.loopPointBMs() !== null ? "true" : "false"}>B</span>
+                  <Show when={state.abLoopRegion()}>
+                    {(region) => (
+                      <span class="tc-transport__ab-span">
+                        {formatABLoopSpan(region().endMs - region().startMs)}
+                      </span>
+                    )}
+                  </Show>
+                </button>
+                <button
+                  class="tc-transport__ab-clear"
+                  aria-label="Clear A/B loop"
+                  title="Clear A/B loop points"
+                  onClick={() => state.clearABLoop()}
+                >
+                  <IconClose />
+                </button>
+              </div>
+            </Show>
             <button aria-label="Step forward 1 frame"
               class="tc-transport__icon"
               title="Step forward 1 frame"
