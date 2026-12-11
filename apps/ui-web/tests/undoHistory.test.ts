@@ -214,8 +214,12 @@ interface StudioStoreLike {
   pushUndo: (label?: string) => void;
   undo: () => void;
   redo: () => void;
+  jumpHistory: (target: number) => boolean;
   undoStack: () => { label: string }[];
   redoStack: () => { label: string }[];
+  /** Observable stand-in for "which workspace is live": a set per recorded step. */
+  beepedSegments: () => Set<string>;
+  setBeepedSegments: (next: Set<string>) => void;
   statusMsg: () => [string, string];
   toasts: () => { message: string }[];
 }
@@ -280,6 +284,90 @@ test("a two-step history keeps each step's own name", { skip: storeSkip }, () =>
 });
 
 // ---------------------------------------------------------------------------
+// Behaviour: a panel click moves the workspace to a recorded step
+// ---------------------------------------------------------------------------
+
+/** Marks the current workspace so a restored step is visible from outside. */
+function mark(s: StudioStoreLike, count: number): void {
+  s.setBeepedSegments(new Set(Array.from({ length: count }, (_, i) => `seg${i}`)));
+}
+
+const markedCount = (s: StudioStoreLike): number => s.beepedSegments().size;
+
+test("a jump restores the workspace the clicked step stood in front of", { skip: storeSkip }, () => {
+  const s = freshStore();
+  mark(s, 0);
+  s.pushUndo("Cut");
+  mark(s, 1);
+  s.pushUndo("Retime");
+  mark(s, 2);
+  s.pushUndo("Blur faces");
+  mark(s, 3);
+  assert.equal(markedCount(s), 3);
+
+  // One step back is the workspace "Blur faces" was recorded against.
+  assert.equal(s.jumpHistory(1), true);
+  assert.equal(markedCount(s), 2);
+  assert.equal(s.undoStack().length, 2);
+  assert.equal(s.redoStack().length, 1);
+  assert.equal(
+    s.statusMsg()[1],
+    "Undid “Blur faces” — Ctrl/⌘+Shift+Z to redo"
+  );
+});
+
+test("a multi-step jump keeps every step it walked over", { skip: storeSkip }, () => {
+  const s = freshStore();
+  for (const [i, name] of ["Cut", "Retime", "Blur faces"].entries()) {
+    s.pushUndo(name);
+    mark(s, i + 1);
+  }
+
+  assert.equal(s.jumpHistory(3), true);
+  assert.equal(markedCount(s), 0);
+  assert.equal(s.undoStack().length, 0);
+  // Nothing was discarded: all three edits are still recoverable forward, with
+  // the step closest to here on top.
+  assert.equal(s.redoStack().length, 3);
+  assert.deepEqual(
+    s.redoStack().map((rec) => rec.label),
+    ["Blur faces", "Retime", "Cut"]
+  );
+  assert.equal(
+    s.statusMsg()[1],
+    "Stepped back 3 steps — now before “Cut” — Ctrl/⌘+Shift+Z to redo"
+  );
+
+  // Back to the newest workspace: the undo stack is whole again, in order.
+  assert.equal(s.jumpHistory(0), true);
+  assert.equal(markedCount(s), 3);
+  assert.equal(s.redoStack().length, 0);
+  assert.deepEqual(
+    s.undoStack().map((rec) => rec.label),
+    ["Cut", "Retime", "Blur faces"]
+  );
+  assert.equal(
+    s.statusMsg()[1],
+    "Stepped forward 3 steps — now after “Blur faces” — Ctrl/⌘+Z to undo"
+  );
+});
+
+test("a jump that goes nowhere reports nothing and changes nothing", { skip: storeSkip }, () => {
+  const s = freshStore();
+  s.pushUndo("Cut");
+  mark(s, 1);
+  const before = s.toasts().length;
+
+  // The pointer the workspace already sits on.
+  assert.equal(s.jumpHistory(0), false);
+  // An empty history has no steps at all.
+  const empty = freshStore();
+  assert.equal(empty.jumpHistory(4), false);
+  assert.equal(empty.toasts().length, before);
+  assert.equal(markedCount(s), 1);
+});
+
+// ---------------------------------------------------------------------------
 // Wiring guards: a new undoable edit must name itself
 // ---------------------------------------------------------------------------
 
@@ -325,6 +413,33 @@ test("the store quotes the action name back on undo and redo", () => {
   // The old anonymous copy must be gone, not left beside the new one.
   assert.equal(stateSrc.includes('"Undid last edit"'), false);
   assert.equal(stateSrc.includes('"Redid edit"'), false);
+});
+
+test("a panel jump loads the workspace the same way undo does", () => {
+  // One loader for all three moves: a jump that restored the transcript but
+  // forgot the shield tracks (or the other way round) would be worse than no
+  // panel at all.
+  assert.match(stateSrc, /function applySnapshot\(snap: UndoSnapshot\): void/);
+  assert.equal(
+    (stateSrc.match(/applySnapshot\((prev|next|plan\.restore)\)/g) ?? []).length,
+    3,
+    "undo, redo and the panel jump must all route through applySnapshot"
+  );
+  // The plan re-labels the snapshots it moves, or the toolbar would keep
+  // quoting the name the snapshot was recorded under.
+  assert.match(
+    stateSrc,
+    /setUndoStack\(plan\.undoStack\.map\(\(rec\) => \(\{ \.\.\.rec\.state, label: rec\.label \}\)\)\)/
+  );
+  assert.match(
+    stateSrc,
+    /setRedoStack\(plan\.redoStack\.map\(\(rec\) => \(\{ \.\.\.rec\.state, label: rec\.label \}\)\)\)/
+  );
+  // …and the jump announces itself with the same single-step wording.
+  assert.match(
+    stateSrc,
+    /notify\("info", formatHistoryJumpToast\(plan\.stepsMoved, plan\.landedLabel\)\)/
+  );
 });
 
 test("the toolbar Undo / Redo buttons resolve their names from the stack", () => {

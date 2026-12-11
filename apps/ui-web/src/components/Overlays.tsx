@@ -1,5 +1,5 @@
 import { For, Show, createSignal, type Component } from "solid-js";
-import { msToFrame } from "../domainExt";
+import { HISTORY_PANEL_SHORTCUT, msToFrame } from "../domainExt";
 import { useFocusTrap } from "../focus";
 import { useStudio, type ToastSeverity } from "../state";
 import { IconAlert, IconCheck, IconClose, IconPause } from "./Icons";
@@ -188,6 +188,7 @@ const SHORTCUTS: [string, string][] = [
   ["Open Settings", "⌘,"],
   ["Keyboard Shortcuts", "?"],
   ["Undo / Redo", "⌘Z / ⌘⇧Z"],
+  ["Jump to any edit in history", HISTORY_PANEL_SHORTCUT],
   ["Deselect Subtitle Line", "Esc"],
   ["Close Sheet / Popover", "Esc"],
 ];

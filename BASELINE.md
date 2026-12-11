@@ -86,6 +86,7 @@ pub trait InferenceBackend: Send + Sync {
 ### Studio Undo History
 
 - **Named Undo / Redo:** every undoable edit snapshots a short action name ("Blur every privacy track", "Retime cut span"), so the toast, the toolbar tooltip and the command palette all say what `Ctrl/⌘+Z` is about to take back instead of an anonymous "last edit". The Undo / Redo buttons resolve their accessible name and tooltip from the step at the top of their own stack, so they also state how many steps are left in that direction.
+- **Edit History panel (`Ctrl/⌘+Shift+H`, toolbar clock button, or "Show edit history…" in the palette):** the whole recorded session in one list — oldest step first, the live workspace marked mid-list as `You are here` — so ten edits back is one click instead of ten presses and ten toasts. Each row names the edit it stands for and how far the click travels (`back 3` / `ahead 1`, with the equivalent gesture count in its tooltip); Arrow keys walk the rows and focus opens on the nearest row that can actually move. A jump is **never destructive**: every state it walks over is parked on the stack it belongs to under its own name, so Undo / Redo keep working from wherever you land, and the toast says how far it travelled and how to come back. The planner is generic over the snapshot type and shares one loader with Undo / Redo, so a jump restores the transcript, shield tracks, cut spans and beep marks together rather than only some of them.
 
 ### Toast Notifications
 

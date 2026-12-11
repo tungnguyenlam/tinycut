@@ -36,6 +36,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ExportDrawer } from "./components/ExportDrawer";
 import { FileDropOverlay } from "./components/FileDropOverlay";
 import { GlossaryInspector } from "./components/GlossaryInspector";
+import { HistorySheet } from "./components/HistorySheet";
 import { MediaInspector } from "./components/MediaInspector";
 import { NavRail } from "./components/NavRail";
 import { RetimeSheet, ShortcutsModal, StatusBar, ToastStack } from "./components/Overlays";
@@ -317,6 +318,15 @@ const StudioWorkspace: Component = () => {
         if (lower === "l" && evt.shiftKey) {
           evt.preventDefault();
           state.toggleTheme();
+          return;
+        }
+        if (lower === "h" && evt.shiftKey) {
+          // Edit history panel (Ctrl/⌘+Shift+H): the whole undo stack in one
+          // view, so ten edits back is one click instead of ten presses.
+          evt.preventDefault();
+          const cur = state.showHistorySheet();
+          state.closeOverlays();
+          state.setShowHistorySheet(!cur);
           return;
         }
         if (evt.altKey && (key === "ArrowUp" || key === "ArrowDown")) {
@@ -746,6 +756,7 @@ const StudioWorkspace: Component = () => {
         </Show>
         <ExportDrawer />
         <RetimeSheet />
+        <HistorySheet />
         <ShortcutsModal />
         <CommandPalette />
         <ToastStack />

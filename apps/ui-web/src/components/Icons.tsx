@@ -149,6 +149,15 @@ export const IconRedo: Component = () => (
   </svg>
 );
 
+/** Edit history: a clock ring walked backwards, with the hands still inside. */
+export const IconHistory: Component = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="2.5 4.5 2.5 10.5 8.5 10.5" />
+    <path d="M4.6 15.5a8.5 8.5 0 1 0 1.9-9.1L2.5 10.5" />
+    <polyline points="12 7.5 12 12.2 15.2 14" />
+  </svg>
+);
+
 export const IconClose: Component = () => (
   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
     <line x1="18" y1="6" x2="6" y2="18" />

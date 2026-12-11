@@ -39,12 +39,14 @@ import {
   dedupeTranscriptSegments,
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
+  formatHistoryJumpToast,
   formatHistoryToast,
   frameToMs,
   insertSubtitleCueAtMs,
   moveTranscriptSegment,
   normalizeUndoLabel,
   planFillerCleanup,
+  planHistoryJump,
   RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
@@ -418,6 +420,7 @@ export function createStudioState() {
   const [showShortcutsModal, setShowShortcutsModal] = createSignal<boolean>(false);
   const [showCommandPalette, setShowCommandPalette] = createSignal<boolean>(false);
   const [showRetimeSheet, setShowRetimeSheet] = createSignal<boolean>(false);
+  const [showHistorySheet, setShowHistorySheet] = createSignal<boolean>(false);
   const [editingText, setEditingText] = createSignal<boolean>(false);
 
   // Subtitles, Glossary & Smart Auto-Cut
@@ -630,6 +633,22 @@ export function createStudioState() {
     markDirty();
   }
 
+  /**
+   * Loads one recorded workspace back into the live signals. Shared by undo,
+   * redo and the history panel's jump, so no path can restore a transcript and
+   * forget the shield tracks (or the other way round).
+   */
+  function applySnapshot(snap: UndoSnapshot): void {
+    setTranscript(snap.transcript);
+    setTracks(snap.tracks);
+    setTrackVerdicts(snap.trackVerdicts);
+    setBeepedSegments(new Set(snap.beepedSegments));
+    setCutSpans(snap.cutSpans);
+    setSpokenPiiOverrides(snap.spokenPiiOverrides);
+    setManualTrackIds(new Set(snap.manualTrackIds));
+    setSelectedCutIndex(null);
+  }
+
   function undo(): void {
     const stack = undoStack();
     if (stack.length === 0) return;
@@ -638,14 +657,7 @@ export function createStudioState() {
     // The counterpart redo entry keeps the same name: redoing re-applies that
     // very action, so both directions announce it identically.
     setRedoStack((r) => [...r, snapshot(prev.label)]);
-    setTranscript(prev.transcript);
-    setTracks(prev.tracks);
-    setTrackVerdicts(prev.trackVerdicts);
-    setBeepedSegments(new Set(prev.beepedSegments));
-    setCutSpans(prev.cutSpans);
-    setSpokenPiiOverrides(prev.spokenPiiOverrides);
-    setManualTrackIds(new Set(prev.manualTrackIds));
-    setSelectedCutIndex(null);
+    applySnapshot(prev);
     markDirty();
     notify("info", formatHistoryToast("undo", prev.label));
   }
@@ -657,16 +669,39 @@ export function createStudioState() {
     setRedoStack(stack.slice(0, -1));
     // Undoing a redo reverts the action the redo re-applied, so carry its name.
     setUndoStack((u) => [...u, snapshot(next.label)]);
-    setTranscript(next.transcript);
-    setTracks(next.tracks);
-    setTrackVerdicts(next.trackVerdicts);
-    setBeepedSegments(new Set(next.beepedSegments));
-    setCutSpans(next.cutSpans);
-    setSpokenPiiOverrides(next.spokenPiiOverrides);
-    setManualTrackIds(new Set(next.manualTrackIds));
-    setSelectedCutIndex(null);
+    applySnapshot(next);
     markDirty();
     notify("info", formatHistoryToast("redo", next.label));
+  }
+
+  /**
+   * Moves the workspace to a recorded point in the edit history in one move.
+   *
+   * `target` is a pointer: `0` is the live workspace, `k` is `k` undos back, and
+   * a target past the current point steps forward through the redo stack. Every
+   * state the jump walks over is parked on the stack it belongs to, so a jump is
+   * never destructive — it is the same set of states `Ctrl/⌘+Z` / `Ctrl/⌘+Shift+Z`
+   * would walk through, arrived at in one click. Returns `false` when the request
+   * lands where the workspace already is.
+   */
+  function jumpHistory(target: number): boolean {
+    const plan = planHistoryJump<UndoSnapshot>({
+      undoStack: undoStack().map((snap) => ({ label: snap.label, state: snap })),
+      redoStack: redoStack().map((snap) => ({ label: snap.label, state: snap })),
+      currentState: snapshot(),
+      target,
+    });
+    if (!plan) return false;
+    // The plan owns the names: a snapshot's own label records the action it was
+    // taken *for*, which is not the action a jump re-labels it as, so the
+    // stack entries are rebuilt with the label the jump landed on. That keeps
+    // the toolbar tooltip and the panel row in agreement with the toast.
+    setUndoStack(plan.undoStack.map((rec) => ({ ...rec.state, label: rec.label })));
+    setRedoStack(plan.redoStack.map((rec) => ({ ...rec.state, label: rec.label })));
+    applySnapshot(plan.restore);
+    markDirty();
+    notify("info", formatHistoryJumpToast(plan.stepsMoved, plan.landedLabel));
+    return true;
   }
 
   function notify(severity: ToastSeverity, message: string): void {
@@ -1864,7 +1899,8 @@ export function createStudioState() {
       showViewMenu() ||
       showShortcutsModal() ||
       showCommandPalette() ||
-      showRetimeSheet();
+      showRetimeSheet() ||
+      showHistorySheet();
     setShowExportDrawer(false);
     setShowProjectMenu(false);
     setShowPrivacyMenu(false);
@@ -1872,6 +1908,7 @@ export function createStudioState() {
     setShowShortcutsModal(false);
     setShowCommandPalette(false);
     setShowRetimeSheet(false);
+    setShowHistorySheet(false);
     return wasOpen;
   }
 
@@ -2370,6 +2407,8 @@ export function createStudioState() {
     setShowShortcutsModal,
     showCommandPalette,
     setShowCommandPalette,
+    showHistorySheet,
+    setShowHistorySheet,
     editingText,
     setEditingText,
 
@@ -2519,6 +2558,7 @@ export function createStudioState() {
     pushUndo,
     undo,
     redo,
+    jumpHistory,
 
     // Actions
     seekMs,

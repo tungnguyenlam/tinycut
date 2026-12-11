@@ -10,6 +10,7 @@ import {
 import { commands, isTauriRuntime } from "../bridge";
 import {
   clampSeekMs,
+  HISTORY_PANEL_SHORTCUT,
   mergeTranscriptSegments,
   resolveHistoryAffordance,
   resolveTimelineEndMs,
@@ -528,6 +529,17 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       run: () => {
         state.closeOverlays();
         state.redo();
+      },
+    },
+    {
+      id: "edit-history",
+      title: "Show edit history…",
+      keywords: "undo redo steps jump revert history panel timeline",
+      section: "Edit",
+      hint: HISTORY_PANEL_SHORTCUT,
+      run: () => {
+        state.closeOverlays();
+        state.setShowHistorySheet(true);
       },
     },
 

@@ -4153,6 +4153,12 @@ const HISTORY_SHORTCUTS: Record<HistoryDirection, string> = {
 };
 
 /**
+ * Shortcut the edit-history panel opens with, quoted by the toolbar button, the
+ * command palette and the help sheet from one constant so the three cannot drift.
+ */
+export const HISTORY_PANEL_SHORTCUT = "Ctrl/⌘+Shift+H";
+
+/**
  * Collapses a caller-supplied action name into the single-line form the toolbar
  * and toasts render: no stray line breaks, no empty name, and never long enough
  * to push the shortcut out of a tooltip.
@@ -4181,6 +4187,248 @@ export function formatHistoryToast(
   return direction === "undo"
     ? `Undid ${target} — Ctrl/⌘+Shift+Z to redo`
     : `Redid ${target} — Ctrl/⌘+Z to undo`;
+}
+
+// ---------------------------------------------------------------------------
+// Edit history panel: jump straight to any step
+// ---------------------------------------------------------------------------
+
+/**
+ * One recorded edit: the workspace as it stood *before* the action, plus the
+ * action's name. `state` is opaque here — the store hands it whole undo
+ * snapshots — so the plan maths below never has to know what a subtitle cue is.
+ */
+export interface HistoryStepRecord<T> {
+  label: string;
+  state: T;
+}
+
+export interface HistoryJumpRequest<T> {
+  /** Undo stack, oldest → newest. Entry `j` is the state before action `j+1`. */
+  undoStack: readonly HistoryStepRecord<T>[];
+  /** Redo stack, bottom → top. Entry `i` is the state action `N-i` produced. */
+  redoStack: readonly HistoryStepRecord<T>[];
+  /** The workspace exactly as it is now (the live, un-recorded state). */
+  currentState: T;
+}
+
+export interface HistoryJumpPlan<T> {
+  /** Workspace to load into the live signals. */
+  restore: T;
+  /** Name of the edit the workspace lands in front of ("" when unnamed). */
+  landedLabel: string;
+  undoStack: HistoryStepRecord<T>[];
+  redoStack: HistoryStepRecord<T>[];
+  /** Pointer before the jump: how many undos were already applied. */
+  from: number;
+  /** Pointer after the jump. */
+  to: number;
+  /** `> 0` steps taken back, `< 0` steps taken forward, `0` nowhere. */
+  stepsMoved: number;
+}
+
+/**
+ * The recorded timeline in one place.
+ *
+ * Index `j` walks the workspace forward in time: `states[0]` is the oldest
+ * recorded state and `states[total]` the live one, so the live pointer is
+ * `total - j` undos deep. `beforeLabel[j]` names the action that acts *on*
+ * `states[j]` (what one more `Ctrl/⌘+Z` would take back), `afterLabel[j]` names
+ * the action that *produced* it (what one `Ctrl/⌘+Shift+Z` would re-apply).
+ */
+interface AssembledHistory<T> {
+  total: number;
+  /** Live pointer: undos already applied, i.e. the redo stack's depth. */
+  from: number;
+  states: T[];
+  beforeLabel: string[];
+  afterLabel: string[];
+}
+
+function assembleHistory<T>(
+  request: HistoryJumpRequest<T>
+): AssembledHistory<T> {
+  const undo = request.undoStack ?? [];
+  const redo = request.redoStack ?? [];
+  const n = undo.length;
+  const m = redo.length;
+  const total = n + m;
+  const states: T[] = new Array<T>(total + 1);
+  // actionLabel[a] names action #a (1-based). Undo entries name the action they
+  // precede; redo entries name the action that left the state behind them.
+  const actionLabel: (string | undefined)[] = new Array<string | undefined>(
+    total + 2
+  );
+
+  for (let j = 0; j < n; j++) {
+    states[j] = undo[j].state;
+    actionLabel[j + 1] = undo[j].label;
+  }
+  states[n] = request.currentState;
+  for (let i = 0; i < m; i++) {
+    const j = total - i; // redo[i] holds the state `total - i`
+    states[j] = redo[i].state;
+    actionLabel[j] = redo[i].label;
+  }
+
+  const clean = (raw?: string | null): string => normalizeUndoLabel(raw);
+  const beforeLabel: string[] = [];
+  const afterLabel: string[] = [];
+  for (let j = 0; j <= total; j++) {
+    // Nothing has acted on the live state yet (unless undos parked it back here).
+    beforeLabel.push(j <= total - 1 ? clean(actionLabel[j + 1]) : "");
+    afterLabel.push(j >= 1 ? clean(actionLabel[j]) : "");
+  }
+
+  return { total, from: m, states, beforeLabel, afterLabel };
+}
+
+/**
+ * Plans a jump to `target` (a pointer: `0` is the live workspace, `k` is `k`
+ * undos back). Returns `null` when the request goes nowhere, so a click on the
+ * row you are already on never nudges the workspace or fires a toast.
+ *
+ * Every state the jump walks over is preserved on the stack it belongs to, so
+ * nothing is discarded: jumping back three steps puts those three edits on the
+ * redo stack, exactly as pressing `Ctrl/⌘+Shift+Z` three times would.
+ */
+export function planHistoryJump<T>(
+  request: HistoryJumpRequest<T> & { target: number }
+): HistoryJumpPlan<T> | null {
+  const { total, from, states, beforeLabel, afterLabel } =
+    assembleHistory(request);
+  const raw = Math.trunc(request.target);
+  const to = Number.isFinite(raw) ? Math.max(0, Math.min(total, raw)) : from;
+  if (to === from) return null;
+
+  const land = total - to;
+  const undoStack = states.slice(0, land).map((state, j) => ({
+    label: beforeLabel[j],
+    state,
+  }));
+  const redoStack: HistoryStepRecord<T>[] = [];
+  for (let i = 0; i < to; i++) {
+    const j = total - i;
+    redoStack.push({ label: afterLabel[j], state: states[j] });
+  }
+
+  return {
+    restore: states[land],
+    // Stepping back lands *before* the next edit; stepping forward lands *after*
+    // the edit just re-applied. Same state, different honest name.
+    landedLabel: to > from ? beforeLabel[land] : afterLabel[land],
+    undoStack,
+    redoStack,
+    from,
+    to,
+    // Positive = steps taken back, matching the direction the toast quotes.
+    stepsMoved: to - from,
+  };
+}
+
+export type HistoryZone = "past" | "current" | "future";
+
+/** One clickable row of the edit-history panel. */
+export interface HistoryRow {
+  key: string;
+  zone: HistoryZone;
+  /** Edit this state sits in front of; `""` when the step was never named. */
+  label: string;
+  /** Steps from the live state: `> 0` back, `0` here, `< 0` ahead. */
+  offset: number;
+  /** Pointer a click on this row jumps to. */
+  target: number;
+  /** Button copy: "Jump back 3 steps", "You are here", "Jump ahead 1 step". */
+  actionLabel: string;
+  /** Tooltip quoting the gesture the click replaces. */
+  detail: string;
+  isCurrent: boolean;
+}
+
+/**
+ * Rows for the history panel, oldest → newest with the live workspace marked in
+ * the middle. Past rows are labelled by the edit they take back, future rows by
+ * the edit they restore, so every row reads the way its own toast will.
+ */
+export function buildHistoryRows<T>(
+  request: HistoryJumpRequest<T>
+): HistoryRow[] {
+  const { total, from, beforeLabel, afterLabel } = assembleHistory(request);
+  const rows: HistoryRow[] = [];
+
+  const push = (zone: HistoryZone, j: number): void => {
+    const target = total - j;
+    // Index `j` walks back in time, so a row's pointer grows as the row goes
+    // older: `> 0` steps to take back, `< 0` steps to re-apply.
+    const offset = target - from;
+    const isCurrent = offset === 0;
+    const count = Math.abs(offset);
+    const plural = count === 1 ? "" : "s";
+    const actionLabel = isCurrent
+      ? "You are here"
+      : offset > 0
+        ? `Jump back ${count} step${plural}`
+        : `Jump ahead ${count} step${plural}`;
+    const gesture =
+      offset > 0
+        ? `Ctrl/⌘+Z ${count}×, or one click`
+        : offset < 0
+          ? `Ctrl/⌘+Shift+Z ${count}×, or one click`
+          : "The workspace as it is right now";
+    const label = isCurrent
+      ? afterLabel[j]
+      : offset > 0
+        ? beforeLabel[j]
+        : afterLabel[j];
+    rows.push({
+      key: `${zone}:${j}`,
+      zone,
+      label,
+      offset,
+      target,
+      actionLabel,
+      // The tooltip has to survive on its own: it names the edit, the gesture
+      // the click replaces, and the fact that clicking is one move either way.
+      detail: isCurrent
+        ? gesture
+        : `${actionLabel} — ${label || UNDO_LABEL_FALLBACK}: ${gesture}`,
+      isCurrent,
+    });
+  };
+
+  // Oldest → newest, with the live state (index `total - from`) in the middle.
+  for (let j = 0; j < total - from; j++) push("past", j);
+  push("current", total - from);
+  // Nearest future first: the row under "You are here" is the one a single
+  // Ctrl/⌘+Shift+Z would land on.
+  for (let j = total - from + 1; j <= total; j++) push("future", j);
+
+  return rows;
+}
+
+/**
+ * Toast copy for a jump. A single step quotes the edit exactly like the Undo /
+ * Redo buttons do; a multi-step jump says how far it travelled and which edit
+ * the workspace now sits in front of.
+ */
+export function formatHistoryJumpToast(
+  stepsMoved: number,
+  label?: string | null
+): string {
+  const steps = Math.trunc(Number.isFinite(stepsMoved) ? stepsMoved : 0);
+  const count = Math.abs(steps);
+  // The planner never plans a jump that goes nowhere, so a zero here means the
+  // caller has nothing to announce rather than a step in the wrong direction.
+  if (count === 0) return "";
+  if (count === 1) {
+    return formatHistoryToast(steps > 0 ? "undo" : "redo", label);
+  }
+  const name = normalizeUndoLabel(label);
+  const target = name.length > 0 ? `“${name}”` : UNDO_LABEL_FALLBACK;
+  // `count >= 2` from here on, so the plural is never a question.
+  return steps > 0
+    ? `Stepped back ${count} steps — now before ${target} — Ctrl/⌘+Shift+Z to redo`
+    : `Stepped forward ${count} steps — now after ${target} — Ctrl/⌘+Z to undo`;
 }
 
 // ---------------------------------------------------------------------------

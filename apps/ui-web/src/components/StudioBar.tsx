@@ -3,6 +3,7 @@ import type { Project } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
 import {
   formatSegTime,
+  HISTORY_PANEL_SHORTCUT,
   resolveHistoryAffordance,
   resolveSaveIndicator,
 } from "../domainExt";
@@ -12,6 +13,7 @@ import {
   IconCheck,
   IconChevronDown,
   IconExport,
+  IconHistory,
   IconLock,
   IconMoon,
   IconPlay,
@@ -41,6 +43,22 @@ export const StudioBar: Component = () => {
       depth: state.redoStack().length,
     })
   );
+
+  // The panel is the whole stack in one view, so its button says how deep the
+  // history runs instead of hiding that behind two arrow buttons.
+  const historyDepth = () => state.undoStack().length + state.redoStack().length;
+  const historyAffordance = (): { ariaLabel: string; title: string } => {
+    const base = `Edit history (${HISTORY_PANEL_SHORTCUT})`;
+    if (historyDepth() === 0) {
+      return { ariaLabel: base, title: `${base} — no edits recorded yet` };
+    }
+    return {
+      ariaLabel: base,
+      title: `${base} — ${historyDepth()} recorded step${
+        historyDepth() === 1 ? "" : "s"
+      }, ${state.redoStack().length} to redo`,
+    };
+  };
 
   const resLabel = () => {
     const w = state.project().media.width;
@@ -206,6 +224,19 @@ export const StudioBar: Component = () => {
             onClick={() => state.redo()}
           >
             <IconRedo />
+          </button>
+          <button
+            aria-label={historyAffordance().ariaLabel}
+            class="tc-btn tc-btn--ghost tc-btn--icon"
+            disabled={historyDepth() === 0}
+            title={historyAffordance().title}
+            onClick={() => {
+              const cur = state.showHistorySheet();
+              state.closeOverlays();
+              state.setShowHistorySheet(!cur);
+            }}
+          >
+            <IconHistory />
           </button>
 
           <button

@@ -2960,6 +2960,113 @@ textarea:focus-visible {
   margin-top: var(--s1);
 }
 
+/* Edit History Sheet (⌘⇧H) */
+.tc-sheet__body--flush {
+  padding: var(--s2);
+  gap: 0;
+}
+
+.tc-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tc-history-item {
+  display: block;
+  margin: 0;
+}
+
+.tc-history-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+  color: var(--fg-2);
+  font-size: var(--t-sm);
+  transition: background-color 100ms ease, border-color 100ms ease;
+}
+
+.tc-history-row:not(:disabled):hover {
+  background: var(--bg-sunken);
+  border-color: var(--stroke);
+  color: var(--fg-1);
+}
+
+.tc-history-row:not(:disabled):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tc-history-row__mark {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fg-3);
+}
+
+/* Steps already taken back read as history; steps still ahead are offered. */
+.tc-history-row--past .tc-history-row__mark {
+  background: color-mix(in srgb, var(--fg-3) 70%, transparent);
+}
+
+.tc-history-row--future .tc-history-row__mark {
+  background: transparent;
+  border: 1px solid var(--fg-3);
+}
+
+.tc-history-row__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tc-history-row__action {
+  flex: 0 0 auto;
+  font-size: var(--t-xs);
+  color: var(--fg-3);
+}
+
+/* The live workspace: the one row you cannot click, marked as the anchor. */
+.tc-history-row--current,
+.tc-history-row--current:disabled {
+  background: var(--bg-selected);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--fg-1);
+  font-weight: 600;
+  opacity: 1;
+  cursor: default;
+}
+
+.tc-history-row--current .tc-history-row__mark {
+  background: var(--accent);
+}
+
+.tc-history-empty {
+  padding: var(--s4) var(--s3);
+  text-align: center;
+  font-size: var(--t-sm);
+  color: var(--fg-3);
+}
+
+.tc-history-foot {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--t-xs);
+  color: var(--fg-3);
+}
+
 /* Shortcuts Sheet */
 .tc-shortcut-grid {
   display: grid;
