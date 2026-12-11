@@ -18,7 +18,7 @@ cloud-boost = [
     "dep:tokio",
     "tinycut-core-domain/native",
 ]
-telemetry = ["dep:reqwest", "dep:serde_json"]
+telemetry = ["dep:futures-util", "dep:reqwest", "dep:serde_json"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
@@ -31,5 +31,8 @@ tinycut-media-engine = { path = "../media-engine", optional = true }
 tokio = { workspace = true, optional = true, default-features = false, features = ["time"] }
 
 [dev-dependencies]
+# Present in every test build regardless of features, so the shared error-envelope decoder stays
+# covered even in an air-gapped `--no-default-features` build.
+serde_json = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }

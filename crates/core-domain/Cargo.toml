@@ -12,6 +12,11 @@ specta = ["dep:specta"]
 [dependencies]
 async-trait = { workspace = true, optional = true }
 serde = { workspace = true }
-specta = { version = "=2.0.0-rc.28", features = ["uuid", "derive"], optional = true }
+# `serde_json` gives `specta::Type` for the `serde_json::Value` carried by
+# `ApiErrorBody::details`, so the error envelope reaches the TypeScript bindings intact.
+specta = { version = "=2.0.0-rc.28", features = ["uuid", "derive", "serde_json"], optional = true }
+# `ApiErrorBody::details` is server-defined context of arbitrary JSON shape (`limit_bytes`,
+# `job_id`, `path`, …), so the envelope carries it opaquely instead of guessing a schema.
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }

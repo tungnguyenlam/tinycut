@@ -6,17 +6,20 @@ use futures_util::StreamExt;
 use std::time::Duration;
 #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
 use tinycut_core_domain::{DomainError, DomainResult};
+// Ungated: `ServerRejection` decodes the shared envelope in every build, including an
+// air-gapped `--no-default-features` one.
+use tinycut_core_domain::ApiErrorEnvelope;
+#[cfg(feature = "telemetry")]
+use tinycut_core_domain::{
+    ANONYMOUS_CLIENT_ID_HEADER, EditDiff, LabelCorrectionTelemetryBatch, TextDiffTelemetryBatch,
+    VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
+};
 #[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
     CloudBoostTaskKind, CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, InferenceBackend,
     JobProgressEvent, MediaRef, ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript,
 };
 use tinycut_core_domain::{LabelCorrectionFeedback, Project};
-#[cfg(feature = "telemetry")]
-use tinycut_core_domain::{
-    EditDiff, LabelCorrectionTelemetryBatch, TextDiffTelemetryBatch, VisionHardNegativeRequest,
-    VisionHardNegativeUploadResponse,
-};
 #[cfg(feature = "cloud-boost")]
 use tinycut_media_engine::{AudioProxySpec, FfmpegMediaExtractor, MediaExtractor, VideoProxySpec};
 
@@ -469,6 +472,111 @@ fn with_optional_auth(
     }
 }
 
+/// Largest slice of a failed response body read in order to decode the `/v1` error envelope.
+///
+/// The envelope is a few hundred bytes, so anything larger is a proxy error page or a hostile
+/// peer; reading past this bound would let a remote server grow the client's heap without limit.
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+pub const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+/// A non-success response from a `/v1` endpoint, decoded.
+///
+/// The control plane answers every rejection with the structured `ApiErrorEnvelope` from
+/// `tinycut-core-domain`, and every call in this crate reports that envelope instead of a bare
+/// `returned HTTP 503`. That is the difference between a Studio that can say *"cloud boost is at
+/// capacity; try again shortly"* and one that can only say *something went wrong*, and between a
+/// retry the server invited and a malformed request the user must fix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRejection {
+    /// HTTP status the server answered with.
+    pub status: u16,
+    /// Stable `error.code`, or `http_<status>` when the body was not a `/v1` envelope.
+    pub code: String,
+    /// Human-readable, PII-free explanation: the server's own message when it supplied one.
+    pub message: String,
+    /// Whether the server says the work can be repeated safely (`service_unavailable`, or a
+    /// 5xx from something in front of it that never spoke `/v1`).
+    pub retryable: bool,
+}
+
+impl ServerRejection {
+    /// Builds a rejection for a body that was not a `/v1` error envelope: a load balancer's
+    /// empty `502`, an HTML error page, or an object store's XML `AccessDenied` on a presigned
+    /// `PUT`. A 5xx is the peer's fault and is worth one retry; a 4xx is this request's fault and
+    /// repeating it cannot help.
+    fn without_envelope(status: u16) -> Self {
+        Self {
+            status,
+            code: format!("http_{status}"),
+            message: format!(
+                "the server returned HTTP {status} without a TinyCut /v1 error envelope"
+            ),
+            retryable: (500..600).contains(&status),
+        }
+    }
+}
+
+impl std::fmt::Display for ServerRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} [{}, HTTP {}]", self.message, self.code, self.status)
+    }
+}
+
+/// Decodes the structured `/v1` error envelope out of a failed response body.
+///
+/// Falls back to a synthesized [`ServerRejection`] carrying `http_<status>` when the body is
+/// absent, oversized, not JSON, or not the envelope — so a failure is never *less* informative
+/// than the bare status used to be. Deliberately free of any feature gate: an air-gapped build
+/// can still decode a captured envelope, and the rule stays testable without a network stack.
+pub fn decode_server_error(status: u16, body: &[u8]) -> ServerRejection {
+    let Some(envelope) = ApiErrorEnvelope::parse(body) else {
+        return ServerRejection::without_envelope(status);
+    };
+    let ApiErrorEnvelope { error } = envelope;
+    let message = error.message.trim().to_string();
+    ServerRejection {
+        status,
+        retryable: error.is_retryable(),
+        code: error.code,
+        message: if message.is_empty() {
+            format!("the server returned HTTP {status}")
+        } else {
+            message
+        },
+    }
+}
+
+/// Reads at most [`MAX_ERROR_BODY_BYTES`] of a failed response body.
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+async fn read_error_body(resp: reqwest::Response) -> Vec<u8> {
+    use futures_util::StreamExt;
+
+    // `resp.bytes()` would buffer whatever the peer sends; a rejected request must never be able
+    // to spend the client's memory, so the body is capped before it is decoded.
+    let mut stream = std::pin::pin!(resp.bytes_stream());
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        match stream.next().await {
+            Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+            Some(Err(_)) | None => break,
+        }
+    }
+    body.truncate(MAX_ERROR_BODY_BYTES);
+    body
+}
+
+/// Turns a failed `/v1` response into the `DomainError` every client call already returns, with
+/// the server's own code and message quoted in it.
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+async fn rejection_error(what: &str, url: &str, resp: reqwest::Response) -> DomainError {
+    let status = resp.status().as_u16();
+    let body = read_error_body(resp).await;
+    DomainError::Inference(format!(
+        "{what} {url} rejected: {}",
+        decode_server_error(status, &body)
+    ))
+}
+
 /// Scrubs and packages opt-in subtitle corrections into a wire-ready `TextDiffTelemetryBatch`.
 /// Returns `None` if the user has not opted in, the project is NDA-locked, or `diffs` is empty.
 #[cfg(feature = "telemetry")]
@@ -573,10 +681,7 @@ impl TelemetryClient {
         .map_err(|e| DomainError::Inference(format!("telemetry submit request failed: {e}")))?;
 
         if !resp.status().is_success() {
-            return Err(DomainError::Inference(format!(
-                "telemetry submit {url} returned HTTP {}",
-                resp.status()
-            )));
+            return Err(rejection_error("telemetry submit", &url, resp).await);
         }
         Ok(())
     }
@@ -608,10 +713,7 @@ impl TelemetryClient {
         })?;
 
         if !resp.status().is_success() {
-            return Err(DomainError::Inference(format!(
-                "label correction submit {url} returned HTTP {}",
-                resp.status()
-            )));
+            return Err(rejection_error("label correction submit", &url, resp).await);
         }
         Ok(())
     }
@@ -662,10 +764,7 @@ impl TelemetryClient {
         .map_err(|e| DomainError::Inference(format!("hard-negative slot request failed: {e}")))?;
 
         if !slot_resp.status().is_success() {
-            return Err(DomainError::Inference(format!(
-                "hard-negative slot {slot_url} returned HTTP {}",
-                slot_resp.status()
-            )));
+            return Err(rejection_error("hard-negative slot", &slot_url, slot_resp).await);
         }
         let slot_bytes = slot_resp
             .bytes()
@@ -690,10 +789,11 @@ impl TelemetryClient {
             .map_err(|e| DomainError::Inference(format!("hard-negative crop PUT failed: {e}")))?;
 
         if !put_resp.status().is_success() {
-            return Err(DomainError::Inference(format!(
-                "hard-negative crop upload {upload_url} returned HTTP {}",
-                put_resp.status()
-            )));
+            // A presigned object-store `PUT` answers in the store's own vocabulary (S3/R2 XML),
+            // never the `/v1` envelope, so this normally decodes to `http_<status>`.
+            return Err(
+                rejection_error("hard-negative crop upload", &upload_url, put_resp).await,
+            );
         }
         Ok(slot)
     }
@@ -711,7 +811,7 @@ impl TelemetryClient {
         let resp = with_optional_auth(
             self.client
                 .delete(&url)
-                .header("x-tinycut-anonymous-client-id", trimmed),
+                .header(ANONYMOUS_CLIENT_ID_HEADER, trimmed),
             self.endpoint.auth_token.as_deref(),
         )
         .send()
@@ -719,10 +819,7 @@ impl TelemetryClient {
         .map_err(|e| DomainError::Inference(format!("telemetry erasure request failed: {e}")))?;
 
         if !resp.status().is_success() {
-            return Err(DomainError::Inference(format!(
-                "telemetry erasure {url} returned HTTP {}",
-                resp.status()
-            )));
+            return Err(rejection_error("telemetry erasure", &url, resp).await);
         }
         Ok(())
     }
@@ -835,10 +932,7 @@ impl CloudBoostBackend {
         .map_err(|e| DomainError::Inference(format!("manifest request {url} failed: {e}")))?;
 
         if !resp.status().is_success() {
-            return Err(DomainError::Inference(format!(
-                "manifest endpoint {url} returned HTTP {}",
-                resp.status()
-            )));
+            return Err(rejection_error("manifest endpoint", &url, resp).await);
         }
         let bytes = resp
             .bytes()
@@ -1000,10 +1094,9 @@ impl CloudBoostBackend {
         })?;
 
         if !create_resp.status().is_success() {
-            return Err(DomainError::Inference(format!(
-                "cloud boost create job {create_url} returned HTTP {}",
-                create_resp.status()
-            )));
+            return Err(
+                rejection_error("cloud boost create job", &create_url, create_resp).await,
+            );
         }
 
         let create_bytes = create_resp.bytes().await.map_err(|e| {
@@ -1033,10 +1126,7 @@ impl CloudBoostBackend {
             })?;
 
         if !put_resp.status().is_success() {
-            return Err(DomainError::Inference(format!(
-                "smart proxy upload {upload_url} returned HTTP {}",
-                put_resp.status()
-            )));
+            return Err(rejection_error("smart proxy upload", &upload_url, put_resp).await);
         }
 
         // Step 3: Stream SSE progress and final JSON result from stream_path.
@@ -1065,10 +1155,7 @@ impl CloudBoostBackend {
         })?;
 
         if !sse_resp.status().is_success() {
-            return Err(DomainError::Inference(format!(
-                "cloud boost SSE stream {stream_url} returned HTTP {}",
-                sse_resp.status()
-            )));
+            return Err(rejection_error("cloud boost SSE stream", &stream_url, sse_resp).await);
         }
 
         let limits = self.sse_limits;
@@ -2219,6 +2306,298 @@ mod tests {
 
         let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
         client.submit_label_correction_batch(&batch).await.unwrap();
+        server.await.unwrap();
+    }
+
+    // ---- /v1 structured error envelope -----------------------------------------------
+
+    /// The exact bodies the TinyCut control plane renders, as golden fixtures shared with
+    /// `tinycut-cloud/control-plane/tests/v1_wire_parity.rs`. If either side changes the shape,
+    /// one of the two suites fails.
+    const GOLDEN_UNAVAILABLE: &str = r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
+    const GOLDEN_VALIDATION: &str = r#"{"error":{"code":"validation_failed","message":"locale must be a BCP-47 tag","details":{"field":"locale"}}}"#;
+    const GOLDEN_OVERSIZED: &str = r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 26214400 byte limit","details":{"limit_bytes":26214400}}}"#;
+
+    #[test]
+    fn a_service_unavailable_envelope_decodes_into_a_retryable_rejection() {
+        let rejection = decode_server_error(503, GOLDEN_UNAVAILABLE.as_bytes());
+        assert_eq!(rejection.status, 503);
+        assert_eq!(
+            rejection.code,
+            tinycut_core_domain::ERROR_CODE_SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            rejection.message,
+            "cloud boost is at capacity; try again shortly"
+        );
+        assert!(
+            rejection.retryable,
+            "the server said it recorded nothing, so the same request may be repeated"
+        );
+        // The user-facing text quotes the server's own words and its stable code.
+        let shown = rejection.to_string();
+        assert!(shown.contains("cloud boost is at capacity"), "{shown}");
+        assert!(shown.contains("service_unavailable"), "{shown}");
+        assert!(shown.contains("503"), "{shown}");
+    }
+
+    #[test]
+    fn a_validation_failure_decodes_without_losing_its_details() {
+        let rejection = decode_server_error(400, GOLDEN_VALIDATION.as_bytes());
+        assert_eq!(
+            rejection.code,
+            tinycut_core_domain::ERROR_CODE_VALIDATION_FAILED
+        );
+        assert!(
+            !rejection.retryable,
+            "repeating a malformed request cannot help"
+        );
+        // `details` stays reachable through the contract type even though the rejection is flat.
+        let envelope = ApiErrorEnvelope::parse(GOLDEN_VALIDATION.as_bytes()).unwrap();
+        assert_eq!(
+            envelope
+                .error
+                .detail("field")
+                .and_then(serde_json::Value::as_str),
+            Some("locale")
+        );
+    }
+
+    #[test]
+    fn a_structured_oversize_rejection_keeps_the_byte_bound() {
+        let rejection = decode_server_error(413, GOLDEN_OVERSIZED.as_bytes());
+        assert_eq!(
+            rejection.code,
+            tinycut_core_domain::ERROR_CODE_PAYLOAD_TOO_LARGE
+        );
+        let envelope = ApiErrorEnvelope::parse(GOLDEN_OVERSIZED.as_bytes()).unwrap();
+        assert_eq!(
+            envelope
+                .error
+                .detail("limit_bytes")
+                .and_then(serde_json::Value::as_u64),
+            Some(26_214_400),
+            "the Studio needs the bound to tell the user how big the proxy may be"
+        );
+    }
+
+    #[test]
+    fn a_non_envelope_body_falls_back_to_the_bare_status() {
+        // A load balancer's HTML page, an empty 502, and an object store's XML all decode to a
+        // synthesized code. Server faults stay retryable; client faults never are.
+        for (status, body, retryable) in [
+            (502u16, "", true),
+            (502, "<html><body>502 Bad Gateway</body></html>", true),
+            (
+                403,
+                r#"<?xml version="1.0"?><Error><Code>AccessDenied</Code></Error>"#,
+                false,
+            ),
+            (401, r#"{"detail":"nope"}"#, false),
+            (429, "rate limited", false),
+        ] {
+            let rejection = decode_server_error(status, body.as_bytes());
+            assert_eq!(rejection.status, status);
+            assert_eq!(rejection.code, format!("http_{status}"), "{body:?}");
+            assert_eq!(rejection.retryable, retryable, "{body:?}");
+            assert!(!rejection.message.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_envelope_with_a_blank_message_still_says_something_useful() {
+        let blank = r#"{"error":{"code":"internal_error","message":"   "}}"#;
+        let rejection = decode_server_error(500, blank.as_bytes());
+        assert_eq!(rejection.code, tinycut_core_domain::ERROR_CODE_INTERNAL);
+        assert!(rejection.message.contains("500"), "{}", rejection.message);
+    }
+
+    /// Serves one rejected request and answers with the caller-supplied status and body.
+    #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+    async fn serve_one_rejection(
+        status_line: &'static str,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_method, _path, _headers, _body) = read_http_request(&mut sock).await;
+            let head = format!(
+                "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(body.as_bytes()).await.unwrap();
+        });
+        (addr, server)
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn telemetry_surfaces_the_servers_error_code_instead_of_a_bare_status() {
+        let open_proj = sample_project(false);
+        let diff = EditDiff {
+            raw_asr: "cơ sơ".into(),
+            llm_draft: None,
+            user_final: "Cursor".into(),
+            edit_type: EditType::WordFix,
+            audio_clip_ref: None,
+        };
+        let batch = build_scrubbed_text_diff_batch(
+            true,
+            &open_proj,
+            "anon-7",
+            "0.1.0",
+            "whisper-base-q5_1",
+            None,
+            &[diff],
+        )
+        .unwrap();
+
+        // 1. The control plane says it is at capacity: the client must quote it and mark it
+        //    retryable, which is what lets the Studio offer "try again" rather than shrug.
+        let (addr, server) = serve_one_rejection(
+            "HTTP/1.1 503 Service Unavailable",
+            "application/json",
+            GOLDEN_UNAVAILABLE,
+        )
+        .await;
+        let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
+        let err = client.submit_text_diff_batch(&batch).await.unwrap_err();
+        let shown = err.to_string();
+        assert!(shown.contains("cloud boost is at capacity"), "{shown}");
+        assert!(shown.contains("service_unavailable"), "{shown}");
+        assert!(
+            !shown.contains("returned HTTP 503"),
+            "old shape is gone: {shown}"
+        );
+        server.await.unwrap();
+
+        // 2. A proxy that never spoke /v1 still degrades to the status, and a 5xx from it stays
+        //    retryable.
+        let (addr, server) = serve_one_rejection(
+            "HTTP/1.1 502 Bad Gateway",
+            "text/html",
+            "<html><body>502 Bad Gateway</body></html>",
+        )
+        .await;
+        let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
+        let err = client.submit_text_diff_batch(&batch).await.unwrap_err();
+        let shown = err.to_string();
+        assert!(shown.contains("http_502"), "{shown}");
+        assert!(shown.contains("502"), "{shown}");
+        server.await.unwrap();
+    }
+
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cloud_boost_reports_why_a_job_was_refused() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/v1/jobs/cloud-boost");
+            let head = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                GOLDEN_UNAVAILABLE.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(GOLDEN_UNAVAILABLE.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(format!("http://{addr}"), None);
+        let err = backend
+            .run_job_with_progress::<serde_json::Value, _>(
+                &CreateCloudBoostJobRequest {
+                    task: CloudBoostTaskKind::Transcribe,
+                    locale: "vi-VN".into(),
+                    media_duration_ms: 1_000,
+                    proxy_content_type: "audio/ogg".into(),
+                    proxy_size_bytes: 16,
+                    glossary_terms: Vec::new(),
+                    shield_config: None,
+                },
+                vec![0u8; 16],
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        let shown = err.to_string();
+        assert!(shown.contains("cloud boost is at capacity"), "{shown}");
+        assert!(shown.contains("service_unavailable"), "{shown}");
+        server.await.unwrap();
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn a_huge_error_body_is_capped_before_it_is_decoded() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        // A peer that answers a rejected request with a megabyte of junk must not be able to make
+        // the client buffer it all: the body is capped, the junk never parses as an envelope, and
+        // the call still fails fast with the bare status rather than hanging or ballooning.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let head = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                4 * 1024 * 1024
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..64 {
+                if sock.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let open_proj = sample_project(false);
+        let batch = build_scrubbed_text_diff_batch(
+            true,
+            &open_proj,
+            "anon-9",
+            "0.1.0",
+            "whisper-base-q5_1",
+            None,
+            &[EditDiff {
+                raw_asr: "cơ sơ".into(),
+                llm_draft: None,
+                user_final: "Cursor".into(),
+                edit_type: EditType::WordFix,
+                audio_clip_ref: None,
+            }],
+        )
+        .unwrap();
+
+        let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            client.submit_text_diff_batch(&batch),
+        )
+        .await
+        .expect("a capped error body must not hang the call");
+        let shown = outcome.unwrap_err().to_string();
+        assert!(shown.contains("http_400"), "{shown}");
+        // The 4 MiB of padding must never be quoted back into the user-facing message.
+        assert!(
+            shown.len() < 1024,
+            "error text must stay a summary, got {} chars",
+            shown.len()
+        );
         server.await.unwrap();
     }
 }

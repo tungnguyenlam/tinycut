@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{EditDiff, LabelCorrectionFeedback, ModelManifest, ShieldConfig};
@@ -107,3 +108,302 @@ pub struct JobProgressEvent {
 
 /// Response wrapper for `GET /v1/models/manifest`.
 pub type ModelManifestResponse = ModelManifest;
+
+/// Header naming the caller's locally-persisted anonymous client id on requests that carry no
+/// JSON body (for example `DELETE /v1/telemetry/me`).
+///
+/// A compatible server scopes erasure by this header and refuses a request whose header and
+/// body identities disagree (`anonymous_client_id_mismatch`) rather than picking one: silently
+/// attributing one user's corrections to another would corrupt the training set and break
+/// Right-to-Erasure.
+pub const ANONYMOUS_CLIENT_ID_HEADER: &str = "x-tinycut-anonymous-client-id";
+
+// Stable `error.code` values of the `/v1` failure envelope.
+//
+// These are identifiers, not prose: a compatible server keeps them forever, and a client may
+// branch on them. A server may also emit codes this list does not know — the client treats an
+// unrecognised code as "do not retry" rather than guessing.
+
+/// The request is well-formed JSON but breaks a `/v1` bound. Retrying as-is cannot succeed.
+pub const ERROR_CODE_VALIDATION_FAILED: &str = "validation_failed";
+/// The body was not JSON the endpoint accepts.
+pub const ERROR_CODE_MALFORMED_JSON: &str = "malformed_json";
+/// The body exceeded the server's byte limit (`details.limit_bytes` names the bound).
+pub const ERROR_CODE_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+/// The endpoint expects `application/json` (`details.expected` names it).
+pub const ERROR_CODE_UNSUPPORTED_MEDIA_TYPE: &str = "unsupported_media_type";
+/// No anonymous client id was supplied in the header or the payload.
+pub const ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID: &str = "missing_anonymous_client_id";
+/// The header and payload anonymous client ids contradict each other.
+pub const ERROR_CODE_ANONYMOUS_ID_MISMATCH: &str = "anonymous_client_id_mismatch";
+/// The bearer credential is missing or wrong.
+pub const ERROR_CODE_UNAUTHORIZED: &str = "unauthorized";
+/// The Cloud Boost job is unknown or already purged.
+pub const ERROR_CODE_JOB_NOT_FOUND: &str = "job_not_found";
+/// No such endpoint.
+pub const ERROR_CODE_NOT_FOUND: &str = "not_found";
+/// The request collides with existing immutable state; repeating it will not succeed.
+pub const ERROR_CODE_CONFLICT: &str = "conflict";
+/// The service cannot take the work right now. **Safe to retry**: nothing was recorded.
+pub const ERROR_CODE_SERVICE_UNAVAILABLE: &str = "service_unavailable";
+/// Unexpected server-side failure. The cause is never echoed to the client.
+pub const ERROR_CODE_INTERNAL: &str = "internal_error";
+
+/// The `error` object of every non-success `/v1` response.
+///
+/// Every compatible backend — official TinyCut Cloud Boost or self-hosted — answers a rejected
+/// request with exactly this shape, so the open client can explain a failure to the user instead
+/// of surfacing a bare `HTTP 503`. `message` is human-readable and must never carry PII, media
+/// bytes, or credentials; `details` is optional structured context whose schema is owned by the
+/// server.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ApiErrorBody {
+    /// Stable machine-readable identifier, snake_case, e.g. `service_unavailable`.
+    pub code: String,
+    /// Human-readable, PII-free explanation of the failure.
+    pub message: String,
+    /// Optional server-defined context (`limit_bytes`, `job_id`, `path`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+impl ApiErrorBody {
+    /// Builds a body from a stable wire code and a human-readable message.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    /// `true` when the server reports that it could not take the work *right now* and recorded
+    /// nothing, so repeating the byte-identical request may succeed.
+    ///
+    /// Only [`ERROR_CODE_SERVICE_UNAVAILABLE`] qualifies. An unknown code is deliberately
+    /// **not** retryable: a code this build has never seen is more likely a contract change than
+    /// a transient fault, and retrying it in a loop turns one rejected request into a hammering
+    /// one.
+    pub fn is_retryable(&self) -> bool {
+        self.code == ERROR_CODE_SERVICE_UNAVAILABLE
+    }
+
+    /// Reads one entry of `details` by key, e.g. `detail("limit_bytes")`.
+    pub fn detail(&self, key: &str) -> Option<&Value> {
+        self.details.as_ref()?.get(key)
+    }
+}
+
+/// Top-level `/v1` failure body: `{ "error": { … } }`.
+///
+/// Unknown fields inside `error` are ignored on purpose, so a server that starts sending a new
+/// code or a new context field stays readable by an older client.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ApiErrorEnvelope {
+    pub error: ApiErrorBody,
+}
+
+impl ApiErrorEnvelope {
+    /// Parses a response body as the `/v1` failure envelope.
+    ///
+    /// Returns `None` when the body is absent, is not JSON, or is not shaped like the envelope —
+    /// a load balancer's HTML error page, an empty `502`, or a server that does not speak
+    /// TinyCut at all all land here, leaving the caller to fall back to the bare HTTP status.
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice(bytes).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The exact bodies `tinycut-cloud`'s control plane renders, transcribed as golden fixtures.
+    /// Both sides must agree on these byte-for-byte: the client parses them, the server emits
+    /// them, and neither may silently change the shape.
+    const GOLDEN_NO_DETAILS: &str =
+        r#"{"error":{"code":"validation_failed","message":"locale must be a BCP-47 tag"}}"#;
+    const GOLDEN_WITH_DETAILS: &str = r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 26214400 byte limit","details":{"limit_bytes":26214400}}}"#;
+    const GOLDEN_JOB_NOT_FOUND: &str = r#"{"error":{"code":"job_not_found","message":"unknown or expired Cloud Boost job","details":{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"}}}"#;
+    const GOLDEN_UNAVAILABLE: &str = r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
+
+    /// Every documented code must survive the wire unchanged, so a client build that predates a
+    /// code still recognises the older ones.
+    #[test]
+    fn every_documented_error_code_is_stable_snake_case() {
+        let codes = [
+            ERROR_CODE_VALIDATION_FAILED,
+            ERROR_CODE_MALFORMED_JSON,
+            ERROR_CODE_PAYLOAD_TOO_LARGE,
+            ERROR_CODE_UNSUPPORTED_MEDIA_TYPE,
+            ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID,
+            ERROR_CODE_ANONYMOUS_ID_MISMATCH,
+            ERROR_CODE_UNAUTHORIZED,
+            ERROR_CODE_JOB_NOT_FOUND,
+            ERROR_CODE_NOT_FOUND,
+            ERROR_CODE_CONFLICT,
+            ERROR_CODE_SERVICE_UNAVAILABLE,
+            ERROR_CODE_INTERNAL,
+        ];
+        // Wire codes are identifiers, not prose: never camelCase, never spaced, never duplicated.
+        let mut sorted: Vec<&str> = codes.to_vec();
+        sorted.sort_unstable();
+        let unique = sorted.len();
+        sorted.dedup();
+        assert_eq!(sorted.len(), unique, "error codes must be distinct");
+        for code in codes {
+            assert!(
+                !code.is_empty()
+                    && code
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit()),
+                "unstable error code: {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_anonymous_identity_header_name_is_pinned() {
+        assert_eq!(
+            ANONYMOUS_CLIENT_ID_HEADER, "x-tinycut-anonymous-client-id",
+            "the header name is part of the published /v1 contract"
+        );
+    }
+
+    #[test]
+    fn golden_envelopes_deserialize_into_the_typed_body() {
+        let bare: ApiErrorEnvelope = serde_json::from_str(GOLDEN_NO_DETAILS).unwrap();
+        assert_eq!(bare.error.code, ERROR_CODE_VALIDATION_FAILED);
+        assert_eq!(bare.error.message, "locale must be a BCP-47 tag");
+        assert_eq!(bare.error.details, None);
+
+        let oversized: ApiErrorEnvelope = serde_json::from_str(GOLDEN_WITH_DETAILS).unwrap();
+        assert_eq!(
+            oversized
+                .error
+                .detail("limit_bytes")
+                .and_then(Value::as_u64),
+            Some(26_214_400)
+        );
+
+        let missing: ApiErrorEnvelope = serde_json::from_str(GOLDEN_JOB_NOT_FOUND).unwrap();
+        assert_eq!(missing.error.code, ERROR_CODE_JOB_NOT_FOUND);
+        assert_eq!(
+            missing.error.detail("job_id").and_then(Value::as_str),
+            Some("9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e")
+        );
+    }
+
+    #[test]
+    fn golden_envelopes_round_trip_through_json() {
+        let cases: [(&str, &str); 4] = [
+            (GOLDEN_NO_DETAILS, ERROR_CODE_VALIDATION_FAILED),
+            (GOLDEN_WITH_DETAILS, ERROR_CODE_PAYLOAD_TOO_LARGE),
+            (GOLDEN_JOB_NOT_FOUND, ERROR_CODE_JOB_NOT_FOUND),
+            (GOLDEN_UNAVAILABLE, ERROR_CODE_SERVICE_UNAVAILABLE),
+        ];
+        for (golden, expected_code) in cases {
+            let envelope: ApiErrorEnvelope =
+                serde_json::from_str(golden).expect("golden fixture must decode");
+            assert_eq!(envelope.error.code, expected_code);
+
+            // Key order and whitespace may differ, but the decoded shape must survive a
+            // serialize/parse cycle untouched, or the two sides would drift on an upgrade.
+            let rendered = serde_json::to_string(&envelope).unwrap();
+            let again: ApiErrorEnvelope = serde_json::from_str(&rendered).unwrap();
+            assert_eq!(envelope, again, "round trip changed {golden}");
+        }
+    }
+
+    #[test]
+    fn details_is_omitted_when_absent_and_kept_when_present() {
+        let bare = ApiErrorBody::new(ERROR_CODE_CONFLICT, "that model version is immutable");
+        let rendered = serde_json::to_value(&bare).unwrap();
+        assert_eq!(rendered["code"], ERROR_CODE_CONFLICT);
+        assert!(
+            rendered.get("details").is_none(),
+            "an absent `details` must not be sent as `null`: {rendered}"
+        );
+
+        let mut detailed = bare.clone();
+        detailed.details = Some(json!({ "limit_bytes": 1024 }));
+        let rendered = serde_json::to_value(&detailed).unwrap();
+        assert_eq!(rendered["details"]["limit_bytes"], 1024);
+    }
+
+    #[test]
+    fn only_service_unavailable_is_declared_retryable() {
+        for code in [
+            ERROR_CODE_VALIDATION_FAILED,
+            ERROR_CODE_MALFORMED_JSON,
+            ERROR_CODE_PAYLOAD_TOO_LARGE,
+            ERROR_CODE_UNSUPPORTED_MEDIA_TYPE,
+            ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID,
+            ERROR_CODE_ANONYMOUS_ID_MISMATCH,
+            ERROR_CODE_UNAUTHORIZED,
+            ERROR_CODE_JOB_NOT_FOUND,
+            ERROR_CODE_NOT_FOUND,
+            ERROR_CODE_CONFLICT,
+            ERROR_CODE_INTERNAL,
+        ] {
+            assert!(
+                !ApiErrorBody::new(code, "x").is_retryable(),
+                "{code} must not be retried blindly"
+            );
+        }
+        assert!(ApiErrorBody::new(ERROR_CODE_SERVICE_UNAVAILABLE, "x").is_retryable());
+    }
+
+    #[test]
+    fn an_unknown_code_and_unknown_fields_stay_readable() {
+        // A newer server may add codes and context this build has never seen. It must still
+        // decode the envelope, and must not treat the unfamiliar code as retryable.
+        let forward = r#"{"error":{"code":"rate_limited","message":"slow down","details":{"retry_after_ms":1500},"server":"tinycut-cloud 0.2"}}"#;
+        let envelope =
+            ApiErrorEnvelope::parse(forward.as_bytes()).expect("forward-compatible body parses");
+        assert_eq!(envelope.error.code, "rate_limited");
+        assert!(!envelope.error.is_retryable());
+        assert_eq!(
+            envelope
+                .error
+                .detail("retry_after_ms")
+                .and_then(Value::as_u64),
+            Some(1500)
+        );
+    }
+
+    #[test]
+    fn a_non_envelope_body_is_rejected_rather_than_guessed() {
+        // A load balancer's HTML page, an empty 502, a proxy's XML S3 error, and a JSON body
+        // that is not the envelope all fall through, so the caller reports the bare status.
+        for body in [
+            "",
+            "   ",
+            "<html><body>502 Bad Gateway</body></html>",
+            "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code></Error>",
+            "{}",
+            r#"{"error":"validation_failed"}"#,
+            r#"{"detail":"not found"}"#,
+            "not json at all",
+        ] {
+            assert!(
+                ApiErrorEnvelope::parse(body.as_bytes()).is_none(),
+                "must not masquerade as an envelope: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_detail_key_reads_as_absent_not_as_a_error() {
+        let envelope: ApiErrorEnvelope = serde_json::from_str(GOLDEN_NO_DETAILS).unwrap();
+        assert!(envelope.error.detail("limit_bytes").is_none());
+        assert!(
+            ApiErrorBody::new(ERROR_CODE_INTERNAL, "x")
+                .detail("anything")
+                .is_none()
+        );
+    }
+}

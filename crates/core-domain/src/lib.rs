@@ -4,9 +4,14 @@ use uuid::Uuid;
 
 pub mod protocol;
 pub use protocol::{
-    CloudBoostTaskKind, CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, JobProgressEvent,
-    LabelCorrectionTelemetryBatch, ModelManifestResponse, PROTOCOL_VERSION,
-    TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
+    ANONYMOUS_CLIENT_ID_HEADER, ApiErrorBody, ApiErrorEnvelope, CloudBoostTaskKind,
+    CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, ERROR_CODE_ANONYMOUS_ID_MISMATCH,
+    ERROR_CODE_CONFLICT, ERROR_CODE_INTERNAL, ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MALFORMED_JSON,
+    ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID, ERROR_CODE_NOT_FOUND, ERROR_CODE_PAYLOAD_TOO_LARGE,
+    ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_UNAUTHORIZED, ERROR_CODE_UNSUPPORTED_MEDIA_TYPE,
+    ERROR_CODE_VALIDATION_FAILED, JobProgressEvent, LabelCorrectionTelemetryBatch,
+    ModelManifestResponse, PROTOCOL_VERSION, TextDiffTelemetryBatch, VisionHardNegativeRequest,
+    VisionHardNegativeUploadResponse,
 };
 
 #[derive(Debug, Error)]

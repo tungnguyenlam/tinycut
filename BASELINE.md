@@ -125,6 +125,41 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | `POST /v1/telemetry/vision-negatives` | `VisionHardNegativeRequest` → `VisionHardNegativeUploadResponse` | Strictly opt-in false-positive crops (`<= 256x256px`) |
 | `DELETE /v1/telemetry/me` | `204 No Content` | One-click erasure of all data tied to `anonymous_client_id` |
 
+### Failure envelope
+
+Every non-success response from any `/v1` endpoint — of the official Cloud Boost service or of a
+self-hosted server — carries the same body, typed as `ApiErrorEnvelope` / `ApiErrorBody`:
+
+```json
+{ "error": { "code": "service_unavailable", "message": "cloud boost is at capacity; try again shortly", "details": null } }
+```
+
+- **`code`** is a stable, snake_case identifier the client may branch on. `tinycut-core-domain`
+  pins the reference set as `ERROR_CODE_*` constants: `validation_failed`, `malformed_json`,
+  `payload_too_large`, `unsupported_media_type`, `missing_anonymous_client_id`,
+  `anonymous_client_id_mismatch`, `unauthorized`, `job_not_found`, `not_found`, `conflict`,
+  `service_unavailable`, `internal_error`. A server may add codes; an older client must still
+  decode the envelope, so unknown fields and unknown codes are ignored rather than rejected.
+- **`message`** is human-readable and must never carry PII, media bytes, or credentials.
+- **`details`** is optional structured context whose schema the server owns (`limit_bytes`,
+  `job_id`, `path`, …), read through `ApiErrorBody::detail(key)`.
+- **Retryability** is part of the contract: `ApiErrorBody::is_retryable()` is `true` only for
+  `service_unavailable`, the one code that means "nothing was recorded, repeat me". Every other
+  code — and any code this build has never seen — is **not** retryable, so a client never turns one
+  rejected request into a hammering loop.
+
+`tinycut-sync-client` decodes that envelope on every failed call and quotes `code` and `message` in
+the error it returns (`ServerRejection`), so a refusal reads *"cloud boost is at capacity; try again
+shortly [service_unavailable, HTTP 503]"* rather than an opaque *"returned HTTP 503"*. A response
+that is not the envelope at all — a load balancer's HTML `502`, an object store's XML `AccessDenied`
+on a presigned `PUT` — degrades to the synthesized code `http_<status>`, still retryable when the
+status is a 5xx. Failed response bodies are read only up to `MAX_ERROR_BODY_BYTES`, so a peer
+cannot spend the client's memory with a hostile error page.
+
+Bodyless requests (`DELETE /v1/telemetry/me`) name the caller with the
+`ANONYMOUS_CLIENT_ID_HEADER` (`x-tinycut-anonymous-client-id`) constant, which is likewise part of
+the published contract rather than a server private.
+
 ---
 
 ## 5. Client Privacy Guarantees (Hard Rules)
