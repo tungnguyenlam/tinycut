@@ -2,6 +2,8 @@
 
 ## Git Workflow (Auto Commit & Push)
 - After completing any task and verifying that relevant tests/checks pass, automatically stage, commit with a concise Conventional Commits message, and push to the tracked remote branch (`origin`).
+- This is standing permission: do not ask first, and do not end a task with its changes uncommitted or unpushed. If a check or the push fails and you cannot fix it, say exactly what is blocking.
+- If the tree already holds uncommitted changes from an earlier run, never discard them: verify and commit them separately when they are complete, otherwise leave them in place and report them.
 - Never commit secrets, `.env` files, local SQLite databases, or downloaded model weights.
 
 ## Verification Before Committing
