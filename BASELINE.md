@@ -128,13 +128,28 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | `POST /v1/jobs/cloud-boost` | `CreateCloudBoostJobRequest` → `CreateCloudBoostJobResponse` | Request ephemeral proxy upload slot + `job_id` |
 | `GET /v1/jobs/{job_id}/stream` | SSE `JobProgressEvent` + final JSON | Stream progress and final `Transcript` / `Vec<RedactionTrack>` |
 | `GET /v1/jobs/{job_id}` | `CloudBoostJobStatus` | Point-in-time status snapshot for a job the client is not (or no longer) streaming |
-| `POST /v1/telemetry/text-diffs` | `TextDiffTelemetryBatch` | Strictly opt-in, locally PII-scrubbed subtitle diffs |
-| `POST /v1/telemetry/label-corrections` | `LabelCorrectionTelemetryBatch` | Strictly opt-in, locally PII-scrubbed manual label corrections across all features (missing labels, false positives, reclassifications, bound adjustments) |
+| `POST /v1/telemetry/text-diffs` | `TextDiffTelemetryBatch` → `202` `TelemetryIngestReceipt` | Strictly opt-in, locally PII-scrubbed subtitle diffs (≤ `MAX_CORRECTIONS_PER_BATCH` per batch) |
+| `POST /v1/telemetry/label-corrections` | `LabelCorrectionTelemetryBatch` → `202` `TelemetryIngestReceipt` | Strictly opt-in, locally PII-scrubbed manual label corrections across all features (missing labels, false positives, reclassifications, bound adjustments) (≤ `MAX_CORRECTIONS_PER_BATCH` per batch) |
 | `POST /v1/telemetry/vision-negatives` | `VisionHardNegativeRequest` → `VisionHardNegativeUploadResponse` | Strictly opt-in false-positive crops (`<= 256x256px`) |
 | `DELETE /v1/telemetry/me` | `200 OK` → `TelemetryErasureResponse` | One-click erasure of all data tied to `anonymous_client_id` |
 
 Every row above answers a rejection with the shared failure envelope described below rather than a
-bare status. Two details are worth pinning because they surprise:
+bare status. Four details are worth pinning because they surprise:
+
+- **A correction batch reports how much was stored.** Both correction POSTs answer `202` with a
+  `TelemetryIngestReceipt` — `{ "accepted": u64 }` — not an opaque acknowledgement. The client
+  deletes queued corrections only after the server accepts a batch, so the count is what separates
+  "the server stored my batch" from "the server stored nothing", and it lets a backend that
+  deduplicates or trims say so. `TelemetryClient::submit_text_diff_batch_receipt` /
+  `submit_label_correction_batch_receipt` return `None` when a backend answered success without
+  that shape, which a caller must read as *accepted, count unknown* and never as `0`.
+- **A batch is bounded, and over-limit is refused whole.** `MAX_CORRECTIONS_PER_BATCH` (500)
+  corrections is the most one `POST /v1/telemetry/*` request may carry. A larger batch is rejected
+  entirely with `validation_failed` and `details.reason = batch_too_large` (`details.count` and
+  `details.limit` name the numbers) — it is never trimmed and accepted, and `validation_failed` is
+  not retryable. An offline queue that outgrew the bound must therefore be drained in wire-sized
+  steps: `split_text_diff_batch` / `split_label_correction_batch` cut one batch into that many
+  requests, preserving correction order and the caller's identity and model metadata.
 
 - **Erasure is idempotent and reports a receipt.** A second `DELETE /v1/telemetry/me` for the same
   id succeeds with `erased: false, records_deleted: 0, objects_purged: 0` instead of `404`, so a

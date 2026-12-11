@@ -60,6 +60,72 @@ pub struct VisionHardNegativeUploadResponse {
     pub expires_in_secs: u64,
 }
 
+/// Largest number of corrections one `/v1/telemetry/*` batch may carry.
+///
+/// The bound belongs in the published contract because the server's refusal is **wholesale and
+/// non-retryable**: a batch one row over the limit is rejected whole with
+/// [`ERROR_CODE_VALIDATION_FAILED`], not trimmed and accepted. A client that guesses the number
+/// and gets it wrong therefore does not degrade — every sync cycle fails the same way, forever, on
+/// a payload the client believes is legal. Publishing it lets the open client size its offline
+/// queue flush against the real bound (see `split_text_diff_batch` in `tinycut-sync-client`)
+/// instead of discovering the limit one rejected batch at a time.
+pub const MAX_CORRECTIONS_PER_BATCH: usize = 500;
+
+/// `details.reason` the server attaches to a [`ERROR_CODE_VALIDATION_FAILED`] envelope when a
+/// batch exceeds [`MAX_CORRECTIONS_PER_BATCH`], alongside `count` and `limit`.
+///
+/// Published because it is the one validation refusal a client can act on without guessing: the
+/// fix is to send less per request, not to repair the payload. A server may still use other
+/// reasons, and an unknown one is simply ignored.
+pub const TELEMETRY_DETAIL_BATCH_TOO_LARGE: &str = "batch_too_large";
+
+/// The `202 Accepted` body of `POST /v1/telemetry/text-diffs` and
+/// `POST /v1/telemetry/label-corrections`.
+///
+/// A compatible backend reports **how many rows it actually persisted**, not merely that the call
+/// succeeded. The open client deletes queued corrections only after the server accepts a batch, so
+/// without this count "the server took my batch" and "the server stored nothing" look identical —
+/// and the client would throw away rows that never landed. It also lets a backend that
+/// deduplicates or trims a batch say so, instead of silently dropping the difference.
+///
+/// `TelemetryClient::submit_text_diff_batch_receipt` returns `None` when the endpoint answered
+/// success without this shape, which a caller must read as "accepted, count unknown" and never as
+/// `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TelemetryIngestReceipt {
+    /// Rows persisted by the server, which may be fewer than the batch carried.
+    ///
+    /// Optional on the read side so a backend that answers a bare `202` still decodes; an absent
+    /// key reads as `0`, the conservative answer for a queue drain that must not delete rows it
+    /// cannot confirm.
+    #[serde(default)]
+    pub accepted: u64,
+}
+
+impl TelemetryIngestReceipt {
+    /// Builds a receipt directly, for a backend rendering the shape by hand and for tests.
+    pub fn new(accepted: u64) -> Self {
+        Self { accepted }
+    }
+
+    /// `true` when the server stored every correction the batch carried.
+    pub fn covers(&self, sent: usize) -> bool {
+        self.accepted_of(sent) >= sent
+    }
+
+    /// How many of a `sent`-row batch the server kept — the number of rows a caller may safely
+    /// drop from its offline queue.
+    ///
+    /// Clamped to `sent` so a backend that echoes a larger count (or a poisoned one) cannot make a
+    /// client delete rows it never sent.
+    pub fn accepted_of(&self, sent: usize) -> usize {
+        usize::try_from(self.accepted)
+            .unwrap_or(usize::MAX)
+            .min(sent)
+    }
+}
+
 /// Receipt for `DELETE /v1/telemetry/me`: what a server actually erased for one
 /// `anonymous_client_id`.
 ///
@@ -605,6 +671,123 @@ mod tests {
         .unwrap();
         assert_eq!(omitted.error, None);
         assert_eq!(omitted.status, CloudBoostJobState::Succeeded);
+    }
+
+    /// The `202 Accepted` body `tinycut-cloud`'s telemetry handlers render, transcribed as golden
+    /// fixtures. `GOLDEN_INGEST_PARTIAL` is the interesting one: a backend that stored less than it
+    /// was sent, which is exactly the case a caller must not read as "all queued".
+    const GOLDEN_INGEST_ALL: &str = r#"{"accepted":2}"#;
+    const GOLDEN_INGEST_PARTIAL: &str = r#"{"accepted":1}"#;
+    /// A backend that answers a bare `202` with no body shape at all.
+    const GOLDEN_INGEST_EMPTY_OBJECT: &str = r#"{}"#;
+    /// The exact envelope `tinycut-cloud`'s `validate_text_diff_batch` renders for an over-limit
+    /// batch: `reject(json!({"reason": …, "count": …, "limit": …}), …)`. The `limit` inside
+    /// `details` must equal [`MAX_CORRECTIONS_PER_BATCH`], which the test below asserts — so
+    /// widening the server's bound without republishing it fails this suite.
+    const GOLDEN_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed","message":"batch holds 501 corrections, limit is 500","details":{"reason":"batch_too_large","count":501,"limit":500}}}"#;
+
+    #[test]
+    fn the_published_batch_bound_is_pinned() {
+        // A bound a client sizes its own requests against is an identifier, not a tuning knob:
+        // lowering it server-side without republishing it makes every over-long batch a permanent
+        // `validation_failed`. Both numbers live in this crate now, so they cannot drift apart.
+        assert_eq!(
+            MAX_CORRECTIONS_PER_BATCH, 500,
+            "the /v1 batch bound is published; changing it is a contract change"
+        );
+        assert_eq!(
+            TELEMETRY_DETAIL_BATCH_TOO_LARGE, "batch_too_large",
+            "the refusal reason is part of the published contract"
+        );
+    }
+
+    #[test]
+    fn golden_ingest_receipts_deserialize_into_the_typed_body() {
+        let all: TelemetryIngestReceipt = serde_json::from_str(GOLDEN_INGEST_ALL).unwrap();
+        assert_eq!(all.accepted, 2);
+        assert!(all.covers(2));
+        assert!(!all.covers(3), "two stored rows do not cover three sent");
+
+        // The partial batch: the server kept one of five, so only one may leave the queue.
+        let partial: TelemetryIngestReceipt = serde_json::from_str(GOLDEN_INGEST_PARTIAL).unwrap();
+        assert_eq!(partial.accepted_of(5), 1);
+        assert!(!partial.covers(5));
+
+        // A bare `202` still decodes, and reads as "nothing confirmed" rather than failing.
+        let bare: TelemetryIngestReceipt = serde_json::from_str(GOLDEN_INGEST_EMPTY_OBJECT).unwrap();
+        assert_eq!(bare.accepted, 0);
+        assert!(!bare.covers(1));
+        assert_eq!(bare.accepted_of(4), 0);
+    }
+
+    #[test]
+    fn a_receipt_never_claims_more_rows_than_were_sent() {
+        // A backend that echoes a count larger than the batch (or a bogus one) must not make a
+        // caller delete rows it never sent, so the accepted count is clamped to what was sent.
+        assert_eq!(TelemetryIngestReceipt::new(9_999).accepted_of(3), 3);
+        assert!(TelemetryIngestReceipt::new(9_999).covers(3));
+        // And an empty batch is covered by anything, including no receipt row at all.
+        assert!(TelemetryIngestReceipt::new(0).covers(0));
+    }
+
+    #[test]
+    fn golden_ingest_receipts_round_trip_through_json() {
+        for golden in [GOLDEN_INGEST_ALL, GOLDEN_INGEST_PARTIAL, GOLDEN_INGEST_EMPTY_OBJECT] {
+            let receipt: TelemetryIngestReceipt =
+                serde_json::from_str(golden).expect("golden receipt must decode");
+            let rendered = serde_json::to_string(&receipt).unwrap();
+            let again: TelemetryIngestReceipt = serde_json::from_str(&rendered).unwrap();
+            assert_eq!(receipt, again, "round trip changed {golden}");
+        }
+    }
+
+    #[test]
+    fn the_receipt_is_always_written_in_full() {
+        // `accepted` is optional to *read* only. A receipt this client renders always carries the
+        // key, so a peer never has to special-case its absence on the way back.
+        let rendered = serde_json::to_value(TelemetryIngestReceipt::new(0)).unwrap();
+        assert_eq!(rendered, json!({"accepted":0}));
+        let rendered = serde_json::to_value(TelemetryIngestReceipt::new(500)).unwrap();
+        assert_eq!(rendered, json!({"accepted":500}));
+    }
+
+    #[test]
+    fn a_new_backend_may_add_receipt_fields_without_breaking_the_read() {
+        // Deduplication or a per-batch cap is the server's to report; an older client must still
+        // decode the count it understands.
+        let forward: TelemetryIngestReceipt =
+            serde_json::from_str(r#"{"accepted":3,"deduplicated":2,"limit":500}"#).unwrap();
+        assert_eq!(forward.accepted, 3);
+        assert_eq!(forward.accepted_of(5), 3);
+    }
+
+    #[test]
+    fn the_over_limit_refusal_names_the_published_bound() {
+        let envelope: ApiErrorEnvelope =
+            serde_json::from_str(GOLDEN_BATCH_TOO_LARGE).expect("golden refusal must decode");
+        assert_eq!(envelope.error.code, ERROR_CODE_VALIDATION_FAILED);
+        assert_eq!(
+            envelope.error.detail("reason").and_then(Value::as_str),
+            Some(TELEMETRY_DETAIL_BATCH_TOO_LARGE),
+            "the one refusal a client can act on by sending less per request"
+        );
+        // The server's own limit must be the published one, or a client sizing its flush against
+        // the constant would keep producing batches the server rejects.
+        assert_eq!(
+            envelope.error.detail("limit").and_then(Value::as_u64),
+            Some(MAX_CORRECTIONS_PER_BATCH as u64)
+        );
+        assert_eq!(
+            envelope.error.detail("count").and_then(Value::as_u64),
+            Some((MAX_CORRECTIONS_PER_BATCH + 1) as u64)
+        );
+        // Whole batch rejected, and not worth repeating: the fix is a smaller batch, not a retry.
+        assert!(!envelope.error.is_retryable());
+
+        // And the refusal round-trips, so a client that logs and re-parses it keeps the reason.
+        let rendered = serde_json::to_string(&envelope).unwrap();
+        let again: ApiErrorEnvelope = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(envelope, again);
     }
 
     /// The bodies `tinycut-cloud`'s `DELETE /v1/telemetry/me` handler renders, transcribed as

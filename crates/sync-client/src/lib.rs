@@ -11,8 +11,9 @@ use tinycut_core_domain::{DomainError, DomainResult};
 use tinycut_core_domain::ApiErrorEnvelope;
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
-    ANONYMOUS_CLIENT_ID_HEADER, EditDiff, LabelCorrectionTelemetryBatch, TelemetryErasureResponse,
-    TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
+    ANONYMOUS_CLIENT_ID_HEADER, EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH,
+    TelemetryErasureResponse, TelemetryIngestReceipt, TextDiffTelemetryBatch,
+    VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
 };
 #[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
@@ -641,6 +642,88 @@ pub fn build_scrubbed_label_correction_batch(
     })
 }
 
+/// Cuts `total` corrections into wire-sized windows, calling `build(offset, len)` per window.
+///
+/// Returns nothing for an empty input, so a caller never emits a batch the endpoint would reject
+/// for holding no corrections.
+#[cfg(feature = "telemetry")]
+fn chunk_corrections<T>(total: usize, limit: usize, build: impl Fn(usize, usize) -> T) -> Vec<T> {
+    if total == 0 || limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(total.div_ceil(limit));
+    let mut offset = 0;
+    while offset < total {
+        let len = limit.min(total - offset);
+        out.push(build(offset, len));
+        offset += len;
+    }
+    out
+}
+
+/// Splits one text-diff batch into batches `POST /v1/telemetry/text-diffs` will accept, in order.
+///
+/// The `/v1` bound is [`MAX_CORRECTIONS_PER_BATCH`], and an over-limit batch is refused **whole**
+/// with a non-retryable `validation_failed` — not trimmed and accepted. An offline queue that grew
+/// past the bound therefore has to be drained in wire-sized steps: sending it as one request fails
+/// every sync cycle, forever, on a payload the caller believes is legal.
+///
+/// Each returned batch repeats the caller's anonymous id, app/ASR/LLM versions, locale and content
+/// domain, and keeps correction order, so a server may store the pieces back-to-back without
+/// reordering or re-attributing anything. An empty batch splits into no batches at all.
+#[cfg(feature = "telemetry")]
+pub fn split_text_diff_batch(batch: &TextDiffTelemetryBatch) -> Vec<TextDiffTelemetryBatch> {
+    chunk_corrections(batch.corrections.len(), MAX_CORRECTIONS_PER_BATCH, |offset, len| {
+        TextDiffTelemetryBatch {
+            anonymous_client_id: batch.anonymous_client_id.clone(),
+            app_version: batch.app_version.clone(),
+            asr_model_version: batch.asr_model_version.clone(),
+            llm_model_version: batch.llm_model_version.clone(),
+            locale: batch.locale.clone(),
+            content_domain: batch.content_domain.clone(),
+            corrections: batch.corrections[offset..offset + len].to_vec(),
+        }
+    })
+}
+
+/// [`split_text_diff_batch`] for `POST /v1/telemetry/label-corrections`.
+#[cfg(feature = "telemetry")]
+pub fn split_label_correction_batch(
+    batch: &LabelCorrectionTelemetryBatch,
+) -> Vec<LabelCorrectionTelemetryBatch> {
+    chunk_corrections(batch.corrections.len(), MAX_CORRECTIONS_PER_BATCH, |offset, len| {
+        LabelCorrectionTelemetryBatch {
+            anonymous_client_id: batch.anonymous_client_id.clone(),
+            app_version: batch.app_version.clone(),
+            locale: batch.locale.clone(),
+            content_domain: batch.content_domain.clone(),
+            corrections: batch.corrections[offset..offset + len].to_vec(),
+        }
+    })
+}
+
+/// Reads the [`TelemetryIngestReceipt`] of a successful telemetry POST.
+///
+/// A non-success response becomes the decoded `/v1` envelope via [`rejection_error`]. A success
+/// whose body is not the receipt shape — a bare `202`, an empty body, a proxy's own JSON — yields
+/// `Ok(None)`: the batch was accepted and only the count is unknown, which is categorically
+/// different from `accepted: 0`.
+#[cfg(feature = "telemetry")]
+async fn ingest_receipt(
+    resp: reqwest::Response,
+    what: &str,
+    url: &str,
+) -> DomainResult<Option<TelemetryIngestReceipt>> {
+    if !resp.status().is_success() {
+        return Err(rejection_error(what, url, resp).await);
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| DomainError::Inference(format!("{what} receipt failed: {e}")))?;
+    Ok(serde_json::from_slice::<TelemetryIngestReceipt>(&body).ok())
+}
+
 /// Strictly opt-in HTTP client for TinyCut's open `/v1/telemetry/*` contract.
 /// Never sends anything unless the caller explicitly invokes it and passes NDA + opt-in checks.
 #[cfg(feature = "telemetry")]
@@ -660,15 +743,33 @@ impl TelemetryClient {
     }
 
     /// Submits a locally PII-scrubbed subtitle correction batch to `POST /v1/telemetry/text-diffs`.
+    ///
+    /// A batch holding more than [`MAX_CORRECTIONS_PER_BATCH`] corrections is rejected whole by the
+    /// server, so pass one through [`split_text_diff_batch`] first when the source is an unbounded
+    /// offline queue.
     pub async fn submit_text_diff_batch(
         &self,
         batch: &TextDiffTelemetryBatch,
     ) -> DomainResult<()> {
+        self.submit_text_diff_batch_receipt(batch).await.map(|_| ())
+    }
+
+    /// [`Self::submit_text_diff_batch`], keeping the server's [`TelemetryIngestReceipt`].
+    ///
+    /// Returns `Ok(None)` when the endpoint accepted the batch without reporting a count, and for an
+    /// empty batch that was never sent. A caller draining an offline queue reads this as "the server
+    /// stored [`TelemetryIngestReceipt::accepted_of`] of these rows": delete exactly that many, keep
+    /// the rest, and treat `None` as accepted-but-unquantified rather than as zero.
+    pub async fn submit_text_diff_batch_receipt(
+        &self,
+        batch: &TextDiffTelemetryBatch,
+    ) -> DomainResult<Option<TelemetryIngestReceipt>> {
         if batch.corrections.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let body = serde_json::to_vec(batch)
-            .map_err(|e| DomainError::Inference(format!("failed serializing telemetry batch: {e}")))?;
+        let body = serde_json::to_vec(batch).map_err(|e| {
+            DomainError::Inference(format!("failed serializing telemetry batch: {e}"))
+        })?;
         let url = self.endpoint.endpoint("/v1/telemetry/text-diffs");
         let resp = with_optional_auth(
             self.client
@@ -681,10 +782,7 @@ impl TelemetryClient {
         .await
         .map_err(|e| DomainError::Inference(format!("telemetry submit request failed: {e}")))?;
 
-        if !resp.status().is_success() {
-            return Err(rejection_error("telemetry submit", &url, resp).await);
-        }
-        Ok(())
+        ingest_receipt(resp, "telemetry submit", &url).await
     }
 
     /// Submits a locally PII-scrubbed manual label-correction batch to
@@ -693,8 +791,19 @@ impl TelemetryClient {
         &self,
         batch: &LabelCorrectionTelemetryBatch,
     ) -> DomainResult<()> {
+        self.submit_label_correction_batch_receipt(batch)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::submit_label_correction_batch`], keeping the server's [`TelemetryIngestReceipt`]
+    /// under the same `None`-means-unquantified rule.
+    pub async fn submit_label_correction_batch_receipt(
+        &self,
+        batch: &LabelCorrectionTelemetryBatch,
+    ) -> DomainResult<Option<TelemetryIngestReceipt>> {
         if batch.corrections.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let body = serde_json::to_vec(batch).map_err(|e| {
             DomainError::Inference(format!("failed serializing label correction batch: {e}"))
@@ -713,10 +822,7 @@ impl TelemetryClient {
             DomainError::Inference(format!("label correction telemetry submit failed: {e}"))
         })?;
 
-        if !resp.status().is_success() {
-            return Err(rejection_error("label correction submit", &url, resp).await);
-        }
-        Ok(())
+        ingest_receipt(resp, "label correction submit", &url).await
     }
 
     /// Uploads a user-confirmed visual false-positive ("hard negative") crop (`<= 256x256px`)
@@ -2896,6 +3002,10 @@ mod tests {
     /// `tinycut-cloud/control-plane/tests/v1_wire_parity.rs`. If either side changes the shape,
     /// one of the two suites fails.
     const GOLDEN_UNAVAILABLE: &str = r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
+    /// The control plane's golden refusal for a batch over the published corrections-per-batch
+    /// bound: the whole batch is rejected, with that bound named in `details.limit`.
+    #[cfg(feature = "telemetry")]
+    const GOLDEN_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed","message":"batch holds 501 corrections, limit is 500","details":{"reason":"batch_too_large","count":501,"limit":500}}}"#;
     const GOLDEN_VALIDATION: &str = r#"{"error":{"code":"validation_failed","message":"locale must be a BCP-47 tag","details":{"field":"locale"}}}"#;
     const GOLDEN_OVERSIZED: &str = r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 26214400 byte limit","details":{"limit_bytes":26214400}}}"#;
 
@@ -3178,6 +3288,239 @@ mod tests {
             shown.len() < 1024,
             "error text must stay a summary, got {} chars",
             shown.len()
+        );
+        server.await.unwrap();
+    }
+
+    // --- The published telemetry batch bound and ingest receipt -----------------------------
+    //
+    // Both halves of the flywheel's ingress contract: how big a batch may be, and how many rows the
+    // server actually kept. The golden bytes below are the ones `tinycut-cloud/control-plane` renders,
+    // and they are transcribed into `tinycut-core-domain`'s `protocol.rs` tests as well — re-shaping
+    // either side without the other fails a suite on both.
+
+    #[cfg(feature = "telemetry")]
+    fn diff_at(index: usize) -> EditDiff {
+        EditDiff {
+            raw_asr: format!("raw {index}"),
+            llm_draft: None,
+            user_final: format!("final {index}"),
+            edit_type: EditType::WordFix,
+            audio_clip_ref: None,
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    fn text_diff_batch(corrections: usize) -> TextDiffTelemetryBatch {
+        let project = sample_project(false);
+        build_scrubbed_text_diff_batch(
+            true,
+            &project,
+            "anon-batch",
+            "0.1.0",
+            "whisper-base-q5_1",
+            Some("qwen-2.5".into()),
+            &(0..corrections).map(diff_at).collect::<Vec<_>>(),
+        )
+        .expect("an opted-in project with corrections builds a batch")
+    }
+
+    #[cfg(feature = "telemetry")]
+    fn label_batch(corrections: usize) -> LabelCorrectionTelemetryBatch {
+        use tinycut_core_domain::{CorrectionKind, FeatureArea};
+
+        let project = sample_project(false);
+        let feedback = (0..corrections)
+            .map(|index| LabelCorrectionFeedback {
+                id: Uuid::new_v4(),
+                feature: FeatureArea::Subtitles,
+                correction: CorrectionKind::MissingLabel,
+                machine_label: None,
+                user_label: Some(format!("biển số {index}")),
+                machine_text: None,
+                user_text: None,
+                machine_bbox: None,
+                user_bbox: None,
+                machine_start_ms: None,
+                machine_end_ms: None,
+                user_start_ms: None,
+                user_end_ms: None,
+                model_version: None,
+                machine_confidence: None,
+                locale: "vi-VN".into(),
+                content_domain: None,
+                created_at_unix: 1_700_000_000,
+            })
+            .collect::<Vec<_>>();
+        build_scrubbed_label_correction_batch(true, &project, "anon-batch", "0.1.0", &feedback)
+            .expect("an opted-in project with corrections builds a label batch")
+    }
+
+    /// Serves one canned response to the first request, so the receipt decoder can be driven over a
+    /// real socket rather than a mocked type.
+    #[cfg(feature = "telemetry")]
+    async fn serve_one_response(
+        status_line: &'static str,
+        body: String,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_method, _path, _headers, _body) = read_http_request(&mut sock).await;
+            let head = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(body.as_bytes()).await.unwrap();
+        });
+        (addr, server)
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn a_queue_larger_than_the_bound_splits_into_wire_sized_batches() {
+        // 1,201 queued rows is the shape the offline queue actually reaches: past the 1,000-row cap
+        // and far past the server's bound. Sent as one request it would be refused whole, every
+        // cycle, so it has to leave as 500 + 500 + 201.
+        let batch = text_diff_batch(1_201);
+        let chunks = split_text_diff_batch(&batch);
+        let sizes: Vec<usize> = chunks.iter().map(|c| c.corrections.len()).collect();
+        assert_eq!(sizes, vec![500, 500, 201]);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.corrections.len() <= MAX_CORRECTIONS_PER_BATCH),
+            "no piece may exceed the published bound"
+        );
+
+        // Order and attribution survive the split, so a server may store the pieces back-to-back.
+        let rejoined: Vec<EditDiff> = chunks.iter().flat_map(|c| c.corrections.clone()).collect();
+        assert_eq!(rejoined, batch.corrections);
+        for chunk in &chunks {
+            assert_eq!(chunk.anonymous_client_id, batch.anonymous_client_id);
+            assert_eq!(chunk.app_version, batch.app_version);
+            assert_eq!(chunk.asr_model_version, batch.asr_model_version);
+            assert_eq!(chunk.llm_model_version, batch.llm_model_version);
+            assert_eq!(chunk.locale, batch.locale);
+            assert_eq!(chunk.content_domain, batch.content_domain);
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn splitting_never_produces_a_batch_the_endpoint_would_reject() {
+        // Exactly at the bound is one legal batch; one row over is two; empty is *nothing*, because
+        // the endpoint refuses an empty batch rather than accepting it.
+        assert_eq!(split_text_diff_batch(&text_diff_batch(1)).len(), 1);
+        assert_eq!(split_text_diff_batch(&text_diff_batch(500)).len(), 1);
+        assert_eq!(split_text_diff_batch(&text_diff_batch(501)).len(), 2);
+        assert_eq!(split_text_diff_batch(&text_diff_batch(1_000)).len(), 2);
+
+        let mut empty = text_diff_batch(1);
+        empty.corrections.clear();
+        assert!(split_text_diff_batch(&empty).is_empty());
+
+        // The label-correction endpoint carries the same bound over the same DTO shape.
+        let labels = label_batch(1_001);
+        let chunks = split_label_correction_batch(&labels);
+        assert_eq!(
+            chunks.iter().map(|c| c.corrections.len()).collect::<Vec<_>>(),
+            vec![500, 500, 1]
+        );
+        assert_eq!(
+            chunks.iter().flat_map(|c| c.corrections.clone()).count(),
+            labels.corrections.len()
+        );
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn a_partial_receipt_says_how_many_rows_may_leave_the_queue() {
+        // The control plane answers `202 {"accepted": n}`. n < sent is the case the old client could
+        // not see at all: it deleted the whole batch and the shortfall was silent.
+        let (addr, server) =
+            serve_one_response("HTTP/1.1 202 Accepted", r#"{"accepted":2}"#.to_string()).await;
+        let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
+
+        let receipt = client
+            .submit_text_diff_batch_receipt(&text_diff_batch(5))
+            .await
+            .expect("an accepted batch is not a failure");
+        let receipt = receipt.expect("a 202 receipt body decodes");
+        assert_eq!(receipt.accepted, 2);
+        assert!(!receipt.covers(5));
+        // Exactly the rows that may be deleted: two of five, never all five.
+        assert_eq!(receipt.accepted_of(5), 2);
+
+        // The count-ignoring wrapper still reports plain success, so existing callers are untouched.
+        let (wrapped_addr, wrapped_server) =
+            serve_one_response("HTTP/1.1 202 Accepted", r#"{"accepted":1}"#.to_string()).await;
+        let client =
+            TelemetryClient::new(ApiEndpointConfig::new(format!("http://{wrapped_addr}"), None));
+        client
+            .submit_text_diff_batch(&text_diff_batch(1))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        wrapped_server.await.unwrap();
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn a_backend_that_reports_no_count_is_not_read_as_zero() {
+        // A self-hosted backend that answers a bare `202` (or an empty body, or a proxy's own JSON)
+        // must come back as `None` — "accepted, unquantified" — and never as `accepted: 0`, which
+        // would tell a queue drain that nothing was stored.
+        for body in ["", "not json", r#"{"detail":"ok"}"#, r#"[]"#] {
+            let (addr, server) =
+                serve_one_response("HTTP/1.1 204 No Content", body.to_string()).await;
+            let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
+            let receipt = client
+                .submit_text_diff_batch_receipt(&text_diff_batch(1))
+                .await
+                .expect("a success status is not a failure");
+            assert!(receipt.is_none(), "body {body:?} must not masquerade as a receipt");
+            server.await.unwrap();
+        }
+
+        // An absent `accepted` key is the one shape that *is* a receipt, and it reads conservatively.
+        let (addr, server) = serve_one_response("HTTP/1.1 202 Accepted", "{}".to_string()).await;
+        let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
+        let receipt = client
+            .submit_text_diff_batch_receipt(&text_diff_batch(3))
+            .await
+            .unwrap()
+            .expect("`{}` is a receipt with an unknown count");
+        assert_eq!(receipt.accepted, 0);
+        assert_eq!(receipt.accepted_of(3), 0);
+        server.await.unwrap();
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn an_over_limit_batch_reads_as_a_size_problem_not_a_mystery() {
+        use tinycut_core_domain::ERROR_CODE_VALIDATION_FAILED;
+
+        // The server's golden refusal for a 501-correction batch. The client cannot retry it and
+        // must not: the message has to say *why*, so the fix is visible as "send less per request".
+        let (addr, server) = serve_one_rejection(
+            "HTTP/1.1 400 Bad Request",
+            "application/json",
+            GOLDEN_BATCH_TOO_LARGE,
+        )
+        .await;
+        let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
+        let err = client.submit_text_diff_batch(&text_diff_batch(501)).await.unwrap_err();
+        let shown = err.to_string();
+        assert!(shown.contains("limit is 500"), "{shown}");
+        assert!(
+            shown.contains(ERROR_CODE_VALIDATION_FAILED),
+            "the stable code must be quoted: {shown}"
         );
         server.await.unwrap();
     }

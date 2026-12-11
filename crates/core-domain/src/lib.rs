@@ -15,7 +15,8 @@ pub use protocol::{
     ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID, ERROR_CODE_NOT_FOUND, ERROR_CODE_PAYLOAD_TOO_LARGE,
     ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_UNAUTHORIZED, ERROR_CODE_UNSUPPORTED_MEDIA_TYPE,
     ERROR_CODE_VALIDATION_FAILED, JobProgressEvent, LabelCorrectionTelemetryBatch,
-    ModelManifestResponse, PROTOCOL_VERSION, TelemetryErasureResponse, TextDiffTelemetryBatch,
+    MAX_CORRECTIONS_PER_BATCH, ModelManifestResponse, PROTOCOL_VERSION, TELEMETRY_DETAIL_BATCH_TOO_LARGE,
+    TelemetryErasureResponse, TelemetryIngestReceipt, TextDiffTelemetryBatch,
     VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
 };
 
