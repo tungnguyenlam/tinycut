@@ -108,14 +108,23 @@
   --r-lg:   14px;
   --r-full: 999px;
 
-  --t-xs: 11px;
-  --t-sm: 12px;
-  --t-md: 13px;
-  --t-lg: 15px;
+  /* Interface Text Size (accessibility: Settings → General & Workspace)
+     `--ui-text-scale` is the only knob: JS writes it onto <html>, every type
+     token below is derived from it, and control heights follow at half rate
+     (`--ui-chrome-scale`) so an enlarged label still clears its button without
+     rescaling spacing, rail widths, or timeline geometry. Both default to the
+     neutral 1, so the stylesheet alone renders exactly the shipped design. */
+  --ui-text-scale: 1;
+  --ui-chrome-scale: 1;
 
-  --h-sm: 22px;
-  --h-md: 28px;
-  --h-lg: 32px;
+  --t-xs: calc(11px * var(--ui-text-scale));
+  --t-sm: calc(12px * var(--ui-text-scale));
+  --t-md: calc(13px * var(--ui-text-scale));
+  --t-lg: calc(15px * var(--ui-text-scale));
+
+  --h-sm: calc(22px * var(--ui-chrome-scale));
+  --h-md: calc(28px * var(--ui-chrome-scale));
+  --h-lg: calc(32px * var(--ui-chrome-scale));
 
   --font-ui:   -apple-system, BlinkMacSystemFont, "Inter", "Be Vietnam Pro", system-ui, sans-serif;
   --font-sub:  "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
@@ -671,7 +680,7 @@ textarea:focus-visible {
   background: var(--bg-sunken);
   border: 1px solid var(--stroke);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   color: var(--fg-2);
   white-space: nowrap;
   flex-shrink: 0;
@@ -717,6 +726,19 @@ textarea:focus-visible {
   color: var(--fg-1);
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+/* Four-step interface text-size control: wide enough for "Extra Large" at the
+   largest step without the buttons ever clipping, and never wider than the
+   settings column. */
+.tc-seg--text-scale {
+  width: 340px;
+  max-width: 100%;
+}
+
+.tc-seg--text-scale .tc-seg__btn {
+  padding: 0 6px;
+  white-space: nowrap;
 }
 
 /* Tactile macOS Switch */
@@ -895,7 +917,7 @@ textarea:focus-visible {
   background: var(--bg-raised);
   border: 1px solid var(--stroke);
   color: var(--fg-2);
-  font-size: 9px;
+  font-size: calc(9px * var(--ui-text-scale));
   font-weight: 600;
   display: grid;
   place-items: center;
@@ -1062,7 +1084,7 @@ textarea:focus-visible {
 }
 
 .tc-demo-subject__cap {
-  font-size: 9px;
+  font-size: calc(9px * var(--ui-text-scale));
   font-weight: 600;
   color: rgba(255, 255, 255, 0.8);
   margin-top: auto;
@@ -1071,7 +1093,7 @@ textarea:focus-visible {
 
 .tc-demo-subject__sub {
   color: rgba(148, 163, 184, 0.9);
-  font-size: 9px;
+  font-size: calc(9px * var(--ui-text-scale));
 }
 
 /* Hover-Revealed Minimal Stage HUD */
@@ -1206,7 +1228,7 @@ textarea:focus-visible {
   height: 16px;
   padding: 0 5px;
   border-radius: 2px 2px 0 0;
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   font-weight: 600;
   line-height: 16px;
   white-space: nowrap;
@@ -1257,7 +1279,7 @@ textarea:focus-visible {
 }
 
 .tc-rbox__pill-conf {
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   color: var(--stage-fg-2);
   padding: 0 5px;
 }
@@ -1680,7 +1702,7 @@ textarea:focus-visible {
    recommended ~17 chars/sec so it is too fast to read comfortably. */
 .tc-cps-badge {
   flex-shrink: 0;
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   line-height: 1;
   padding: 3px 6px;
   border-radius: var(--r-full);
@@ -1694,7 +1716,7 @@ textarea:focus-visible {
    `--danger` marks a truncated / bit-rotted cache that must be re-downloaded. */
 .tc-integrity-chip {
   flex-shrink: 0;
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   line-height: 1;
   padding: 3px 6px;
   border-radius: var(--r-full);
@@ -2108,7 +2130,7 @@ textarea:focus-visible {
 }
 
 .tc-tl-header-sub {
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   line-height: 1.2;
   color: var(--fg-3);
   padding-left: 19px;
@@ -2167,7 +2189,7 @@ textarea:focus-visible {
   bottom: 0;
   border-left: 1px solid var(--stroke);
   padding-left: 4px;
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   line-height: 22px;
   color: var(--fg-3);
   pointer-events: none;
@@ -2363,7 +2385,7 @@ textarea:focus-visible {
   border-radius: var(--r-xs);
   padding: 0 5px;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: calc(10.5px * var(--ui-text-scale));
   font-weight: 500;
   color: var(--fg-1);
   display: flex;
@@ -2480,7 +2502,7 @@ textarea:focus-visible {
 .tc-tl-cluster__badge {
   position: relative;
   z-index: 2;
-  font-size: 9.5px;
+  font-size: calc(9.5px * var(--ui-text-scale));
   font-weight: 700;
   padding: 0 4px;
   height: 15px;
@@ -2494,7 +2516,7 @@ textarea:focus-visible {
 .tc-tl-cluster__mini {
   position: relative;
   z-index: 2;
-  font-size: 9.5px;
+  font-size: calc(9.5px * var(--ui-text-scale));
   font-weight: 700;
   color: var(--fg-1);
 }
@@ -2502,7 +2524,7 @@ textarea:focus-visible {
 .tc-tl-cluster__ids {
   position: relative;
   z-index: 2;
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   color: var(--fg-2);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3140,7 +3162,7 @@ textarea:focus-visible {
 }
 
 .tc-timing-field__label {
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   font-weight: 500;
   color: var(--fg-3);
   padding-left: 2px;
@@ -3255,7 +3277,7 @@ textarea:focus-visible {
   height: 20px;
   padding: 0 8px;
   border-radius: var(--r-full);
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   font-weight: 500;
   color: var(--fg-2);
   background: var(--bg-raised);
@@ -3287,7 +3309,7 @@ textarea:focus-visible {
   height: 16px;
   padding: 0 5px;
   border-radius: var(--r-xs);
-  font-size: 9px;
+  font-size: calc(9px * var(--ui-text-scale));
   font-weight: 600;
   letter-spacing: 0.02em;
   text-transform: uppercase;
@@ -3364,7 +3386,7 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   color: var(--fg-2);
 }
 
@@ -3425,7 +3447,7 @@ textarea:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-text-scale));
   color: var(--fg-2);
 }
 
@@ -3545,7 +3567,7 @@ textarea:focus-visible {
 
 .tc-settings-head__title {
   margin: 0;
-  font-size: 16px;
+  font-size: calc(16px * var(--ui-text-scale));
   font-weight: 600;
   color: var(--fg-1);
 }

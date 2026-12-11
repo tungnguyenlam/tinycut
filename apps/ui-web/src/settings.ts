@@ -95,6 +95,132 @@ export const LOCALE_OPTIONS: { code: string; label: string }[] = [
   { code: "de-DE", label: "de-DE · German" },
 ];
 
+// ============================================================================
+// Interface Text Size (accessibility: Settings → General & Workspace)
+// ============================================================================
+
+/**
+ * The interface text-size steps Studio offers. Every step is a multiplier on the
+ * typography tokens (`--t-*`) in `studio.css`, so a user who needs larger UI
+ * text gets it everywhere at once instead of per-screen.
+ */
+export type UiTextScaleId = "compact" | "default" | "large" | "x-large";
+
+export interface UiTextScaleStep {
+  id: UiTextScaleId;
+  /** Label on the settings segmented control. */
+  label: string;
+  /** Multiplier applied to every typography token. */
+  multiplier: number;
+  /** Percentage rendered beside the label, e.g. `115%`. */
+  percent: string;
+}
+
+/** Ordered small → large. The single `multiplier: 1` row is the shipped default. */
+export const UI_TEXT_SCALE_STEPS: UiTextScaleStep[] = [
+  { id: "compact", label: "Compact", multiplier: 0.9, percent: "90%" },
+  { id: "default", label: "Default", multiplier: 1, percent: "100%" },
+  { id: "large", label: "Large", multiplier: 1.15, percent: "115%" },
+  { id: "x-large", label: "Extra Large", multiplier: 1.3, percent: "130%" },
+];
+
+/** Step applied when a stored settings blob is missing or holds an unknown id. */
+export const DEFAULT_UI_TEXT_SCALE: UiTextScaleId = "default";
+
+/** Type guard for a stored / deserialized text-size id. */
+export function isUiTextScaleId(value: unknown): value is UiTextScaleId {
+  return UI_TEXT_SCALE_STEPS.some((step) => step.id === value);
+}
+
+/**
+ * Coerces anything a persisted settings blob, a Tauri `serde_json` value, or a
+ * hand-edited localStorage entry may hold into a real step. Unknown input falls
+ * back to the default rather than poisoning every font size with `NaN`.
+ */
+export function normalizeUiTextScale(value: unknown): UiTextScaleId {
+  return isUiTextScaleId(value) ? value : DEFAULT_UI_TEXT_SCALE;
+}
+
+/** The full step record for an id, tolerating an unknown id. */
+export function uiTextScaleStep(id: unknown): UiTextScaleStep {
+  const safe = normalizeUiTextScale(id);
+  return (
+    UI_TEXT_SCALE_STEPS.find((step) => step.id === safe) ?? UI_TEXT_SCALE_STEPS[1]
+  );
+}
+
+/** Multiplier written to `--ui-text-scale` for an id. Always finite and > 0. */
+export function uiTextScaleMultiplier(id: unknown): number {
+  const m = uiTextScaleStep(id).multiplier;
+  return Number.isFinite(m) && m > 0 ? m : 1;
+}
+
+/** Percentage label for an id, e.g. `115%`. */
+export function uiTextScalePercent(id: unknown): string {
+  return uiTextScaleStep(id).percent;
+}
+
+/**
+ * Moves one step along the ordered list, clamped at both ends: `Extra Large`
+ * has nowhere larger to go and `Compact` is already the densest step, so the
+ * control never wraps around and never leaves the user with no way back.
+ */
+export function stepUiTextScale(id: unknown, dir: 1 | -1): UiTextScaleId {
+  const current = normalizeUiTextScale(id);
+  const at = UI_TEXT_SCALE_STEPS.findIndex((step) => step.id === current);
+  const next = Math.min(
+    UI_TEXT_SCALE_STEPS.length - 1,
+    Math.max(0, (at < 0 ? 1 : at) + (dir > 0 ? 1 : -1))
+  );
+  return UI_TEXT_SCALE_STEPS[next].id;
+}
+
+/**
+ * How much control *heights* grow for a given text multiplier. Heights follow
+ * the type at half strength (`0.5 + 0.5 × m`) so a 130% label still clears its
+ * button, while spacing, rail widths and timeline geometry stay put — scaling
+ * the whole NLE layout would push panels off a laptop screen.
+ */
+export function uiChromeScaleFactor(textMultiplier: number): number {
+  const m = Number.isFinite(textMultiplier) && textMultiplier > 0 ? textMultiplier : 1;
+  const factor = 0.5 + 0.5 * m;
+  return Number.isFinite(factor) && factor > 0 ? factor : 1;
+}
+
+/** Chrome-scale factor for a text-size id (what the stylesheet receives). */
+export function uiChromeScaleFor(id: unknown): number {
+  return uiChromeScaleFactor(uiTextScaleMultiplier(id));
+}
+
+export interface UiTextScaleChange {
+  id: UiTextScaleId;
+  label: string;
+  percent: string;
+  /** True when the step was already at the edge of the list. */
+  unchanged: boolean;
+}
+
+/**
+ * Steps the interface text size one notch and reports what it landed on, so a
+ * toast can name the new size instead of just saying "done". Already at an edge
+ * (Compact is densest, Extra Large is largest) it reports `unchanged` and leaves
+ * the size alone rather than wrapping back around.
+ */
+export function stepUiTextScaleWithReport(
+  id: unknown,
+  dir: 1 | -1
+): UiTextScaleChange {
+  const current = normalizeUiTextScale(id);
+  const next = stepUiTextScale(current, dir);
+  const step = uiTextScaleStep(next);
+  return {
+    id: next,
+    label: step.label,
+    percent: step.percent,
+    unchanged: next === current,
+  };
+}
+
 export interface StudioSettings {
   // General & Workspace
   autoSaveWorkspace: boolean;
@@ -102,6 +228,8 @@ export interface StudioSettings {
   enableSingleKeyShortcuts: boolean;
   enableToastNotifications: boolean;
   showStatusBar: boolean;
+  /** Interface text size (accessibility). Multiplies every typography token. */
+  uiTextScale: UiTextScaleId;
   /** Reopen the project you were last editing on launch instead of the demo. */
   restoreLastSession: boolean;
   /**
@@ -270,6 +398,7 @@ export function createDefaultStudioSettings(): StudioSettings {
     enableSingleKeyShortcuts: true,
     enableToastNotifications: true,
     showStatusBar: true,
+    uiTextScale: DEFAULT_UI_TEXT_SCALE,
     restoreLastSession: true,
     lastProjectId: null,
 
@@ -447,6 +576,9 @@ export function normalizeStudioSettings(raw: unknown): StudioSettings {
     enableSingleKeyShortcuts: asBool(obj.enableSingleKeyShortcuts, d.enableSingleKeyShortcuts),
     enableToastNotifications: asBool(obj.enableToastNotifications, d.enableToastNotifications),
     showStatusBar: asBool(obj.showStatusBar, d.showStatusBar),
+    // A missing, renamed, or hand-edited id must not blank the UI: fall back
+    // to the shipped default instead of writing `NaN` into every font size.
+    uiTextScale: normalizeUiTextScale(obj.uiTextScale),
     restoreLastSession: asBool(obj.restoreLastSession, d.restoreLastSession),
     lastProjectId: asProjectPointer(obj.lastProjectId),
 

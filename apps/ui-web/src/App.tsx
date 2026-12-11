@@ -319,6 +319,14 @@ const StudioWorkspace: Component = () => {
           state.toggleTheme();
           return;
         }
+        if (evt.altKey && (key === "ArrowUp" || key === "ArrowDown")) {
+          // Interface text size (⌘⌥↑ / ⌘⌥↓). Arrow keys are used deliberately:
+          // Option+= types a symbol on macOS, so `⌘⌥+` is not layout-safe, while
+          // arrows are. Kept off the bare-arrow prev/next-cue gesture.
+          evt.preventDefault();
+          state.stepInterfaceTextSize(key === "ArrowUp" ? 1 : -1);
+          return;
+        }
         if (key === "=" || key === "+") {
           evt.preventDefault();
           state.setTimelineZoom(Math.min(240, state.timelineZoom() + 20));

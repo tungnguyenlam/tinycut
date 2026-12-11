@@ -73,7 +73,11 @@ export function convertFileSrc(path: string): string | null {
 import {
   createDefaultStudioSettings,
   normalizeStudioSettings,
+  normalizeUiTextScale,
+  uiChromeScaleFor,
+  uiTextScaleMultiplier,
   type StudioSettings,
+  type UiTextScaleId,
 } from "./settings";
 
 const THEME_STORAGE_KEY = "tinycut-theme";
@@ -143,6 +147,33 @@ export function applyThemeToDocument(isLight: boolean, persist: boolean): void {
       // Ignore storage errors
     }
   }
+}
+
+// ============================================================================
+// Interface Text Size (accessibility)
+// ============================================================================
+
+/**
+ * Writes the interface text size onto `<html>` as two custom properties:
+ *
+ * - `--ui-text-scale` multiplies every typography token in `studio.css`.
+ * - `--ui-chrome-scale` grows control heights at half that rate, so an enlarged
+ *   label still clears its button without reflowing the whole NLE layout.
+ *
+ * `data-ui-text-scale` is kept in sync for CSS hooks and for tests that assert
+ * the stylesheet's default token really is the neutral `1`. Calling this twice
+ * with the same id is a no-op on the DOM.
+ */
+export function applyUiTextScaleToDocument(scale: UiTextScaleId): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (!root?.style) return;
+  // Normalized first so the attribute can never name a step the stylesheet has
+  // no rule for, even if a caller hands through a stale stored id.
+  const safe = normalizeUiTextScale(scale);
+  root.style.setProperty("--ui-text-scale", String(uiTextScaleMultiplier(safe)));
+  root.style.setProperty("--ui-chrome-scale", String(uiChromeScaleFor(safe)));
+  root.setAttribute("data-ui-text-scale", safe);
 }
 
 export async function copyToClipboard(text: string): Promise<void> {

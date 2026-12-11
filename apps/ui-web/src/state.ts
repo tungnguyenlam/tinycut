@@ -1,4 +1,4 @@
-import { createContext, createSignal, useContext } from "solid-js";
+import { createEffect, createContext, createSignal, useContext } from "solid-js";
 import type {
   AudioRedactMode,
   AudioRedactRange,
@@ -68,6 +68,7 @@ import {
 } from "./domainExt";
 import {
   applyThemeToDocument,
+  applyUiTextScaleToDocument,
   commands,
   copyToClipboard,
   detectInitialIsLight,
@@ -84,11 +85,13 @@ import {
   getExportFormatInfo,
   normalizeStudioSettings,
   spokenPiiOptionsFromSettings,
+  stepUiTextScaleWithReport,
   type ExportFormat,
   type ExportFormatInfo,
   type StudioSettings,
   type StudioTheme,
   type SubtitleStyleSettings,
+  type UiTextScaleChange,
 } from "./settings";
 
 export {
@@ -258,6 +261,17 @@ export function createStudioState() {
 
   // Persisted Comprehensive Studio Settings
   const [settings, setSettings] = createSignal<StudioSettings>(initialSettings);
+
+  // Interface text size. Applied synchronously here so a restored "Large"
+  // workspace never flashes default-sized type on the first paint, and again
+  // from an effect so changing the setting in the sheet previews live instead
+  // of only taking effect after a restart. Every settings writer (updateSettings,
+  // resetAllSettings, refreshStudioSettings, setLastProjectId) flows through the
+  // same signal, so none of them can leave the document out of sync.
+  applyUiTextScaleToDocument(initialSettings.uiTextScale);
+  createEffect(() => {
+    applyUiTextScaleToDocument(settings().uiTextScale);
+  });
 
   // Active Project & Media
   const [project, setProject] = createSignal<Project>({
@@ -1814,6 +1828,29 @@ export function createStudioState() {
   }
 
   /**
+   * Steps the interface text size one notch (⌘⌥↑ / ⌘⌥↓) and reports the new
+   * size back, so a user who never opens Settings can still enlarge the whole UI
+   * for readability. Persisted like every other setting, and clamped at both ends
+   * instead of wrapping around.
+   */
+  function stepInterfaceTextSize(dir: 1 | -1): UiTextScaleChange {
+    const before = settings().uiTextScale;
+    const change = stepUiTextScaleWithReport(before, dir);
+    if (change.unchanged) {
+      notify(
+        "info",
+        dir > 0
+          ? "Interface text is already at its largest step (Extra Large)"
+          : "Interface text is already at its smallest step (Compact)"
+      );
+      return change;
+    }
+    updateSettings({ uiTextScale: change.id });
+    notify("info", `Interface text size: ${change.label} (${change.percent})`);
+    return change;
+  }
+
+  /**
    * Closes every sheet, palette, and menu overlay. Returns whether at least
    * one was open, so the global Escape handler can tell an overlay-absorbed
    * Esc from one that should fall through to the next dismiss step (the
@@ -2490,6 +2527,7 @@ export function createStudioState() {
     setSegmentPreviewEndMs,
     playSelectedSegment,
     toggleTheme,
+    stepInterfaceTextSize,
     toggleFaceWhitelist,
     removeWhitelistedFace,
     closeOverlays,

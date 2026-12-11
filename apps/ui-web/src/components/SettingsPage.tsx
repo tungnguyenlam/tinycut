@@ -17,6 +17,8 @@ import { commands, isTauriRuntime } from "../bridge";
 import {
   EXPORT_FORMATS,
   LOCALE_OPTIONS,
+  UI_TEXT_SCALE_STEPS,
+  uiTextScalePercent,
   type ExportFormat,
   type StageHudMode,
 } from "../settings";
@@ -449,7 +451,7 @@ export const SettingsPage: Component = () => {
 
   const visibleCategoryIds = createMemo(() => {
     const out: Exclude<SettingsCategoryId, "all">[] = [];
-    if (showSection("general", "theme dark light autosave auto save shortcuts toast status bar"))
+    if (showSection("general", "theme dark light autosave auto save shortcuts toast status bar text size font accessibility readability zoom"))
       out.push("general");
     if (
       showSection(
@@ -684,6 +686,45 @@ export const SettingsPage: Component = () => {
                         >
                           Light
                         </button>
+                      </div>
+                    </div>
+                  </Show>
+
+                  <Show
+                    when={matchesQuery(
+                      "Interface text size Larger Smaller accessibility readability",
+                      "Scale every label and control in the Studio UI for readability",
+                      "font size zoom text scale ui dpi large print readability accessibility"
+                    )}
+                  >
+                    <div class="tc-form-row">
+                      <div class="tc-settings-row__info">
+                        <div class="tc-form-row__label">Interface text size</div>
+                        <div class="tc-form-row__sub">
+                          Enlarge every label and control in Studio for readability — applies
+                          immediately and stays after a restart (⌘⌥↑ / ⌘⌥↓). Now{" "}
+                          {uiTextScalePercent(s().uiTextScale)}.
+                        </div>
+                      </div>
+                      {/* Maps the shared step table, so adding a step to
+                          `UI_TEXT_SCALE_STEPS` can never leave an option
+                          unreachable here. */}
+                      <div class="tc-seg tc-seg--text-scale" role="group" aria-label="Interface text size">
+                        {UI_TEXT_SCALE_STEPS.map((step) => (
+                          <button
+                            class={
+                              s().uiTextScale === step.id
+                                ? "tc-seg__btn tc-seg__btn--active"
+                                : "tc-seg__btn"
+                            }
+                            aria-pressed={s().uiTextScale === step.id}
+                            title={`${step.label} — ${step.percent}`}
+                            aria-label={`${step.label} — ${step.percent}`}
+                            onClick={() => state.updateSettings({ uiTextScale: step.id })}
+                          >
+                            {step.label}
+                          </button>
+                        ))}
                       </div>
                     </div>
                   </Show>

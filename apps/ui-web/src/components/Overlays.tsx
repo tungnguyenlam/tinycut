@@ -181,6 +181,7 @@ const SHORTCUTS: [string, string][] = [
   ["Reset Timeline Zoom to Default", "⌘0"],
   ["Fit Timeline to View", "0"],
   ["Switch Light / Dark", "⌘⇧L"],
+  ["Larger / Smaller Interface Text", "⌘⌥↑ / ⌘⌥↓"],
   ["Save workspace to SQLite", "Ctrl/⌘+S"],
   ["Export", "⌘E"],
   ["Open Media Library", "⌘O"],

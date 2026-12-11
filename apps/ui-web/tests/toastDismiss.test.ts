@@ -170,7 +170,9 @@ if (HOOKS_AVAILABLE) {
     };
   }
   if (!globals.document) {
-    globals.document = { documentElement: { setAttribute: () => {} } };
+    globals.document = {
+      documentElement: { setAttribute: () => {}, style: { setProperty: () => {} } },
+    };
   }
   studioModule = (await import("../src/state.ts")) as unknown as typeof studioModule;
 }
