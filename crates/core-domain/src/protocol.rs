@@ -60,6 +60,54 @@ pub struct VisionHardNegativeUploadResponse {
     pub expires_in_secs: u64,
 }
 
+/// Receipt for `DELETE /v1/telemetry/me`: what a server actually erased for one
+/// `anonymous_client_id`.
+///
+/// Right-to-Erasure is the one `/v1` call whose *result* the user is entitled to read, so the
+/// counts belong in the published contract rather than in a private response struct: a
+/// self-hosted backend gets a shape to implement, and the open client can tell "nothing was stored
+/// under that id" from "N records and M ephemeral objects are gone" instead of only knowing the
+/// call returned `200 OK`.
+///
+/// `erased` is deliberately **not** a failure signal. Erasure is idempotent by contract: an
+/// identity that was never stored still answers `200 OK` with `erased: false` rather than `404`,
+/// so a retry, a double-tap, or a second device erasing the same retired id is safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TelemetryErasureResponse {
+    /// `true` when this request removed something; `false` on an idempotent repeat.
+    pub erased: bool,
+    /// Telemetry rows deleted: text diffs, label corrections and vision hard negatives.
+    pub records_deleted: u64,
+    /// Ephemeral objects deleted alongside the rows — uploaded Cloud Boost proxies and staged
+    /// hard-negative crops.
+    ///
+    /// Optional so a backend that sends only the two originally documented fields still reads;
+    /// an absent key decodes as `0`.
+    #[serde(default)]
+    pub objects_purged: u64,
+}
+
+impl TelemetryErasureResponse {
+    /// Builds a receipt directly, for a backend rendering the shape by hand and for tests.
+    pub fn new(erased: bool, records_deleted: u64, objects_purged: u64) -> Self {
+        Self {
+            erased,
+            records_deleted,
+            objects_purged,
+        }
+    }
+
+    /// `true` when the request removed anything at all — rows or ephemeral objects.
+    ///
+    /// A server reports `erased: false` alongside zero counts for an unknown id, so this is the
+    /// predicate a client shows as "there was nothing to erase" rather than reading `erased`
+    /// alone, which says nothing about objects a stricter backend may have purged.
+    pub fn removed_anything(&self) -> bool {
+        self.erased || self.records_deleted > 0 || self.objects_purged > 0
+    }
+}
+
 /// Type of heavy inference job offloaded via Smart Proxy Offloading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -557,5 +605,109 @@ mod tests {
         .unwrap();
         assert_eq!(omitted.error, None);
         assert_eq!(omitted.status, CloudBoostJobState::Succeeded);
+    }
+
+    /// The bodies `tinycut-cloud`'s `DELETE /v1/telemetry/me` handler renders, transcribed as
+    /// golden fixtures. Each mirrors a passing assertion in the control-plane suite
+    /// (`v1_wire_parity.rs` erases two text-diff rows; `hard_firewall.rs` erases one staged hard
+    /// negative and purges its object), so re-shaping the server receipt without updating both
+    /// sides fails one of the two suites.
+    const GOLDEN_ERASURE_ROWS: &str = r#"{"erased":true,"records_deleted":2,"objects_purged":0}"#;
+    const GOLDEN_ERASURE_WITH_OBJECTS: &str =
+        r#"{"erased":true,"records_deleted":1,"objects_purged":1}"#;
+    const GOLDEN_ERASURE_NOTHING: &str = r#"{"erased":false,"records_deleted":0,"objects_purged":0}"#;
+    /// A backend implementing only the two fields `BASELINE.md` documented before this DTO was
+    /// published: no `objects_purged` key at all.
+    const GOLDEN_ERASURE_TWO_FIELD: &str = r#"{"erased":true,"records_deleted":2}"#;
+
+    #[test]
+    fn golden_erasure_receipts_deserialize_into_the_typed_body() {
+        let rows: TelemetryErasureResponse = serde_json::from_str(GOLDEN_ERASURE_ROWS).unwrap();
+        assert!(rows.erased);
+        assert_eq!(rows.records_deleted, 2);
+        assert_eq!(rows.objects_purged, 0);
+        assert!(rows.removed_anything());
+
+        let with_objects: TelemetryErasureResponse =
+            serde_json::from_str(GOLDEN_ERASURE_WITH_OBJECTS).unwrap();
+        assert_eq!(
+            (with_objects.records_deleted, with_objects.objects_purged),
+            (1, 1)
+        );
+
+        // The idempotent repeat: a retired id with nothing left behind.
+        let nothing: TelemetryErasureResponse =
+            serde_json::from_str(GOLDEN_ERASURE_NOTHING).unwrap();
+        assert!(!nothing.erased);
+        assert!(
+            !nothing.removed_anything(),
+            "an erasure that removed nothing must not read as a removal"
+        );
+    }
+
+    #[test]
+    fn objects_purged_is_optional_so_an_older_backend_still_reads() {
+        // `objects_purged` was published after the two-field shape was documented, so its absence
+        // is a supported read, not a malformed receipt.
+        let legacy: TelemetryErasureResponse =
+            serde_json::from_str(GOLDEN_ERASURE_TWO_FIELD).unwrap();
+        assert!(legacy.erased);
+        assert_eq!(legacy.records_deleted, 2);
+        assert_eq!(legacy.objects_purged, 0);
+        assert!(legacy.removed_anything());
+
+        // A newer backend adding context fields stays readable by a client that predates them.
+        let forward: TelemetryErasureResponse = serde_json::from_str(
+            r#"{"erased":true,"records_deleted":3,"objects_purged":1,"jobs_cancelled":2,"purged_through":"2026-12-12T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(forward.records_deleted, 3);
+        assert_eq!(forward.objects_purged, 1);
+    }
+
+    #[test]
+    fn golden_erasure_receipts_round_trip_through_json() {
+        for golden in [
+            GOLDEN_ERASURE_ROWS,
+            GOLDEN_ERASURE_WITH_OBJECTS,
+            GOLDEN_ERASURE_NOTHING,
+        ] {
+            let receipt: TelemetryErasureResponse =
+                serde_json::from_str(golden).expect("golden receipt must decode");
+            // Key order and whitespace may differ, but the decoded shape must survive a
+            // serialize/parse cycle untouched, or the two sides would drift on an upgrade.
+            let rendered = serde_json::to_string(&receipt).unwrap();
+            let again: TelemetryErasureResponse = serde_json::from_str(&rendered).unwrap();
+            assert_eq!(receipt, again, "round trip changed {golden}");
+        }
+    }
+
+    #[test]
+    fn the_erasure_receipt_is_always_written_in_full() {
+        // Unlike the error envelope's optional `details`, no key of this receipt is skipped when
+        // absent: the server's shape has always carried all three, and a client reading
+        // `objects_purged` must never meet a missing key it has to special-case.
+        let rendered = serde_json::to_value(TelemetryErasureResponse::new(false, 0, 0)).unwrap();
+        assert_eq!(
+            rendered,
+            json!({"erased":false,"records_deleted":0,"objects_purged":0})
+        );
+
+        let rendered = serde_json::to_value(TelemetryErasureResponse::new(true, 5, 2)).unwrap();
+        assert_eq!(
+            rendered,
+            json!({"erased":true,"records_deleted":5,"objects_purged":2})
+        );
+    }
+
+    #[test]
+    fn removed_anything_tracks_every_source_of_removal() {
+        // Objects alone: a backend that counts only ephemeral media.
+        assert!(TelemetryErasureResponse::new(false, 0, 1).removed_anything());
+        // Records alone.
+        assert!(TelemetryErasureResponse::new(false, 1, 0).removed_anything());
+        // The flag alone, for a backend that purges without counting.
+        assert!(TelemetryErasureResponse::new(true, 0, 0).removed_anything());
+        assert!(!TelemetryErasureResponse::new(false, 0, 0).removed_anything());
     }
 }

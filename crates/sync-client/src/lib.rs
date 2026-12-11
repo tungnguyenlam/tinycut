@@ -11,8 +11,8 @@ use tinycut_core_domain::{DomainError, DomainResult};
 use tinycut_core_domain::ApiErrorEnvelope;
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
-    ANONYMOUS_CLIENT_ID_HEADER, EditDiff, LabelCorrectionTelemetryBatch, TextDiffTelemetryBatch,
-    VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
+    ANONYMOUS_CLIENT_ID_HEADER, EditDiff, LabelCorrectionTelemetryBatch, TelemetryErasureResponse,
+    TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
 };
 #[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
@@ -802,6 +802,21 @@ impl TelemetryClient {
     /// Invokes Right-to-Erasure (`DELETE /v1/telemetry/me`) for all telemetry tied to
     /// `anonymous_client_id`.
     pub async fn erase_my_telemetry(&self, anonymous_client_id: &str) -> DomainResult<()> {
+        self.erase_my_telemetry_receipt(anonymous_client_id)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::erase_my_telemetry`], keeping the server's [`TelemetryErasureResponse`] receipt.
+    ///
+    /// Returns `Ok(None)` when the endpoint accepted the erasure but did not quantify it: a
+    /// `204 No Content`, an empty body, or a body that is not the receipt shape. The erasure ran
+    /// either way — only the counts are unknown — so a caller must render `None` as "accepted"
+    /// rather than reporting `0 records` as though the server had said so.
+    pub async fn erase_my_telemetry_receipt(
+        &self,
+        anonymous_client_id: &str,
+    ) -> DomainResult<Option<TelemetryErasureResponse>> {
         let trimmed = anonymous_client_id.trim();
         if trimmed.is_empty() {
             return Err(DomainError::Inference(
@@ -822,7 +837,14 @@ impl TelemetryClient {
         if !resp.status().is_success() {
             return Err(rejection_error("telemetry erasure", &url, resp).await);
         }
-        Ok(())
+
+        // Read the receipt only after a success status, and never fail an accepted erasure over
+        // an unreadable count: the user asked to be forgotten and the server already said yes.
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| DomainError::Inference(format!("telemetry erasure receipt failed: {e}")))?;
+        Ok(serde_json::from_slice::<TelemetryErasureResponse>(&body).ok())
     }
 }
 
@@ -2077,6 +2099,85 @@ mod tests {
         assert!(err.to_string().contains("256x256px"));
 
         server.await.unwrap();
+    }
+
+    /// Drives `DELETE /v1/telemetry/me` against a stub server answering with one exact raw
+    /// response and returns what the client made of it.
+    #[cfg(feature = "telemetry")]
+    async fn erasure_receipt_from(response: &'static str) -> Option<TelemetryErasureResponse> {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, headers, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "DELETE");
+            assert_eq!(path, "/v1/telemetry/me");
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("x-tinycut-anonymous-client-id: anon-42")
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
+        let receipt = client.erase_my_telemetry_receipt("anon-42").await.unwrap();
+        server.await.unwrap();
+        receipt
+    }
+
+    /// The receipt shape the control plane renders for a first erasure: two text-diff rows, no
+    /// ephemeral objects.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn erasure_receipt_survives_the_client_unchanged() {
+        let receipt = erasure_receipt_from(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 54\r\nConnection: close\r\n\r\n{\"erased\":true,\"records_deleted\":2,\"objects_purged\":0}",
+        )
+        .await
+        .expect("the control plane's receipt must be readable");
+        assert!(receipt.erased);
+        assert_eq!(receipt.records_deleted, 2);
+        assert_eq!(receipt.objects_purged, 0);
+        assert!(receipt.removed_anything());
+
+        // And the receipt survives a client round trip, so what the server said is what a later
+        // caller sees.
+        let rendered = serde_json::to_string(&receipt).unwrap();
+        let again: TelemetryErasureResponse = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(receipt, again);
+    }
+
+    /// A backend on the older two-field shape and one that answers `204` both stay readable: the
+    /// first decodes with `objects_purged` defaulted, the second reports "accepted, not
+    /// quantified" as `None` rather than a fabricated zero.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn erasure_receipt_tolerates_a_two_field_backend_and_a_silent_one() {
+        let legacy = erasure_receipt_from(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 35\r\nConnection: close\r\n\r\n{\"erased\":true,\"records_deleted\":2}",
+        )
+        .await
+        .expect("a receipt without objects_purged must decode");
+        assert_eq!(legacy.objects_purged, 0);
+        assert_eq!(legacy.records_deleted, 2);
+
+        let silent =
+            erasure_receipt_from("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        assert!(
+            silent.is_none(),
+            "a bodyless 204 is an accepted-but-unquantified erasure: {silent:?}"
+        );
+
+        // A body that is not the receipt at all falls through the same way rather than failing an
+        // erasure the server already accepted.
+        let junk =
+            erasure_receipt_from("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\n<wip>").await;
+        assert!(junk.is_none());
     }
 
     /// Serves the `POST /v1/jobs/cloud-boost` + presigned `PUT` handshake against a stub listener
