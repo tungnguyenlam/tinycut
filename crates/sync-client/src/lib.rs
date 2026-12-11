@@ -3003,9 +3003,10 @@ mod tests {
     /// one of the two suites fails.
     const GOLDEN_UNAVAILABLE: &str = r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
     /// The control plane's golden refusal for a batch over the published corrections-per-batch
-    /// bound: the whole batch is rejected, with that bound named in `details.limit`.
+    /// bound: the whole batch is rejected, with that bound named in `details.limit`. Key order
+    /// matches what the control plane emits, so an exact comparison would also hold.
     #[cfg(feature = "telemetry")]
-    const GOLDEN_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed","message":"batch holds 501 corrections, limit is 500","details":{"reason":"batch_too_large","count":501,"limit":500}}}"#;
+    const GOLDEN_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed","message":"batch holds 501 corrections, limit is 500","details":{"count":501,"limit":500,"reason":"batch_too_large"}}}"#;
     const GOLDEN_VALIDATION: &str = r#"{"error":{"code":"validation_failed","message":"locale must be a BCP-47 tag","details":{"field":"locale"}}}"#;
     const GOLDEN_OVERSIZED: &str = r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 26214400 byte limit","details":{"limit_bytes":26214400}}}"#;
 

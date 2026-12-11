@@ -680,11 +680,12 @@ mod tests {
     const GOLDEN_INGEST_PARTIAL: &str = r#"{"accepted":1}"#;
     /// A backend that answers a bare `202` with no body shape at all.
     const GOLDEN_INGEST_EMPTY_OBJECT: &str = r#"{}"#;
-    /// The exact envelope `tinycut-cloud`'s `validate_text_diff_batch` renders for an over-limit
-    /// batch: `reject(json!({"reason": …, "count": …, "limit": …}), …)`. The `limit` inside
-    /// `details` must equal [`MAX_CORRECTIONS_PER_BATCH`], which the test below asserts — so
+    /// The exact envelope `tinycut-cloud`'s correction validators render for an over-limit batch.
+    /// Transcribed in the order the control plane actually emits — `details` is a `serde_json::Map`,
+    /// which serializes its keys sorted — so comparing these bytes literally also holds. The `limit`
+    /// inside `details` must equal [`MAX_CORRECTIONS_PER_BATCH`], which the test below asserts, so
     /// widening the server's bound without republishing it fails this suite.
-    const GOLDEN_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed","message":"batch holds 501 corrections, limit is 500","details":{"reason":"batch_too_large","count":501,"limit":500}}}"#;
+    const GOLDEN_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed","message":"batch holds 501 corrections, limit is 500","details":{"count":501,"limit":500,"reason":"batch_too_large"}}}"#;
 
     #[test]
     fn the_published_batch_bound_is_pinned() {
