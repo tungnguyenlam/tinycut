@@ -27,8 +27,13 @@ test("parses a well-formed SRT file with comma milliseconds", () => {
   assert.equal(result.error, null);
   assert.equal(result.skipped, 0);
   assert.deepEqual(result.cues, [
-    { start_ms: 1000, end_ms: 4000, text: "Xin chào,\nchúng ta bắt đầu." },
-    { start_ms: 5250, end_ms: 7000, text: "Hello world." },
+    {
+      start_ms: 1000,
+      end_ms: 4000,
+      text: "Xin chào,\nchúng ta bắt đầu.",
+      speaker: null,
+    },
+    { start_ms: 5250, end_ms: 7000, text: "Hello world.", speaker: null },
   ]);
 });
 
@@ -69,6 +74,46 @@ test("strips inline tags, keeps words and line breaks", () => {
   const result = parseSubtitleImport(raw);
   assert.equal(result.ok, true);
   assert.equal(result.cues[0].text, "Hi there\nsecond line");
+  // The `<v Alex>` voice span is recovered as the cue speaker.
+  assert.equal(result.cues[0].speaker, "Alex");
+});
+
+test("recovers speaker from the first WebVTT voice span and trims it", () => {
+  const raw = [
+    "WEBVTT",
+    "",
+    "00:00:01.000 --> 00:00:03.000",
+    "<v   Co-Host  >Sure, here we go.",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues[0].speaker, "Co-Host");
+  assert.equal(result.cues[0].text, "Sure, here we go.");
+});
+
+test("an unsafe or nameless voice span carries no speaker but never breaks the cue", () => {
+  const empty = parseSubtitleImport(
+    "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v >No name here\n"
+  );
+  assert.equal(empty.ok, true);
+  assert.equal(empty.cues[0].speaker, null);
+  assert.equal(empty.cues[0].text, "No name here");
+
+  const long = parseSubtitleImport(
+    `WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v ${"x".repeat(65)}>Overlong name\n`
+  );
+  assert.equal(long.ok, true);
+  assert.equal(long.cues[0].speaker, null);
+  assert.equal(long.cues[0].text, "Overlong name");
+
+  // Only the first voice span wins; later spans are just stripped tags.
+  const second = parseSubtitleImport(
+    "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Alice>text <v Bob>more\n"
+  );
+  assert.equal(second.ok, true);
+  assert.equal(second.cues[0].speaker, "Alice");
+  assert.equal(second.cues[0].text, "text more");
 });
 
 test("counts malformed blocks as skipped without failing the good ones", () => {
@@ -166,9 +211,9 @@ test("parses a WebVTT file with header, cue identifiers and NOTE blocks", () => 
   assert.equal(result.format, "vtt");
   assert.equal(result.skipped, 0);
   assert.deepEqual(result.cues, [
-    { start_ms: 1000, end_ms: 3000, text: "Intro line" },
-    { start_ms: 65500, end_ms: 68000, text: "Full hour form cue." },
-    { start_ms: 69000, end_ms: 71000, text: "Hour-optional cue" },
+    { start_ms: 1000, end_ms: 3000, text: "Intro line", speaker: "Host" },
+    { start_ms: 65500, end_ms: 68000, text: "Full hour form cue.", speaker: null },
+    { start_ms: 69000, end_ms: 71000, text: "Hour-optional cue", speaker: null },
   ]);
 });
 

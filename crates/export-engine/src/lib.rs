@@ -305,6 +305,24 @@ fn is_safe_vtt_language(locale: &str) -> bool {
         })
 }
 
+/// Returns a sanitized WebVTT voice-span name for `speaker`, or `None` when
+/// the speaker cannot be safely embedded as a `<v Name>` tag: empty after
+/// trimming, over 64 characters, or carrying `<`, `>`, CR/LF, tab, or any
+/// other control character that could break the cue line or inject markup.
+fn safe_vtt_voice(speaker: Option<&str>) -> Option<String> {
+    let name = speaker?.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return None;
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '\n' | '\r' | '\t') || c.is_control())
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
 /// Exports a `Transcript` to WebVTT (`.vtt`) format.
 ///
 /// WebVTT is the caption format consumed by HTML5 `<track>` elements, YouTube
@@ -314,9 +332,12 @@ fn is_safe_vtt_language(locale: &str) -> bool {
 /// Cue identifiers are omitted (WebVTT cues may be anonymous). When the
 /// transcript carries a safe BCP-47 `locale`, a `language:` header annotation
 /// is emitted so players and caption uploaders can label and auto-select the
-/// track.
+/// track. A cue whose segment carries a [`safe_vtt_voice`]-clean `speaker`
+/// gets a `<v Name>` voice span prepended to its first line, so HTML5 players
+/// and caption tools can attribute the line to a speaker; unsafe speaker
+/// strings are dropped rather than embedded.
 pub fn export_webvtt(transcript: &Transcript) -> String {
-    let mut cues: Vec<(u64, u64, Vec<String>)> = Vec::new();
+    let mut cues: Vec<(u64, u64, Vec<String>, Option<String>)> = Vec::new();
     for seg in &transcript.segments {
         let normalized = seg.text.replace("\r\n", "\n").replace('\r', "\n");
         let lines: Vec<String> = normalized
@@ -328,23 +349,27 @@ pub fn export_webvtt(transcript: &Transcript) -> String {
         if lines.is_empty() {
             continue;
         }
-        cues.push((seg.start_ms, seg.end_ms, lines));
+        cues.push((seg.start_ms, seg.end_ms, lines, safe_vtt_voice(seg.speaker.as_deref())));
     }
     // `sort_by_key` is stable, so equal start times keep their original order.
-    cues.sort_by_key(|(start, end, _)| (*start, *end));
+    cues.sort_by_key(|(start, end, _, _)| (*start, *end));
 
     let mut out = if is_safe_vtt_language(&transcript.locale) {
         format!("WEBVTT\nlanguage:{}\n\n", transcript.locale)
     } else {
         String::from("WEBVTT\n\n")
     };
-    for (start_ms, end_ms, lines) in cues.iter() {
+    for (start_ms, end_ms, lines, voice) in cues.iter() {
         let end_ms = (*end_ms).max(start_ms.saturating_add(1));
+        let mut text_lines = lines.clone();
+        if let Some(name) = voice {
+            text_lines[0] = format!("<v {name}>{}", text_lines[0]);
+        }
         out.push_str(&format!(
             "{} --> {}\n{}\n\n",
             format_vtt_timestamp(*start_ms),
             format_vtt_timestamp(end_ms),
-            lines.join("\n")
+            text_lines.join("\n")
         ));
     }
     out
@@ -1337,11 +1362,87 @@ mod tests {
         let vtt = export_webvtt(&sample_transcript());
         // Safe BCP-47 locale becomes a `language:` header annotation.
         assert!(vtt.starts_with("WEBVTT\nlanguage:vi-VN\n\n"));
+        // The sample segment's `Host` speaker becomes a `<v Host>` voice span.
         assert!(vtt.contains(
-            "00:00:01.250 --> 00:00:04.500\nHôm nay mình trên tay con MacBook & Air.\n\n"
+            "00:00:01.250 --> 00:00:04.500\n<v Host>Hôm nay mình trên tay con MacBook & Air.\n\n"
         ));
         // No SRT-style cue numbers in WebVTT output.
         assert!(!vtt.contains("\n1\n00:"));
+    }
+
+    #[test]
+    fn webvtt_voice_spans_carry_safe_speakers_only() {
+        fn seg(text: &str, speaker: Option<&str>) -> TranscriptSegment {
+            TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 0,
+                end_ms: 1_000,
+                raw_asr: text.into(),
+                llm_draft: None,
+                text: text.into(),
+                speaker: speaker.map(str::to_string),
+                words: vec![],
+            }
+        }
+
+        let mut tr = Transcript {
+            locale: String::new(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![],
+        };
+        // Surrounding whitespace is trimmed before embedding.
+        tr.segments.push(seg("Spaced", Some("  Alice  ")));
+        // Unsafe speakers are dropped, never embedded.
+        tr.segments
+            .push(seg("Markup", Some("A<B>")));
+        tr.segments
+            .push(seg("Newline", Some("Line\nbreak")));
+        tr.segments
+            .push(seg("Control", Some("bell\u{7}name")));
+        tr.segments.push(seg("Blank", Some("   ")));
+        tr.segments.push(seg("Long", Some(&"x".repeat(65))));
+        // 64 characters is still a safe voice name.
+        tr.segments
+            .push(seg("Edge", Some(&"y".repeat(64))));
+
+        let vtt = export_webvtt(&tr);
+        assert!(vtt.contains("<v Alice>Spaced"));
+        assert!(vtt.contains("\nMarkup\n"));
+        assert!(vtt.contains("\nNewline\n"));
+        assert!(vtt.contains("\nControl\n"));
+        assert!(vtt.contains("\nBlank\n"));
+        assert!(!vtt.contains("<v A<B>"));
+        assert!(!vtt.contains("<v >"));
+        assert!(!vtt.contains("<v bell"));
+        assert!(vtt.contains(&format!("<v {}>Edge", "y".repeat(64))));
+        // Exactly one `<v ` span per safe speaker (Alice, Edge), none for unsafe ones.
+        assert_eq!(vtt.matches("<v ").count(), 2);
+    }
+
+    #[test]
+    fn webvtt_voice_span_tags_only_the_first_line_of_a_cue() {
+        let tr = Transcript {
+            locale: String::new(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 0,
+                end_ms: 2_000,
+                raw_asr: "a\rb\nc".into(),
+                llm_draft: None,
+                text: "first\r\nsecond\r\nthird".into(),
+                speaker: Some("Host".into()),
+                words: vec![],
+            }],
+        };
+        let vtt = export_webvtt(&tr);
+        assert!(vtt.contains(
+            "00:00:00.000 --> 00:00:02.000\n<v Host>first\nsecond\nthird\n\n"
+        ));
+        // The speaker tag is never repeated on continuation lines.
+        assert_eq!(vtt.matches("<v ").count(), 1);
     }
 
     #[test]

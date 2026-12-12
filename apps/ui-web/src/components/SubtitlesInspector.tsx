@@ -529,7 +529,7 @@ export const SubtitlesInspector: Component = () => {
       raw_asr: c.text,
       llm_draft: null,
       text: c.text,
-      speaker: null,
+      speaker: c.speaker,
       words: [],
     }));
     const cfg = state.settings();

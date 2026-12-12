@@ -4238,18 +4238,20 @@ export function renderExportLocal(
     case "vtt": {
       // WebVTT export (parity with Rust `export_webvtt`): WEBVTT header with
       // an optional `language:` annotation when the transcript carries a safe
-      // BCP-47 locale, then anonymous cues with `HH:MM:SS.mmm` timestamps;
-      // chronological order, empty cues skipped, zero-length ends bumped by 1 ms.
+      // BCP-47 locale, then cues with `HH:MM:SS.mmm` timestamps; a cue whose
+      // segment carries a safe speaker gets a `<v Name>` voice span on its
+      // first line; chronological order, empty cues skipped, zero-length ends
+      // bumped by 1 ms.
       const cues = transcript.segments
         .map((seg) => ({
           start_ms: seg.start_ms,
           end_ms: seg.end_ms,
+          speaker: (seg.speaker ?? "").trim(),
           text: seg.text
             .replace(/\r\n?/g, "\n")
             .split("\n")
             .map((l) => l.trim())
-            .filter((l) => l.length > 0)
-            .join("\n"),
+            .filter((l) => l.length > 0),
         }))
         .filter((c) => c.text.length > 0)
         .sort(
@@ -4274,9 +4276,24 @@ export function renderExportLocal(
         locale.length <= 16 &&
         /^([A-Za-z]{2,3})(-[A-Za-z0-9]+)*$/.test(locale);
       let out = safeLocale ? `WEBVTT\nlanguage:${locale}\n\n` : "WEBVTT\n\n";
+      // Safe voice-span name check mirrors Rust `safe_vtt_voice`: non-empty
+      // after trim, at most 64 characters, no `<`, `>`, CR/LF, tab, or other
+      // control characters so arbitrary speaker metadata can never break the
+      // cue text or inject markup.
+      const safeVoice = (name: string): string | null =>
+        name.length > 0 &&
+        [...name].length <= 64 &&
+        !/[<>\n\r\t\u0000-\u001f\u007f]/.test(name)
+          ? name
+          : null;
       for (const c of cues) {
         const end = c.end_ms > c.start_ms ? c.end_ms : c.start_ms + 1;
-        out += `${fmtVttTs(c.start_ms)} --> ${fmtVttTs(end)}\n${c.text}\n\n`;
+        const lines = [...c.text];
+        const voice = safeVoice(c.speaker);
+        if (voice) {
+          lines[0] = `<v ${voice}>${lines[0]}`;
+        }
+        out += `${fmtVttTs(c.start_ms)} --> ${fmtVttTs(end)}\n${lines.join("\n")}\n\n`;
       }
       return out;
     }
@@ -5891,6 +5908,13 @@ export interface SubtitleImportCue {
   end_ms: number;
   /** Cue text with inline tags stripped, lines kept, blank lines dropped. */
   text: string;
+  /**
+   * Speaker recovered from the cue's first WebVTT `<v Name>` voice span,
+   * trimmed; `null` when the file carries no (safe) voice span. Mirrors the
+   * `<v Speaker>` tags `renderExportLocal` writes on export, so exporting and
+   * re-importing a VTT round-trips speaker labels.
+   */
+  speaker: string | null;
 }
 
 export interface SubtitleImportResult {
@@ -5943,6 +5967,31 @@ function stripSubtitleMarkup(text: string): string {
     .replace(/\u00a0/g, " ");
 }
 
+/**
+ * First WebVTT `<v Name>` voice span in a cue block's raw lines. The name is
+ * sanitized exactly like the exporter's `safe_vtt_voice`: non-empty after
+ * trim, at most 64 characters, no `<`, `>`, CR/LF, tab, or control
+ * characters — anything else yields `null` so arbitrary file metadata never
+ * becomes a speaker label. An empty name (`<v >`) is invalid WebVTT and
+ * carries no speaker either.
+ */
+function extractSubtitleVoiceSpan(lines: string[]): string | null {
+  for (const raw of lines) {
+    const m = /<v\s*([^<>\n]*)>/.exec(raw);
+    if (!m) continue;
+    const name = (m[1] ?? "").trim();
+    if (
+      name.length > 0 &&
+      [...name].length <= 64 &&
+      !/[<>\n\r\t\u0000-\u001f\u007f]/.test(name)
+    ) {
+      return name;
+    }
+    return null; // the first voice span wins, even when unsafe
+  }
+  return null;
+}
+
 /** Cue text of a block: markup stripped, blank lines dropped, lines joined with `\n`. */
 function subtitleBlockText(lines: string[]): string {
   return lines
@@ -5963,7 +6012,9 @@ function subtitleBlockText(lines: string[]): string {
  * timestamp (`X1:…`, `align:…`) are ignored. Cues come back sorted
  * chronologically (stable, so equal starts keep file order); blocks with no
  * parseable timing or an end at/before their start are counted in `skipped`,
- * and blocks whose text is empty are dropped silently. The transcript's ASR
+ * and blocks whose text is empty are dropped silently. The first WebVTT
+ * `<v Name>` voice span of a cue becomes its `speaker` (same sanitization as
+ * the exporter); remaining inline tags are stripped. The transcript's ASR
  * record stays honest downstream: the importer stores the cue text as both
  * `raw_asr` and `text` with no word timings.
  */
@@ -6012,11 +6063,13 @@ export function parseSubtitleImport(raw: string): SubtitleImportResult {
       skipped += 1;
       continue;
     }
-    const text = subtitleBlockText(lines.slice(timingIdx + 1));
+    const cueLines = lines.slice(timingIdx + 1);
+    const speaker = extractSubtitleVoiceSpan(cueLines);
+    const text = subtitleBlockText(cueLines);
     if (text.length === 0) {
       continue; // empty cue: dropped without counting as malformed
     }
-    cues.push({ start_ms: start, end_ms: end, text });
+    cues.push({ start_ms: start, end_ms: end, text, speaker });
   }
 
   if (cues.length === 0) {

@@ -58,6 +58,7 @@ import {
   resizeSubtitleClipEdge,
   subtitleClipNeighbors,
   resolveLineTooLong,
+  parseSubtitleImport,
   renderExportLocal,
   resolveExportPreviewWindow,
   EXPORT_PREVIEW_MAX_LINES,
@@ -1911,6 +1912,120 @@ test("renderExportLocal vtt emits language header for safe BCP-47 locales only",
   assert.ok(render("e").startsWith("WEBVTT\n\n"));
   assert.ok(render("-US").startsWith("WEBVTT\n\n"));
   assert.ok(render("en\nINJECT: yes").startsWith("WEBVTT\n\n"));
+});
+
+test("renderExportLocal vtt emits <v Speaker> voice spans for safe speakers only", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Spaced name",
+        speaker: "  Alice  ",
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 1000,
+        end_ms: 2000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Markup name",
+        speaker: "A<B>",
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 2000,
+        end_ms: 3000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Blank name",
+        speaker: "   ",
+        words: [],
+      },
+      {
+        id: "s4",
+        start_ms: 3000,
+        end_ms: 4000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "first\r\nsecond",
+        speaker: "Host",
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 4000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const vtt = renderExportLocal(transcript as never, media as never, "vtt");
+  // Safe speakers become `<v Name>` spans on the cue's first line only
+  // (whitespace trimmed); unsafe speakers are dropped, never embedded.
+  assert.ok(vtt.includes("00:00:00.000 --> 00:00:01.000\n<v Alice>Spaced name\n\n"));
+  assert.ok(vtt.includes("00:00:01.000 --> 00:00:02.000\nMarkup name\n\n"));
+  assert.ok(vtt.includes("00:00:02.000 --> 00:00:03.000\nBlank name\n\n"));
+  assert.ok(
+    vtt.includes("00:00:03.000 --> 00:00:04.000\n<v Host>first\nsecond\n\n")
+  );
+  assert.ok(!vtt.includes("A<B>"));
+  assert.equal([...vtt.matchAll(/<v /g)].length, 2);
+});
+
+test("vtt export/import round-trips speaker labels via <v> voice spans", () => {
+  const transcript = {
+    locale: "en-US",
+    segments: [
+      {
+        id: "s1",
+        start_ms: 0,
+        end_ms: 1500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Welcome back to the channel.",
+        speaker: "Host",
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 1500,
+        end_ms: 3000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Thanks for having me.",
+        speaker: "Guest Co-host",
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 3000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const vtt = renderExportLocal(transcript as never, media as never, "vtt");
+  const parsed = parseSubtitleImport(vtt);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.format, "vtt");
+  assert.deepEqual(
+    parsed.cues.map((c) => c.speaker),
+    ["Host", "Guest Co-host"]
+  );
+  assert.deepEqual(
+    parsed.cues.map((c) => c.text),
+    ["Welcome back to the channel.", "Thanks for having me."]
+  );
 });
 
 test("renderExportLocal csv emits BOM, header, sorted RFC 4180 rows, guards zero-length", () => {
