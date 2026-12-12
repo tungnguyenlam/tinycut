@@ -15,8 +15,6 @@ use tinycut_core_domain::{
     CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent, MediaRef,
     ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript, Uuid,
 };
-#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
-use tinycut_core_domain::{PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ServerVersionInfo};
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
     EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, TelemetryErasureResponse,
@@ -24,6 +22,8 @@ use tinycut_core_domain::{
     VisionHardNegativeUploadResponse,
 };
 use tinycut_core_domain::{LabelCorrectionFeedback, Project};
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+use tinycut_core_domain::{PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ServerVersionInfo};
 #[cfg(feature = "cloud-boost")]
 use tinycut_media_engine::{AudioProxySpec, FfmpegMediaExtractor, MediaExtractor, VideoProxySpec};
 
@@ -308,9 +308,9 @@ fn normalize_spoken_email_underscores(input: &str) -> String {
 fn is_spoken_email_local_part(token: &str) -> bool {
     let trimmed = trim_token_delimiters(token);
     !trimmed.is_empty()
-        && trimmed.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
-        })
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
 }
 
 /// `true` when `token` is a spoken domain label: it starts and ends with an alphanumeric and may
@@ -320,9 +320,7 @@ fn is_spoken_email_domain_label(token: &str) -> bool {
     !chars.is_empty()
         && chars.first().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.last().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars
-            .iter()
-            .all(|c| c.is_ascii_alphanumeric() || *c == '-')
+        && chars.iter().all(|c| c.is_ascii_alphanumeric() || *c == '-')
 }
 
 fn is_spoken_keyword(token: &str, word: &str) -> bool {
@@ -370,11 +368,7 @@ fn scan_spoken_email_run(tokens: &[&str], start: usize) -> Option<usize> {
             break;
         }
     }
-    if tld_groups == 0 {
-        None
-    } else {
-        Some(i)
-    }
+    if tld_groups == 0 { None } else { Some(i) }
 }
 
 fn is_numeric_sequence_token(token: &str) -> bool {
@@ -2255,7 +2249,9 @@ mod tests {
 
         // A spoken email and a spoken digit dictation in one line each collapse to their own marker.
         assert_eq!(
-            scrub_pii("write to john dot doe at gmail dot com or call zero nine one two triple four five six seven eight nine"),
+            scrub_pii(
+                "write to john dot doe at gmail dot com or call zero nine one two triple four five six seven eight nine"
+            ),
             "write to [REDACTED_EMAIL] or call [REDACTED_NUMBER]"
         );
 
@@ -2590,7 +2586,11 @@ mod tests {
         );
 
         headers.insert(PROTOCOL_VERSION_HEADER, HeaderValue::from_static(""));
-        assert_eq!(protocol_version_mismatch(&headers), None, "an empty header is unknown, not foreign");
+        assert_eq!(
+            protocol_version_mismatch(&headers),
+            None,
+            "an empty header is unknown, not foreign"
+        );
 
         headers.insert(PROTOCOL_VERSION_HEADER, HeaderValue::from_static("v2"));
         assert_eq!(protocol_version_mismatch(&headers).as_deref(), Some("v2"));
