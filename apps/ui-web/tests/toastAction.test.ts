@@ -108,10 +108,11 @@ test("the toast stack renders the action button and runs it before dismissing", 
     overlaysSrc.includes("state.undo();") && overlaysSrc.includes("state.redo();"),
     "the action button must dispatch the matching history direction"
   );
-  // The tooltip and accessible name quote the shortcut the message promises.
+  // The tooltip and accessible name quote the shortcut the message promises;
+  // custom actions without a shortcut (e.g. Restore) name themselves plainly.
   assert.match(
     overlaysSrc,
-    /aria-label=\{`\$\{action\(\)\.label\} \(\$\{action\(\)\.shortcut\}\)`\}/,
+    /aria-label=\{\s*action\(\)\.shortcut\s*\?\s*`\$\{action\(\)\.label\} \(\$\{action\(\)\.shortcut\}\)`\s*:\s*action\(\)\.label\s*\}/,
     "the action button must name its shortcut for assistive tech"
   );
 });

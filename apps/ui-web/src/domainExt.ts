@@ -3,6 +3,7 @@ import type {
   CutSpan,
   DefaultModelSpec,
   GlossaryEntry,
+  Project,
   MediaRef,
   NormalizedBox,
   RedactionTrack,
@@ -3970,6 +3971,28 @@ export function normalizeProjectTitle(raw: string, fallback: string): string {
   return collapsed.slice(0, MAX_PROJECT_TITLE_CHARS).replace(/[\s\-]+$/, "");
 }
 
+/**
+ * Puts a just-deleted project back into the recent-projects list at the
+ * position it held before the delete, so a one-click Restore returns the list
+ * to (close to) how it was. The index is clamped into the current list, and a
+ * project whose id is already present — reopened through its media path while
+ * the toast was still up, say — is never duplicated: the list comes back
+ * unchanged instead.
+ */
+export function restoreProjectIntoRecent(
+  recents: readonly Project[],
+  removed: Project,
+  originalIndex: number
+): Project[] {
+  if (recents.some((p) => p.id === removed.id)) return [...recents];
+  const next = [...recents];
+  const idx = Number.isFinite(originalIndex)
+    ? Math.max(0, Math.min(Math.trunc(originalIndex), next.length))
+    : 0;
+  next.splice(idx, 0, removed);
+  return next;
+}
+
 /** Converts `#RRGGBB` / `#RGB` to ASS `&HAABBGGRR`, falling back to opaque black. */
 export function hexToAssColor(raw: string): string {
   const hex = raw
@@ -5079,10 +5102,19 @@ export function toastTtlMs(severity: ToastTtlSeverity): number {
  */
 export interface ToastActionOffer {
   direction: HistoryDirection;
-  /** Button label: "Undo" or "Redo". */
+  /** Button label: "Undo", "Redo", or a custom label like "Restore". */
   label: string;
-  /** The shortcut the message quotes, repeated in the tooltip / a11y name. */
+  /** The shortcut the message quotes, repeated in the tooltip / a11y name.
+   *  Empty for custom actions that no keyboard shortcut drives. */
   shortcut: string;
+  /**
+   * Custom activation for one-shot reversals that live outside the edit-history
+   * stacks — e.g. putting a deleted project row and its saved workspace back.
+   * When present, the toast button runs this instead of replaying
+   * `direction`, so a destructive action that is not a workspace edit can
+   * still promise one-click reversal from its notification.
+   */
+  onActivate?: () => void;
 }
 
 /**

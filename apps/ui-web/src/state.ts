@@ -779,15 +779,23 @@ export function createStudioState() {
     return true;
   }
 
-  function notify(severity: ToastSeverity, message: string): void {
+  function notify(
+    severity: ToastSeverity,
+    message: string,
+    customAction?: ToastActionOffer
+  ): void {
     setStatusMsg([severity, message]);
     if (!settings().enableToastNotifications) return;
     const id = nextToastId++;
     toastRemaining.set(id, toastTtlMs(severity));
     // A toast that quotes a reversal gesture carries a button for it, so the
     // promise in the text and the control on screen can never disagree; the
-    // depths are read now because a click may land after later edits.
-    const action = resolveToastAction(message, undoStack().length, redoStack().length);
+    // depths are read now because a click may land after later edits. A caller
+    // may also hand in a custom action (e.g. restoring a deleted project) that
+    // runs its own reversal instead of the history stacks.
+    const action =
+      customAction ??
+      resolveToastAction(message, undoStack().length, redoStack().length);
     setToasts((prev) => {
       const next = [...prev, { id, severity, message, ...(action ? { action } : {}) }];
       // Keep at most the newest 3; drop the countdown and hold state for any

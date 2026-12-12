@@ -91,6 +91,7 @@ pub trait InferenceBackend: Send + Sync {
 - **No save is claimed that did not happen:** a write snapshots the workspace, then awaits the store. Edits landing during that await bump a save generation, so the unsaved flag is only cleared when the bytes on disk really match memory. The toolbar save pill renders one resolver's copy — tone, label, tooltip, and accessible name — and stays inert in a storeless browser demo rather than showing "Saved".
 - **A bit-rotted row never locks out the library:** a project row that cannot be decoded (corrupt UUID, wrong-typed column) is skipped by `list_projects` instead of failing the whole read, so every healthy project still loads; `count_unreadable_project_rows` reports how many rows the Studio cannot show.
 - **Rename project:** *project menu → Rename project…* edits the title inline (Enter commits, Esc cancels); whitespace is collapsed, overlong titles are capped, and an empty title keeps the old name. The new title updates the recent-projects list and seeds every export filename.
+- **Undoable project delete:** removing a project snapshots its saved workspace *before* the delete, and the removal toast carries a one-click **Restore** that re-inserts the project row and workspace (transcript, cuts, shield tracks, beeps) at its original position in the recent list — a project id already back in the list is never duplicated, and a workspace write that fails still leaves the project restored with a warning instead of losing both.
 
 ### Studio Undo History
 

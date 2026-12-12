@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createSignal, type Component } from "solid-js";
-import type { ModelType, Project } from "../bindings";
+import type { ModelType, Project, ProjectWorkspaceState } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
-import { formatSegTime } from "../domainExt";
+import { formatSegTime, restoreProjectIntoRecent } from "../domainExt";
 import { DEMO_MEDIA_PATH, useStudio } from "../state";
 import { LOCALE_OPTIONS } from "../settings";
 import { IconClose, IconLock, IconUpload } from "./Icons";
@@ -102,21 +102,83 @@ export const MediaInspector: Component = () => {
     state.notify("info", `Locale set to ${nextLocale}`);
   }
 
+  /**
+   * Puts a deleted project back: the row first, then its saved workspace, each
+   * reported on its own so a workspace write that fails still leaves the
+   * project (and the rest of the library) restored rather than lost.
+   */
+  async function restoreDeletedProject(
+    proj: Project,
+    workspace: ProjectWorkspaceState | null,
+    originalIndex: number
+  ): Promise<void> {
+    let workspaceRestored = true;
+    try {
+      if (isTauriRuntime()) {
+        await commands.saveProject(proj);
+        if (workspace) {
+          try {
+            await commands.saveWorkspaceState({ ...workspace, project_id: proj.id });
+          } catch {
+            workspaceRestored = false;
+          }
+        }
+      }
+      state.setRecentProjects((rec) =>
+        restoreProjectIntoRecent(rec, proj, originalIndex)
+      );
+      if (workspaceRestored) {
+        state.notify("success", `Restored ${proj.title}`);
+      } else {
+        state.notify(
+          "warning",
+          `Restored ${proj.title} without its saved workspace`
+        );
+      }
+    } catch (err) {
+      state.notify("error", `Restore failed: ${String(err)}`);
+    }
+  }
+
   async function onDeleteRecentProject(
     proj: Project,
     e: MouseEvent
   ): Promise<void> {
     e.stopPropagation();
+    const recents = state.recentProjects();
+    const originalIndex = recents.findIndex((p) => p.id === proj.id);
     const wasCurrent = proj.id === state.project().id;
+    // Snapshot the saved workspace before the delete so the toast's Restore
+    // button can put the whole project — transcript, cuts, shield tracks,
+    // beeps — back, not just the library row. A failed snapshot never blocks
+    // the delete; Restore then rebuilds the project row only.
+    let workspace: ProjectWorkspaceState | null = null;
+    if (isTauriRuntime()) {
+      try {
+        workspace = await commands.loadWorkspaceState(proj.id);
+      } catch {
+        workspace = null;
+      }
+    }
     try {
       let updated: Project[];
       if (isTauriRuntime()) {
         updated = await commands.deleteProject(proj.id);
       } else {
-        updated = state.recentProjects().filter((p) => p.id !== proj.id);
+        updated = recents.filter((p) => p.id !== proj.id);
       }
       state.setRecentProjects(updated);
-      state.notify("info", `Removed ${proj.title} from recent projects`);
+      // Deleting a project wipes its row *and* workspace, so the removal is
+      // destructive even though it starts from a list: the toast carries a
+      // one-click Restore instead of leaving only a 4-second goodbye.
+      state.notify("warning", `Removed ${proj.title} from recent projects`, {
+        label: "Restore",
+        direction: "undo",
+        shortcut: "",
+        onActivate: () => {
+          void restoreDeletedProject(proj, workspace, originalIndex);
+        },
+      });
       if (wasCurrent) {
         if (updated.length > 0) {
           setPathInput(updated[0].media.path);

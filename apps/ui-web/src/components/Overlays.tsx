@@ -129,19 +129,31 @@ export const ToastStack: Component = () => {
                 </Show>
               </span>
               <span>{t.message}</span>
-              {/* A toast whose message promises a reversal gesture carries a
-                  one-click button for it: no need to find the keyboard
-                  shortcut while the notification fades. Dismissing first keeps
-                  the click from resurrecting a toast that is on its way out. */}
+              {/* A toast whose message promises a reversal — a history gesture
+                  or a custom one-shot like restoring a deleted project —
+                  carries a one-click button for it: no need to find the
+                  keyboard shortcut while the notification fades. Dismissing
+                  first keeps the click from resurrecting a toast that is on
+                  its way out. */}
               <Show when={t.action}>
                 {(action) => (
                   <button
                     class="tc-btn tc-btn--sm tc-toast__action"
-                    title={`${action().label} (${action().shortcut})`}
-                    aria-label={`${action().label} (${action().shortcut})`}
+                    title={
+                      action().shortcut
+                        ? `${action().label} (${action().shortcut})`
+                        : action().label
+                    }
+                    aria-label={
+                      action().shortcut
+                        ? `${action().label} (${action().shortcut})`
+                        : action().label
+                    }
                     onClick={() => {
                       state.dismissToast(t.id);
-                      if (action().direction === "undo") state.undo();
+                      const activate = action().onActivate;
+                      if (activate) activate();
+                      else if (action().direction === "undo") state.undo();
                       else state.redo();
                     }}
                   >
