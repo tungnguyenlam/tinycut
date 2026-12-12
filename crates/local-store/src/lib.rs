@@ -370,23 +370,44 @@ impl SqliteStore {
         })
     }
 
-    /// Saves (upserts) the full editable Studio workspace state for a project.
+    /// Saves (upserts) the full editable Studio workspace state for a project and
+    /// bumps the project's recency timestamp in the same transaction, so
+    /// [`Self::list_projects`]' newest-first ordering reflects the last *edited*
+    /// project instead of the last *created* one — every autosave is a workspace
+    /// save, and without the bump a project edited for hours stayed buried under
+    /// projects that were merely created more recently. When no project row exists
+    /// the timestamp update matches zero rows: an orphaned workspace (its project
+    /// row deleted out from under it) is still saved and loads, but never
+    /// resurrects a library entry.
     pub fn save_workspace_state(&self, state: &ProjectWorkspaceState) -> DomainResult<()> {
         let json = serde_json::to_string(state).map_err(|e| {
             DomainError::Storage(format!("failed to serialize project workspace state: {e}"))
         })?;
-        self.lock_conn()?
-            .execute(
-                "INSERT INTO project_workspaces (project_id, state_json, updated_at)
-                 VALUES (?1, ?2, unixepoch())
-                 ON CONFLICT(project_id) DO UPDATE SET
-                     state_json = excluded.state_json,
-                     updated_at = unixepoch()",
-                params![state.project_id.to_string(), json],
-            )
-            .map_err(|e| {
-                DomainError::Storage(format!("failed to save project workspace state: {e}"))
-            })?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| {
+            DomainError::Storage(format!("failed to begin workspace transaction: {e}"))
+        })?;
+        tx.execute(
+            "INSERT INTO project_workspaces (project_id, state_json, updated_at)
+             VALUES (?1, ?2, unixepoch())
+             ON CONFLICT(project_id) DO UPDATE SET
+                 state_json = excluded.state_json,
+                 updated_at = unixepoch()",
+            params![state.project_id.to_string(), json],
+        )
+        .map_err(|e| {
+            DomainError::Storage(format!("failed to save project workspace state: {e}"))
+        })?;
+        tx.execute(
+            "UPDATE projects SET updated_at = unixepoch() WHERE id = ?1",
+            params![state.project_id.to_string()],
+        )
+        .map_err(|e| {
+            DomainError::Storage(format!("failed to bump project recency: {e}"))
+        })?;
+        tx.commit().map_err(|e| {
+            DomainError::Storage(format!("failed to commit workspace transaction: {e}"))
+        })?;
         Ok(())
     }
 
@@ -1334,6 +1355,80 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, project_b.id);
         assert!(store.load_workspace_state(project_b.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn save_workspace_state_bumps_project_recency_without_resurrecting_rows() {
+        use tinycut_core_domain::{ShieldConfig, Transcript};
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let make_project = |title: &str| Project {
+            id: Uuid::new_v4(),
+            title: title.into(),
+            media: MediaRef {
+                id: Uuid::new_v4(),
+                path: "/videos/x.mp4".into(),
+                duration_ms: 10_000,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+            },
+            is_nda_private: false,
+            inference_mode: InferenceMode::Local,
+            locale: "en-US".into(),
+            content_domain: None,
+        };
+        let project_a = make_project("Project A");
+        let project_b = make_project("Project B");
+        store.save_project(&project_a).unwrap();
+        store.save_project(&project_b).unwrap();
+
+        let workspace = |project_id: Uuid| ProjectWorkspaceState {
+            project_id,
+            transcript: Transcript {
+                locale: "en-US".into(),
+                asr_model_version: "whisper-base".into(),
+                llm_model_version: None,
+                segments: Vec::new(),
+            },
+            tracks: Vec::new(),
+            shield_config: ShieldConfig::default(),
+            beeped_segment_ids: Vec::new(),
+            cut_spans: Vec::new(),
+            spoken_pii_overrides: Vec::new(),
+            manual_track_ids: Vec::new(),
+        };
+        // `unixepoch()` has one-second resolution; back-date the project that is
+        // *not* about to be edited so the ordering assertion is deterministic
+        // inside a single test second.
+        let backdate = |id: Uuid, store: &SqliteStore| {
+            store
+                .lock_conn()
+                .unwrap()
+                .execute(
+                    "UPDATE projects SET updated_at = 1 WHERE id = ?1",
+                    params![id.to_string()],
+                )
+                .unwrap();
+        };
+
+        // Editing project B floats it to the front of the recent list.
+        backdate(project_a.id, &store);
+        store.save_workspace_state(&workspace(project_b.id)).unwrap();
+        let listed = store.list_projects().unwrap();
+        assert_eq!(listed[0].id, project_b.id);
+        assert_eq!(listed[1].id, project_a.id);
+
+        // …and editing project A afterwards floats it back to the front.
+        backdate(project_b.id, &store);
+        store.save_workspace_state(&workspace(project_a.id)).unwrap();
+        let listed = store.list_projects().unwrap();
+        assert_eq!(listed[0].id, project_a.id);
+
+        // A workspace save for a project row that does not exist (e.g. deleted out
+        // from under an open session) succeeds and never resurrects a library row.
+        store.save_workspace_state(&workspace(Uuid::new_v4())).unwrap();
+        assert_eq!(store.list_projects().unwrap().len(), 2);
     }
 
     #[test]
