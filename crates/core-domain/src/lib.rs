@@ -15,10 +15,11 @@ pub use protocol::{
     ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID, ERROR_CODE_NOT_FOUND, ERROR_CODE_PAYLOAD_TOO_LARGE,
     ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_UNAUTHORIZED, ERROR_CODE_UNSUPPORTED_MEDIA_TYPE,
     ERROR_CODE_VALIDATION_FAILED, JobProgressEvent, LabelCorrectionTelemetryBatch,
-    MAX_CORRECTIONS_PER_BATCH, ModelManifestResponse, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
-    ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse,
-    TelemetryIngestReceipt, TextDiffTelemetryBatch,
-    VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
+    MAX_CORRECTIONS_PER_BATCH, ModelManifestResponse, ModelReleaseTask, ModelReleaseTier,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ServerVersionInfo,
+    TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse, TelemetryIngestReceipt,
+    TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
+    merge_model_releases,
 };
 
 #[derive(Debug, Error)]
@@ -788,7 +789,10 @@ pub fn default_model_manifest(generated_at_unix: u64) -> ModelManifest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// `PartialEq`/`Eq` are additive here and load-bearing for the catalog contract:
+// `merge_model_releases` is asserted by comparing served manifests, and a backend that re-renders a
+// catalog must be able to prove it changed nothing but the promoted slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ModelArtifact {
     pub model_type: ModelType,
@@ -799,7 +803,7 @@ pub struct ModelArtifact {
     pub size_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ModelManifest {
     pub generated_at_unix: u64,

@@ -1214,6 +1214,84 @@ mod tests {
         assert_eq!(padded.size_bytes, 4096);
     }
 
+    /// The client half of the served catalog: a manifest a backend built with
+    /// `tinycut_core_domain::merge_model_releases` — the pinned default catalog with an operator's
+    /// promoted release merged in — must actually change what this client downloads.
+    ///
+    /// This is the assertion that ties the two sides together. `merge_manifest_specs` matches a
+    /// slot to the *first* artifact carrying its `model_type`, so a backend that appended the
+    /// promoted release behind the built-in entry would report a live promotion while every device
+    /// kept downloading the built-in weights.
+    #[test]
+    fn a_promoted_release_in_a_served_manifest_reaches_the_downloaded_spec() {
+        use tinycut_core_domain::{
+            DeviceTier, ModelArtifact, ModelReleaseTask, merge_model_releases,
+        };
+
+        // The catalog every open client build pins, which is what a backend starts from.
+        let base = tinycut_core_domain::default_model_manifest(1_765_411_200);
+        let builtin_asr = base
+            .models
+            .iter()
+            .find(|artifact| artifact.model_type == ModelType::Asr)
+            .expect("the pinned catalog carries an ASR slot")
+            .clone();
+        assert_ne!(builtin_asr.version, "whisper-large-v3-q5_1");
+
+        // A promoted release, mapped through the published registry vocabulary rather than by hand:
+        // the registry calls this task `asr` and the slot it fills is `ModelType::Asr`.
+        let promoted = ModelArtifact {
+            model_type: ModelReleaseTask::Asr.catalog_slot(),
+            // The registry's tier says who the weights are for, so the catalog's tier wins.
+            tier: DeviceTier::Desktop,
+            version: "whisper-large-v3-q5_1".into(),
+            download_url: "https://models.tinycut.app/asr/1.4.0/model.bin".into(),
+            sha256: "ab71830b10d8c793e21e716ff2e1dcd0fb47af0f7b16305b3b17197fe15e55bc".into(),
+            // The registry stores no blob size; a zero must not erase the pinned estimate.
+            size_bytes: 0,
+        };
+
+        let served = merge_model_releases(&base, std::slice::from_ref(&promoted));
+        let specs = ModelManager::merge_manifest_specs(&served);
+        let asr = specs
+            .iter()
+            .find(|spec| spec.task == ModelType::Asr)
+            .expect("the ASR slot survives the merge");
+        assert_eq!(
+            asr.id, "whisper-large-v3-q5_1",
+            "the promotion renamed the spec"
+        );
+        assert_eq!(asr.download_url, promoted.download_url);
+        assert_eq!(
+            asr.sha256, promoted.sha256,
+            "the pinned digest is what gets verified"
+        );
+        assert_eq!(
+            asr.size_bytes, builtin_asr.size_bytes,
+            "a release carrying no blob size keeps the catalog's estimate"
+        );
+        assert_eq!(
+            asr.tier, builtin_asr.tier,
+            "a promotion must not move a slot between device classes"
+        );
+
+        // Every other slot is untouched, so one promotion cannot disturb the rest of the catalog.
+        for spec in &specs {
+            if spec.task == ModelType::Asr {
+                continue;
+            }
+            let builtin = tinycut_core_domain::default_model_spec(spec.task)
+                .unwrap_or_else(|| panic!("built-in spec for {:?}", spec.task));
+            assert_eq!(
+                spec.download_url, builtin.download_url,
+                "{:?} drifted",
+                spec.task
+            );
+            assert_eq!(spec.sha256, builtin.sha256, "{:?} drifted", spec.task);
+            assert_eq!(spec.id, builtin.id, "{:?} drifted", spec.task);
+        }
+    }
+
     #[tokio::test]
     async fn ota_manifest_fetch_cache_and_sha256_verification() {
         use tinycut_core_domain::{DeviceTier, ModelArtifact};

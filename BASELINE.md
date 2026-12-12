@@ -131,7 +131,7 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | :--- | :--- | :--- |
 | `GET /health` | `200 OK` | Liveness check |
 | `GET /v1/version` | `ServerVersionInfo` | Version probe: the `/v1` protocol version the backend speaks, for a compatibility check before any job or telemetry call |
-| `GET /v1/models/manifest` | `ModelManifest` | Versioned local model catalog URLs + SHA-256 checksums |
+| `GET /v1/models/manifest` | `ModelManifest` | Versioned local model catalog URLs + SHA-256 checksums, with an operator's promoted model releases merged in (see below) |
 | `POST /v1/jobs/cloud-boost` | `CreateCloudBoostJobRequest` → `CreateCloudBoostJobResponse` | Request ephemeral proxy upload slot + `job_id`; carries `ANONYMOUS_CLIENT_ID_HEADER` when the caller's identity is known, so erasure can cancel in-flight work |
 | `GET /v1/jobs/{job_id}/stream` | SSE `JobProgressEvent` + final JSON | Stream progress and final `Transcript` / `Vec<RedactionTrack>` |
 | `GET /v1/jobs/{job_id}` | `CloudBoostJobStatus` | Point-in-time status snapshot for a job the client is not (or no longer) streaming |
@@ -141,7 +141,7 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | `DELETE /v1/telemetry/me` | `200 OK` → `TelemetryErasureResponse` | One-click erasure of all data tied to `anonymous_client_id`, including cancellation of that identity's in-flight Cloud Boost jobs |
 
 Every row above answers a rejection with the shared failure envelope described below rather than a
-bare status. Four details are worth pinning because they surprise:
+bare status. These details are worth pinning because they surprise:
 
 - **A correction batch reports how much was stored.** Both correction POSTs answer `202` with a
   `TelemetryIngestReceipt` — `{ "accepted": u64 }` — not an opaque acknowledgement. The client
@@ -186,6 +186,21 @@ bare status. Four details are worth pinning because they surprise:
   endpoint with the `job_id` it already holds and reads a `CloudBoostJobStatus` (`status`,
   `stage`, `percent`, `message`, and an `error` that is `null` until the job fails) instead of
   re-running the job. It answers the same failure envelope as every other `/v1` row.
+- **A served catalog may carry promoted releases, and a promotion only lands if it replaces its
+  slot.** `GET /v1/models/manifest` answers with the pinned default catalog (`default_model_manifest`,
+  mirrored by every open client build) plus whatever a backend's operator has promoted. The mapping
+  from a backend's release registry onto that catalog is part of this contract, because the two
+  vocabularies do not line up: the registry names a checkpoint by *training task*
+  (`ModelReleaseTask`: `asr`, `subtitle_fixer_llm`, `vision_shield`) while the catalog names it by the
+  *slot a device loads* (`ModelType`: `asr`, `text_fixer`, …), and the registry's `tier`
+  (`ModelReleaseTier`) says only whether weights are published for on-device download (`local`) or back
+  the GPU workers (`cloud`) — it carries no mobile/desktop information. `merge_model_releases` is the
+  published rule: a release **replaces** the catalog entry for its slot **in place** (the client's own
+  merge reads the first artifact for a slot, so appending one would leave every device on the built-in
+  weights while the registry reported the promotion live), an empty or zero field never clobbers the
+  value it replaces (a blank `sha256` must not switch digest verification off, and a `size_bytes` of `0`
+  means "unknown", not "empty"), the device tier always comes from the catalog, and `cloud`-tier
+  releases are never served to a client at all.
 - **The protocol version is negotiable, not assumed.** `GET /v1/version` answers a
   `ServerVersionInfo` — `{ "protocol_version": "v1" }` — and the same value rides in the
   `x-tinycut-protocol-version` response header (`PROTOCOL_VERSION_HEADER`). A client that has never

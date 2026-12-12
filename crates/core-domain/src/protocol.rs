@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{EditDiff, LabelCorrectionFeedback, ModelManifest, ShieldConfig};
+use crate::{
+    EditDiff, LabelCorrectionFeedback, ModelArtifact, ModelManifest, ModelType, ShieldConfig,
+};
 
 /// Version tag for TinyCut's open client-server HTTP/JSON wire contract.
 ///
@@ -309,6 +311,172 @@ pub struct CloudBoostJobStatus {
 /// Response wrapper for `GET /v1/models/manifest`.
 pub type ModelManifestResponse = ModelManifest;
 
+/// The model release registry's tier vocabulary, as the served catalog understands it.
+///
+/// A backend keeps promoted model checkpoints in a release registry keyed by
+/// `(model_type, tier, version)`, and only a *promoted* row is ever served. The registry's `tier`
+/// answers **who the weights are for**, which is not the question the client's [`DeviceTier`
+/// answers: the registry knows nothing about mobile or desktop device classes, only whether a
+/// checkpoint is published for on-device download or backs the GPU workers.
+///
+/// The two vocabularies therefore do not map one-to-one, and the rule that resolves them belongs
+/// in the published contract rather than in either side's private code:
+///
+/// * [`ModelReleaseTier::Local`] weights are published for on-device download, so a promoted local
+///   release **may** appear in the manifest a backend serves;
+/// * [`ModelReleaseTier::Cloud`] weights back GPU workers and are **never** served to a client, which
+///   has no way to run them and no business learning their URLs.
+///
+/// Publishing the vocabulary lets a backend map a promoted row onto the catalog with
+/// [`merge_model_releases`] instead of guessing, and lets a self-hosted backend's catalog be
+/// checked against the same rule as the official one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum ModelReleaseTier {
+    /// Published for on-device download: eligible to appear in a served manifest.
+    Local,
+    /// Backs the GPU workers: never served to a client.
+    Cloud,
+}
+
+impl ModelReleaseTier {
+    /// Every variant, in registry order.
+    pub const ALL: [Self; 2] = [Self::Local, Self::Cloud];
+
+    /// Wire spelling, e.g. `"local"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Cloud => "cloud",
+        }
+    }
+
+    /// Parses a wire spelling. Unknown values are `None` rather than a silent fallback, so a tier
+    /// this build has never heard of is never served by accident.
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|tier| tier.as_str() == raw.trim())
+    }
+
+    /// `true` when a release of this tier is published for on-device download and may therefore
+    /// appear in the [`ModelManifest`] a backend serves.
+    pub fn is_on_device(self) -> bool {
+        matches!(self, Self::Local)
+    }
+}
+
+/// The model release registry's `model_type` vocabulary, mapped onto the client's [`ModelType`].
+///
+/// The registry names a checkpoint by its *training task* (`subtitle_fixer_llm`); the catalog names
+/// it by the *client slot* it fills (`text_fixer`). Both spellings are on the wire — the registry's
+/// in its own admin surface, the catalog's in every served manifest — so the translation between
+/// them is contract, not implementation detail. A backend that promoted a `subtitle_fixer_llm`
+/// checkpoint must serve it under `text_fixer`: the open client's catalog merge matches on the
+/// catalog spelling, so a release served under the registry spelling would be ignored and the
+/// promotion would never reach a single device while the registry reported success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum ModelReleaseTask {
+    /// Speech-to-text weights: fills the client's `asr` slot.
+    Asr,
+    /// The local bilingual subtitle fixer LLM: fills the client's `text_fixer` slot.
+    SubtitleFixerLlm,
+    /// The legacy aggregate vision-shield bundle tag.
+    VisionShield,
+}
+
+impl ModelReleaseTask {
+    /// Every variant, in registry order.
+    pub const ALL: [Self; 3] = [Self::Asr, Self::SubtitleFixerLlm, Self::VisionShield];
+
+    /// Wire spelling, e.g. `"subtitle_fixer_llm"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Asr => "asr",
+            Self::SubtitleFixerLlm => "subtitle_fixer_llm",
+            Self::VisionShield => "vision_shield",
+        }
+    }
+
+    /// Parses a wire spelling. Unknown values are `None`, never a fallback to another task: serving
+    /// one checkpoint under another task's slot would ship the wrong weights to a device.
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|task| task.as_str() == raw.trim())
+    }
+
+    /// The catalog slot ([`ModelType`]) a promoted release of this task fills.
+    ///
+    /// This is the mapping the registry's own `model_type` cannot express: `subtitle_fixer_llm` is
+    /// the training task, [`ModelType::TextFixer`] is the slot the on-device subtitle fixer loads.
+    pub fn catalog_slot(self) -> ModelType {
+        match self {
+            Self::Asr => ModelType::Asr,
+            Self::SubtitleFixerLlm => ModelType::TextFixer,
+            Self::VisionShield => ModelType::VisionShield,
+        }
+    }
+}
+
+/// Merges promoted release artifacts into the catalog a backend serves.
+///
+/// `GET /v1/models/manifest` answers with the pinned default catalog ([`default_model_manifest`],
+/// mirrored in every open client build) *plus* whatever an operator has promoted since. This is the
+/// one place the two meet, and its rules are what make a promotion reach a device:
+///
+/// 1. **A release replaces the catalog entry for its `model_type`, in place.** Position matters:
+///    the open client's own merge (`ModelManager::merge_manifest_specs` in `tinycut-model-hub`)
+///    takes the *first* artifact matching a slot, so a promoted release appended *after* the
+///    built-in entry would be skipped and every device would keep the built-in weights — while the
+///    registry reported the promotion as live.
+/// 2. **An empty or zero field never clobbers the entry it replaces** — the same rule the client's
+///    merge applies to an override. A release row with a blank `sha256` must not switch digest
+///    verification off for its slot, and a `size_bytes` of `0` (the registry stores no blob size)
+///    must not erase the pinned size the client shows as a download estimate.
+/// 3. **The device tier comes from the catalog, never from the release.** The registry's tier says
+///    *who the weights are for* ([`ModelReleaseTier`]); only the catalog knows whether a slot is
+///    [`DeviceTier::Mobile`] or [`DeviceTier::Desktop`]. A release therefore cannot move a model
+///    between device classes. A release for a slot the catalog does not carry is appended, carrying
+///    the tier it names, since there is no entry to inherit one from.
+/// 4. **Later releases win**, so a caller may hand over a registry's rows in any order.
+///
+/// `generated_at_unix` is the caller's: it timestamps the served catalog, not the releases.
+pub fn merge_model_releases(base: &ModelManifest, releases: &[ModelArtifact]) -> ModelManifest {
+    let mut models = base.models.clone();
+    for release in releases {
+        match models
+            .iter_mut()
+            .find(|entry| entry.model_type == release.model_type)
+        {
+            Some(entry) => {
+                // Replace the content the registry owns, keep the tier the catalog owns.
+                if !release.version.trim().is_empty() {
+                    entry.version = release.version.clone();
+                }
+                if !release.download_url.trim().is_empty() {
+                    entry.download_url = release.download_url.clone();
+                }
+                if !release.sha256.trim().is_empty() {
+                    entry.sha256 = release.sha256.clone();
+                }
+                if release.size_bytes > 0 {
+                    entry.size_bytes = release.size_bytes;
+                }
+            }
+            // A slot the pinned catalog has never carried: append it, tier and all.
+            None => models.push(release.clone()),
+        }
+    }
+    ModelManifest {
+        generated_at_unix: base.generated_at_unix,
+        models,
+    }
+}
+
 /// Header naming the caller's locally-persisted anonymous client id on requests that carry no
 /// JSON body (for example `DELETE /v1/telemetry/me`).
 ///
@@ -437,6 +605,7 @@ impl ApiErrorEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DeviceTier;
     use serde_json::json;
 
     /// The exact bodies `tinycut-cloud`'s control plane renders, transcribed as golden fixtures.
@@ -989,5 +1158,272 @@ mod tests {
         // The flag alone, for a backend that purges without counting.
         assert!(TelemetryErasureResponse::new(true, 0, 0).removed_anything());
         assert!(!TelemetryErasureResponse::new(false, 0, 0).removed_anything());
+    }
+
+    /// A catalog as a backend serves it before any promotion, transcribed as a golden fixture:
+    /// the two slots a release registry can fill, in the order [`default_model_manifest`] emits
+    /// them. Key order and whitespace are the decoder's problem, not this test's — what is pinned
+    /// is the field set and the two spellings each side reads.
+    const GOLDEN_CATALOG: &str = r#"{"generated_at_unix":1765411200,"models":[{"model_type":"asr","tier":"mobile","version":"whisper-base-q5_1","download_url":"https://cdn.tinycut.test/asr/ggml-base-q5_1.bin","sha256":"422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898","size_bytes":59707625},{"model_type":"text_fixer","tier":"mobile","version":"qwen2.5-0.5b-instruct-q4_k_m","download_url":"https://cdn.tinycut.test/fixer/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf","sha256":"6eb923e7d26e9cea28811e1a8e852009b21242fb157b26149d3b188f3a8c8653","size_bytes":397808192}]}"#;
+
+    /// A promoted release as the registry stores it: `tier` is the *registry's* vocabulary
+    /// (`local` = published for on-device download), and `size_bytes` is absent because the
+    /// registry stores no blob size.
+    const GOLDEN_PROMOTED_RELEASE: &str = r#"{"model_type":"asr","tier":"mobile","version":"whisper-large-v3-q5_1","download_url":"https://models.tinycut.app/asr/1.4.0/model.bin","sha256":"ab71830b10d8c793e21e716ff2e1dcd0fb47af0f7b16305b3b17197fe15e55bc","size_bytes":0}"#;
+
+    const GOLDEN_CATALOG_SHA_TEXT_FIXER: &str =
+        "6eb923e7d26e9cea28811e1a8e852009b21242fb157b26149d3b188f3a8c8653";
+
+    fn golden_catalog() -> ModelManifest {
+        serde_json::from_str(GOLDEN_CATALOG).expect("golden catalog must decode")
+    }
+
+    fn golden_release() -> ModelArtifact {
+        serde_json::from_str(GOLDEN_PROMOTED_RELEASE).expect("golden release must decode")
+    }
+
+    #[test]
+    fn the_release_vocabulary_spellings_are_pinned() {
+        // Both vocabularies are on the wire — the registry's in its admin surface, the catalog's in
+        // every served manifest — so each spelling is an identifier, not prose.
+        let tiers = ["local", "cloud"];
+        assert_eq!(
+            ModelReleaseTier::ALL
+                .iter()
+                .map(|tier| tier.as_str())
+                .collect::<Vec<_>>(),
+            tiers
+        );
+        for tier in ModelReleaseTier::ALL {
+            assert_eq!(ModelReleaseTier::parse(tier.as_str()), Some(tier));
+            assert_eq!(
+                serde_json::from_str::<ModelReleaseTier>(&format!("\"{}\"", tier.as_str())).ok(),
+                Some(tier),
+                "the serde spelling must equal as_str()"
+            );
+        }
+
+        let tasks = ["asr", "subtitle_fixer_llm", "vision_shield"];
+        assert_eq!(
+            ModelReleaseTask::ALL
+                .iter()
+                .map(|task| task.as_str())
+                .collect::<Vec<_>>(),
+            tasks
+        );
+        for task in ModelReleaseTask::ALL {
+            assert_eq!(ModelReleaseTask::parse(task.as_str()), Some(task));
+            assert_eq!(
+                serde_json::from_str::<ModelReleaseTask>(&format!("\"{}\"", task.as_str())).ok(),
+                Some(task),
+                "the serde spelling must equal as_str()"
+            );
+        }
+
+        // A vocabulary this build has never heard of is refused, never rounded onto a known value.
+        for unknown in ["Local", "LOCAL ", "gpu", "edge", "", "asr-v2"] {
+            assert_eq!(ModelReleaseTier::parse(unknown), None, "{unknown:?}");
+            assert_eq!(ModelReleaseTask::parse(unknown), None, "{unknown:?}");
+        }
+        // Surrounding whitespace is not part of a wire spelling, but it is not an error either.
+        assert_eq!(
+            ModelReleaseTier::parse("  local "),
+            Some(ModelReleaseTier::Local)
+        );
+    }
+
+    #[test]
+    fn only_local_releases_are_published_for_on_device_download() {
+        // The whole reason the tier vocabulary is published: GPU-worker weights must never reach a
+        // device that cannot run them, and the rule lives here rather than in a backend's private
+        // guess.
+        assert!(ModelReleaseTier::Local.is_on_device());
+        assert!(
+            !ModelReleaseTier::Cloud.is_on_device(),
+            "a cloud-tier release backs the GPU workers, not the client"
+        );
+    }
+
+    #[test]
+    fn every_registry_task_maps_onto_its_own_catalog_slot() {
+        // The translation the registry cannot express: training task vs the slot a device loads.
+        assert_eq!(
+            ModelReleaseTask::Asr.catalog_slot(),
+            ModelType::Asr,
+            "asr keeps its spelling"
+        );
+        assert_eq!(
+            ModelReleaseTask::SubtitleFixerLlm.catalog_slot(),
+            ModelType::TextFixer,
+            "the subtitle fixer LLM fills the text_fixer slot"
+        );
+        assert_eq!(
+            ModelReleaseTask::VisionShield.catalog_slot(),
+            ModelType::VisionShield
+        );
+
+        // Two tasks sharing one slot would make one promotion silently displace another, so the
+        // mapping is injective over the registry vocabulary.
+        let mut slots: Vec<String> = ModelReleaseTask::ALL
+            .iter()
+            .map(|task| format!("{:?}", task.catalog_slot()))
+            .collect();
+        let unique = slots.len();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(
+            slots.len(),
+            unique,
+            "two registry tasks share a catalog slot"
+        );
+    }
+
+    #[test]
+    fn golden_catalog_and_release_decode_into_the_published_dto() {
+        let catalog = golden_catalog();
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models[0].model_type, ModelType::Asr);
+        assert_eq!(catalog.models[0].tier, DeviceTier::Mobile);
+        assert_eq!(catalog.models[0].version, "whisper-base-q5_1");
+
+        let release = golden_release();
+        assert_eq!(release.model_type, ModelType::Asr);
+        assert_eq!(release.size_bytes, 0, "the registry stores no blob size");
+
+        // Re-rendering each golden body must reproduce it key for key: the fixtures pin the exact
+        // wire shape, so a field added to either DTO without a contract change fails here rather
+        // than surprising a deployed peer.
+        for (golden, rendered) in [
+            (GOLDEN_CATALOG, serde_json::to_value(&catalog).unwrap()),
+            (
+                GOLDEN_PROMOTED_RELEASE,
+                serde_json::to_value(&release).unwrap(),
+            ),
+        ] {
+            let expected: serde_json::Value = serde_json::from_str(golden).unwrap();
+            assert_eq!(rendered, expected, "the wire shape drifted from {golden}");
+        }
+    }
+
+    #[test]
+    fn a_promoted_release_replaces_its_catalog_entry_in_place() {
+        let merged = merge_model_releases(&golden_catalog(), &[golden_release()]);
+
+        // Position is load-bearing: the open client's merge takes the *first* artifact for a slot,
+        // so a release appended behind the built-in entry would never be read.
+        assert_eq!(
+            merged.models.len(),
+            2,
+            "a release replaces, it does not add a row"
+        );
+        assert_eq!(merged.models[0].model_type, ModelType::Asr);
+        assert_eq!(merged.models[0].version, "whisper-large-v3-q5_1");
+        assert_eq!(
+            merged.models[0].download_url,
+            "https://models.tinycut.app/asr/1.4.0/model.bin"
+        );
+        assert_eq!(
+            merged.models[0].sha256,
+            "ab71830b10d8c793e21e716ff2e1dcd0fb47af0f7b16305b3b17197fe15e55bc"
+        );
+
+        // The untouched slot keeps everything the pinned catalog said about it.
+        assert_eq!(merged.models[1].version, "qwen2.5-0.5b-instruct-q4_k_m");
+        assert_eq!(merged.models[1].sha256, GOLDEN_CATALOG_SHA_TEXT_FIXER);
+        assert_eq!(
+            merged.generated_at_unix,
+            golden_catalog().generated_at_unix,
+            "the served catalog's timestamp is the caller's, not the release's"
+        );
+    }
+
+    #[test]
+    fn an_empty_release_field_never_clobbers_the_pinned_default() {
+        // The registry may hold no blob size and a backend may hand over a half-filled row. The
+        // client's own merge treats an empty override as "keep the built-in value", so the served
+        // manifest must not pre-empt that by blanking a pinned digest: digest verification is the
+        // one thing a promotion must never switch off.
+        let mut release = golden_release();
+        release.sha256 = "   ".into();
+        release.download_url = String::new();
+        release.version = String::new();
+        release.size_bytes = 0;
+
+        let merged = merge_model_releases(&golden_catalog(), &[release]);
+        let base = golden_catalog();
+        assert_eq!(merged.models[0].sha256, base.models[0].sha256);
+        assert_eq!(merged.models[0].download_url, base.models[0].download_url);
+        assert_eq!(merged.models[0].version, base.models[0].version);
+        assert_eq!(
+            merged.models[0].size_bytes, base.models[0].size_bytes,
+            "a zero blob size means `unknown`, not `empty`"
+        );
+    }
+
+    #[test]
+    fn a_release_carries_a_size_only_when_the_registry_has_one() {
+        let mut release = golden_release();
+        release.size_bytes = 3_100_000_000;
+        let merged = merge_model_releases(&golden_catalog(), &[release]);
+        assert_eq!(merged.models[0].size_bytes, 3_100_000_000);
+    }
+
+    #[test]
+    fn a_release_keeps_the_catalog_device_tier() {
+        // The registry's tier says who the weights are for; only the catalog knows the device class.
+        // A `local` release whose own tier disagrees must not move a model between device classes.
+        let mut release = golden_release();
+        release.tier = DeviceTier::Desktop;
+        let merged = merge_model_releases(&golden_catalog(), &[release]);
+        assert_eq!(
+            merged.models[0].tier,
+            DeviceTier::Mobile,
+            "a promotion must not re-class a slot between mobile and desktop"
+        );
+    }
+
+    #[test]
+    fn a_release_for_an_unlisted_slot_is_appended_with_its_own_tier() {
+        // A task the pinned catalog has never carried has no entry to inherit a tier from, so the
+        // release stands on its own rather than being dropped.
+        let mut release = golden_release();
+        release.model_type = ModelType::PlateDetector;
+        release.tier = DeviceTier::Desktop;
+
+        let merged = merge_model_releases(&golden_catalog(), std::slice::from_ref(&release));
+        assert_eq!(merged.models.len(), 3);
+        assert_eq!(merged.models[2].model_type, ModelType::PlateDetector);
+        assert_eq!(merged.models[2].tier, DeviceTier::Desktop);
+
+        // ... and merging is stable: a second pass over the same release changes nothing.
+        let twice = merge_model_releases(&merged, std::slice::from_ref(&release));
+        assert_eq!(twice.models.len(), 3);
+        assert_eq!(twice, merged);
+    }
+
+    #[test]
+    fn merging_nothing_serves_the_pinned_catalog_unchanged() {
+        // The overwhelmingly common case: no promotion yet, so the served manifest is exactly the
+        // catalog every open client build already pins.
+        let base = golden_catalog();
+        let merged = merge_model_releases(&base, &[]);
+        assert_eq!(merged, base);
+        assert_eq!(merged.models.len(), base.models.len());
+    }
+
+    #[test]
+    fn the_served_manifest_with_a_promotion_still_decodes_as_the_published_shape() {
+        // End to end on the wire: a merged catalog is still a `ModelManifest`, keys and all, so an
+        // open client build that predates releases decodes it without a sniff test.
+        let merged = merge_model_releases(&golden_catalog(), &[golden_release()]);
+        let rendered = serde_json::to_string(&merged).unwrap();
+        let decoded: ModelManifestResponse =
+            serde_json::from_str(&rendered).expect("served manifest decodes");
+        assert_eq!(decoded, merged);
+
+        let value = serde_json::from_str::<serde_json::Value>(&rendered).unwrap();
+        assert_eq!(value["generated_at_unix"], 1_765_411_200);
+        assert_eq!(value["models"].as_array().map(|rows| rows.len()), Some(2));
+        assert_eq!(value["models"][0]["version"], "whisper-large-v3-q5_1");
     }
 }
