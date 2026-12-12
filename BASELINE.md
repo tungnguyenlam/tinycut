@@ -130,13 +130,13 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | `GET /health` | `200 OK` | Liveness check |
 | `GET /v1/version` | `ServerVersionInfo` | Version probe: the `/v1` protocol version the backend speaks, for a compatibility check before any job or telemetry call |
 | `GET /v1/models/manifest` | `ModelManifest` | Versioned local model catalog URLs + SHA-256 checksums |
-| `POST /v1/jobs/cloud-boost` | `CreateCloudBoostJobRequest` → `CreateCloudBoostJobResponse` | Request ephemeral proxy upload slot + `job_id` |
+| `POST /v1/jobs/cloud-boost` | `CreateCloudBoostJobRequest` → `CreateCloudBoostJobResponse` | Request ephemeral proxy upload slot + `job_id`; carries `ANONYMOUS_CLIENT_ID_HEADER` when the caller's identity is known, so erasure can cancel in-flight work |
 | `GET /v1/jobs/{job_id}/stream` | SSE `JobProgressEvent` + final JSON | Stream progress and final `Transcript` / `Vec<RedactionTrack>` |
 | `GET /v1/jobs/{job_id}` | `CloudBoostJobStatus` | Point-in-time status snapshot for a job the client is not (or no longer) streaming |
 | `POST /v1/telemetry/text-diffs` | `TextDiffTelemetryBatch` → `202` `TelemetryIngestReceipt` | Strictly opt-in, locally PII-scrubbed subtitle diffs (≤ `MAX_CORRECTIONS_PER_BATCH` per batch) |
 | `POST /v1/telemetry/label-corrections` | `LabelCorrectionTelemetryBatch` → `202` `TelemetryIngestReceipt` | Strictly opt-in, locally PII-scrubbed manual label corrections across all features (missing labels, false positives, reclassifications, bound adjustments) (≤ `MAX_CORRECTIONS_PER_BATCH` per batch) |
 | `POST /v1/telemetry/vision-negatives` | `VisionHardNegativeRequest` → `VisionHardNegativeUploadResponse` | Strictly opt-in false-positive crops (`<= 256x256px`) |
-| `DELETE /v1/telemetry/me` | `200 OK` → `TelemetryErasureResponse` | One-click erasure of all data tied to `anonymous_client_id` |
+| `DELETE /v1/telemetry/me` | `200 OK` → `TelemetryErasureResponse` | One-click erasure of all data tied to `anonymous_client_id`, including cancellation of that identity's in-flight Cloud Boost jobs |
 
 Every row above answers a rejection with the shared failure envelope described below rather than a
 bare status. Four details are worth pinning because they surprise:
@@ -171,7 +171,11 @@ bare status. Four details are worth pinning because they surprise:
   `0` when a backend omits it, so a server implementing only the first two fields stays
   compatible. `TelemetryClient::erase_my_telemetry_receipt` returns `None` for a server that
   answered success without the receipt body, which a caller must report as "accepted" rather than
-  as "0 records".
+  as "0 records". The erasure also reaches in-flight work: a Cloud Boost job created with the
+  identity header is cancelled from the dispatch queue and failed server-side, so the caller's
+  SSE stream closes with an `error` frame instead of a worker infering on a proxy that was just
+  erased; a job created without the header keeps the historical capability-only behaviour and is
+  left alone.
 - **`/v1/jobs/{job_id}/stream` validates the id before looking it up.** A non-UUID `job_id` is
   `validation_failed` (`400`), not `job_not_found` (`404`); only a well-formed but unknown id is
   `404`.
@@ -223,7 +227,10 @@ cannot spend the client's memory with a hostile error page.
 
 Bodyless requests (`DELETE /v1/telemetry/me`) name the caller with the
 `ANONYMOUS_CLIENT_ID_HEADER` (`x-tinycut-anonymous-client-id`) constant, which is likewise part of
-the published contract rather than a server private.
+the published contract rather than a server private. `POST /v1/jobs/cloud-boost` carries the same
+header when the caller's identity is known (`CloudBoostBackend::with_anonymous_client_id`), so the
+control plane can attribute the job and cancel it on erasure; without it the job is
+capability-only, identified by its `job_id` alone.
 
 ---
 

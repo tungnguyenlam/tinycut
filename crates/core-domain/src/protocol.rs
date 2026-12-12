@@ -312,6 +312,14 @@ pub type ModelManifestResponse = ModelManifest;
 /// Header naming the caller's locally-persisted anonymous client id on requests that carry no
 /// JSON body (for example `DELETE /v1/telemetry/me`).
 ///
+/// `POST /v1/jobs/cloud-boost` also carries this header when the caller's identity is known,
+/// even though that request has a JSON body: a compatible server records it as the job's owner,
+/// so `DELETE /v1/telemetry/me` can cancel and fail that identity's in-flight Cloud Boost work
+/// instead of leaving a worker to infer on a proxy the user just erased. A server that ignores
+/// the header keeps serving capability-only jobs — the `job_id` remains the only handle a
+/// compatible client needs to upload a proxy, stream progress, and recover a job — so carrying
+/// the header is backward-compatible in both directions.
+///
 /// A compatible server scopes erasure by this header and refuses a request whose header and
 /// body identities disagree (`anonymous_client_id_mismatch`) rather than picking one: silently
 /// attributing one user's corrections to another would corrupt the training set and break

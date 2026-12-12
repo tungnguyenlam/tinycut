@@ -5,13 +5,13 @@ use futures_util::StreamExt;
 #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
 use std::time::Duration;
 #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
-use tinycut_core_domain::{DomainError, DomainResult};
+use tinycut_core_domain::{ANONYMOUS_CLIENT_ID_HEADER, DomainError, DomainResult};
 // Ungated: `ServerRejection` decodes the shared envelope in every build, including an
 // air-gapped `--no-default-features` one.
 use tinycut_core_domain::ApiErrorEnvelope;
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
-    ANONYMOUS_CLIENT_ID_HEADER, EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH,
+    EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH,
     TelemetryErasureResponse, TelemetryIngestReceipt, TextDiffTelemetryBatch,
     VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
 };
@@ -1100,6 +1100,13 @@ pub struct CloudBoostBackend {
     /// Pause between those attempts, so a server answering `service_unavailable` is not hammered
     /// in a tight loop.
     create_retry_backoff: Duration,
+    /// The caller's locally-persisted anonymous identity, attached to
+    /// `POST /v1/jobs/cloud-boost` as [`ANONYMOUS_CLIENT_ID_HEADER`] when known. The control
+    /// plane records it as the job's owner, which is what lets `DELETE /v1/telemetry/me` cancel
+    /// and fail this identity's in-flight Cloud Boost work on erasure instead of leaving a
+    /// worker to infer on a proxy the user just erased. `None` keeps the historical
+    /// capability-only behaviour: the job belongs to no identity.
+    anonymous_client_id: Option<String>,
 }
 
 /// Safety rails for reading one Cloud Boost `text/event-stream` job response.
@@ -1174,6 +1181,7 @@ impl CloudBoostBackend {
             sse_limits: SseStreamLimits::default(),
             create_max_attempts: DEFAULT_CREATE_JOB_ATTEMPTS,
             create_retry_backoff: DEFAULT_CREATE_JOB_RETRY_BACKOFF,
+            anonymous_client_id: None,
         }
     }
 
@@ -1185,6 +1193,7 @@ impl CloudBoostBackend {
             sse_limits: SseStreamLimits::default(),
             create_max_attempts: DEFAULT_CREATE_JOB_ATTEMPTS,
             create_retry_backoff: DEFAULT_CREATE_JOB_RETRY_BACKOFF,
+            anonymous_client_id: None,
         })
     }
 
@@ -1215,6 +1224,22 @@ impl CloudBoostBackend {
         self.create_max_attempts = max_attempts;
         self.create_retry_backoff = backoff;
         self
+    }
+
+    /// Attaches the caller's anonymous identity to every `POST /v1/jobs/cloud-boost`, sent as
+    /// [`ANONYMOUS_CLIENT_ID_HEADER`]. The control plane records it as the job's owner, so a
+    /// later `DELETE /v1/telemetry/me` cancels and fails this identity's queued or leased jobs
+    /// instead of leaving them running against a proxy the user just erased. A backend without
+    /// an identity keeps the historical capability-only behaviour: the `job_id` alone identifies
+    /// the job, and erasure cannot find it.
+    pub fn with_anonymous_client_id(mut self, anonymous_client_id: impl Into<String>) -> Self {
+        self.anonymous_client_id = Some(anonymous_client_id.into());
+        self
+    }
+
+    /// The anonymous identity this backend attaches to job creation, if any.
+    pub fn anonymous_client_id(&self) -> Option<&str> {
+        self.anonymous_client_id.as_deref()
     }
 
     /// Checks server liveness via `GET /health`.
@@ -1463,18 +1488,33 @@ impl CloudBoostBackend {
             if attempt > 1 && self.create_retry_backoff > Duration::ZERO {
                 tokio::time::sleep(self.create_retry_backoff).await;
             }
-            let create_resp = with_optional_auth(
+            let mut create_request = with_optional_auth(
                 self.client
                     .post(&create_url)
                     .header("content-type", "application/json")
                     .body(req_body.clone()),
                 self.endpoint.auth_token.as_deref(),
-            )
-            .send()
-            .await
-            .map_err(|e| {
-                DomainError::Inference(format!("cloud boost create job {create_url} failed: {e}"))
-            })?;
+            );
+            // Attribute the job to the caller's anonymous identity when known: the control plane
+            // records it as the job's owner, which is what lets `DELETE /v1/telemetry/me` cancel
+            // and fail this identity's in-flight work on erasure instead of leaving a worker to
+            // infer on a proxy the user just erased. The header rides only this call — the
+            // presigned PUT and the SSE stream stay capability-based. Absent or blank: the
+            // historical capability-only behaviour, where the `job_id` alone identifies the job.
+            if let Some(id) = self
+                .anonymous_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                create_request = create_request.header(ANONYMOUS_CLIENT_ID_HEADER, id);
+            }
+            let create_resp = create_request
+                .send()
+                .await
+                .map_err(|e| {
+                    DomainError::Inference(format!("cloud boost create job {create_url} failed: {e}"))
+                })?;
 
             if !create_resp.status().is_success() {
                 let status = create_resp.status().as_u16();
@@ -2467,6 +2507,114 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(nda_err, DomainError::NdaPrivacyBlocked));
+
+        server.await.unwrap();
+    }
+
+    /// The control plane attributes a Cloud Boost job to the caller's anonymous identity when
+    /// `POST /v1/jobs/cloud-boost` carries [`ANONYMOUS_CLIENT_ID_HEADER`], which is what lets
+    /// `DELETE /v1/telemetry/me` cancel and fail this identity's in-flight work on erasure.
+    /// The header rides the create call only — the presigned proxy PUT and the SSE stream stay
+    /// capability-based — and a backend without an identity keeps sending no header at all.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn the_anonymous_identity_header_rides_the_create_job_post() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        // Two full create → PUT → stream flows on one listener: first without an identity (the
+        // historical capability-only call), then with one. The server asserts the header per flow.
+        let server = tokio::spawn(async move {
+            for expect_identity in [None, Some("anon-77".to_string())] {
+                let job_id = Uuid::new_v4();
+
+                // POST /v1/jobs/cloud-boost
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, headers, body) = read_http_request(&mut sock).await;
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/v1/jobs/cloud-boost");
+                let req: CreateCloudBoostJobRequest = serde_json::from_slice(&body).unwrap();
+                assert_eq!(req.task, CloudBoostTaskKind::Transcribe);
+                let sent_identity = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| {
+                        name.trim()
+                            .eq_ignore_ascii_case(ANONYMOUS_CLIENT_ID_HEADER)
+                    })
+                    .map(|(_, value)| value.trim().to_string());
+                assert_eq!(
+                    sent_identity.as_deref(),
+                    expect_identity.as_deref(),
+                    "identity header on the create POST"
+                );
+                let resp_dto = CreateCloudBoostJobResponse {
+                    job_id,
+                    upload_url: format!("/uploads/{job_id}"),
+                    upload_expires_in_secs: 300,
+                    stream_path: format!("/v1/jobs/{job_id}/stream"),
+                };
+                let resp_body = serde_json::to_string(&resp_dto).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+
+                // PUT /uploads/{job_id}: the presigned slot is the capability, no identity header.
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, headers, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "PUT");
+                assert_eq!(path, format!("/uploads/{job_id}"));
+                assert!(
+                    !headers.to_ascii_lowercase().contains("x-tinycut-anonymous-client-id"),
+                    "the presigned PUT must not carry the identity header"
+                );
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                sock.write_all(resp.as_bytes()).await.unwrap();
+
+                // GET /v1/jobs/{job_id}/stream: result only, no identity header.
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, headers, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "GET");
+                assert_eq!(path, format!("/v1/jobs/{job_id}/stream"));
+                assert!(
+                    !headers.to_ascii_lowercase().contains("x-tinycut-anonymous-client-id"),
+                    "the SSE stream must not carry the identity header"
+                );
+                let sse_body = "event: result\ndata: {}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let req = sample_create_job_request();
+
+        // Flow 1: no identity configured — the historical capability-only call sends no header.
+        let plain: serde_json::Value = CloudBoostBackend::new(&base_url, None)
+            .run_job_with_progress(&req, b"proxy".to_vec(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(plain, serde_json::json!({}));
+
+        // Flow 2: identity configured — the header rides the create POST and the job completes.
+        let identified =
+            CloudBoostBackend::new(&base_url, None).with_anonymous_client_id("anon-77");
+        assert_eq!(identified.anonymous_client_id(), Some("anon-77"));
+        let identified_out: serde_json::Value = identified
+            .run_job_with_progress(&req, b"proxy".to_vec(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(identified_out, serde_json::json!({}));
 
         server.await.unwrap();
     }
