@@ -18,6 +18,15 @@ fn unique_part_path(dir: &Path, filename: &str) -> PathBuf {
     dir.join(format!("{filename}.{}.{seq}.part", std::process::id()))
 }
 
+/// Parses the start offset from a `Content-Range: bytes START-END/TOTAL` header, or
+/// `None` when the header is missing or malformed.
+fn content_range_start(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers.get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    let rest = value.strip_prefix("bytes ")?;
+    let start = rest.split('-').next()?.trim();
+    start.parse().ok()
+}
+
 fn is_safe_parsed_url(url: &reqwest::Url) -> bool {
     match url.scheme() {
         "https" => url.host_str().is_some(),
@@ -95,6 +104,12 @@ const DOWNLOAD_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
 /// swept best-effort before a fresh download starts. Long enough that a live download
 /// in another process on the same cache dir is never touched.
 pub const STALE_PART_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// A `.part` file whose mtime is at least this old (but younger than [`STALE_PART_MAX_AGE`])
+/// is treated as abandoned by a crashed run and adopted for HTTP `Range` resume instead of
+/// downloaded from scratch. A live writer in another process touches its file every chunk,
+/// so a quiet file is never someone else's in-flight download.
+const ADOPTABLE_PART_QUIET: Duration = Duration::from_secs(30);
 
 /// Why a single download attempt failed.
 enum DownloadFailure {
@@ -706,6 +721,46 @@ impl ModelManager {
         Ok(sweep)
     }
 
+    /// Newest `.part` file for `filename` that has been quiet for at least
+    /// [`ADOPTABLE_PART_QUIET`] — i.e. abandoned by a crashed run rather than being
+    /// written by a live download — so its bytes can seed an HTTP `Range` resume.
+    /// Returns `None` when every candidate is fresh, unreadable, or empty.
+    async fn newest_adoptable_part(&self, filename: &str) -> Option<PathBuf> {
+        let prefix = format!("{filename}.");
+        let mut read_dir = tokio::fs::read_dir(&self.models_dir).await.ok()?;
+        let now = std::time::SystemTime::now();
+        let mut best: Option<(PathBuf, std::time::SystemTime, u64)> = None;
+        while let Ok(Some(entry)) = read_dir.next_entry().await {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with(&prefix) || !name.ends_with(".part") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            // Quiet long enough to be abandoned; a future-dated mtime is not adoptable.
+            let Ok(quiet_for) = now.duration_since(modified) else {
+                continue;
+            };
+            if quiet_for < ADOPTABLE_PART_QUIET || meta.len() == 0 {
+                continue;
+            }
+            let better = match &best {
+                Some((_, best_modified, _)) => modified > *best_modified,
+                None => true,
+            };
+            if better {
+                best = Some((path, modified, meta.len()));
+            }
+        }
+        best.map(|(path, _, _)| path)
+    }
+
     async fn download_spec_with_progress<F>(
         &self,
         spec: &DefaultModelSpec,
@@ -734,6 +789,14 @@ impl ModelManager {
         // fresh one; best-effort, and never blocks the download on housekeeping.
         let _ = self.cleanup_partial_downloads(STALE_PART_MAX_AGE).await;
 
+        // Adopt the newest abandoned `.part` for this model (from a run that crashed
+        // before the sweep could reclaim it) so the download resumes instead of starting
+        // over; the pinned digest still decides whether the adopted bytes are valid.
+        let part_path = match self.newest_adoptable_part(&spec.filename).await {
+            Some(path) => path,
+            None => unique_part_path(&self.models_dir, &spec.filename),
+        };
+
         let final_path = self.models_dir.join(&spec.filename);
         tracing::info!(
             model_id = %spec.id,
@@ -745,7 +808,8 @@ impl ModelManager {
         let mut attempts = 0usize;
         for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
             attempts = attempt;
-            let part_path = unique_part_path(&self.models_dir, &spec.filename);
+            // The same `.part` file is reused across attempts: a body cut mid-stream
+            // keeps its bytes on disk and the next attempt resumes from them.
             match self
                 .try_download_once(spec, &part_path, &mut on_progress)
                 .await
@@ -784,9 +848,16 @@ impl ModelManager {
         )))
     }
 
-    /// One attempt of [`ModelManager::download_spec_with_progress`]: fetch, stream to a
-    /// fresh `.part` file, verify the pinned digest, rename into place. Every failure
-    /// removes its `.part` file and is classified transient (retry) or fatal (give up).
+    /// One attempt of [`ModelManager::download_spec_with_progress`]: fetch, stream into
+    /// the `.part` file, verify the pinned digest, rename into place. When the `.part`
+    /// file already holds bytes (an earlier attempt was cut mid-stream, or a crashed run
+    /// left the file behind) the request carries `Range: bytes=<size>-` and the response
+    /// is appended only if the server honors it with a matching `206`; a server that
+    /// ignores the range answers `200` and the file is simply restarted from zero.
+    ///
+    /// A body cut mid-stream is transient and keeps the bytes received so far for the
+    /// next attempt to resume; a deterministic refusal (4xx, wrong digest, unreadable
+    /// file) removes the `.part` and gives up.
     async fn try_download_once<F>(
         &self,
         spec: &DefaultModelSpec,
@@ -798,14 +869,30 @@ impl ModelManager {
     {
         let final_path = self.models_dir.join(&spec.filename);
 
-        let response = self
-            .client
-            .get(spec.download_url.trim())
-            .send()
+        // A `.part` already at or beyond the catalogued size can never complete the
+        // download; drop it so the attempt starts clean.
+        let existing_part_len = tokio::fs::metadata(part_path)
             .await
-            .map_err(|e| {
-                DownloadFailure::Transient(format!("failed to request {}: {e}", spec.download_url))
-            })?;
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if spec.size_bytes > 0 && existing_part_len >= spec.size_bytes {
+            let _ = tokio::fs::remove_file(part_path).await;
+        }
+        let existing_part_len = tokio::fs::metadata(part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let mut request = self.client.get(spec.download_url.trim());
+        if existing_part_len > 0 {
+            request = request.header(
+                reqwest::header::RANGE,
+                format!("bytes={existing_part_len}-"),
+            );
+        }
+        let response = request.send().await.map_err(|e| {
+            DownloadFailure::Transient(format!("failed to request {}: {e}", spec.download_url))
+        })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -822,18 +909,79 @@ impl ModelManager {
             };
         }
 
-        let expected_bytes = response.content_length().unwrap_or(spec.size_bytes);
-        on_progress(0, expected_bytes);
+        // Resume negotiation: appending is only safe when the server honored the range
+        // and confirms it starts exactly where our bytes end.
+        let resume_from = if existing_part_len == 0 {
+            0
+        } else if status == reqwest::StatusCode::PARTIAL_CONTENT
+            && content_range_start(response.headers())
+                .is_some_and(|start| start == existing_part_len)
+        {
+            existing_part_len
+        } else {
+            // The peer ignored the range (200) or resumed at the wrong offset: its body
+            // is either the whole file (restart in place) or unusable (transient retry).
+            if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Err(DownloadFailure::Transient(format!(
+                    "server resumed {} from an unexpected offset",
+                    spec.id
+                )));
+            }
+            let _ = tokio::fs::remove_file(part_path).await;
+            0
+        };
 
-        let mut file = tokio::fs::File::create(part_path).await.map_err(|e| {
+        let expected_bytes = match response.content_length() {
+            Some(len) => resume_from.saturating_add(len),
+            None => spec.size_bytes.max(resume_from),
+        };
+
+        let mut file = if resume_from > 0 {
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open(part_path)
+                .await
+        } else {
+            tokio::fs::File::create(part_path).await
+        }
+        .map_err(|e| {
             DownloadFailure::Fatal(format!(
                 "failed to create temp file {}: {e}",
                 part_path.display()
             ))
         })?;
 
+        // The digest covers the whole file, so a resumed download hashes the bytes it
+        // adopted before the new ones arrive.
         let mut hasher = Sha256::new();
-        let mut total_bytes: u64 = 0;
+        if resume_from > 0 {
+            let mut prefix = tokio::fs::File::open(part_path).await.map_err(|e| {
+                let _ = std::fs::remove_file(part_path);
+                DownloadFailure::Transient(format!(
+                    "failed to re-read {}: {e}",
+                    part_path.display()
+                ))
+            })?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                use tokio::io::AsyncReadExt;
+                let read = prefix.read(&mut buf).await.map_err(|e| {
+                    DownloadFailure::Transient(format!(
+                        "failed to re-read {} for digest: {e}",
+                        part_path.display()
+                    ))
+                })?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buf[..read]);
+            }
+        }
+        on_progress(resume_from, expected_bytes);
+
+        let mut total_bytes: u64 = resume_from;
         let mut last_pct: u8 = 0;
         let mut stream = response.bytes_stream();
 
@@ -841,10 +989,9 @@ impl ModelManager {
             let bytes = match chunk {
                 Ok(b) => b,
                 Err(e) => {
-                    // A body cut mid-stream is the canonical transient failure: the retry
-                    // simply restarts this file from byte zero.
+                    // A body cut mid-stream is the canonical transient failure: the
+                    // bytes received so far stay on disk for the retry's range resume.
                     drop(file);
-                    let _ = tokio::fs::remove_file(part_path).await;
                     return Err(DownloadFailure::Transient(format!(
                         "download stream error for {}: {e}",
                         spec.id
@@ -1603,6 +1750,215 @@ mod tests {
         assert!(
             !dir.join("loopback-test.onnx").exists(),
             "a failed download never installs a file"
+        );
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reads one request's headers from the socket, accumulating until the blank line
+    /// that ends them (headers may straddle TCP segments).
+    async fn read_request_headers(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = sock.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn download_resumes_a_midstream_cut_via_range() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        // 2 KiB payload; the first answer delivers half of it and cuts the connection.
+        let payload = vec![0x7E_u8; 2048];
+        let (first_half, second_half) = payload.split_at(1024);
+        let first_half = first_half.to_vec();
+        let second_half = second_half.to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests_server = requests.clone();
+
+        let server = tokio::spawn(async move {
+            // Attempt 1: headers claim the full 2048 bytes, body stops at 1024.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_request_headers(&mut sock).await;
+            requests_server.fetch_add(1, Ordering::SeqCst);
+            let header =
+                "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n".to_string();
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&first_half).await.unwrap();
+            drop(sock); // mid-stream cut: the retry must resume from byte 1024.
+
+            // Attempt 2: must carry `Range: bytes=1024-` and get the tail as a 206.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let request = read_request_headers(&mut sock).await;
+            requests_server.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                request.to_ascii_lowercase().contains("range: bytes=1024-"),
+                "retry must resume from the bytes on disk, got: {request}"
+            );
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1024-2047/2048\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                second_half.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&second_half).await.unwrap();
+        });
+
+        let dir = temp_dir("resume_midstream");
+        let mgr = ModelManager::with_dir(&dir);
+        let spec = loopback_spec(format!("http://{addr}/weights/test.onnx"));
+        let installed = mgr
+            .download_spec_with_progress(&spec, |_, _| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(&installed).unwrap(),
+            payload,
+            "resumed download must reassemble the full file"
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "a mid-stream cut must be resumed, not restarted"
+        );
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_adopts_an_abandoned_part_from_a_crashed_run() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let payload = vec![0x33_u8; 2048];
+        let (_first_half, second_half) = payload.split_at(1024);
+        let second_half = second_half.to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_range = std::sync::Arc::new(AtomicUsize::new(0));
+        let saw_range_server = saw_range.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let request = read_request_headers(&mut sock).await;
+            if request.to_ascii_lowercase().contains("range: bytes=1024-") {
+                saw_range_server.fetch_add(1, Ordering::SeqCst);
+            }
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1024-2047/2048\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                second_half.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&second_half).await.unwrap();
+        });
+
+        let dir = temp_dir("resume_orphan");
+        // A part left behind by a run that crashed ~2 minutes ago: too fresh for the
+        // stale sweep, quiet enough to adopt.
+        let orphan = dir.join("loopback-test.onnx.999.0.part");
+        std::fs::write(&orphan, &payload[..1024]).unwrap();
+        let quiet = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(120);
+        std::fs::File::open(&orphan)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(quiet))
+            .unwrap();
+
+        let mut seen_first = false;
+        let mgr = ModelManager::with_dir(&dir);
+        let spec = loopback_spec(format!("http://{addr}/weights/test.onnx"));
+        let installed = mgr
+            .download_spec_with_progress(&spec, |done, total| {
+                // Progress must report the adopted prefix, not restart at zero.
+                if !seen_first && done == 1024 && total == 2048 {
+                    seen_first = true;
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&installed).unwrap(), payload);
+        assert_eq!(saw_range.load(Ordering::SeqCst), 1, "must resume via Range");
+        assert!(seen_first, "progress starts at the adopted offset");
+        assert!(
+            !orphan.exists(),
+            "the adopted part is consumed by the rename"
+        );
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn server_ignoring_range_restarts_the_download_cleanly() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let payload = vec![0x5C_u8; 2048];
+        let payload_server = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Answers 200 with the whole file even though the client asked for a range.
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_request_headers(&mut sock).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_server.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&payload_server).await.unwrap();
+        });
+
+        let dir = temp_dir("resume_ignored");
+        // An adopted part full of stale bytes that must not survive a non-respecting peer.
+        let orphan = dir.join("loopback-test.onnx.999.0.part");
+        std::fs::write(&orphan, vec![0x00_u8; 512]).unwrap();
+        let quiet = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(120);
+        std::fs::File::open(&orphan)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(quiet))
+            .unwrap();
+
+        let mgr = ModelManager::with_dir(&dir);
+        let spec = loopback_spec(format!("http://{addr}/weights/test.onnx"));
+        let installed = mgr
+            .download_spec_with_progress(&spec, |_, _| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(&installed).unwrap(),
+            payload,
+            "a 200 answer replaces the adopted part instead of appending to it"
         );
 
         server.await.unwrap();
