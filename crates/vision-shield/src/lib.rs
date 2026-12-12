@@ -45,11 +45,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         nb += y * y;
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 {
-        0.0
-    } else {
-        dot / denom
-    }
+    if denom == 0.0 { 0.0 } else { dot / denom }
 }
 
 /// Intersection-over-Union (IoU) between two normalized bounding boxes.
@@ -68,11 +64,7 @@ pub fn box_iou(a: NormalizedBox, b: NormalizedBox) -> f32 {
     let ih = (iy2 - iy1).max(0.0);
     let inter = iw * ih;
     let union = (a.w * a.h) + (b.w * b.h) - inter;
-    if union <= 0.0 {
-        0.0
-    } else {
-        inter / union
-    }
+    if union <= 0.0 { 0.0 } else { inter / union }
 }
 
 /// Applies TinyCut's Zero-Leak Rule to a tracked redaction sequence:
@@ -779,12 +771,8 @@ impl LocalVisionEngine {
         cfg: &ShieldConfig,
         whitelisted_embeddings: &[Vec<f32>],
     ) -> DomainResult<Vec<RedactionTrack>> {
-        let res = self.detect_privacy_local_with_progress(
-            media,
-            cfg,
-            whitelisted_embeddings,
-            |_, _| {},
-        )?;
+        let res =
+            self.detect_privacy_local_with_progress(media, cfg, whitelisted_embeddings, |_, _| {})?;
         Ok(res.tracks)
     }
 }
@@ -1014,7 +1002,9 @@ mod tests {
     fn screen_pii_classifier_flags_emails_phones_and_keys() {
         assert!(image_ops::is_screen_pii_text("contact: alice@tinycut.dev"));
         assert!(image_ops::is_screen_pii_text("0912 345 678"));
-        assert!(image_ops::is_screen_pii_text("OPENAI_API_KEY=sk-1234567890abcdef"));
+        assert!(image_ops::is_screen_pii_text(
+            "OPENAI_API_KEY=sk-1234567890abcdef"
+        ));
         assert!(image_ops::is_screen_pii_text("AKIAIOSFODNN7EXAMPLE"));
         assert!(!image_ops::is_screen_pii_text("Hello Saigon Vlog"));
         // Normal hyphenated UI words and ISO timestamps must not false-positive as secrets/phones.
@@ -1027,19 +1017,33 @@ mod tests {
     #[test]
     fn screen_pii_classifier_flags_pem_keys_jwts_passwords_and_credential_urls() {
         // PEM private-key blocks (standard and lowercased OCR output).
-        assert!(image_ops::is_screen_pii_text("-----BEGIN RSA PRIVATE KEY-----"));
-        assert!(image_ops::is_screen_pii_text("-----BEGIN OPENSSH PRIVATE KEY-----"));
-        assert!(image_ops::is_screen_pii_text("---- begin encrypted private key ----"));
+        assert!(image_ops::is_screen_pii_text(
+            "-----BEGIN RSA PRIVATE KEY-----"
+        ));
+        assert!(image_ops::is_screen_pii_text(
+            "-----BEGIN OPENSSH PRIVATE KEY-----"
+        ));
+        assert!(image_ops::is_screen_pii_text(
+            "---- begin encrypted private key ----"
+        ));
         // Certificates and prose mentioning keys must not false-positive.
-        assert!(!image_ops::is_screen_pii_text("-----BEGIN CERTIFICATE-----"));
-        assert!(!image_ops::is_screen_pii_text("Press the secret button to begin"));
+        assert!(!image_ops::is_screen_pii_text(
+            "-----BEGIN CERTIFICATE-----"
+        ));
+        assert!(!image_ops::is_screen_pii_text(
+            "Press the secret button to begin"
+        ));
         // Compact JWTs (header.payload.signature, base64url).
         assert!(image_ops::is_screen_pii_text(
             "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
         ));
-        assert!(image_ops::is_screen_pii_text("token: eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.abcd1234"));
+        assert!(image_ops::is_screen_pii_text(
+            "token: eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.abcd1234"
+        ));
         // Version strings and dotted domains are not JWTs.
-        assert!(!image_ops::is_screen_pii_text("release v1.2.3 shipped today"));
+        assert!(!image_ops::is_screen_pii_text(
+            "release v1.2.3 shipped today"
+        ));
         assert!(!image_ops::is_screen_pii_text("www.example.com is down"));
         // Plaintext credential assignments (various keys, separators, and quoting styles).
         assert!(image_ops::is_screen_pii_text("password=hunter2secret"));
@@ -1049,16 +1053,26 @@ mod tests {
         // Masked password fields and bare labels must not false-positive.
         assert!(!image_ops::is_screen_pii_text("password: ********"));
         assert!(!image_ops::is_screen_pii_text("Enter your password"));
-        assert!(!image_ops::is_screen_pii_text("max_token_count: 4096 items"));
+        assert!(!image_ops::is_screen_pii_text(
+            "max_token_count: 4096 items"
+        ));
         // Connection strings with embedded credentials.
         assert!(image_ops::is_screen_pii_text(
             "postgres://admin:s3cret@db.internal:5432/analytics"
         ));
-        assert!(image_ops::is_screen_pii_text("mongodb+srv://app:P4ssw0rd@cluster0.abcde.mongodb.net/mydb"));
-        assert!(image_ops::is_screen_pii_text("mysql://root:pw@localhost:3306/prod"));
+        assert!(image_ops::is_screen_pii_text(
+            "mongodb+srv://app:P4ssw0rd@cluster0.abcde.mongodb.net/mydb"
+        ));
+        assert!(image_ops::is_screen_pii_text(
+            "mysql://root:pw@localhost:3306/prod"
+        ));
         // Plain URLs and paths containing '@' (after the authority) never match as credential URLs.
-        assert!(!image_ops::is_screen_pii_text("https://example.com/pricing@features"));
-        assert!(!image_ops::is_screen_pii_text("https://tinycut.dev/dashboard"));
+        assert!(!image_ops::is_screen_pii_text(
+            "https://example.com/pricing@features"
+        ));
+        assert!(!image_ops::is_screen_pii_text(
+            "https://tinycut.dev/dashboard"
+        ));
     }
 
     #[test]
@@ -1135,7 +1149,12 @@ mod tests {
         let face = |f: u64, x: f32, emb: Vec<f32>| FrameDetection {
             frame_index: f,
             kind: RedactionKind::Face,
-            bbox: NormalizedBox { x, y: 0.20, w: 0.10, h: 0.15 },
+            bbox: NormalizedBox {
+                x,
+                y: 0.20,
+                w: 0.10,
+                h: 0.15,
+            },
             confidence: 0.9,
             embedding: Some(emb),
         };
@@ -1168,7 +1187,10 @@ mod tests {
         let mut tracks = tracks;
         apply_creator_whitelist(&mut tracks, &embs, &[vec![0.6, 0.8]], 0.45);
         let whitelisted: Vec<_> = tracks.iter().filter(|t| t.whitelisted).collect();
-        let active: Vec<_> = tracks.iter().filter(|t| t.enabled && !t.whitelisted).collect();
+        let active: Vec<_> = tracks
+            .iter()
+            .filter(|t| t.enabled && !t.whitelisted)
+            .collect();
         assert_eq!(whitelisted.len(), 1);
         assert_eq!(whitelisted[0].track_id, 1);
         assert_eq!(active.len(), 1);
@@ -1181,7 +1203,12 @@ mod tests {
         let face = |f: u64, x: f32, emb: Option<Vec<f32>>| FrameDetection {
             frame_index: f,
             kind: RedactionKind::Face,
-            bbox: NormalizedBox { x, y: 0.30, w: 0.12, h: 0.16 },
+            bbox: NormalizedBox {
+                x,
+                y: 0.30,
+                w: 0.12,
+                h: 0.16,
+            },
             confidence: 0.9,
             embedding: emb,
         };
@@ -1192,16 +1219,26 @@ mod tests {
         // embedding: the gate is skipped instead of refusing the match.
         tracker.update_frame(
             0,
-            &[face(0, 0.40, None), face(0, 0.70, Some(vec![1.0, 0.0, 0.0]))],
+            &[
+                face(0, 0.40, None),
+                face(0, 0.70, Some(vec![1.0, 0.0, 0.0])),
+            ],
         );
         tracker.update_frame(
             1,
-            &[face(1, 0.40, Some(vec![1.0, 0.0])), face(1, 0.70, Some(vec![1.0, 0.0]))],
+            &[
+                face(1, 0.40, Some(vec![1.0, 0.0])),
+                face(1, 0.70, Some(vec![1.0, 0.0])),
+            ],
         );
 
         let (tracks, _) = tracker.finish();
         assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].keyframes.len(), 2, "embedding-less recovery still matched");
+        assert_eq!(
+            tracks[0].keyframes.len(),
+            2,
+            "embedding-less recovery still matched"
+        );
         assert_eq!(
             tracks[1].keyframes.len(),
             2,
@@ -1213,7 +1250,11 @@ mod tests {
         tracker.update_frame(0, &[face(0, 0.40, Some(vec![1.0, 0.0]))]);
         tracker.update_frame(1, &[face(1, 0.40, Some(vec![-1.0, 0.0]))]);
         let (tracks, _) = tracker.finish();
-        assert_eq!(tracks.len(), 2, "an opposite-identity face must spawn a new track");
+        assert_eq!(
+            tracks.len(),
+            2,
+            "an opposite-identity face must spawn a new track"
+        );
     }
 
     #[test]
@@ -1226,14 +1267,24 @@ mod tests {
                 FrameDetection {
                     frame_index: 0,
                     kind: RedactionKind::Face,
-                    bbox: NormalizedBox { x: 0.10, y: 0.10, w: 0.20, h: 0.20 },
+                    bbox: NormalizedBox {
+                        x: 0.10,
+                        y: 0.10,
+                        w: 0.20,
+                        h: 0.20,
+                    },
                     confidence: 0.9,
                     embedding: Some(vec![1.0, 0.0]),
                 },
                 FrameDetection {
                     frame_index: 0,
                     kind: RedactionKind::Face,
-                    bbox: NormalizedBox { x: 0.22, y: 0.10, w: 0.20, h: 0.20 },
+                    bbox: NormalizedBox {
+                        x: 0.22,
+                        y: 0.10,
+                        w: 0.20,
+                        h: 0.20,
+                    },
                     confidence: 0.9,
                     embedding: Some(vec![0.0, 1.0]),
                 },
@@ -1247,14 +1298,24 @@ mod tests {
                 FrameDetection {
                     frame_index: 1,
                     kind: RedactionKind::Face,
-                    bbox: NormalizedBox { x: 0.21, y: 0.10, w: 0.20, h: 0.20 },
+                    bbox: NormalizedBox {
+                        x: 0.21,
+                        y: 0.10,
+                        w: 0.20,
+                        h: 0.20,
+                    },
                     confidence: 0.9,
                     embedding: Some(vec![0.0, 1.0]),
                 },
                 FrameDetection {
                     frame_index: 1,
                     kind: RedactionKind::Face,
-                    bbox: NormalizedBox { x: 0.10, y: 0.10, w: 0.20, h: 0.20 },
+                    bbox: NormalizedBox {
+                        x: 0.10,
+                        y: 0.10,
+                        w: 0.20,
+                        h: 0.20,
+                    },
                     confidence: 0.9,
                     embedding: Some(vec![1.0, 0.0]),
                 },
@@ -1274,12 +1335,22 @@ mod tests {
             keyframes: vec![
                 RedactionKeyframe {
                     frame_index: 20,
-                    bbox: NormalizedBox { x: 0.4, y: 0.2, w: 0.1, h: 0.1 },
+                    bbox: NormalizedBox {
+                        x: 0.4,
+                        y: 0.2,
+                        w: 0.1,
+                        h: 0.1,
+                    },
                     confidence: 0.9,
                 },
                 RedactionKeyframe {
                     frame_index: 10,
-                    bbox: NormalizedBox { x: 0.2, y: 0.2, w: 0.1, h: 0.1 },
+                    bbox: NormalizedBox {
+                        x: 0.2,
+                        y: 0.2,
+                        w: 0.1,
+                        h: 0.1,
+                    },
                     confidence: 0.9,
                 },
             ],

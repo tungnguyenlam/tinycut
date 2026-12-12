@@ -16,10 +16,9 @@ pub use protocol::{
     ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_UNAUTHORIZED, ERROR_CODE_UNSUPPORTED_MEDIA_TYPE,
     ERROR_CODE_VALIDATION_FAILED, JobProgressEvent, LabelCorrectionTelemetryBatch,
     MAX_CORRECTIONS_PER_BATCH, ModelManifestResponse, ModelReleaseTask, ModelReleaseTier,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ServerVersionInfo,
-    TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse, TelemetryIngestReceipt,
-    TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
-    merge_model_releases,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE,
+    TelemetryErasureResponse, TelemetryIngestReceipt, TextDiffTelemetryBatch,
+    VisionHardNegativeRequest, VisionHardNegativeUploadResponse, merge_model_releases,
 };
 
 #[derive(Debug, Error)]

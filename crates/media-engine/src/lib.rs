@@ -3,9 +3,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tinycut_core_domain::{
-    AudioRedactMode, AudioRedactRange, DomainError, DomainResult, MediaRef,
-};
+use tinycut_core_domain::{AudioRedactMode, AudioRedactRange, DomainError, DomainResult, MediaRef};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -269,7 +267,9 @@ fn probe_audio_codec(ffprobe_bin: &str, path: &Path) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let codec = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+    let codec = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase();
     (!codec.is_empty()).then_some(codec)
 }
 
@@ -284,7 +284,10 @@ fn probe_has_audio_stream(ffprobe_bin: &str, path: &Path) -> bool {
 fn derive_ffprobe_bin(ffmpeg_bin: &str) -> String {
     let path = Path::new(ffmpeg_bin);
     match path.file_name().and_then(|n| n.to_str()) {
-        Some("ffmpeg") => path.with_file_name("ffprobe").to_string_lossy().into_owned(),
+        Some("ffmpeg") => path
+            .with_file_name("ffprobe")
+            .to_string_lossy()
+            .into_owned(),
         Some("ffmpeg.exe") => path
             .with_file_name("ffprobe.exe")
             .to_string_lossy()
@@ -304,12 +307,7 @@ pub struct FrameVideoWriter {
 }
 
 impl FrameVideoWriter {
-    fn prepare_output(
-        width: u32,
-        height: u32,
-        fps: f32,
-        output_path: &Path,
-    ) -> DomainResult<&str> {
+    fn prepare_output(width: u32, height: u32, fps: f32, output_path: &Path) -> DomainResult<&str> {
         if width == 0 || height == 0 {
             return Err(DomainError::Media(
                 "video writer requires non-zero width and height".into(),
@@ -436,7 +434,8 @@ impl FrameVideoWriter {
         output_path: &Path,
     ) -> DomainResult<Self> {
         let ffprobe_bin = derive_ffprobe_bin(ffmpeg_bin);
-        let audio_with_probe = audio_source.map(|path| (path, probe_audio_codec(&ffprobe_bin, path)));
+        let audio_with_probe =
+            audio_source.map(|path| (path, probe_audio_codec(&ffprobe_bin, path)));
         Self::new_with_audio_redactions_inner(
             ffmpeg_bin,
             width,
@@ -630,7 +629,12 @@ impl FrameVideoWriter {
                 "0".into(),
             ]);
         } else {
-            args.extend(["-c:v".into(), "png".into(), "-pix_fmt".into(), "rgba".into()]);
+            args.extend([
+                "-c:v".into(),
+                "png".into(),
+                "-pix_fmt".into(),
+                "rgba".into(),
+            ]);
         }
 
         args.push(output_str.into());
@@ -925,7 +929,9 @@ pub fn sweep_preview_proxy_cache(
 
     let now = SystemTime::now();
     for temp in temps.iter().chain(waveform_temps.iter()) {
-        let Some(modified) = temp.modified else { continue };
+        let Some(modified) = temp.modified else {
+            continue;
+        };
         // An unreadable or future-dated mtime means "leave it alone".
         let Ok(age) = now.duration_since(modified) else {
             continue;
@@ -970,7 +976,11 @@ pub fn preview_cache_usage(cache_dir: &Path) -> DomainResult<PreviewCacheUsage> 
         proxy_files: entries.len(),
         proxy_bytes: entries.iter().map(|f| f.bytes).sum(),
         temp_files: temps.len() + waveform_temps.len(),
-        temp_bytes: temps.iter().chain(waveform_temps.iter()).map(|f| f.bytes).sum(),
+        temp_bytes: temps
+            .iter()
+            .chain(waveform_temps.iter())
+            .map(|f| f.bytes)
+            .sum(),
     })
 }
 
@@ -1326,7 +1336,8 @@ impl FfmpegMediaExtractor {
             return Err(DomainError::Media("media has no video dimensions".into()));
         }
 
-        let mut args: Vec<String> = vec!["-v".into(), "error".into(), "-i".into(), media.path.clone()];
+        let mut args: Vec<String> =
+            vec!["-v".into(), "error".into(), "-i".into(), media.path.clone()];
         if media.fps.is_finite() && media.fps > 0.0 {
             args.extend(["-vf".into(), format!("fps={:.6}", media.fps)]);
         }
@@ -1395,9 +1406,8 @@ impl FfmpegMediaExtractor {
         cache_dir: &Path,
         policy: &PreviewCachePolicy,
     ) -> DomainResult<PathBuf> {
-        let meta = std::fs::metadata(&media.path).map_err(|e| {
-            DomainError::Media(format!("failed to stat media {}: {e}", media.path))
-        })?;
+        let meta = std::fs::metadata(&media.path)
+            .map_err(|e| DomainError::Media(format!("failed to stat media {}: {e}", media.path)))?;
         let file_size = meta.len();
         let mtime_nanos = meta
             .modified()
@@ -1749,9 +1759,7 @@ impl FfmpegMediaExtractor {
             ));
         } else {
             let concat_inputs: String = (0..k).map(|i| format!("[v{i}]")).collect();
-            filter_parts.push(format!(
-                "{concat_inputs}concat=n={k}:v=1:a=0{v_concat_pad}"
-            ));
+            filter_parts.push(format!("{concat_inputs}concat=n={k}:v=1:a=0{v_concat_pad}"));
         }
         if needs_even_pad {
             filter_parts.push("[vcat]pad=ceil(iw/2)*2:ceil(ih/2)*2[vout]".into());
@@ -1926,8 +1934,7 @@ impl MediaExtractor for FfmpegMediaExtractor {
                     (raw_w, raw_h)
                 };
                 let avg = parse_fps(v.avg_frame_rate.as_deref());
-                let r_fps =
-                    parse_fps(v.r_frame_rate.as_deref()).filter(|&rate| rate <= 240.0);
+                let r_fps = parse_fps(v.r_frame_rate.as_deref()).filter(|&rate| rate <= 240.0);
                 (w, h, avg.or(r_fps).unwrap_or(30.0))
             }
             None => (0, 0, 0.0),
@@ -2028,7 +2035,9 @@ impl MediaExtractor for FfmpegMediaExtractor {
         end_ms: u64,
     ) -> DomainResult<Vec<u8>> {
         if end_ms <= start_ms {
-            return Err(DomainError::Media("end_ms must be greater than start_ms".into()));
+            return Err(DomainError::Media(
+                "end_ms must be greater than start_ms".into(),
+            ));
         }
         let start_s = format!("{:.3}", start_ms as f64 / 1000.0);
         let dur_s = format!("{:.3}", (end_ms - start_ms) as f64 / 1000.0);
@@ -2080,10 +2089,14 @@ mod tests {
         assert!(status.success());
 
         let extractor = FfmpegMediaExtractor::default();
-        let media = extractor.probe_media(&tmp_wav).expect("probe should succeed");
+        let media = extractor
+            .probe_media(&tmp_wav)
+            .expect("probe should succeed");
         assert!(media.duration_ms >= 900 && media.duration_ms <= 1100);
 
-        let pcm = extractor.extract_pcm_16k(&media).expect("pcm extraction should succeed");
+        let pcm = extractor
+            .extract_pcm_16k(&media)
+            .expect("pcm extraction should succeed");
         assert!(pcm.len() >= 15_000 && pcm.len() <= 17_000);
 
         let proxy = extractor
@@ -2149,7 +2162,9 @@ mod tests {
         generate_test_video(&tmp_mp4, 160, 120, 10, 1);
 
         let extractor = FfmpegMediaExtractor::default();
-        let media = extractor.probe_media(&tmp_mp4).expect("probe should succeed");
+        let media = extractor
+            .probe_media(&tmp_mp4)
+            .expect("probe should succeed");
         assert_eq!(media.width, 160);
         assert_eq!(media.height, 120);
 
@@ -2228,7 +2243,9 @@ mod tests {
         assert!(status.success());
 
         let extractor = FfmpegMediaExtractor::default();
-        let media = extractor.probe_media(&tmp_wav).expect("probe should succeed");
+        let media = extractor
+            .probe_media(&tmp_wav)
+            .expect("probe should succeed");
 
         let empty = extractor
             .extract_waveform_peaks(&media, 0)
@@ -2241,7 +2258,10 @@ mod tests {
         assert_eq!(peaks.len(), 64);
         assert!(peaks.iter().all(|&p| (0.0..=1.0).contains(&p)));
         let max_peak = peaks.iter().copied().fold(0.0_f32, f32::max);
-        assert!((max_peak - 1.0).abs() < 1e-4, "expected normalized max 1.0, got {max_peak}");
+        assert!(
+            (max_peak - 1.0).abs() < 1e-4,
+            "expected normalized max 1.0, got {max_peak}"
+        );
 
         let _ = std::fs::remove_file(&tmp_wav);
     }
@@ -2273,19 +2293,24 @@ mod tests {
         // A stored row round-trips exactly.
         let peaks: Vec<f32> = (0..8).map(|i| i as f32 / 8.0).collect();
         store_cached_waveform_peaks(&cache_dir, &media, 8, &peaks);
-        assert_eq!(load_cached_waveform_peaks(&cache_dir, &media, 8), Some(peaks.clone()));
+        assert_eq!(
+            load_cached_waveform_peaks(&cache_dir, &media, 8),
+            Some(peaks.clone())
+        );
 
         // A different bucket count is a miss, never a wrongly-sized picture.
         assert!(load_cached_waveform_peaks(&cache_dir, &media, 16).is_none());
 
         // A row from an older layout version is rewritten, not trusted.
-        let mut stale: serde_json::Value = serde_json::from_slice(&std::fs::read(&row).unwrap()).unwrap();
+        let mut stale: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&row).unwrap()).unwrap();
         stale["version"] = serde_json::json!(WAVEFORM_CACHE_VERSION + 1);
         std::fs::write(&row, serde_json::to_vec(&stale).unwrap()).unwrap();
         assert!(load_cached_waveform_peaks(&cache_dir, &media, 8).is_none());
 
         // Peaks outside [0.0, 1.0] or of the wrong length are corrupt, not peaks.
-        let mut tampered: serde_json::Value = serde_json::from_slice(&std::fs::read(&row).unwrap()).unwrap();
+        let mut tampered: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&row).unwrap()).unwrap();
         tampered["version"] = serde_json::json!(WAVEFORM_CACHE_VERSION);
         tampered["peaks"] = serde_json::json!([0.0, 1.5, 3.0, -0.2]);
         std::fs::write(&row, serde_json::to_vec(&tampered).unwrap()).unwrap();
@@ -2325,7 +2350,9 @@ mod tests {
         let cache_dir =
             std::env::temp_dir().join(format!("tinycut_wf_e2e_cache_{}", Uuid::new_v4()));
         let extractor = FfmpegMediaExtractor::default();
-        let media = extractor.probe_media(&tmp_wav).expect("probe should succeed");
+        let media = extractor
+            .probe_media(&tmp_wav)
+            .expect("probe should succeed");
 
         let first = extractor
             .extract_waveform_peaks_cached(&media, 64, &cache_dir)
@@ -2393,7 +2420,8 @@ mod tests {
         assert_eq!(usage.temp_bytes, 400);
 
         // A cache directory that never existed is an empty cache, not an error.
-        let missing = std::env::temp_dir().join(format!("tinycut_usage_missing_{}", Uuid::new_v4()));
+        let missing =
+            std::env::temp_dir().join(format!("tinycut_usage_missing_{}", Uuid::new_v4()));
         let usage = preview_cache_usage(&missing).unwrap();
         assert_eq!(usage, PreviewCacheUsage::default());
 
@@ -2408,9 +2436,13 @@ mod tests {
         write_aged_cache_file(&cache_dir, "preview_aaaa.mp4", 1_000, hours(2));
         write_aged_cache_file(&cache_dir, "preview_bbbb.mp4", 2_500, hours(1));
         // A fresh temp is purged too: the user asked for the space back now.
-        write_aged_cache_file(&cache_dir, ".preview_live.tmp.mp4", 300, Duration::from_secs(5));
-        let waveform =
-            write_aged_cache_file(&cache_dir, "waveform_real.json", 2_000, hours(1));
+        write_aged_cache_file(
+            &cache_dir,
+            ".preview_live.tmp.mp4",
+            300,
+            Duration::from_secs(5),
+        );
+        let waveform = write_aged_cache_file(&cache_dir, "waveform_real.json", 2_000, hours(1));
 
         let sweep = purge_preview_proxy_cache(&cache_dir).unwrap();
         assert_eq!(sweep.evicted_entries, 2);
@@ -2422,7 +2454,10 @@ mod tests {
         assert_eq!(sweep.remaining_bytes, 0);
 
         assert_eq!(cache_entries(&cache_dir), vec!["waveform_real.json"]);
-        assert!(waveform.exists(), "finished waveform rows survive the purge");
+        assert!(
+            waveform.exists(),
+            "finished waveform rows survive the purge"
+        );
 
         // Purging an empty (or never-created) cache is a no-op, not a failure.
         let again = purge_preview_proxy_cache(&cache_dir).unwrap();
@@ -2433,14 +2468,18 @@ mod tests {
 
     #[test]
     fn sweep_reclaims_aged_waveform_temp_files() {
-        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_wf_tmp_{}", Uuid::new_v4()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("tinycut_sweep_wf_tmp_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&cache_dir).unwrap();
 
         // A crashed cache write left this behind; a live write owns the fresh one.
-        let orphan =
-            write_aged_cache_file(&cache_dir, ".waveform_orphan.tmp.json", 400, hours(24));
-        let fresh =
-            write_aged_cache_file(&cache_dir, ".waveform_live.tmp.json", 400, Duration::from_secs(30));
+        let orphan = write_aged_cache_file(&cache_dir, ".waveform_orphan.tmp.json", 400, hours(24));
+        let fresh = write_aged_cache_file(
+            &cache_dir,
+            ".waveform_live.tmp.json",
+            400,
+            Duration::from_secs(30),
+        );
         write_aged_cache_file(&cache_dir, "waveform_real.json", 200, hours(1));
 
         let policy = PreviewCachePolicy {
@@ -2452,8 +2491,14 @@ mod tests {
 
         assert_eq!(sweep.reclaimed_tmp_files, 1);
         assert_eq!(sweep.reclaimed_tmp_bytes, 400);
-        assert!(!orphan.exists(), "an abandoned waveform temp must be reclaimed");
-        assert!(fresh.exists(), "a temp file from a live write must be left alone");
+        assert!(
+            !orphan.exists(),
+            "an abandoned waveform temp must be reclaimed"
+        );
+        assert!(
+            fresh.exists(),
+            "a temp file from a live write must be left alone"
+        );
         assert_eq!(
             cache_entries(&cache_dir),
             vec![".waveform_live.tmp.json", "waveform_real.json"],
@@ -2472,7 +2517,9 @@ mod tests {
         generate_test_video(&src_mp4, 320, 240, 15, 1);
 
         let extractor = FfmpegMediaExtractor::default();
-        let media = extractor.probe_media(&src_mp4).expect("probe should succeed");
+        let media = extractor
+            .probe_media(&src_mp4)
+            .expect("probe should succeed");
 
         let proxy_path = extractor
             .build_preview_proxy(&media, &cache_dir)
@@ -2493,7 +2540,10 @@ mod tests {
             .build_preview_proxy(&media, &cache_dir)
             .expect("cached build_preview_proxy should succeed");
         assert_eq!(proxy_path, proxy_path_2);
-        let mtime_after = std::fs::metadata(&proxy_path_2).unwrap().modified().unwrap();
+        let mtime_after = std::fs::metadata(&proxy_path_2)
+            .unwrap()
+            .modified()
+            .unwrap();
         assert_eq!(mtime_before, mtime_after);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2504,10 +2554,7 @@ mod tests {
     fn write_aged_cache_file(cache_dir: &Path, name: &str, bytes: usize, age: Duration) -> PathBuf {
         let path = cache_dir.join(name);
         std::fs::write(&path, vec![0u8; bytes]).unwrap();
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_modified(SystemTime::now() - age).unwrap();
         path
     }
@@ -2566,7 +2613,8 @@ mod tests {
 
     #[test]
     fn sweep_preview_proxy_cache_enforces_the_total_byte_budget() {
-        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_bytes_{}", Uuid::new_v4()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("tinycut_sweep_bytes_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&cache_dir).unwrap();
 
         // 4 x 40 B = 160 B against a 100 B budget: evict until it fits.
@@ -2597,7 +2645,8 @@ mod tests {
 
     #[test]
     fn sweep_preview_proxy_cache_never_evicts_the_protected_proxy() {
-        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_protect_{}", Uuid::new_v4()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("tinycut_sweep_protect_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&cache_dir).unwrap();
 
         // The protected file is deliberately the *oldest*: it must still survive,
@@ -2611,12 +2660,14 @@ mod tests {
             max_total_bytes: u64::MAX,
             stale_tmp_max_age: hours(6),
         };
-        let sweep =
-            sweep_preview_proxy_cache(&cache_dir, &policy, Some(&protected)).unwrap();
+        let sweep = sweep_preview_proxy_cache(&cache_dir, &policy, Some(&protected)).unwrap();
 
         assert_eq!(sweep.evicted_entries, 2);
         assert_eq!(sweep.remaining_entries, 1);
-        assert!(protected.exists(), "the in-flight proxy must not be evicted");
+        assert!(
+            protected.exists(),
+            "the in-flight proxy must not be evicted"
+        );
         assert_eq!(cache_entries(&cache_dir), vec!["preview_protected.mp4"]);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
@@ -2629,7 +2680,12 @@ mod tests {
 
         // A crashed encode left this behind; a concurrent encode owns the fresh one.
         let orphan = write_aged_cache_file(&cache_dir, ".preview_orphan.tmp.mp4", 500, hours(24));
-        let fresh = write_aged_cache_file(&cache_dir, ".preview_live.tmp.mp4", 500, Duration::from_secs(30));
+        let fresh = write_aged_cache_file(
+            &cache_dir,
+            ".preview_live.tmp.mp4",
+            500,
+            Duration::from_secs(30),
+        );
         write_aged_cache_file(&cache_dir, "preview_real.mp4", 10, hours(1));
 
         let policy = PreviewCachePolicy {
@@ -2643,7 +2699,10 @@ mod tests {
         assert_eq!(sweep.reclaimed_tmp_bytes, 500);
         assert_eq!(sweep.freed_bytes(), 500);
         assert!(!orphan.exists(), "an abandoned temp file must be reclaimed");
-        assert!(fresh.exists(), "a temp file from a live encode must be left alone");
+        assert!(
+            fresh.exists(),
+            "a temp file from a live encode must be left alone"
+        );
         assert_eq!(sweep.evicted_entries, 0);
 
         let on_disk = cache_entries(&cache_dir);
@@ -2658,7 +2717,8 @@ mod tests {
 
     #[test]
     fn sweep_preview_proxy_cache_ignores_files_it_does_not_own() {
-        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_foreign_{}", Uuid::new_v4()));
+        let cache_dir =
+            std::env::temp_dir().join(format!("tinycut_sweep_foreign_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&cache_dir).unwrap();
 
         let notes = cache_dir.join("notes.txt");
@@ -2684,8 +2744,10 @@ mod tests {
 
     #[test]
     fn sweep_preview_proxy_cache_is_a_noop_without_a_cache_dir() {
-        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_missing_{}", Uuid::new_v4()));
-        let sweep = sweep_preview_proxy_cache(&cache_dir, &PreviewCachePolicy::default(), None).unwrap();
+        let cache_dir =
+            std::env::temp_dir().join(format!("tinycut_sweep_missing_{}", Uuid::new_v4()));
+        let sweep =
+            sweep_preview_proxy_cache(&cache_dir, &PreviewCachePolicy::default(), None).unwrap();
 
         assert_eq!(sweep, PreviewCacheSweep::default());
         assert!(!cache_dir.exists(), "a sweep must not create the cache dir");
@@ -2702,13 +2764,20 @@ mod tests {
 
         // Three orphans from earlier re-encodes, all older than the new proxy will be.
         for i in 0..3usize {
-            write_aged_cache_file(&cache_dir, &format!("preview_orphan{i:029x}.mp4"), 10, hours(10 - i as u64));
+            write_aged_cache_file(
+                &cache_dir,
+                &format!("preview_orphan{i:029x}.mp4"),
+                10,
+                hours(10 - i as u64),
+            );
         }
         let orphan_tmp = cache_dir.join(".preview_crashed.tmp.mp4");
         std::fs::write(&orphan_tmp, vec![0u8; 10]).unwrap();
 
         let extractor = FfmpegMediaExtractor::default();
-        let media = extractor.probe_media(&src_mp4).expect("probe should succeed");
+        let media = extractor
+            .probe_media(&src_mp4)
+            .expect("probe should succeed");
         let policy = PreviewCachePolicy {
             max_entries: 1,
             max_total_bytes: u64::MAX,
@@ -2720,7 +2789,10 @@ mod tests {
             .expect("build_preview_proxy_with_policy should succeed");
 
         assert!(proxy.exists());
-        assert!(!orphan_tmp.exists(), "the orphaned temp file should be reclaimed");
+        assert!(
+            !orphan_tmp.exists(),
+            "the orphaned temp file should be reclaimed"
+        );
         // Sweep runs before the encode: 2 of 3 orphans go, then the new proxy lands.
         assert_eq!(
             cache_entries(&cache_dir).len(),
@@ -2823,11 +2895,9 @@ mod tests {
         ));
         assert!(beep_only.contains("sin(2*PI*1000*t)"));
         assert!(beep_only.contains("volume=enable='not(between(t,0.350,1.400))':volume=0[beep];"));
-        assert!(
-            beep_only.ends_with(
-                "[muted][beep]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
-            )
-        );
+        assert!(beep_only.ends_with(
+            "[muted][beep]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+        ));
 
         // Mixed ranges mute all ranges, but only gate the beep tone during Beep ranges
         let mixed = build_audio_redaction_filter(&[
@@ -3159,7 +3229,9 @@ mod tests {
         generate_test_video(&src_mp4, 160, 120, 10, 2);
 
         let extractor = FfmpegMediaExtractor::default();
-        let media = extractor.probe_media(&src_mp4).expect("probe should succeed");
+        let media = extractor
+            .probe_media(&src_mp4)
+            .expect("probe should succeed");
         assert!(media.duration_ms >= 1800);
 
         // Empty keep_ranges should fail validation
@@ -3204,7 +3276,9 @@ mod tests {
         generate_test_video(&tmp_mp4, 160, 120, 10, 1);
 
         let extractor = FfmpegMediaExtractor::default();
-        let media = extractor.probe_media(&tmp_mp4).expect("probe should succeed");
+        let media = extractor
+            .probe_media(&tmp_mp4)
+            .expect("probe should succeed");
 
         let frame = extractor
             .extract_single_frame_rgba(&media, 4, 80)
@@ -3230,7 +3304,9 @@ mod tests {
         for _ in 0..4 {
             writer.write_frame_rgba(&frame).unwrap();
         }
-        writer.finish().expect("writer should finish cleanly with odd dimensions");
+        writer
+            .finish()
+            .expect("writer should finish cleanly with odd dimensions");
 
         let probed = extractor.probe_media(&tmp_mp4).unwrap();
         assert_eq!(probed.width, 64);

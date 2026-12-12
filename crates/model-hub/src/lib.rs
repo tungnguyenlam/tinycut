@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tinycut_core_domain::{
-    DefaultModelSpec, DomainError, DomainResult, ModelIntegrityReport, ModelIntegrityState,
-    ModelInstallStatus, ModelManifest, ModelType, default_lightweight_models,
+    DefaultModelSpec, DomainError, DomainResult, ModelInstallStatus, ModelIntegrityReport,
+    ModelIntegrityState, ModelManifest, ModelType, default_lightweight_models,
     default_model_manifest, default_model_spec,
 };
 use tokio::io::AsyncWriteExt;
@@ -56,13 +56,19 @@ fn installed_file_is_stale(path: &Path, expected_sha256: &str) -> bool {
 
 fn sha256_file_hex(path: &Path) -> DomainResult<String> {
     let mut file = std::fs::File::open(path).map_err(|e| {
-        DomainError::Storage(format!("failed to open {} for sha256 check: {e}", path.display()))
+        DomainError::Storage(format!(
+            "failed to open {} for sha256 check: {e}",
+            path.display()
+        ))
     })?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf).map_err(|e| {
-            DomainError::Storage(format!("failed to read {} for sha256 check: {e}", path.display()))
+            DomainError::Storage(format!(
+                "failed to read {} for sha256 check: {e}",
+                path.display()
+            ))
         })?;
         if n == 0 {
             break;
@@ -536,7 +542,9 @@ impl ModelManager {
         F: FnMut(u64, u64),
     {
         let spec = default_model_spec(task).ok_or_else(|| {
-            DomainError::Storage(format!("no default lightweight model registered for {task:?}"))
+            DomainError::Storage(format!(
+                "no default lightweight model registered for {task:?}"
+            ))
         })?;
         if let Some(existing) = self.resolve_if_installed(task)
             && !installed_file_is_stale(&existing, &spec.sha256)
@@ -547,7 +555,10 @@ impl ModelManager {
     }
 
     /// Ensures all companion files for a task are installed (e.g. Qwen GGUF + its tokenizer JSON).
-    pub async fn ensure_task_bundle(&self, task: ModelType) -> DomainResult<Vec<ModelInstallStatus>> {
+    pub async fn ensure_task_bundle(
+        &self,
+        task: ModelType,
+    ) -> DomainResult<Vec<ModelInstallStatus>> {
         self.ensure_task_bundle_with_progress(task, |_, _| {}).await
     }
 
@@ -626,10 +637,7 @@ impl ModelManager {
             && path.exists()
         {
             std::fs::remove_file(&path).map_err(|e| {
-                DomainError::Storage(format!(
-                    "failed to remove model {}: {e}",
-                    path.display()
-                ))
+                DomainError::Storage(format!("failed to remove model {}: {e}", path.display()))
             })?;
         }
         Ok(())
@@ -746,7 +754,8 @@ impl ModelManager {
                 Err(failure) => {
                     let message = failure.message().to_string();
                     if failure.is_transient() && attempt < DOWNLOAD_MAX_ATTEMPTS {
-                        let backoff = DOWNLOAD_RETRY_BASE_DELAY * 2u32.saturating_pow(attempt as u32 - 1);
+                        let backoff =
+                            DOWNLOAD_RETRY_BASE_DELAY * 2u32.saturating_pow(attempt as u32 - 1);
                         tracing::warn!(
                             model_id = %spec.id,
                             attempt,
@@ -817,7 +826,10 @@ impl ModelManager {
         on_progress(0, expected_bytes);
 
         let mut file = tokio::fs::File::create(part_path).await.map_err(|e| {
-            DownloadFailure::Fatal(format!("failed to create temp file {}: {e}", part_path.display()))
+            DownloadFailure::Fatal(format!(
+                "failed to create temp file {}: {e}",
+                part_path.display()
+            ))
         })?;
 
         let mut hasher = Sha256::new();
@@ -862,7 +874,9 @@ impl ModelManager {
         if let Err(e) = file.flush().await {
             drop(file);
             let _ = tokio::fs::remove_file(part_path).await;
-            return Err(DownloadFailure::Fatal(format!("failed flushing model file: {e}")));
+            return Err(DownloadFailure::Fatal(format!(
+                "failed flushing model file: {e}"
+            )));
         }
         drop(file);
         on_progress(total_bytes, expected_bytes.max(total_bytes));
@@ -933,7 +947,10 @@ mod tests {
         let target = mgr.model_path(ModelType::FaceDetector).unwrap();
         std::fs::write(&target, vec![0u8; 2048]).unwrap();
 
-        assert_eq!(mgr.resolve_if_installed(ModelType::FaceDetector), Some(target));
+        assert_eq!(
+            mgr.resolve_if_installed(ModelType::FaceDetector),
+            Some(target)
+        );
         let st = mgr.status_for(ModelType::FaceDetector).unwrap();
         assert!(st.installed);
         assert_eq!(st.bytes_on_disk, 2048);
@@ -993,7 +1010,10 @@ mod tests {
         write_model_file(&dir, &drifted, &payload);
         let report = mgr.integrity_for_spec(&drifted);
         assert_eq!(report.state, ModelIntegrityState::Corrupted);
-        assert_eq!(report.expected_sha256.as_deref(), Some("0000000000000000000000000000000000000000000000000000000000000000"));
+        assert_eq!(
+            report.expected_sha256.as_deref(),
+            Some("0000000000000000000000000000000000000000000000000000000000000000")
+        );
         assert_eq!(
             report.actual_sha256.as_deref(),
             Some(format!("{:x}", Sha256::digest(&payload)).as_str())
@@ -1025,9 +1045,11 @@ mod tests {
         let mgr = ModelManager::with_dir(&dir);
         let reports = mgr.verify_all();
         assert_eq!(reports.len(), ModelType::ALL_DOWNLOADABLE.len());
-        assert!(reports
-            .iter()
-            .all(|r| r.state == ModelIntegrityState::Missing));
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.state == ModelIntegrityState::Missing)
+        );
 
         // Corrupting one cached file flags only that row.
         let corrupt_spec = default_model_spec(ModelType::Vad).unwrap();
@@ -1086,7 +1108,11 @@ mod tests {
         let dir = temp_dir("manifest_pins");
         let mgr = ModelManager::with_dir(&dir);
         let payload = vec![0x7E_u8; 4096];
-        write_model_file(&dir, &default_model_spec(ModelType::FaceDetector).unwrap(), &payload);
+        write_model_file(
+            &dir,
+            &default_model_spec(ModelType::FaceDetector).unwrap(),
+            &payload,
+        );
 
         // No cached manifest: the built-in catalog decides.
         let builtin_state = mgr.integrity_for(ModelType::FaceDetector).unwrap().state;
@@ -1171,7 +1197,10 @@ mod tests {
         .expect("built-in FaceDetector spec");
         let builtin_sha = builtin.sha256.clone();
         let builtin_url = builtin.download_url.clone();
-        assert!(!builtin_sha.is_empty(), "built-in specs pin a SHA-256 digest");
+        assert!(
+            !builtin_sha.is_empty(),
+            "built-in specs pin a SHA-256 digest"
+        );
 
         // An OTA artifact that omits sha256 / download_url but bumps the version
         // must keep the built-in digest and URL instead of disabling verification.
@@ -1190,8 +1219,14 @@ mod tests {
         .find(|s| s.task == ModelType::FaceDetector)
         .unwrap();
         assert_eq!(sparse.id, "yunet-sparse");
-        assert_eq!(sparse.sha256, builtin_sha, "empty override must not clear the pinned digest");
-        assert_eq!(sparse.download_url, builtin_url, "blank override must not clear the URL");
+        assert_eq!(
+            sparse.sha256, builtin_sha,
+            "empty override must not clear the pinned digest"
+        );
+        assert_eq!(
+            sparse.download_url, builtin_url,
+            "blank override must not clear the URL"
+        );
         assert_eq!(sparse.size_bytes, builtin.size_bytes);
 
         // A whitespace-padded digest override is still applied, trimmed.
@@ -1210,7 +1245,10 @@ mod tests {
         .find(|s| s.task == ModelType::FaceDetector)
         .unwrap();
         assert_eq!(padded.sha256, builtin_sha.trim());
-        assert_eq!(padded.id, builtin.id, "empty version override keeps the built-in id");
+        assert_eq!(
+            padded.id, builtin.id,
+            "empty version override keeps the built-in id"
+        );
         assert_eq!(padded.size_bytes, 4096);
     }
 
@@ -1358,14 +1396,20 @@ mod tests {
         // 1. Fetch and cache manifest
         let fetched = mgr.fetch_remote_manifest(&manifest_url).await.unwrap();
         assert_eq!(fetched.generated_at_unix, 1_700_000_123);
-        let cached = mgr.load_cached_manifest().expect("manifest should be cached");
+        let cached = mgr
+            .load_cached_manifest()
+            .expect("manifest should be cached");
         assert_eq!(cached.models[0].version, "yunet-2026ota");
 
         // 2. Bad SHA-256 must fail and leave no installed file
         let mut bad_manifest = fetched.clone();
         bad_manifest.models[0].sha256 = bad_sha;
         let err = mgr
-            .ensure_model_from_manifest_with_progress(ModelType::FaceDetector, &bad_manifest, |_, _| {})
+            .ensure_model_from_manifest_with_progress(
+                ModelType::FaceDetector,
+                &bad_manifest,
+                |_, _| {},
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"));
@@ -1650,12 +1694,19 @@ mod tests {
         assert!(!stale_part.exists());
         assert!(fresh_part.exists(), "a fresh part may be a live download");
         assert!(dir.join("model.onnx").exists());
-        assert!(dir.join("notes.txt").exists(), "foreign files are never touched");
+        assert!(
+            dir.join("notes.txt").exists(),
+            "foreign files are never touched"
+        );
 
         // Sweeping a missing directory is not a failure.
-        let missing = std::env::temp_dir().join(format!("tinycut_hub_missing_{}", std::process::id()));
+        let missing =
+            std::env::temp_dir().join(format!("tinycut_hub_missing_{}", std::process::id()));
         let mgr_missing = ModelManager::with_dir(&missing);
-        let sweep_missing = mgr_missing.cleanup_partial_downloads(Duration::ZERO).await.unwrap();
+        let sweep_missing = mgr_missing
+            .cleanup_partial_downloads(Duration::ZERO)
+            .await
+            .unwrap();
         assert_eq!(sweep_missing, PartialDownloadSweep::default());
 
         let _ = std::fs::remove_dir_all(&dir);

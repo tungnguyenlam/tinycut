@@ -111,8 +111,8 @@ impl WgpuCompositor {
             &wgpu::DeviceDescriptor {
                 label: Some("tinycut-compositor-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits:
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -250,30 +250,31 @@ impl WgpuCompositor {
             mapped_at_creation: false,
         });
 
-        let make_bg = |label, p_buf: &wgpu::Buffer, in_buf: &wgpu::Buffer, out_buf: &wgpu::Buffer| {
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: p_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: in_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: out_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: boxes_buf.as_entire_binding(),
-                    },
-                ],
-            })
-        };
+        let make_bg =
+            |label, p_buf: &wgpu::Buffer, in_buf: &wgpu::Buffer, out_buf: &wgpu::Buffer| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &self.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: p_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: in_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: out_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: boxes_buf.as_entire_binding(),
+                        },
+                    ],
+                })
+            };
 
         let bind_group_direct = make_bg("redact-bg-direct", &params_buf, &src_buf, &dst_buf);
         let bind_group_gauss_h = make_bg("redact-bg-gauss-h", &params_buf, &src_buf, &mid_buf);
@@ -367,19 +368,13 @@ impl GpuCompositor for WgpuCompositor {
         self.queue
             .write_buffer(&cached.params_buf, 0, bytemuck::bytes_of(&params));
         if task.style == BlurStyle::Gaussian {
-            let params_v = ShaderParams {
-                style: 3,
-                ..params
-            };
+            let params_v = ShaderParams { style: 3, ..params };
             self.queue
                 .write_buffer(&cached.params_v_buf, 0, bytemuck::bytes_of(&params_v));
         }
         self.queue.write_buffer(&cached.src_buf, 0, rgba_in);
-        self.queue.write_buffer(
-            &cached.boxes_buf,
-            0,
-            bytemuck::cast_slice(&pixel_boxes),
-        );
+        self.queue
+            .write_buffer(&cached.boxes_buf, 0, bytemuck::cast_slice(&pixel_boxes));
 
         let wg_x = width.div_ceil(16);
         let wg_y = height.div_ceil(16);
@@ -783,7 +778,11 @@ mod tests {
         }
 
         let best = create_best_compositor();
-        for style in [BlurStyle::Gaussian, BlurStyle::Pixelate, BlurStyle::SolidMask] {
+        for style in [
+            BlurStyle::Gaussian,
+            BlurStyle::Pixelate,
+            BlurStyle::SolidMask,
+        ] {
             let task = CompositorFrameTask {
                 frame_index: 0,
                 style,
@@ -794,7 +793,9 @@ mod tests {
                     h: 0.5,
                 }],
             };
-            let cpu_out = CpuCompositor.render_frame_rgba8(w, h, &frame, &task).unwrap();
+            let cpu_out = CpuCompositor
+                .render_frame_rgba8(w, h, &frame, &task)
+                .unwrap();
             let best_out = best.render_frame_rgba8(w, h, &frame, &task).unwrap();
             assert_eq!(cpu_out.len(), best_out.len());
             // Outside pixels must be bit-for-bit identical to input.

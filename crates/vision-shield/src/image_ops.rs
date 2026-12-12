@@ -4,13 +4,7 @@ use tinycut_core_domain::NormalizedBox;
 use crate::{FrameDetection, box_iou};
 
 /// Bilinearly resizes an RGBA8 buffer from `(src_w, src_h)` to `(dst_w, dst_h)`.
-pub fn resize_rgba_bilinear(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Vec<u8> {
+pub fn resize_rgba_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     let required_src = (src_w as usize)
         .saturating_mul(src_h as usize)
         .saturating_mul(4);
@@ -64,10 +58,10 @@ pub fn crop_rgba(src: &[u8], src_w: u32, src_h: u32, bbox: NormalizedBox) -> (u3
     }
     let x1 = ((bbox.x.clamp(0.0, 1.0) * src_w as f32).floor() as u32).min(src_w - 1);
     let y1 = ((bbox.y.clamp(0.0, 1.0) * src_h as f32).floor() as u32).min(src_h - 1);
-    let x2 = (((bbox.x + bbox.w).clamp(0.0, 1.0) * src_w as f32).ceil() as u32)
-        .clamp(x1 + 1, src_w);
-    let y2 = (((bbox.y + bbox.h).clamp(0.0, 1.0) * src_h as f32).ceil() as u32)
-        .clamp(y1 + 1, src_h);
+    let x2 =
+        (((bbox.x + bbox.w).clamp(0.0, 1.0) * src_w as f32).ceil() as u32).clamp(x1 + 1, src_w);
+    let y2 =
+        (((bbox.y + bbox.h).clamp(0.0, 1.0) * src_h as f32).ceil() as u32).clamp(y1 + 1, src_h);
 
     let cw = x2 - x1;
     let ch = y2 - y1;
@@ -291,7 +285,10 @@ fn is_iso_date_or_timestamp(s: &str) -> bool {
         if rest.is_empty() {
             return true;
         }
-        let rest = rest.strip_prefix('T').or_else(|| rest.strip_prefix('t')).unwrap_or(rest);
+        let rest = rest
+            .strip_prefix('T')
+            .or_else(|| rest.strip_prefix('t'))
+            .unwrap_or(rest);
         // HH:MM or HH:MM:SS(.sss)?Z?
         let rb = rest.as_bytes();
         if rb.len() >= 5
@@ -307,7 +304,13 @@ fn is_iso_date_or_timestamp(s: &str) -> bool {
 
 fn has_secret_token(trimmed: &str) -> bool {
     // Check case-sensitive AWS/Google prefixes at token/assignment boundaries.
-    for raw_tok in trimmed.split(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>')) {
+    for raw_tok in trimmed.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '=' | ':' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>'
+            )
+    }) {
         if raw_tok.is_empty() {
             continue;
         }
@@ -355,14 +358,7 @@ fn has_jwt_token(trimmed: &str) -> bool {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '=' | ':'
-                        | '"'
-                        | '\''
-                        | ','
-                        | ';'
-                        | '(' | ')'
-                        | '[' | ']'
-                        | '<' | '>'
+                    '=' | ':' | '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>'
                 )
         })
         .any(|tok| {
@@ -370,15 +366,28 @@ fn has_jwt_token(trimmed: &str) -> bool {
             parts.len() == 3
                 && parts[0].starts_with("eyJ")
                 && parts.iter().all(|p| {
-                    p.len() >= 4 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    p.len() >= 4
+                        && p.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 })
         })
 }
 
 /// Assignment keys whose plaintext values count as on-screen secret leaks.
 const CREDENTIAL_KEYS: [&str; 14] = [
-    "password", "passwd", "passphrase", "pwd", "secret", "secret_key", "client_secret",
-    "api_key", "apikey", "access_key", "access_token", "auth_token", "refresh_token",
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "secret",
+    "secret_key",
+    "client_secret",
+    "api_key",
+    "apikey",
+    "access_key",
+    "access_token",
+    "auth_token",
+    "refresh_token",
     "private_key",
 ];
 
@@ -468,7 +477,10 @@ pub fn is_screen_pii_text(text: &str) -> bool {
     // Email address pattern: local@domain.tld
     for token in trimmed.split_whitespace() {
         let tok = token.trim_matches(|c: char| {
-            matches!(c, ',' | '.' | ';' | ':' | ')' | '(' | '<' | '>' | '"' | '\'')
+            matches!(
+                c,
+                ',' | '.' | ';' | ':' | ')' | '(' | '<' | '>' | '"' | '\''
+            )
         });
         if let Some((local, domain)) = tok.split_once('@')
             && !local.is_empty()

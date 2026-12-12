@@ -680,7 +680,8 @@ mod tests {
         // The exact body the control plane renders for `GET /v1/version`, transcribed as a golden
         // fixture: both sides must agree the probe carries the protocol version under this key.
         let golden = r#"{"protocol_version":"v1"}"#;
-        let info: ServerVersionInfo = serde_json::from_str(golden).expect("golden probe must decode");
+        let info: ServerVersionInfo =
+            serde_json::from_str(golden).expect("golden probe must decode");
         assert_eq!(info.protocol_version, PROTOCOL_VERSION);
         assert!(info.supports(PROTOCOL_VERSION));
 
@@ -695,10 +696,9 @@ mod tests {
     fn a_version_probe_stays_readable_when_a_backend_adds_fields() {
         // A backend that later reports more about itself (build, region, …) must still answer a
         // client that predates those fields: an unknown key is skipped, not a decode failure.
-        let forward: ServerVersionInfo = serde_json::from_str(
-            r#"{"protocol_version":"v1","build":"2026.1","region":"local"}"#,
-        )
-        .unwrap();
+        let forward: ServerVersionInfo =
+            serde_json::from_str(r#"{"protocol_version":"v1","build":"2026.1","region":"local"}"#)
+                .unwrap();
         assert_eq!(forward.protocol_version, "v1");
     }
 
@@ -878,8 +878,7 @@ mod tests {
             "a running job is not terminal"
         );
 
-        let failed: CloudBoostJobStatus =
-            serde_json::from_str(GOLDEN_JOB_STATUS_FAILED).unwrap();
+        let failed: CloudBoostJobStatus = serde_json::from_str(GOLDEN_JOB_STATUS_FAILED).unwrap();
         assert_eq!(failed.status, CloudBoostJobState::Failed);
         assert_eq!(failed.error.as_deref(), Some("gpu out of memory"));
         assert!(failed.status.is_terminal());
@@ -919,8 +918,7 @@ mod tests {
     fn job_status_error_is_an_explicit_null_and_tolerates_absence() {
         // A non-failed job carries `error: null` on the wire — the same shape the untyped
         // snapshot has always had — so the typed DTO never silently drops the key.
-        let ok: CloudBoostJobStatus =
-            serde_json::from_str(GOLDEN_JOB_STATUS_PROCESSING).unwrap();
+        let ok: CloudBoostJobStatus = serde_json::from_str(GOLDEN_JOB_STATUS_PROCESSING).unwrap();
         let rendered = serde_json::to_value(&ok).unwrap();
         assert_eq!(
             rendered["error"],
@@ -980,7 +978,8 @@ mod tests {
         assert!(!partial.covers(5));
 
         // A bare `202` still decodes, and reads as "nothing confirmed" rather than failing.
-        let bare: TelemetryIngestReceipt = serde_json::from_str(GOLDEN_INGEST_EMPTY_OBJECT).unwrap();
+        let bare: TelemetryIngestReceipt =
+            serde_json::from_str(GOLDEN_INGEST_EMPTY_OBJECT).unwrap();
         assert_eq!(bare.accepted, 0);
         assert!(!bare.covers(1));
         assert_eq!(bare.accepted_of(4), 0);
@@ -998,7 +997,11 @@ mod tests {
 
     #[test]
     fn golden_ingest_receipts_round_trip_through_json() {
-        for golden in [GOLDEN_INGEST_ALL, GOLDEN_INGEST_PARTIAL, GOLDEN_INGEST_EMPTY_OBJECT] {
+        for golden in [
+            GOLDEN_INGEST_ALL,
+            GOLDEN_INGEST_PARTIAL,
+            GOLDEN_INGEST_EMPTY_OBJECT,
+        ] {
             let receipt: TelemetryIngestReceipt =
                 serde_json::from_str(golden).expect("golden receipt must decode");
             let rendered = serde_json::to_string(&receipt).unwrap();
@@ -1064,7 +1067,8 @@ mod tests {
     const GOLDEN_ERASURE_ROWS: &str = r#"{"erased":true,"records_deleted":2,"objects_purged":0}"#;
     const GOLDEN_ERASURE_WITH_OBJECTS: &str =
         r#"{"erased":true,"records_deleted":1,"objects_purged":1}"#;
-    const GOLDEN_ERASURE_NOTHING: &str = r#"{"erased":false,"records_deleted":0,"objects_purged":0}"#;
+    const GOLDEN_ERASURE_NOTHING: &str =
+        r#"{"erased":false,"records_deleted":0,"objects_purged":0}"#;
     /// A backend implementing only the two fields `BASELINE.md` documented before this DTO was
     /// published: no `objects_purged` key at all.
     const GOLDEN_ERASURE_TWO_FIELD: &str = r#"{"erased":true,"records_deleted":2}"#;

@@ -402,9 +402,7 @@ impl SqliteStore {
             "UPDATE projects SET updated_at = unixepoch() WHERE id = ?1",
             params![state.project_id.to_string()],
         )
-        .map_err(|e| {
-            DomainError::Storage(format!("failed to bump project recency: {e}"))
-        })?;
+        .map_err(|e| DomainError::Storage(format!("failed to bump project recency: {e}")))?;
         tx.commit().map_err(|e| {
             DomainError::Storage(format!("failed to commit workspace transaction: {e}"))
         })?;
@@ -505,19 +503,17 @@ impl SqliteStore {
                 // Dropping the uncommitted transaction rolls it back.
                 DomainError::Storage(format!("failed to query project for duplication: {e}"))
             })?;
-        let Some(source) = source else { return Ok(None) };
+        let Some(source) = source else {
+            return Ok(None);
+        };
 
         let existing_titles: Vec<String> = {
-            let mut stmt = tx
-                .prepare("SELECT title FROM projects")
-                .map_err(|e| {
-                    DomainError::Storage(format!("failed to query project titles: {e}"))
-                })?;
+            let mut stmt = tx.prepare("SELECT title FROM projects").map_err(|e| {
+                DomainError::Storage(format!("failed to query project titles: {e}"))
+            })?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| {
-                    DomainError::Storage(format!("failed to map project titles: {e}"))
-                })?;
+                .map_err(|e| DomainError::Storage(format!("failed to map project titles: {e}")))?;
             let mut titles = Vec::new();
             for title in rows {
                 match title {
@@ -560,9 +556,7 @@ impl SqliteStore {
                 duplicate.content_domain,
             ],
         )
-        .map_err(|e| {
-            DomainError::Storage(format!("failed to insert duplicated project: {e}"))
-        })?;
+        .map_err(|e| DomainError::Storage(format!("failed to insert duplicated project: {e}")))?;
 
         // Carry the saved workspace over when one exists. A corrupt stored JSON
         // degrades to a bare project copy rather than failing the whole duplicate.
@@ -573,9 +567,7 @@ impl SqliteStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| {
-                DomainError::Storage(format!("failed to load source workspace: {e}"))
-            })?;
+            .map_err(|e| DomainError::Storage(format!("failed to load source workspace: {e}")))?;
         // A corrupt stored JSON degrades to a bare project copy rather than
         // failing the whole duplicate.
         let duplicated_workspace_json = workspace_json.and_then(|raw| {
@@ -1414,20 +1406,26 @@ mod tests {
 
         // Editing project B floats it to the front of the recent list.
         backdate(project_a.id, &store);
-        store.save_workspace_state(&workspace(project_b.id)).unwrap();
+        store
+            .save_workspace_state(&workspace(project_b.id))
+            .unwrap();
         let listed = store.list_projects().unwrap();
         assert_eq!(listed[0].id, project_b.id);
         assert_eq!(listed[1].id, project_a.id);
 
         // …and editing project A afterwards floats it back to the front.
         backdate(project_b.id, &store);
-        store.save_workspace_state(&workspace(project_a.id)).unwrap();
+        store
+            .save_workspace_state(&workspace(project_a.id))
+            .unwrap();
         let listed = store.list_projects().unwrap();
         assert_eq!(listed[0].id, project_a.id);
 
         // A workspace save for a project row that does not exist (e.g. deleted out
         // from under an open session) succeeds and never resurrects a library row.
-        store.save_workspace_state(&workspace(Uuid::new_v4())).unwrap();
+        store
+            .save_workspace_state(&workspace(Uuid::new_v4()))
+            .unwrap();
         assert_eq!(store.list_projects().unwrap().len(), 2);
     }
 
@@ -1516,10 +1514,7 @@ mod tests {
     #[test]
     fn duplicate_project_missing_source_and_long_titles() {
         let store = SqliteStore::open_in_memory().unwrap();
-        assert!(store
-            .duplicate_project(Uuid::new_v4())
-            .unwrap()
-            .is_none());
+        assert!(store.duplicate_project(Uuid::new_v4()).unwrap().is_none());
 
         // A title at the rename cap still gets a suffix within the cap: the copy
         // title never grows past MAX_PROJECT_TITLE_CHARS (120).

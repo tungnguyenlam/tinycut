@@ -142,10 +142,8 @@ impl OnnxDetectorBundle {
     /// Loads only the SFace face identity embedder session (skipping YuNet, RT-DETRv2, and OCR).
     /// Returns `Ok(None)` cleanly if `face_embedder_onnx` is unset or does not exist on disk.
     pub fn load_sface_only(engine: &crate::LocalVisionEngine) -> DomainResult<Option<Self>> {
-        let sface = load_optional_session(
-            engine.face_embedder_onnx.as_deref(),
-            "SFace face embedder",
-        )?;
+        let sface =
+            load_optional_session(engine.face_embedder_onnx.as_deref(), "SFace face embedder")?;
         if sface.is_none() {
             return Ok(None);
         }
@@ -214,8 +212,9 @@ impl OnnxDetectorBundle {
             INPUT_SIZE,
         );
         let bgr = rgba_to_nchw_bgr_255(&resized, INPUT_SIZE, INPUT_SIZE);
-        let input = Tensor::from_array(([1_usize, 3, INPUT_SIZE as usize, INPUT_SIZE as usize], bgr))
-            .map_err(|e| DomainError::Inference(format!("yunet tensor error: {e}")))?;
+        let input =
+            Tensor::from_array(([1_usize, 3, INPUT_SIZE as usize, INPUT_SIZE as usize], bgr))
+                .map_err(|e| DomainError::Inference(format!("yunet tensor error: {e}")))?;
 
         let session = self
             .yunet
@@ -337,8 +336,9 @@ impl OnnxDetectorBundle {
             INPUT_SIZE,
         );
         let rgb = rgba_to_nchw_rgb_01(&resized, INPUT_SIZE, INPUT_SIZE);
-        let input = Tensor::from_array(([1_usize, 3, INPUT_SIZE as usize, INPUT_SIZE as usize], rgb))
-            .map_err(|e| DomainError::Inference(format!("rtdetr tensor error: {e}")))?;
+        let input =
+            Tensor::from_array(([1_usize, 3, INPUT_SIZE as usize, INPUT_SIZE as usize], rgb))
+                .map_err(|e| DomainError::Inference(format!("rtdetr tensor error: {e}")))?;
 
         let session = self
             .plate
@@ -441,10 +441,7 @@ impl OnnxDetectorBundle {
             .collect();
         // Prioritize highest-confidence and widest text lines rather than raster top-to-bottom order,
         // so dense IDE/terminal screens do not truncate PII in the lower half of the viewport.
-        filtered.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| b.0.w.total_cmp(&a.0.w))
-        });
+        filtered.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.w.total_cmp(&a.0.w)));
 
         let mut pii_dets = Vec::new();
 
@@ -515,12 +512,12 @@ fn ctc_greedy_decode_en(probs: &[f32], steps: usize, classes: usize) -> String {
 
     for t in 0..steps {
         let row = &probs[t * classes..(t + 1) * classes];
-        let (best_idx, _) = row
-            .iter()
-            .enumerate()
-            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
-                if v > bv { (i, v) } else { (bi, bv) }
-            });
+        let (best_idx, _) =
+            row.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                    if v > bv { (i, v) } else { (bi, bv) }
+                });
 
         // Index 0 is CTC blank in PaddleOCR.
         if best_idx != 0

@@ -87,8 +87,8 @@ fn path_to_file_uri(raw_path: &str) -> String {
     let mut encoded = String::with_capacity(prefixed.len() + 16);
     encoded.push_str("file://");
     for &b in prefixed.as_bytes() {
-        let unreserved = b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b':');
+        let unreserved =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b':');
         if unreserved {
             encoded.push(b as char);
         } else {
@@ -227,7 +227,11 @@ fn ordered_frame_cues(transcript: &Transcript, fps: f32) -> Vec<(u64, u64, Strin
     ordered_cues(transcript, |seg| seg.text.trim().to_string())
         .into_iter()
         .map(|(start_ms, end_ms, text)| {
-            (start_ms, end_ms.max(start_ms.saturating_add(min_dur_ms)), text)
+            (
+                start_ms,
+                end_ms.max(start_ms.saturating_add(min_dur_ms)),
+                text,
+            )
         })
         .collect()
 }
@@ -296,13 +300,10 @@ fn is_safe_vtt_language(locale: &str) -> bool {
     }
     // Shape: <2-3 letter language> followed by zero or more subtags such as
     // `-US`, `-Latn`, or `-001`. Enforced structurally instead of a regex.
-    locale
-        .split('-')
-        .enumerate()
-        .all(|(i, part)| match i {
-            0 => part.len() >= 2 && part.len() <= 3 && part.chars().all(|c| c.is_ascii_alphabetic()),
-            _ => !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric()),
-        })
+    locale.split('-').enumerate().all(|(i, part)| match i {
+        0 => part.len() >= 2 && part.len() <= 3 && part.chars().all(|c| c.is_ascii_alphabetic()),
+        _ => !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric()),
+    })
 }
 
 /// Returns a sanitized WebVTT voice-span name for `speaker`, or `None` when
@@ -349,7 +350,12 @@ pub fn export_webvtt(transcript: &Transcript) -> String {
         if lines.is_empty() {
             continue;
         }
-        cues.push((seg.start_ms, seg.end_ms, lines, safe_vtt_voice(seg.speaker.as_deref())));
+        cues.push((
+            seg.start_ms,
+            seg.end_ms,
+            lines,
+            safe_vtt_voice(seg.speaker.as_deref()),
+        ));
     }
     // `sort_by_key` is stable, so equal start times keep their original order.
     cues.sort_by_key(|(start, end, _, _)| (*start, *end));
@@ -493,13 +499,7 @@ pub fn export_json(transcript: &Transcript) -> String {
             .map(str::trim)
             .unwrap_or_default()
             .to_string();
-        cues.push((
-            seg.start_ms,
-            seg.end_ms,
-            lines,
-            speaker,
-            seg.words.clone(),
-        ));
+        cues.push((seg.start_ms, seg.end_ms, lines, speaker, seg.words.clone()));
     }
     // `sort_by_key` is stable, so equal start times keep their original order.
     cues.sort_by_key(|(start, end, _, _, _)| (*start, *end));
@@ -767,9 +767,9 @@ pub fn export_edl(transcript: &Transcript, fps: f32) -> String {
 
     let mut out = String::from("TITLE: TinyCut Subtitles\nFCM: NON-DROP FRAME\n\n");
     let mut event_idx = 0_usize;
-    for (start_ms, end_ms, clip_comment) in
-        ordered_cues(transcript, |seg| seg.text.split_whitespace().collect::<Vec<_>>().join(" "))
-    {
+    for (start_ms, end_ms, clip_comment) in ordered_cues(transcript, |seg| {
+        seg.text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }) {
         event_idx += 1;
         let src_in_frames = ms_to_frames_f(start_ms, fps_f);
         let src_out_frames = ms_to_frames_f(end_ms, fps_f).max(src_in_frames.saturating_add(1));
@@ -870,7 +870,9 @@ pub fn export_markdown_transcript(transcript: &Transcript) -> String {
         let minutes = (total_secs % 3_600) / 60;
         let seconds = total_secs % 60;
         if speaker.is_empty() {
-            out.push_str(&format!("- `[{hours:02}:{minutes:02}:{seconds:02}]` {text}\n"));
+            out.push_str(&format!(
+                "- `[{hours:02}:{minutes:02}:{seconds:02}]` {text}\n"
+            ));
         } else {
             out.push_str(&format!(
                 "- `[{hours:02}:{minutes:02}:{seconds:02}]` **{speaker}:** {text}\n"
@@ -973,10 +975,17 @@ pub fn export_redaction_fcpxml(
         ));
 
         for (param_name, extractor) in [
-            ("left", (|b: NormalizedBox| b.x * 100.0) as fn(NormalizedBox) -> f32),
-            ("right", |b: NormalizedBox| (1.0 - (b.x + b.w)).max(0.0) * 100.0),
+            (
+                "left",
+                (|b: NormalizedBox| b.x * 100.0) as fn(NormalizedBox) -> f32,
+            ),
+            ("right", |b: NormalizedBox| {
+                (1.0 - (b.x + b.w)).max(0.0) * 100.0
+            }),
             ("top", |b: NormalizedBox| b.y * 100.0),
-            ("bottom", |b: NormalizedBox| (1.0 - (b.y + b.h)).max(0.0) * 100.0),
+            ("bottom", |b: NormalizedBox| {
+                (1.0 - (b.y + b.h)).max(0.0) * 100.0
+            }),
         ] {
             out.push_str(&format!(
                 "                                         <param name=\"{param_name}\">\n\
@@ -1126,7 +1135,11 @@ pub fn export_redaction_premiere_xml(
         ));
 
         for (param_id, param_name, extractor) in [
-            ("x", "Mask X", (|b: NormalizedBox| b.x) as fn(NormalizedBox) -> f32),
+            (
+                "x",
+                "Mask X",
+                (|b: NormalizedBox| b.x) as fn(NormalizedBox) -> f32,
+            ),
             ("y", "Mask Y", |b: NormalizedBox| b.y),
             ("w", "Mask Width", |b: NormalizedBox| b.w),
             ("h", "Mask Height", |b: NormalizedBox| b.h),
@@ -1167,11 +1180,7 @@ pub fn export_redaction_premiere_xml(
 ///
 /// Pixels default to transparent black `[0, 0, 0, 0]`; every valid [`NormalizedBox`] is painted
 /// as opaque white `[255, 255, 255, 255]`, clamped to frame bounds.
-pub fn render_alpha_mask_frame_rgba(
-    width: u32,
-    height: u32,
-    boxes: &[NormalizedBox],
-) -> Vec<u8> {
+pub fn render_alpha_mask_frame_rgba(width: u32, height: u32, boxes: &[NormalizedBox]) -> Vec<u8> {
     if width == 0 || height == 0 {
         return Vec::new();
     }
@@ -1421,17 +1430,13 @@ mod tests {
         // Surrounding whitespace is trimmed before embedding.
         tr.segments.push(seg("Spaced", Some("  Alice  ")));
         // Unsafe speakers are dropped, never embedded.
-        tr.segments
-            .push(seg("Markup", Some("A<B>")));
-        tr.segments
-            .push(seg("Newline", Some("Line\nbreak")));
-        tr.segments
-            .push(seg("Control", Some("bell\u{7}name")));
+        tr.segments.push(seg("Markup", Some("A<B>")));
+        tr.segments.push(seg("Newline", Some("Line\nbreak")));
+        tr.segments.push(seg("Control", Some("bell\u{7}name")));
         tr.segments.push(seg("Blank", Some("   ")));
         tr.segments.push(seg("Long", Some(&"x".repeat(65))));
         // 64 characters is still a safe voice name.
-        tr.segments
-            .push(seg("Edge", Some(&"y".repeat(64))));
+        tr.segments.push(seg("Edge", Some(&"y".repeat(64))));
 
         let vtt = export_webvtt(&tr);
         assert!(vtt.contains("<v Alice>Spaced"));
@@ -1465,9 +1470,7 @@ mod tests {
             }],
         };
         let vtt = export_webvtt(&tr);
-        assert!(vtt.contains(
-            "00:00:00.000 --> 00:00:02.000\n<v Host>first\nsecond\nthird\n\n"
-        ));
+        assert!(vtt.contains("00:00:00.000 --> 00:00:02.000\n<v Host>first\nsecond\nthird\n\n"));
         // The speaker tag is never repeated on continuation lines.
         assert_eq!(vtt.matches("<v ").count(), 1);
     }
@@ -1538,8 +1541,12 @@ mod tests {
     fn exports_valid_csv_with_header_and_bom() {
         let csv = export_csv(&sample_transcript());
         // UTF-8 BOM first so spreadsheets detect UTF-8 text.
-        assert!(csv.starts_with("\u{feff}index,start_ms,end_ms,start_timecode,end_timecode,speaker,text\n"));
-        assert!(csv.contains("1,1250,4500,00:00:01.250,00:00:04.500,Host,Hôm nay mình trên tay con MacBook & Air.\n"));
+        assert!(csv.starts_with(
+            "\u{feff}index,start_ms,end_ms,start_timecode,end_timecode,speaker,text\n"
+        ));
+        assert!(csv.contains(
+            "1,1250,4500,00:00:01.250,00:00:04.500,Host,Hôm nay mình trên tay con MacBook & Air.\n"
+        ));
     }
 
     #[test]
@@ -1677,9 +1684,7 @@ mod tests {
         ];
         let json = export_json(&tr);
         let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
-        let words = value["cues"][0]["words"]
-            .as_array()
-            .expect("words array");
+        let words = value["cues"][0]["words"].as_array().expect("words array");
         assert_eq!(words.len(), 2);
         assert_eq!(words[0]["word"], serde_json::json!("Hôm"));
         assert_eq!(words[0]["start_ms"], serde_json::json!(1250));
@@ -1930,14 +1935,15 @@ mod tests {
         let events: Vec<&str> = ass.lines().filter(|l| l.starts_with("Dialogue:")).collect();
         assert_eq!(events.len(), 3);
         // Chronological order regardless of input order.
-        assert!(events[0].starts_with(
-            "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Intro line"
-        ));
+        assert!(
+            events[0].starts_with("Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Intro line")
+        );
         assert!(events[1].starts_with("Dialogue: 0,0:00:01.25,0:00:04.50,Default,Host,0,0,0,,"));
         // End bumped to start + 1 centisecond so the cue is never zero-length.
-        assert!(events[2].starts_with(
-            "Dialogue: 0,0:00:05.00,0:00:05.01,Default,,0,0,0,,Zero-length cue"
-        ));
+        assert!(
+            events[2]
+                .starts_with("Dialogue: 0,0:00:05.00,0:00:05.01,Default,,0,0,0,,Zero-length cue")
+        );
     }
 
     #[test]
@@ -2025,17 +2031,11 @@ mod tests {
         // The blank cue is dropped and the survivors are numbered 1..3 in
         // chronological order, not the transcript's raw order.
         assert_eq!(titles.len(), 3);
-        assert!(titles[0].contains(
-            "name=\"Sub 1\" offset=\"0/1000s\" duration=\"1000/1000s\""
-        ));
-        assert!(titles[1].contains(
-            "name=\"Sub 2\" offset=\"1250/1000s\" duration=\"3250/1000s\""
-        ));
+        assert!(titles[0].contains("name=\"Sub 1\" offset=\"0/1000s\" duration=\"1000/1000s\""));
+        assert!(titles[1].contains("name=\"Sub 2\" offset=\"1250/1000s\" duration=\"3250/1000s\""));
         // Zero-length cue held for one whole 60 fps frame (17 ms) instead of 1 ms,
         // so Final Cut actually renders the title.
-        assert!(titles[2].contains(
-            "name=\"Sub 3\" offset=\"5000/1000s\" duration=\"17/1000s\""
-        ));
+        assert!(titles[2].contains("name=\"Sub 3\" offset=\"5000/1000s\" duration=\"17/1000s\""));
         assert!(!xml.contains("Sub 4"));
     }
 
@@ -2076,7 +2076,10 @@ mod tests {
     #[test]
     fn edl_events_are_chronological_numbered_and_never_zero_length() {
         let edl = export_edl(&messy_transcript(), 30.0);
-        let events: Vec<&str> = edl.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).collect();
+        let events: Vec<&str> = edl
+            .lines()
+            .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()))
+            .collect();
         assert_eq!(events.len(), 3);
         assert!(events[0].starts_with("001  AX       V     C        00:00:00:00 00:00:01:00"));
         assert!(events[1].starts_with("002  AX       V     C        00:00:01:08 00:00:04:15"));
@@ -2215,7 +2218,9 @@ mod tests {
         assert!(xml.contains("<keyframe time=\"900/1000s\""));
         assert!(xml.contains("<keyframe time=\"2100/1000s\""));
         // FCPXML v1.10 DTD: <media-rep> nested under <asset> with percent-encoded URI, <param> under <trim-rect>
-        assert!(xml.contains("<media-rep kind=\"original-media\" src=\"file:///tmp/vlog%20%26%20street.mp4\"/>"));
+        assert!(xml.contains(
+            "<media-rep kind=\"original-media\" src=\"file:///tmp/vlog%20%26%20street.mp4\"/>"
+        ));
         assert!(xml.contains("</trim-rect>"));
 
         // Spatial padding (+10%): w=0.20 -> 0.22, h=0.10 -> 0.11, x=0.20 -> 0.19 (left=19.0000%)
@@ -2322,11 +2327,17 @@ mod tests {
         assert!(edl.contains("TITLE: TinyCut Auto-Cut"));
         assert!(edl.contains("FCM: NON-DROP FRAME"));
         // Segment 1: src 00:00:00:00 - 00:00:01:00 -> rec 00:00:00:00 - 00:00:01:00
-        assert!(edl.contains("001  AX       AA/V  C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00"));
+        assert!(edl.contains(
+            "001  AX       AA/V  C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00"
+        ));
         // Segment 2: src 00:00:02:15 - 00:00:04:00 (1.5s) -> rec 00:00:01:00 - 00:00:02:15
-        assert!(edl.contains("002  AX       AA/V  C        00:00:02:15 00:00:04:00 00:00:01:00 00:00:02:15"));
+        assert!(edl.contains(
+            "002  AX       AA/V  C        00:00:02:15 00:00:04:00 00:00:01:00 00:00:02:15"
+        ));
         // Degenerate (4000, 4000) skipped; Segment 3: src 00:00:06:00 - 00:00:08:15 (2.5s) -> rec 00:00:02:15 - 00:00:05:00
-        assert!(edl.contains("003  AX       AA/V  C        00:00:06:00 00:00:08:15 00:00:02:15 00:00:05:00"));
+        assert!(edl.contains(
+            "003  AX       AA/V  C        00:00:06:00 00:00:08:15 00:00:02:15 00:00:05:00"
+        ));
         assert!(!edl.contains("004  AX"));
     }
 
@@ -2421,5 +2432,3 @@ mod tests {
         assert!(cut_fcp.contains("src=\"file:///C:/Users/Creator/My%20Video.mp4\""));
     }
 }
-
-

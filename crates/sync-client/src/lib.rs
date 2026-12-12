@@ -9,17 +9,18 @@ use tinycut_core_domain::{ANONYMOUS_CLIENT_ID_HEADER, DomainError, DomainResult}
 // Ungated: `ServerRejection` decodes the shared envelope in every build, including an
 // air-gapped `--no-default-features` one.
 use tinycut_core_domain::ApiErrorEnvelope;
-#[cfg(feature = "telemetry")]
-use tinycut_core_domain::{
-    EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH,
-    TelemetryErasureResponse, TelemetryIngestReceipt, TextDiffTelemetryBatch,
-    VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
-};
 #[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
     CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind, CreateCloudBoostJobRequest,
-    CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent, MediaRef, ModelManifestResponse,
-    PROTOCOL_VERSION, RedactionTrack, ServerVersionInfo, ShieldConfig, Transcript, Uuid,
+    CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent, MediaRef,
+    ModelManifestResponse, PROTOCOL_VERSION, RedactionTrack, ServerVersionInfo, ShieldConfig,
+    Transcript, Uuid,
+};
+#[cfg(feature = "telemetry")]
+use tinycut_core_domain::{
+    EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, TelemetryErasureResponse,
+    TelemetryIngestReceipt, TextDiffTelemetryBatch, VisionHardNegativeRequest,
+    VisionHardNegativeUploadResponse,
 };
 use tinycut_core_domain::{LabelCorrectionFeedback, Project};
 #[cfg(feature = "cloud-boost")]
@@ -798,8 +799,10 @@ fn chunk_corrections<T>(total: usize, limit: usize, build: impl Fn(usize, usize)
 /// reordering or re-attributing anything. An empty batch splits into no batches at all.
 #[cfg(feature = "telemetry")]
 pub fn split_text_diff_batch(batch: &TextDiffTelemetryBatch) -> Vec<TextDiffTelemetryBatch> {
-    chunk_corrections(batch.corrections.len(), MAX_CORRECTIONS_PER_BATCH, |offset, len| {
-        TextDiffTelemetryBatch {
+    chunk_corrections(
+        batch.corrections.len(),
+        MAX_CORRECTIONS_PER_BATCH,
+        |offset, len| TextDiffTelemetryBatch {
             anonymous_client_id: batch.anonymous_client_id.clone(),
             app_version: batch.app_version.clone(),
             asr_model_version: batch.asr_model_version.clone(),
@@ -807,8 +810,8 @@ pub fn split_text_diff_batch(batch: &TextDiffTelemetryBatch) -> Vec<TextDiffTele
             locale: batch.locale.clone(),
             content_domain: batch.content_domain.clone(),
             corrections: batch.corrections[offset..offset + len].to_vec(),
-        }
-    })
+        },
+    )
 }
 
 /// [`split_text_diff_batch`] for `POST /v1/telemetry/label-corrections`.
@@ -816,15 +819,17 @@ pub fn split_text_diff_batch(batch: &TextDiffTelemetryBatch) -> Vec<TextDiffTele
 pub fn split_label_correction_batch(
     batch: &LabelCorrectionTelemetryBatch,
 ) -> Vec<LabelCorrectionTelemetryBatch> {
-    chunk_corrections(batch.corrections.len(), MAX_CORRECTIONS_PER_BATCH, |offset, len| {
-        LabelCorrectionTelemetryBatch {
+    chunk_corrections(
+        batch.corrections.len(),
+        MAX_CORRECTIONS_PER_BATCH,
+        |offset, len| LabelCorrectionTelemetryBatch {
             anonymous_client_id: batch.anonymous_client_id.clone(),
             app_version: batch.app_version.clone(),
             locale: batch.locale.clone(),
             content_domain: batch.content_domain.clone(),
             corrections: batch.corrections[offset..offset + len].to_vec(),
-        }
-    })
+        },
+    )
 }
 
 /// Reads the [`TelemetryIngestReceipt`] of a successful telemetry POST.
@@ -872,10 +877,7 @@ impl TelemetryClient {
     /// A batch holding more than [`MAX_CORRECTIONS_PER_BATCH`] corrections is rejected whole by the
     /// server, so pass one through [`split_text_diff_batch`] first when the source is an unbounded
     /// offline queue.
-    pub async fn submit_text_diff_batch(
-        &self,
-        batch: &TextDiffTelemetryBatch,
-    ) -> DomainResult<()> {
+    pub async fn submit_text_diff_batch(&self, batch: &TextDiffTelemetryBatch) -> DomainResult<()> {
         self.submit_text_diff_batch_receipt(batch).await.map(|_| ())
     }
 
@@ -1023,9 +1025,7 @@ impl TelemetryClient {
         if !put_resp.status().is_success() {
             // A presigned object-store `PUT` answers in the store's own vocabulary (S3/R2 XML),
             // never the `/v1` envelope, so this normally decodes to `http_<status>`.
-            return Err(
-                rejection_error("hard-negative crop upload", &upload_url, put_resp).await,
-            );
+            return Err(rejection_error("hard-negative crop upload", &upload_url, put_resp).await);
         }
         Ok(slot)
     }
@@ -1071,10 +1071,9 @@ impl TelemetryClient {
 
         // Read the receipt only after a success status, and never fail an accepted erasure over
         // an unreadable count: the user asked to be forgotten and the server already said yes.
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| DomainError::Inference(format!("telemetry erasure receipt failed: {e}")))?;
+        let body = resp.bytes().await.map_err(|e| {
+            DomainError::Inference(format!("telemetry erasure receipt failed: {e}"))
+        })?;
         Ok(serde_json::from_slice::<TelemetryErasureResponse>(&body).ok())
     }
 }
@@ -1245,26 +1244,20 @@ impl CloudBoostBackend {
     /// Checks server liveness via `GET /health`.
     pub async fn health_check(&self) -> DomainResult<bool> {
         let url = self.endpoint.endpoint("/health");
-        let resp = with_optional_auth(
-            self.client.get(&url),
-            self.endpoint.auth_token.as_deref(),
-        )
-        .send()
-        .await
-        .map_err(|e| DomainError::Inference(format!("health check {url} failed: {e}")))?;
+        let resp = with_optional_auth(self.client.get(&url), self.endpoint.auth_token.as_deref())
+            .send()
+            .await
+            .map_err(|e| DomainError::Inference(format!("health check {url} failed: {e}")))?;
         Ok(resp.status().is_success())
     }
 
     /// Fetches the remote OTA model catalog via `GET /v1/models/manifest`.
     pub async fn fetch_model_manifest(&self) -> DomainResult<ModelManifestResponse> {
         let url = self.endpoint.endpoint("/v1/models/manifest");
-        let resp = with_optional_auth(
-            self.client.get(&url),
-            self.endpoint.auth_token.as_deref(),
-        )
-        .send()
-        .await
-        .map_err(|e| DomainError::Inference(format!("manifest request {url} failed: {e}")))?;
+        let resp = with_optional_auth(self.client.get(&url), self.endpoint.auth_token.as_deref())
+            .send()
+            .await
+            .map_err(|e| DomainError::Inference(format!("manifest request {url} failed: {e}")))?;
 
         if !resp.status().is_success() {
             return Err(rejection_error("manifest endpoint", &url, resp).await);
@@ -1286,13 +1279,10 @@ impl CloudBoostBackend {
     /// server validates the id, so this never needs a client-side UUID check.
     pub async fn fetch_job_status(&self, job_id: Uuid) -> DomainResult<CloudBoostJobStatus> {
         let url = self.endpoint.endpoint(&format!("/v1/jobs/{job_id}"));
-        let resp = with_optional_auth(
-            self.client.get(&url),
-            self.endpoint.auth_token.as_deref(),
-        )
-        .send()
-        .await
-        .map_err(|e| DomainError::Inference(format!("job status request {url} failed: {e}")))?;
+        let resp = with_optional_auth(self.client.get(&url), self.endpoint.auth_token.as_deref())
+            .send()
+            .await
+            .map_err(|e| DomainError::Inference(format!("job status request {url} failed: {e}")))?;
 
         if !resp.status().is_success() {
             return Err(rejection_error("job status endpoint", &url, resp).await);
@@ -1315,13 +1305,10 @@ impl CloudBoostBackend {
     /// contract the client parses.
     pub async fn server_version(&self) -> DomainResult<ServerVersionInfo> {
         let url = self.endpoint.endpoint("/v1/version");
-        let resp = with_optional_auth(
-            self.client.get(&url),
-            self.endpoint.auth_token.as_deref(),
-        )
-        .send()
-        .await
-        .map_err(|e| DomainError::Inference(format!("version probe {url} failed: {e}")))?;
+        let resp = with_optional_auth(self.client.get(&url), self.endpoint.auth_token.as_deref())
+            .send()
+            .await
+            .map_err(|e| DomainError::Inference(format!("version probe {url} failed: {e}")))?;
 
         if !resp.status().is_success() {
             return Err(rejection_error("version endpoint", &url, resp).await);
@@ -1383,8 +1370,8 @@ impl CloudBoostBackend {
     where
         F: FnMut(JobProgressEvent),
     {
-        let proxy_bytes = FfmpegMediaExtractor::default()
-            .build_opus_proxy(media, &AudioProxySpec::default())?;
+        let proxy_bytes =
+            FfmpegMediaExtractor::default().build_opus_proxy(media, &AudioProxySpec::default())?;
         let req = CreateCloudBoostJobRequest {
             task: CloudBoostTaskKind::Transcribe,
             locale: self.locale.clone(),
@@ -1411,12 +1398,7 @@ impl CloudBoostBackend {
     {
         let payload = serde_json::to_vec(raw)
             .map_err(|e| DomainError::Inference(format!("failed serializing transcript: {e}")))?;
-        let duration_ms = raw
-            .segments
-            .iter()
-            .map(|s| s.end_ms)
-            .max()
-            .unwrap_or(0);
+        let duration_ms = raw.segments.iter().map(|s| s.end_ms).max().unwrap_or(0);
         let req = CreateCloudBoostJobRequest {
             task: CloudBoostTaskKind::FixSubtitles,
             locale: if raw.locale.trim().is_empty() {
@@ -1509,12 +1491,9 @@ impl CloudBoostBackend {
             {
                 create_request = create_request.header(ANONYMOUS_CLIENT_ID_HEADER, id);
             }
-            let create_resp = create_request
-                .send()
-                .await
-                .map_err(|e| {
-                    DomainError::Inference(format!("cloud boost create job {create_url} failed: {e}"))
-                })?;
+            let create_resp = create_request.send().await.map_err(|e| {
+                DomainError::Inference(format!("cloud boost create job {create_url} failed: {e}"))
+            })?;
 
             if !create_resp.status().is_success() {
                 let status = create_resp.status().as_u16();
@@ -1956,10 +1935,10 @@ mod tests {
     use super::*;
     // Only the cloud-boost and telemetry paths build projects; edit diffs are telemetry-only.
     // An air-gapped build compiles neither, so the helper and imports stay out of its way.
-    #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
-    use tinycut_core_domain::{InferenceMode, MediaRef};
     #[cfg(feature = "telemetry")]
     use tinycut_core_domain::EditType;
+    #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+    use tinycut_core_domain::{InferenceMode, MediaRef};
     use uuid::Uuid;
 
     #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
@@ -2382,7 +2361,11 @@ mod tests {
                 let (method, path, headers, _) = read_http_request(&mut sock).await;
                 assert_eq!(method, "GET");
                 assert_eq!(path, "/health");
-                assert!(headers.to_ascii_lowercase().contains("authorization: bearer test-token"));
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer test-token")
+                );
                 let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
@@ -2454,9 +2437,8 @@ mod tests {
                 })
                 .unwrap();
                 let res_json = serde_json::to_string(&expected_for_server).unwrap();
-                let sse_body = format!(
-                    "event: progress\ndata: {p1}\n\nevent: result\ndata: {res_json}\n\n"
-                );
+                let sse_body =
+                    format!("event: progress\ndata: {p1}\n\nevent: result\ndata: {res_json}\n\n");
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     sse_body.len(),
@@ -2542,10 +2524,7 @@ mod tests {
                 let sent_identity = headers
                     .lines()
                     .filter_map(|line| line.split_once(':'))
-                    .find(|(name, _)| {
-                        name.trim()
-                            .eq_ignore_ascii_case(ANONYMOUS_CLIENT_ID_HEADER)
-                    })
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case(ANONYMOUS_CLIENT_ID_HEADER))
                     .map(|(_, value)| value.trim().to_string());
                 assert_eq!(
                     sent_identity.as_deref(),
@@ -2572,7 +2551,9 @@ mod tests {
                 assert_eq!(method, "PUT");
                 assert_eq!(path, format!("/uploads/{job_id}"));
                 assert!(
-                    !headers.to_ascii_lowercase().contains("x-tinycut-anonymous-client-id"),
+                    !headers
+                        .to_ascii_lowercase()
+                        .contains("x-tinycut-anonymous-client-id"),
                     "the presigned PUT must not carry the identity header"
                 );
                 let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -2584,7 +2565,9 @@ mod tests {
                 assert_eq!(method, "GET");
                 assert_eq!(path, format!("/v1/jobs/{job_id}/stream"));
                 assert!(
-                    !headers.to_ascii_lowercase().contains("x-tinycut-anonymous-client-id"),
+                    !headers
+                        .to_ascii_lowercase()
+                        .contains("x-tinycut-anonymous-client-id"),
                     "the SSE stream must not carry the identity header"
                 );
                 let sse_body = "event: result\ndata: {}\n\n";
@@ -2638,9 +2621,11 @@ mod tests {
                 assert_eq!(path, "/v1/telemetry/text-diffs");
                 let batch: TextDiffTelemetryBatch = serde_json::from_slice(&body).unwrap();
                 assert_eq!(batch.corrections[0].user_final, "Cursor [REDACTED_EMAIL]");
-                sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
+                sock.write_all(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
             }
             // 2. DELETE /v1/telemetry/me
             {
@@ -2653,9 +2638,11 @@ mod tests {
                         .to_ascii_lowercase()
                         .contains("x-tinycut-anonymous-client-id: anon-42")
                 );
-                sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
+                sock.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
             }
         });
 
@@ -2765,8 +2752,10 @@ mod tests {
         assert_eq!(legacy.objects_purged, 0);
         assert_eq!(legacy.records_deleted, 2);
 
-        let silent =
-            erasure_receipt_from("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        let silent = erasure_receipt_from(
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(
             silent.is_none(),
             "a bodyless 204 is an accepted-but-unquantified erasure: {silent:?}"
@@ -2844,7 +2833,10 @@ mod tests {
     #[cfg(feature = "cloud-boost")]
     #[tokio::test]
     async fn create_and_upload_retry_retryable_rejections_and_still_complete() {
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
@@ -2902,9 +2894,11 @@ mod tests {
                 assert_eq!(method, "PUT");
                 assert_eq!(path, format!("/uploads/{job_id}"));
                 server_put.fetch_add(1, Ordering::SeqCst);
-                sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
+                sock.write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
             }
             // PUT #2: the idempotent overwrite succeeds.
             {
@@ -2913,9 +2907,11 @@ mod tests {
                 assert_eq!(method, "PUT");
                 assert_eq!(path, format!("/uploads/{job_id}"));
                 server_put.fetch_add(1, Ordering::SeqCst);
-                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
             }
             // Stream: the job delivers its final result immediately.
             {
@@ -2933,8 +2929,8 @@ mod tests {
             }
         });
 
-        let backend = CloudBoostBackend::new(&base_url, None)
-            .with_create_job_retry(3, Duration::ZERO);
+        let backend =
+            CloudBoostBackend::new(&base_url, None).with_create_job_retry(3, Duration::ZERO);
         let result: Transcript = backend
             .run_job_with_progress(&sample_create_job_request(), vec![0u8; 64], |_| {})
             .await
@@ -2951,7 +2947,10 @@ mod tests {
     #[cfg(feature = "cloud-boost")]
     #[tokio::test]
     async fn non_retryable_create_rejection_is_never_repeated() {
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
@@ -2976,8 +2975,8 @@ mod tests {
             sock.write_all(body.as_bytes()).await.unwrap();
         });
 
-        let backend = CloudBoostBackend::new(&base_url, None)
-            .with_create_job_retry(3, Duration::ZERO);
+        let backend =
+            CloudBoostBackend::new(&base_url, None).with_create_job_retry(3, Duration::ZERO);
         let err = backend
             .run_job_with_progress::<Transcript, _>(
                 &sample_create_job_request(),
@@ -3238,7 +3237,9 @@ mod tests {
         assert_eq!(recovered.segments[0].text, "Hello world.");
         // The reconnect was announced through the progress channel with the snapshot's stage.
         assert!(
-            messages.iter().any(|m| m.contains("reconnecting, attempt 2 of 3")),
+            messages
+                .iter()
+                .any(|m| m.contains("reconnecting, attempt 2 of 3")),
             "{messages:?}"
         );
         assert!(
@@ -3307,7 +3308,10 @@ mod tests {
 
         let err = outcome.unwrap_err().to_string();
         assert!(err.contains("worker crashed: gpu out of memory"), "{err}");
-        assert!(err.contains("cloud boost job") && err.contains(&job_id.to_string()), "{err}");
+        assert!(
+            err.contains("cloud boost job") && err.contains(&job_id.to_string()),
+            "{err}"
+        );
     }
 
     /// A stream that keeps dropping without the job ever failing exhausts the attempt budget and
@@ -3456,7 +3460,11 @@ mod tests {
             // 1. POST /v1/jobs/cloud-boost
             let (mut sock, _) = api_listener.accept().await.unwrap();
             let (_m, _p, headers, _body) = read_http_request(&mut sock).await;
-            assert!(headers.to_ascii_lowercase().contains("authorization: bearer secret-token"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer secret-token")
+            );
             let resp = serde_json::to_vec(&CreateCloudBoostJobResponse {
                 job_id,
                 upload_url: "/upload/job-utf8".into(),
@@ -3568,10 +3576,7 @@ mod tests {
             scrubbed.machine_text.as_deref(),
             Some("Call [REDACTED_NUMBER] or [REDACTED_EMAIL]")
         );
-        assert_eq!(
-            scrubbed.user_text.as_deref(),
-            Some("Key is [REDACTED_KEY]")
-        );
+        assert_eq!(scrubbed.user_text.as_deref(), Some("Key is [REDACTED_KEY]"));
     }
 
     #[cfg(feature = "telemetry")]
@@ -3628,14 +3633,9 @@ mod tests {
             .is_none()
         );
 
-        let batch = build_scrubbed_label_correction_batch(
-            true,
-            &open_proj,
-            "anon-1",
-            "0.1.0",
-            &[fb],
-        )
-        .unwrap();
+        let batch =
+            build_scrubbed_label_correction_batch(true, &open_proj, "anon-1", "0.1.0", &[fb])
+                .unwrap();
         assert_eq!(
             batch.corrections[0].machine_text.as_deref(),
             Some("reach [REDACTED_EMAIL]")
@@ -3654,9 +3654,11 @@ mod tests {
                 parsed.corrections[0].machine_text.as_deref(),
                 Some("reach [REDACTED_EMAIL]")
             );
-            sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
+            sock.write_all(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
         });
 
         let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
@@ -4100,7 +4102,10 @@ mod tests {
         let labels = label_batch(1_001);
         let chunks = split_label_correction_batch(&labels);
         assert_eq!(
-            chunks.iter().map(|c| c.corrections.len()).collect::<Vec<_>>(),
+            chunks
+                .iter()
+                .map(|c| c.corrections.len())
+                .collect::<Vec<_>>(),
             vec![500, 500, 1]
         );
         assert_eq!(
@@ -4131,8 +4136,10 @@ mod tests {
         // The count-ignoring wrapper still reports plain success, so existing callers are untouched.
         let (wrapped_addr, wrapped_server) =
             serve_one_response("HTTP/1.1 202 Accepted", r#"{"accepted":1}"#.to_string()).await;
-        let client =
-            TelemetryClient::new(ApiEndpointConfig::new(format!("http://{wrapped_addr}"), None));
+        let client = TelemetryClient::new(ApiEndpointConfig::new(
+            format!("http://{wrapped_addr}"),
+            None,
+        ));
         client
             .submit_text_diff_batch(&text_diff_batch(1))
             .await
@@ -4150,12 +4157,16 @@ mod tests {
         for body in ["", "not json", r#"{"detail":"ok"}"#, r#"[]"#] {
             let (addr, server) =
                 serve_one_response("HTTP/1.1 204 No Content", body.to_string()).await;
-            let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
+            let client =
+                TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
             let receipt = client
                 .submit_text_diff_batch_receipt(&text_diff_batch(1))
                 .await
                 .expect("a success status is not a failure");
-            assert!(receipt.is_none(), "body {body:?} must not masquerade as a receipt");
+            assert!(
+                receipt.is_none(),
+                "body {body:?} must not masquerade as a receipt"
+            );
             server.await.unwrap();
         }
 
@@ -4186,7 +4197,10 @@ mod tests {
         )
         .await;
         let client = TelemetryClient::new(ApiEndpointConfig::new(format!("http://{addr}"), None));
-        let err = client.submit_text_diff_batch(&text_diff_batch(501)).await.unwrap_err();
+        let err = client
+            .submit_text_diff_batch(&text_diff_batch(501))
+            .await
+            .unwrap_err();
         let shown = err.to_string();
         assert!(shown.contains("limit is 500"), "{shown}");
         assert!(

@@ -59,7 +59,10 @@ pub fn detect_silences_pcm16k(
     if let Some(start) = silence_start {
         let end_ms = ((pcm.len() as u64) * 1000) / SAMPLE_RATE as u64;
         if end_ms.saturating_sub(start) >= min_silence_ms {
-            spans.push(SilenceSpan { start_ms: start, end_ms });
+            spans.push(SilenceSpan {
+                start_ms: start,
+                end_ms,
+            });
         }
     }
     spans
@@ -110,8 +113,9 @@ pub fn detect_silences_silero_vad(
         input_buf.extend_from_slice(&window);
         context.copy_from_slice(&window[WINDOW_SAMPLES - CONTEXT_SAMPLES..]);
 
-        let input_tensor = Tensor::from_array(([1_usize, CONTEXT_SAMPLES + WINDOW_SAMPLES], input_buf))
-            .map_err(|e| DomainError::Inference(format!("vad input tensor error: {e}")))?;
+        let input_tensor =
+            Tensor::from_array(([1_usize, CONTEXT_SAMPLES + WINDOW_SAMPLES], input_buf))
+                .map_err(|e| DomainError::Inference(format!("vad input tensor error: {e}")))?;
         let state_tensor = Tensor::from_array(([2_usize, 1, 128], state.clone()))
             .map_err(|e| DomainError::Inference(format!("vad state tensor error: {e}")))?;
         let sr_tensor = Tensor::from_array(([1_usize], vec![SAMPLE_RATE]))
@@ -155,7 +159,10 @@ pub fn detect_silences_silero_vad(
     if let Some(start) = silence_start {
         let end_ms = ((pcm_16k.len() as u64) * 1000) / SAMPLE_RATE as u64;
         if end_ms.saturating_sub(start) >= min_silence_ms {
-            spans.push(SilenceSpan { start_ms: start, end_ms });
+            spans.push(SilenceSpan {
+                start_ms: start,
+                end_ms,
+            });
         }
     }
     Ok(spans)
@@ -386,8 +393,7 @@ fn replace_case_insensitive_unicode(
 
         // Avoid splitting a multi-char lowercase expansion in the middle of a single source char.
         let starts_at_char_boundary = idx == 0 || folded[idx - 1].2 <= match_start;
-        let ends_at_char_boundary =
-            idx + nlen == folded.len() || folded[idx + nlen].1 >= match_end;
+        let ends_at_char_boundary = idx + nlen == folded.len() || folded[idx + nlen].1 >= match_end;
 
         let leading_ok = !check_leading_boundary
             || haystack[..match_start]
@@ -1157,7 +1163,10 @@ fn ends_sentence(word: &str) -> bool {
 /// Splits a run of timed words into subtitle-sized lines: at sentence ends, at pauses of at least
 /// [`SUBTITLE_SPLIT_GAP_MS`], and whenever a line would exceed [`SUBTITLE_MAX_LINE_CHARS`] or
 /// [`SUBTITLE_MAX_LINE_MS`]. Each line spans exactly its first word start to last word end.
-pub fn segment_words_into_lines(words: &[WordTiming], speaker: Option<&str>) -> Vec<TranscriptSegment> {
+pub fn segment_words_into_lines(
+    words: &[WordTiming],
+    speaker: Option<&str>,
+) -> Vec<TranscriptSegment> {
     let mut lines: Vec<Vec<WordTiming>> = Vec::new();
     let mut cur: Vec<WordTiming> = Vec::new();
     let mut cur_chars = 0usize;
@@ -1181,10 +1190,7 @@ pub fn segment_words_into_lines(words: &[WordTiming], speaker: Option<&str>) -> 
                     None => Vec::new(),
                 };
                 lines.push(std::mem::replace(&mut cur, carry));
-                cur_chars = cur
-                    .iter()
-                    .map(|w| w.word.chars().count())
-                    .sum::<usize>()
+                cur_chars = cur.iter().map(|w| w.word.chars().count()).sum::<usize>()
                     + cur.len().saturating_sub(1);
             }
         }
@@ -1198,7 +1204,11 @@ pub fn segment_words_into_lines(words: &[WordTiming], speaker: Option<&str>) -> 
     lines
         .into_iter()
         .map(|ws| {
-            let text = ws.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ");
+            let text = ws
+                .iter()
+                .map(|w| w.word.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
             let start_ms = ws[0].start_ms;
             let end_ms = ws
                 .iter()
@@ -1355,11 +1365,7 @@ pub fn total_cut_ms(cuts: &[CutSpan], duration_ms: Option<u64>) -> u64 {
 /// How much **new** cut time `added` contributes on top of `existing`, i.e. the union of both
 /// lists minus the union `existing` already covered. Overlapping detections therefore never
 /// inflate the "seconds saved" figure shown after a detection pass.
-pub fn net_new_cut_ms(
-    existing: &[CutSpan],
-    added: &[CutSpan],
-    duration_ms: Option<u64>,
-) -> u64 {
+pub fn net_new_cut_ms(existing: &[CutSpan], added: &[CutSpan], duration_ms: Option<u64>) -> u64 {
     let base = total_cut_ms(existing, duration_ms);
     let mut combined = existing.to_vec();
     combined.extend_from_slice(added);
@@ -1640,11 +1646,8 @@ mod tests {
                 hit_count: 2,
             },
         ];
-        let cleaned = apply_glossary_and_cleanup(
-            "ờ, hôm nay mình dùng cơ sơ trên mác búc",
-            &entries,
-            true,
-        );
+        let cleaned =
+            apply_glossary_and_cleanup("ờ, hôm nay mình dùng cơ sơ trên mác búc", &entries, true);
         assert_eq!(cleaned, "Hôm nay mình dùng Cursor trên MacBook");
     }
 
@@ -1732,11 +1735,17 @@ mod tests {
         #[cfg(feature = "vad-onnx")]
         {
             let silences = detect_silences_silero_vad(&pcm, &vad_path, 0.5, 400).unwrap();
-            assert!(!silences.is_empty(), "1s silence should be detected by Silero-VAD");
+            assert!(
+                !silences.is_empty(),
+                "1s silence should be detected by Silero-VAD"
+            );
         }
 
         let engine = LocalAudioEngine::from_model_manager(&mgr);
-        assert_eq!(engine.whisper_model_path.as_deref(), Some(whisper_path.as_path()));
+        assert_eq!(
+            engine.whisper_model_path.as_deref(),
+            Some(whisper_path.as_path())
+        );
         #[cfg(feature = "whisper")]
         {
             let tr = engine
@@ -1778,7 +1787,9 @@ mod tests {
             },
         ];
 
-        let fixed = rt.block_on(engine.fix_subtitles_local(&raw, &glossary)).unwrap();
+        let fixed = rt
+            .block_on(engine.fix_subtitles_local(&raw, &glossary))
+            .unwrap();
         assert_eq!(
             fixed.llm_model_version.as_deref(),
             Some("qwen2.5-0.5b-instruct-q4_k_m:glossary")
@@ -2045,9 +2056,21 @@ mod tests {
         // The disabled span stays re-armable and the zero-length span is not silently dropped.
         assert_eq!(report.collapsed, 1);
         assert_eq!(report.spans.len(), 3);
-        assert!(report.spans.contains(&cut(1_000, 2_000, CutReason::Silence, false)));
-        assert!(report.spans.contains(&cut(2_500, 2_500, CutReason::Manual, true)));
-        assert!(report.spans.contains(&cut(3_000, 6_000, CutReason::RepeatedTake, true)));
+        assert!(
+            report
+                .spans
+                .contains(&cut(1_000, 2_000, CutReason::Silence, false))
+        );
+        assert!(
+            report
+                .spans
+                .contains(&cut(2_500, 2_500, CutReason::Manual, true))
+        );
+        assert!(
+            report
+                .spans
+                .contains(&cut(3_000, 6_000, CutReason::RepeatedTake, true))
+        );
 
         // Tidying twice is a no-op, and it never changes what the exporter removes.
         let again = tidy_cut_spans(&report.spans);
@@ -2293,10 +2316,20 @@ mod tests {
 
     #[test]
     fn snaps_word_edges_out_of_silence_but_keeps_fully_covered_words() {
-        let mut words = vec![wt("early", 0, 600), wt("late", 900, 1_800), wt("inside", 2_100, 2_200)];
+        let mut words = vec![
+            wt("early", 0, 600),
+            wt("late", 900, 1_800),
+            wt("inside", 2_100, 2_200),
+        ];
         let silences = [
-            SilenceSpan { start_ms: 0, end_ms: 320 },
-            SilenceSpan { start_ms: 1_500, end_ms: 2_500 },
+            SilenceSpan {
+                start_ms: 0,
+                end_ms: 320,
+            },
+            SilenceSpan {
+                start_ms: 1_500,
+                end_ms: 2_500,
+            },
         ];
         snap_words_to_speech(&mut words, &silences);
         assert_eq!((words[0].start_ms, words[0].end_ms), (320, 600));
@@ -2340,9 +2373,18 @@ mod tests {
     #[test]
     fn builds_padded_asr_chunks_from_vad_silences() {
         let silences = [
-            SilenceSpan { start_ms: 0, end_ms: 320 },
-            SilenceSpan { start_ms: 992, end_ms: 1_280 }, // short pause: merged
-            SilenceSpan { start_ms: 11_104, end_ms: 22_144 },
+            SilenceSpan {
+                start_ms: 0,
+                end_ms: 320,
+            },
+            SilenceSpan {
+                start_ms: 992,
+                end_ms: 1_280,
+            }, // short pause: merged
+            SilenceSpan {
+                start_ms: 11_104,
+                end_ms: 22_144,
+            },
         ];
         let chunks = speech_chunks_for_asr(&silences, 60_000);
         assert_eq!(chunks[0], (170, 11_254));
