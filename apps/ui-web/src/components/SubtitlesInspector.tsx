@@ -787,10 +787,10 @@ export const SubtitlesInspector: Component = () => {
             <IconPlus />
             Add
           </button>
-          <button aria-label="Import an existing SRT or WebVTT subtitle file as the transcript"
+          <button aria-label="Import an existing SRT, WebVTT, or ASS subtitle file as the transcript"
             class="tc-btn tc-btn--ghost tc-btn--sm"
             disabled={busy()}
-            title="Import an existing SRT or WebVTT subtitle file as the transcript"
+            title="Import an existing SRT, WebVTT, or ASS subtitle file as the transcript"
             onClick={() => subtitleImportInput?.click()}
           >
             <IconUpload />
@@ -799,9 +799,9 @@ export const SubtitlesInspector: Component = () => {
           <input
             ref={subtitleImportInput}
             type="file"
-            accept=".srt,.vtt,text/plain"
+            accept=".srt,.vtt,.ass,text/plain"
             style="display:none"
-            aria-label="Import an existing SRT or WebVTT subtitle file"
+            aria-label="Import an existing SRT, WebVTT, or ASS subtitle file"
             onChange={(e) => {
               const file = e.currentTarget.files?.[0];
               e.currentTarget.value = "";
@@ -1184,11 +1184,11 @@ export const SubtitlesInspector: Component = () => {
                     <button
                       class="tc-btn"
                       disabled={busy()}
-                      title="Import an existing SRT or WebVTT subtitle file as the transcript"
+                      title="Import an existing SRT, WebVTT, or ASS subtitle file as the transcript"
                       onClick={() => subtitleImportInput?.click()}
                     >
                       <IconUpload />
-                      Import SRT / VTT…
+                      Import SRT / VTT / ASS…
                     </button>
                   </div>
                 ) : (

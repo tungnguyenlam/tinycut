@@ -252,6 +252,124 @@ test("rejects nonsense timestamps in either side", () => {
 });
 
 // ---------------------------------------------------------------------------
+// ASS / SSA
+// ---------------------------------------------------------------------------
+
+test("parses a well-formed ASS script with centisecond timestamps", () => {
+  const raw = [
+    "[Script Info]",
+    "Title: TinyCut Subtitles",
+    "ScriptType: v4.00+",
+    "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize",
+    "Style: Default,Arial,20",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    "Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Hello world.",
+    "Dialogue: 0,0:00:05.25,0:00:07.00,Default,,0,0,0,,Second cue.",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "ass");
+  assert.equal(result.skipped, 0);
+  assert.equal(result.error, null);
+  assert.deepEqual(result.cues, [
+    {
+      start_ms: 1000,
+      end_ms: 4000,
+      text: "Hello world.",
+      speaker: null,
+    },
+    {
+      start_ms: 5250,
+      end_ms: 7000,
+      text: "Second cue.",
+      speaker: null,
+    },
+  ]);
+});
+
+test("ASS import strips override tags, keeps \\N breaks, and reads the Name speaker", () => {
+  const raw = [
+    "[Script Info]",
+    "Title: tagged",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    "Dialogue: 0,0:00:01.00,0:00:03.00,Default,Host,0,0,0,,{\\an8\\pos(960,540)}Hello{\\i1} there,\\Nsecond line\\hdone.",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "ass");
+  assert.equal(result.cues.length, 1);
+  assert.equal(result.cues[0].speaker, "Host");
+  assert.equal(result.cues[0].text, "Hello there,\nsecond line done.");
+});
+
+test("ASS import skips Comment lines and counts malformed Dialogue timings", () => {
+  const raw = [
+    "[Script Info]",
+    "Title: mixed",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    "Comment: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,a scripted note",
+    "Dialogue: 0,bad,,Default,,0,0,0,,unparseable start",
+    "Dialogue: 0,0:00:09.00,0:00:08.00,Default,,0,0,0,,end before start",
+    "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,",
+    "Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,good one",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "ass");
+  assert.equal(result.skipped, 2);
+  assert.equal(result.cues.length, 1);
+  assert.equal(result.cues[0].text, "good one");
+});
+
+test("ASS import sorts out-of-order events and keeps commas in the text tail", () => {
+  const raw = [
+    "[Script Info]",
+    "Title: order",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    "Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,later, first field is fine",
+    "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,earlier cue",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    result.cues.map((c) => c.text),
+    ["earlier cue", "later, first field is fine"]
+  );
+});
+
+test("rejects an ASS script with no usable Dialogue cues", () => {
+  const result = parseSubtitleImport(
+    "[Script Info]\nTitle: empty\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.format, "ass");
+  assert.match(result.error ?? "", /No subtitle cues/);
+});
+
+test("detects ASS case-insensitively even with a BOM and CRLF line endings", () => {
+  const raw =
+    "\uFEFF[script info]\r\nTitle: x\r\n\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,ok\r\n";
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "ass");
+  assert.equal(result.cues.length, 1);
+});
+
+// ---------------------------------------------------------------------------
 // Toast summary
 // ---------------------------------------------------------------------------
 

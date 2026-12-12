@@ -5967,20 +5967,21 @@ export function formatGlossaryImportToast(plan: GlossaryImportPlan): string {
 }
 
 // ============================================================================
-// Subtitle import (SRT / WebVTT) — bring an existing transcript into Studio
+// Subtitle import (SRT / WebVTT / ASS) — bring an existing transcript into Studio
 // ============================================================================
 
-/** One cue recovered from an imported SubRip or WebVTT file. */
+/** One cue recovered from an imported SubRip, WebVTT, or ASS/SSA file. */
 export interface SubtitleImportCue {
   start_ms: number;
   end_ms: number;
   /** Cue text with inline tags stripped, lines kept, blank lines dropped. */
   text: string;
   /**
-   * Speaker recovered from the cue's first WebVTT `<v Name>` voice span,
-   * trimmed; `null` when the file carries no (safe) voice span. Mirrors the
-   * `<v Speaker>` tags `renderExportLocal` writes on export, so exporting and
-   * re-importing a VTT round-trips speaker labels.
+   * Speaker label for the cue: the first WebVTT `<v Name>` voice span, or for
+   * ASS/SSA the Dialogue line's `Name` field, trimmed; `null` when the file
+   * carries no (safe) label. Mirrors the `<v Speaker>` tags `renderExportLocal`
+   * writes on export, so exporting and re-importing a VTT round-trips speaker
+   * labels.
    */
   speaker: string | null;
 }
@@ -5988,7 +5989,7 @@ export interface SubtitleImportCue {
 export interface SubtitleImportResult {
   ok: boolean;
   /** Detected source format; `null` when the file has no recognizable content. */
-  format: "srt" | "vtt" | null;
+  format: "srt" | "vtt" | "ass" | null;
   cues: SubtitleImportCue[];
   /** Blocks that could not become a cue (no/bad timing, end before start). */
   skipped: number;
@@ -6069,6 +6070,119 @@ function subtitleBlockText(lines: string[]): string {
     .trim();
 }
 
+/** Parses one ASS/SSA `H:MM:SS.cc` timestamp into milliseconds. */
+function parseAssTimestamp(raw: string): number | null {
+  const m = /^(\d{1,2}):(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$/.exec(
+    raw.trim()
+  );
+  if (!m) return null;
+  const hours = Number(m[1]);
+  const minutes = Number(m[2]);
+  const seconds = Number(m[3]);
+  // ASS resolution is centiseconds; a shorter fraction still scales to ms.
+  const millis = m[4] ? Number(m[4].padEnd(3, "0")) : 0;
+  if (minutes > 59 || seconds > 59 || millis > 999) return null;
+  return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
+}
+
+/** Sanitizes a candidate ASS `Name` speaker label like `extractSubtitleVoiceSpan` does. */
+function safeSpeakerLabel(raw: string): string | null {
+  const name = raw.trim();
+  if (
+    name.length > 0 &&
+    [...name].length <= 64 &&
+    !/[<>\n\r\t\u0000-\u001f\u007f]/.test(name)
+  ) {
+    return name;
+  }
+  return null;
+}
+
+/**
+ * Plain text of an ASS/SSA Dialogue payload: hard spaces become spaces, `\N`
+ * line breaks split lines, override blocks `{…}` (positioning, karaoke, style
+ * overrides) are dropped, and HTML-ish tags (`<i>`) are stripped like WebVTT.
+ */
+function assDialogueTextToPlain(text: string): string {
+  return text
+    .replace(/\\h/g, " ")
+    .replace(/\\[nN]/g, "\n")
+    .replace(/\{[^}]*\}/g, "")
+    .split("\n")
+    .map((l) => stripSubtitleMarkup(l).trim())
+    .filter((l) => l.length > 0)
+    .join("\n")
+    .trim();
+}
+
+/** Splits an ASS Dialogue line into its 9 fixed fields plus the raw text tail. */
+function splitAssDialogue(rest: string): string[] | null {
+  const fields: string[] = [];
+  let cursor = rest;
+  for (let i = 0; i < 9; i += 1) {
+    const comma = cursor.indexOf(",");
+    if (comma === -1) return null; // fewer than 9 separators: not a Dialogue line
+    fields.push(cursor.slice(0, comma));
+    cursor = cursor.slice(comma + 1);
+  }
+  fields.push(cursor); // the text tail keeps any commas it contains
+  return fields;
+}
+
+/**
+ * Parses an ASS/SSA script into importable cues from its `Dialogue:` events.
+ * `[Script Info]` / `[V4+ Styles]` / `[Fonts]` / `[Graphics]` sections and
+ * `Comment:` lines are ignored; a Dialogue line with an unparseable timestamp
+ * or an end at/before its start counts in `skipped`, and a Dialogue whose
+ * text is empty after tag stripping is dropped silently.
+ */
+function parseAssImport(normalized: string): SubtitleImportResult {
+  const cues: SubtitleImportCue[] = [];
+  let skipped = 0;
+  for (const rawLine of normalized.split("\n")) {
+    const line = rawLine.trim();
+    if (line.length === 0 || /^Comment:/i.test(line)) continue;
+    const m = /^Dialogue\s*:\s*(.*)$/i.exec(line);
+    if (!m) continue; // section headers, Format:/Style: lines, key: value pairs
+    const fields = splitAssDialogue(m[1] ?? "");
+    if (!fields) {
+      skipped += 1;
+      continue;
+    }
+    const [, startRaw, endRaw, , name] = fields;
+    const start = parseAssTimestamp(startRaw ?? "");
+    const end = parseAssTimestamp(endRaw ?? "");
+    if (start === null || end === null || end <= start) {
+      skipped += 1;
+      continue;
+    }
+    const text = assDialogueTextToPlain(fields[9] ?? "");
+    if (text.length === 0) continue; // empty cue: dropped without counting
+    cues.push({
+      start_ms: start,
+      end_ms: end,
+      text,
+      speaker: safeSpeakerLabel(name ?? ""),
+    });
+  }
+
+  if (cues.length === 0) {
+    return {
+      ok: false,
+      format: "ass",
+      cues: [],
+      skipped,
+      error:
+        skipped > 0
+          ? "No usable cues: every Dialogue line in the file had an invalid timing."
+          : "No subtitle cues found in that file.",
+    };
+  }
+
+  cues.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  return { ok: true, format: "ass", cues, skipped, error: null };
+}
+
 /**
  * Parses an SRT or WebVTT document into importable cues.
  *
@@ -6095,6 +6209,15 @@ export function parseSubtitleImport(raw: string): SubtitleImportResult {
     error: null,
   };
   const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  // An ASS/SSA script announces itself with a `[Script Info]` header line.
+  const firstLine =
+    normalized
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? "";
+  if (/^\[Script Info\]/i.test(firstLine)) {
+    return parseAssImport(normalized);
+  }
   const blocks = normalized
     .split(/\n[ \t]*\n/)
     .map((b) => b.split("\n"))
