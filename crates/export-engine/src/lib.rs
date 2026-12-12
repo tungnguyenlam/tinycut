@@ -789,8 +789,18 @@ pub fn export_edl(transcript: &Transcript, fps: f32) -> String {
 /// Empty cues are skipped and embedded line breaks are collapsed to spaces,
 /// mirroring the chronological/renumbering hygiene of `export_srt` so docs,
 /// notes, and email pastes stay clean.
+/// Exports a `Transcript` as a plain-text (`.txt`) transcript: one
+/// `[HH:MM:SS] text` line per cue in chronological order, with a
+/// `Speaker: ` label between the timecode and the text when the cue carries a
+/// non-blank speaker — so a multi-speaker transcript keeps its attributions
+/// like the WebVTT, ASS, Markdown, CSV and JSON formats do, instead of
+/// flattening every voice into the same anonymous line. The speaker is
+/// whitespace-collapsed (a multi-word name never breaks the one-line-per-cue
+/// shape), a speaker that is blank after trimming exports without a label,
+/// empty cues are skipped, and embedded line breaks collapse to spaces.
 pub fn export_plain_text(transcript: &Transcript) -> String {
-    let mut cues: Vec<(u64, u64, String)> = Vec::new();
+    // (start_ms, end_ms, speaker, text)
+    let mut cues: Vec<(u64, u64, String, String)> = Vec::new();
     for seg in &transcript.segments {
         let text: String = seg
             .text
@@ -804,18 +814,33 @@ pub fn export_plain_text(transcript: &Transcript) -> String {
         if text.is_empty() {
             continue;
         }
-        cues.push((seg.start_ms, seg.end_ms, text));
+        // Collapse speaker whitespace so a multi-word name never splits the
+        // line or smuggles a stray newline between the label and the text.
+        let speaker: String = seg
+            .speaker
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        cues.push((seg.start_ms, seg.end_ms, speaker, text));
     }
     // `sort_by_key` is stable, so equal start times keep their original order.
-    cues.sort_by_key(|(start, end, _)| (*start, *end));
+    cues.sort_by_key(|(start, end, _, _)| (*start, *end));
 
     let mut out = String::new();
-    for (start_ms, _, text) in cues {
+    for (start_ms, _, speaker, text) in cues {
         let total_secs = start_ms / 1_000;
         let hours = total_secs / 3_600;
         let minutes = (total_secs % 3_600) / 60;
         let seconds = total_secs % 60;
-        out.push_str(&format!("[{hours:02}:{minutes:02}:{seconds:02}] {text}\n"));
+        if speaker.is_empty() {
+            out.push_str(&format!("[{hours:02}:{minutes:02}:{seconds:02}] {text}\n"));
+        } else {
+            out.push_str(&format!(
+                "[{hours:02}:{minutes:02}:{seconds:02}] {speaker}: {text}\n"
+            ));
+        }
     }
     out
 }
@@ -1792,10 +1817,61 @@ mod tests {
             words: vec![],
         });
         let txt = export_plain_text(&tr);
-        // Chronological order, empty cues skipped, embedded newlines collapsed.
+        // Chronological order, empty cues skipped, embedded newlines collapsed,
+        // and the sample cue's `Host` speaker kept as a `Speaker: ` label.
         assert_eq!(
             txt,
-            "[00:00:00] Intro line here\n[00:00:01] Hôm nay mình trên tay con MacBook & Air.\n"
+            "[00:00:00] Intro line here\n[00:00:01] Host: Hôm nay mình trên tay con MacBook & Air.\n"
+        );
+    }
+
+    #[test]
+    fn plain_text_keeps_speaker_labels_when_present() {
+        let mut tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "whisper-v3-turbo".into(),
+            llm_model_version: None,
+            segments: vec![],
+        };
+        // Multi-word speaker with ragged whitespace: collapsed onto one label.
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            end_ms: 1_000,
+            raw_asr: "a".into(),
+            llm_draft: None,
+            text: "Hello everyone".into(),
+            speaker: Some("  Guest   Host ".into()),
+            words: vec![],
+        });
+        // Whitespace-only speaker exports without a label, not as `: text`.
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 2_000,
+            end_ms: 2_500,
+            raw_asr: "b".into(),
+            llm_draft: None,
+            text: "Blank label".into(),
+            speaker: Some("   \t ".into()),
+            words: vec![],
+        });
+        // No speaker at all keeps the plain `[HH:MM:SS] text` shape.
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 3_000,
+            end_ms: 3_500,
+            raw_asr: "c".into(),
+            llm_draft: None,
+            text: "No label".into(),
+            speaker: None,
+            words: vec![],
+        });
+        let txt = export_plain_text(&tr);
+        assert_eq!(
+            txt,
+            "[00:00:00] Guest Host: Hello everyone\n\
+             [00:00:02] Blank label\n\
+             [00:00:03] No label\n"
         );
     }
 

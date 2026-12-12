@@ -4514,12 +4514,15 @@ export function renderExportLocal(
     }
     case "txt": {
       // Plain-text transcript (parity with Rust `export_plain_text`): one
-      // `[HH:MM:SS] text` line per segment, chronological, empty cues skipped,
-      // embedded line breaks collapsed to spaces.
+      // `[HH:MM:SS] Speaker: text` line per segment when the cue carries a
+      // non-blank speaker (whitespace-collapsed), else `[HH:MM:SS] text` —
+      // chronological, empty cues skipped, embedded line breaks collapsed to
+      // spaces.
       const cues = transcript.segments
         .map((seg) => ({
           start_ms: seg.start_ms,
           end_ms: seg.end_ms,
+          speaker: (seg.speaker ?? "").split(/\s+/).filter(Boolean).join(" "),
           text: seg.text
             .replace(/\r\n/g, "\n")
             .replace(/\r/g, "\n")
@@ -4539,7 +4542,8 @@ export function renderExportLocal(
         const mm = Math.floor((totalSecs % 3600) / 60);
         const ss = totalSecs % 60;
         const pad = (n: number) => n.toString().padStart(2, "0");
-        out += `[${pad(hh)}:${pad(mm)}:${pad(ss)}] ${c.text}\n`;
+        const label = c.speaker.length > 0 ? `${c.speaker}: ` : "";
+        out += `[${pad(hh)}:${pad(mm)}:${pad(ss)}] ${label}${c.text}\n`;
       }
       return out;
     }

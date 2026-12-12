@@ -1939,6 +1939,58 @@ test("renderExportLocal txt emits timecoded chronological lines and skips empty 
   assert.equal(txt, "[00:00:00] Intro line here\n[00:00:01] Main line\n");
 });
 
+test("renderExportLocal txt keeps speaker labels with the Rust parity shape", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Hello everyone",
+        speaker: "  Guest   Host ",
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 2000,
+        end_ms: 2500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Blank label",
+        speaker: "   \t ",
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 3000,
+        end_ms: 3500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "No label",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 6000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const txt = renderExportLocal(transcript as never, media as never, "txt");
+  // Multi-word speaker collapses onto one label; blank and missing speakers
+  // export without one, never as a dangling `: `.
+  assert.equal(
+    txt,
+    "[00:00:00] Guest Host: Hello everyone\n[00:00:02] Blank label\n[00:00:03] No label\n"
+  );
+});
+
 test("renderExportLocal vtt emits WEBVTT header, sorts cues, guards zero-length, skips empty", () => {
   const transcript = {
     segments: [
