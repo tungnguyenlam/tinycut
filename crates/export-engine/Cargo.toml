@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 tinycut-core-domain = { path = "../core-domain" }
+tinycut-media-engine = { path = "../media-engine" }
 serde_json = { workspace = true }
 
 [dev-dependencies]

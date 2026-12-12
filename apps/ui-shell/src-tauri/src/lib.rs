@@ -16,7 +16,7 @@ use tinycut_core_domain::{
 use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
     export_markdown_transcript, export_plain_text,
-    export_premiere_xml,
+    export_pii_censor_report, export_premiere_xml,
     export_redaction_fcpxml, export_redaction_premiere_xml, export_csv, export_json, export_srt,
     export_webvtt,
     render_alpha_mask_frame_rgba,
@@ -917,6 +917,16 @@ fn export_redaction_xml(
     }
 }
 
+/// Renders the Markdown Spoken PII censor report: the exact beep/mute windows
+/// the exporter will apply (Zero-Leak padded and coalesced), timings only.
+#[tauri::command]
+#[specta::specta]
+fn export_pii_censor_report_cmd(
+    audio_redactions: Vec<AudioRedactRange>,
+) -> Result<String, String> {
+    Ok(export_pii_censor_report(&audio_redactions))
+}
+
 #[tauri::command]
 #[specta::specta]
 #[allow(clippy::too_many_arguments)]
@@ -1656,6 +1666,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             list_glossary,
             export_subtitles,
             export_redaction_xml,
+            export_pii_censor_report_cmd,
             export_redacted_video,
             export_alpha_mask_video,
             export_smart_cut_video,
@@ -1744,6 +1755,7 @@ mod tests {
         assert!(content.contains("saveStudioSettings") || content.contains("save_studio_settings"));
         assert!(content.contains("previewCacheUsage") || content.contains("preview_cache_usage"));
         assert!(content.contains("clearPreviewCache") || content.contains("clear_preview_cache"));
+        assert!(content.contains("exportPiiCensorReportCmd") || content.contains("export_pii_censor_report_cmd"));
     }
 
     #[test]

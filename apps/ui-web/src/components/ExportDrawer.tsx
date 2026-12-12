@@ -269,6 +269,31 @@ export const ExportDrawer: Component = () => {
     }
   }
 
+  async function onExportCensorReport(): Promise<void> {
+    const label = "PII Censor Report";
+    if (!isTauriRuntime()) {
+      state.notify(
+        "info",
+        `${label} export requires the TinyCut desktop app.`
+      );
+      return;
+    }
+    try {
+      const report = await commands.exportPiiCensorReportCmd(
+        state.getAudioRedactionRanges()
+      );
+      const picked = await commands.pickSavePath(
+        `${fileTitle()}_pii_censor_report.md`,
+        "md"
+      );
+      if (picked === null) return;
+      const saved = await commands.saveTextFile(picked, report);
+      state.notify("success", `Exported ${label} → ${saved}`);
+    } catch (e) {
+      state.notify("error", `${label} export failed: ${String(e)}`);
+    }
+  }
+
   async function onExportRedactedVideo(): Promise<void> {
     const outPath = videoOutPath().trim();
     if (!outPath) {
@@ -912,6 +937,15 @@ export const ExportDrawer: Component = () => {
                   {audioRedactions().length} Spoken PII{" "}
                   {state.audioRedactMode() === "beep" ? "beep" : "mute"}(s)
                 </span>
+                <button
+                  class="tc-btn tc-btn--sm"
+                  disabled={state.busyJob() !== null}
+                  title="Export a Markdown audit of the exact beep/mute windows the exporter will apply, including Zero-Leak padding — timings only, never transcript text"
+                  onClick={() => void onExportCensorReport()}
+                >
+                  <IconExport />
+                  Censor Report (.md)
+                </button>
                 <button
                   class="tc-btn tc-btn--primary tc-btn--sm"
                   disabled={exportingVideo() || state.busyJob() !== null}

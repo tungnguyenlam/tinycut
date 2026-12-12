@@ -1,8 +1,10 @@
 use std::path::Path;
 use tinycut_core_domain::{
-    BlurStyle, MediaRef, NormalizedBox, RedactionKeyframe, RedactionKind, RedactionTrack,
-    ShieldConfig, SubtitleStyle, Transcript, TranscriptSegment, WordTiming,
+    AudioRedactMode, AudioRedactRange, BlurStyle, MediaRef, NormalizedBox, RedactionKeyframe,
+    RedactionKind, RedactionTrack, ShieldConfig, SubtitleStyle, Transcript, TranscriptSegment,
+    WordTiming,
 };
+use tinycut_media_engine::{AUDIO_REDACT_ZERO_LEAK_PAD_MS, pad_audio_redaction_ranges};
 
 fn format_srt_timestamp(ms: u64) -> String {
     let hours = ms / 3_600_000;
@@ -1344,6 +1346,66 @@ pub fn export_cut_fcpxml(keep_ranges_ms: &[(u64, u64)], media: &MediaRef) -> Str
     out
 }
 
+/// Exports a Markdown **Spoken PII censor report**: an audit of exactly which
+/// audio will be beeped or muted in the exported media, so a creator can
+/// verify the redaction before delivering the video.
+///
+/// The report mirrors the export pipeline byte-for-byte: the raw cue windows
+/// are grown by `AUDIO_REDACT_ZERO_LEAK_PAD_MS` on both sides and overlapping
+/// or touching windows are coalesced by `pad_audio_redaction_ranges` — the
+/// very same normalization `tinycut_media_engine` applies before building the
+/// FFmpeg filtergraph — so the windows listed here are the windows actually
+/// applied, not an approximation.
+///
+/// Deliberately, the report contains **only timings and modes, never transcript
+/// text**: the PII being censored must not be re-printed into a shareable file.
+pub fn export_pii_censor_report(ranges: &[AudioRedactRange]) -> String {
+    let windows = pad_audio_redaction_ranges(ranges, AUDIO_REDACT_ZERO_LEAK_PAD_MS);
+
+    let mut out = String::from(
+        "# Spoken PII Censor Report\n\n\\
+         Every audio window beeped or muted in the exported media, including the\
+         ±150 ms Zero-Leak padding and overlap coalescing the exporter applies.\
+         Timings only — no transcript text is included.\n\n",
+    );
+
+    if windows.is_empty() {
+        out.push_str("No Spoken PII censor windows are armed.\n");
+        return out;
+    }
+
+    let beep_count = windows
+        .iter()
+        .filter(|w| w.mode == AudioRedactMode::Beep)
+        .count();
+    let mute_count = windows.len() - beep_count;
+    let total_ms: u64 = windows.iter().map(|w| w.end_ms - w.start_ms).sum();
+
+    out.push_str(&format!(
+        "- Censor windows: {n} ({beep_count} beep, {mute_count} mute)\n\\
+         - Total censored audio: {secs:.3} s\n\n",
+        n = windows.len(),
+        secs = total_ms as f64 / 1000.0
+    ));
+    out.push_str("| # | Start | End | Duration | Mode |\n");
+    out.push_str("|---|-------|-----|----------|------|\n");
+    for (idx, w) in windows.iter().enumerate() {
+        let mode = match w.mode {
+            AudioRedactMode::Beep => "beep",
+            AudioRedactMode::Mute => "mute",
+        };
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            idx + 1,
+            format_vtt_timestamp(w.start_ms),
+            format_vtt_timestamp(w.end_ms),
+            format_vtt_timestamp(w.end_ms - w.start_ms),
+            mode
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2506,5 +2568,58 @@ mod tests {
         assert!(prem.contains("<ntsc>TRUE</ntsc>"));
         let cut_fcp = export_cut_fcpxml(&[(0, 2_000)], &ntsc_media);
         assert!(cut_fcp.contains("src=\"file:///C:/Users/Creator/My%20Video.mp4\""));
+    }
+
+    fn redact_range(start_ms: u64, end_ms: u64, mode: AudioRedactMode) -> AudioRedactRange {
+        AudioRedactRange {
+            start_ms,
+            end_ms,
+            mode,
+        }
+    }
+
+    #[test]
+    fn pii_censor_report_lists_padded_coalesced_windows_without_text() {
+        // Two back-to-back mute cues coalesce into one padded window; a beep elsewhere stays separate.
+        let report = export_pii_censor_report(&[
+            redact_range(1_000, 1_500, AudioRedactMode::Mute),
+            redact_range(1_500, 2_000, AudioRedactMode::Mute),
+            redact_range(5_000, 5_400, AudioRedactMode::Beep),
+        ]);
+
+        assert!(report.starts_with("# Spoken PII Censor Report\n"));
+        // Padded + coalesced: 1000..2000 grows to 850..2150 as one mute window.
+        assert!(report.contains("- Censor windows: 2 (1 beep, 1 mute)"));
+        assert!(report.contains("| 1 | 00:00:00.850 | 00:00:02.150 | 00:00:01.300 | mute |"));
+        assert!(report.contains("| 2 | 00:00:04.850 | 00:00:05.550 | 00:00:00.700 | beep |"));
+        // Total = 1300 + 700 = 2000 ms.
+        assert!(report.contains("- Total censored audio: 2.000 s"));
+        // Never leaks transcript text: the report is timings and modes only.
+        assert!(!report.contains("raw_asr"));
+    }
+
+    #[test]
+    fn pii_censor_report_handles_empty_and_degenerate_ranges() {
+        let empty = export_pii_censor_report(&[]);
+        assert!(empty.contains("No Spoken PII censor windows are armed."));
+        assert!(!empty.contains("| # |"));
+
+        // Inverted / empty-length windows are dropped by the shared padding pass.
+        let degenerate = export_pii_censor_report(&[
+            redact_range(700, 700, AudioRedactMode::Mute),
+            redact_range(900, 800, AudioRedactMode::Beep),
+        ]);
+        assert!(degenerate.contains("No Spoken PII censor windows are armed."));
+    }
+
+    #[test]
+    fn pii_censor_report_coalesced_beep_wins_over_mute() {
+        // Overlapping windows merge and the beep constituent wins, matching the FFmpeg filtergraph.
+        let report = export_pii_censor_report(&[
+            redact_range(0, 1_000, AudioRedactMode::Mute),
+            redact_range(900, 2_000, AudioRedactMode::Beep),
+        ]);
+        assert!(report.contains("- Censor windows: 1 (1 beep, 0 mute)"));
+        assert!(report.contains("| 1 | 00:00:00.000 | 00:00:02.150 | 00:00:02.150 | beep |"));
     }
 }

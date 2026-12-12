@@ -40,6 +40,11 @@ export const commands = {
 	listGlossary: (options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("list_glossary", undefined, options),
 	exportSubtitles: (transcript: Transcript, media: MediaRef, format: string, cutSpans: CutSpan[] | null, subtitleStyle: SubtitleStyle | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_subtitles", { transcript, media, format, cutSpans, subtitleStyle }, options),
 	exportRedactionXml: (tracks: RedactionTrack[], media: MediaRef, config: ShieldConfig, format: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redaction_xml", { tracks, media, config, format }, options),
+	/**
+	 *  Renders the Markdown Spoken PII censor report: the exact beep/mute windows
+	 *  the exporter will apply (Zero-Leak padded and coalesced), timings only.
+	 */
+	exportPiiCensorReportCmd: (audioRedactions: AudioRedactRange[], options?: InvokeOptions) => __TAURI_INVOKE<string>("export_pii_censor_report_cmd", { audioRedactions }, options),
 	exportRedactedVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, audioRedactions: AudioRedactRange[], cutSpans: CutSpan[] | null, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redacted_video", { media, tracks, config, audioRedactions, cutSpans, outputPath }, options),
 	exportAlphaMaskVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_alpha_mask_video", { media, tracks, config, outputPath }, options),
 	exportSmartCutVideo: (media: MediaRef, cutSpans: CutSpan[], audioRedactions: AudioRedactRange[], outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_smart_cut_video", { media, cutSpans, audioRedactions, outputPath }, options),
