@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tinycut_core_domain::{
     DefaultModelSpec, DomainError, DomainResult, ModelIntegrityReport, ModelIntegrityState,
     ModelInstallStatus, ModelManifest, ModelType, default_lightweight_models,
@@ -74,6 +75,54 @@ fn sha256_file_hex(path: &Path) -> DomainResult<String> {
 /// Files smaller than this are treated as "not installed" everywhere in the hub, so an
 /// integrity sweep uses the same floor rather than reporting a stub file as `Verified`.
 const INSTALLED_MIN_BYTES: u64 = 1024;
+
+/// Total attempts (first try included) for one model download before giving up. Model
+/// weights are the largest files TinyCut fetches, so one transient network blip or an
+/// over-capacity CDN should not force a manual re-run of the download.
+const DOWNLOAD_MAX_ATTEMPTS: usize = 3;
+
+/// Base delay between download attempts; doubles per retry (500 ms, 1 s, …) so a short
+/// outage heals without hammering the peer.
+const DOWNLOAD_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+
+/// Partial files older than this are treated as orphans of a crashed or killed run and
+/// swept best-effort before a fresh download starts. Long enough that a live download
+/// in another process on the same cache dir is never touched.
+pub const STALE_PART_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Why a single download attempt failed.
+enum DownloadFailure {
+    /// Transport error, an over-capacity answer (HTTP 429/5xx), or a body cut mid-stream:
+    /// safe and worth retrying with backoff.
+    Transient(String),
+    /// A deterministic refusal — unsafe URL, client-side rejection (4xx), wrong digest, or
+    /// a short payload: repeating it would just fail the same way.
+    Fatal(String),
+}
+
+impl DownloadFailure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Transient(m) | Self::Fatal(m) => m,
+        }
+    }
+
+    fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient(_))
+    }
+}
+
+/// Outcome of a [`ModelManager::cleanup_partial_downloads`] sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PartialDownloadSweep {
+    /// Orphaned `.part` files deleted.
+    pub reclaimed_files: usize,
+    /// Bytes reclaimed by [`Self::reclaimed_files`].
+    pub reclaimed_bytes: u64,
+    /// `.part` files still on disk after the sweep (fresh ones that may belong to a live
+    /// download, plus entries whose metadata could not be read).
+    pub remaining_files: usize,
+}
 
 /// Returns the process-wide shared ONNX Runtime [`ort::environment::Environment`].
 ///
@@ -586,6 +635,69 @@ impl ModelManager {
         Ok(())
     }
 
+    /// Removes abandoned `.part` files from the models cache.
+    ///
+    /// A download is written to `<name>.<pid>.<seq>.part` and atomically renamed only after
+    /// its digest verifies, so a crash or kill mid-download leaves the partial behind with
+    /// nothing ever reading it again. The sweep deletes `.part` files whose mtime is older
+    /// than `max_age`; anything newer — possibly a live download in another process sharing
+    /// the cache dir — is left alone. Unreadable entries are skipped rather than failing the
+    /// sweep: this is best-effort housekeeping.
+    pub async fn cleanup_partial_downloads(
+        &self,
+        max_age: Duration,
+    ) -> DomainResult<PartialDownloadSweep> {
+        let mut sweep = PartialDownloadSweep::default();
+        let mut read_dir = match tokio::fs::read_dir(&self.models_dir).await {
+            Ok(rd) => rd,
+            // No cache yet is not a failure; there is simply nothing to reclaim.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sweep),
+            Err(e) => {
+                return Err(DomainError::Storage(format!(
+                    "failed to read models dir {}: {e}",
+                    self.models_dir.display()
+                )));
+            }
+        };
+
+        let now = std::time::SystemTime::now();
+        while let Ok(Some(entry)) = read_dir.next_entry().await {
+            let path = entry.path();
+            let is_part = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.ends_with(".part"))
+                .unwrap_or(false);
+            if !is_part {
+                continue;
+            }
+            sweep.remaining_files += 1;
+
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            // An unreadable or future-dated mtime means "leave it alone".
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(modified) else {
+                continue;
+            };
+            if age < max_age {
+                continue;
+            }
+
+            let bytes = meta.len();
+            if tokio::fs::remove_file(&path).await.is_err() {
+                continue;
+            }
+            sweep.reclaimed_files += 1;
+            sweep.reclaimed_bytes = sweep.reclaimed_bytes.saturating_add(bytes);
+            sweep.remaining_files = sweep.remaining_files.saturating_sub(1);
+        }
+        Ok(sweep)
+    }
+
     async fn download_spec_with_progress<F>(
         &self,
         spec: &DefaultModelSpec,
@@ -610,9 +722,11 @@ impl ModelManager {
                 ))
             })?;
 
-        let final_path = self.models_dir.join(&spec.filename);
-        let part_path = unique_part_path(&self.models_dir, &spec.filename);
+        // Reclaim partial files orphaned by a crashed or killed run before allocating a
+        // fresh one; best-effort, and never blocks the download on housekeeping.
+        let _ = self.cleanup_partial_downloads(STALE_PART_MAX_AGE).await;
 
+        let final_path = self.models_dir.join(&spec.filename);
         tracing::info!(
             model_id = %spec.id,
             url = %spec.download_url,
@@ -620,31 +734,90 @@ impl ModelManager {
             "downloading default lightweight model"
         );
 
+        let mut attempts = 0usize;
+        for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+            attempts = attempt;
+            let part_path = unique_part_path(&self.models_dir, &spec.filename);
+            match self
+                .try_download_once(spec, &part_path, &mut on_progress)
+                .await
+            {
+                Ok(path) => return Ok(path),
+                Err(failure) => {
+                    let message = failure.message().to_string();
+                    if failure.is_transient() && attempt < DOWNLOAD_MAX_ATTEMPTS {
+                        let backoff = DOWNLOAD_RETRY_BASE_DELAY * 2u32.saturating_pow(attempt as u32 - 1);
+                        tracing::warn!(
+                            model_id = %spec.id,
+                            attempt,
+                            max_attempts = DOWNLOAD_MAX_ATTEMPTS,
+                            error = %message,
+                            "model download attempt failed; retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    let attempts_note = if failure.is_transient() {
+                        format!(" after {attempts} attempts")
+                    } else {
+                        String::new()
+                    };
+                    return Err(DomainError::Storage(format!(
+                        "model download {} failed{attempts_note}: {message}",
+                        spec.id
+                    )));
+                }
+            }
+        }
+        Err(DomainError::Storage(format!(
+            "model download {} failed after {attempts} attempts",
+            spec.id
+        )))
+    }
+
+    /// One attempt of [`ModelManager::download_spec_with_progress`]: fetch, stream to a
+    /// fresh `.part` file, verify the pinned digest, rename into place. Every failure
+    /// removes its `.part` file and is classified transient (retry) or fatal (give up).
+    async fn try_download_once<F>(
+        &self,
+        spec: &DefaultModelSpec,
+        part_path: &Path,
+        on_progress: &mut F,
+    ) -> Result<PathBuf, DownloadFailure>
+    where
+        F: FnMut(u64, u64),
+    {
+        let final_path = self.models_dir.join(&spec.filename);
+
         let response = self
             .client
             .get(spec.download_url.trim())
             .send()
             .await
             .map_err(|e| {
-                DomainError::Storage(format!("failed to request {}: {e}", spec.download_url))
+                DownloadFailure::Transient(format!("failed to request {}: {e}", spec.download_url))
             })?;
 
-        if !response.status().is_success() {
-            return Err(DomainError::Storage(format!(
-                "model download {} returned HTTP {}",
-                spec.id,
-                response.status()
-            )));
+        let status = response.status();
+        if !status.is_success() {
+            // A server saying "not now" (429) or "I broke" (5xx) is worth retrying; any
+            // other 4xx is a deterministic refusal.
+            let failure = DownloadFailure::Transient(format!(
+                "model download {} returned HTTP {status}",
+                spec.id
+            ));
+            return if status.as_u16() == 429 || status.is_server_error() {
+                Err(failure)
+            } else {
+                Err(DownloadFailure::Fatal(failure.message().to_string()))
+            };
         }
 
         let expected_bytes = response.content_length().unwrap_or(spec.size_bytes);
         on_progress(0, expected_bytes);
 
-        let mut file = tokio::fs::File::create(&part_path).await.map_err(|e| {
-            DomainError::Storage(format!(
-                "failed to create temp file {}: {e}",
-                part_path.display()
-            ))
+        let mut file = tokio::fs::File::create(part_path).await.map_err(|e| {
+            DownloadFailure::Fatal(format!("failed to create temp file {}: {e}", part_path.display()))
         })?;
 
         let mut hasher = Sha256::new();
@@ -656,9 +829,11 @@ impl ModelManager {
             let bytes = match chunk {
                 Ok(b) => b,
                 Err(e) => {
+                    // A body cut mid-stream is the canonical transient failure: the retry
+                    // simply restarts this file from byte zero.
                     drop(file);
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    return Err(DomainError::Storage(format!(
+                    let _ = tokio::fs::remove_file(part_path).await;
+                    return Err(DownloadFailure::Transient(format!(
                         "download stream error for {}: {e}",
                         spec.id
                     )));
@@ -667,8 +842,8 @@ impl ModelManager {
             hasher.update(&bytes);
             if let Err(e) = file.write_all(&bytes).await {
                 drop(file);
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(DomainError::Storage(format!(
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Err(DownloadFailure::Fatal(format!(
                     "failed writing {}: {e}",
                     part_path.display()
                 )));
@@ -686,17 +861,15 @@ impl ModelManager {
         }
         if let Err(e) = file.flush().await {
             drop(file);
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(DomainError::Storage(format!(
-                "failed flushing model file: {e}"
-            )));
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(DownloadFailure::Fatal(format!("failed flushing model file: {e}")));
         }
         drop(file);
         on_progress(total_bytes, expected_bytes.max(total_bytes));
 
         if total_bytes < 1024 {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(DomainError::Storage(format!(
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(DownloadFailure::Fatal(format!(
                 "downloaded file for {} is unexpectedly small ({total_bytes} bytes)",
                 spec.id
             )));
@@ -706,17 +879,19 @@ impl ModelManager {
         if !expected_sha.is_empty() {
             let digest = format!("{:x}", hasher.finalize());
             if !digest.eq_ignore_ascii_case(expected_sha) {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(DomainError::Storage(format!(
+                // The peer served different bytes than the manifest pins; repeating the
+                // request would only hash the same wrong content again.
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Err(DownloadFailure::Fatal(format!(
                     "SHA-256 mismatch for {}: expected {}, got {}",
                     spec.id, expected_sha, digest
                 )));
             }
         }
 
-        if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(DomainError::Storage(format!(
+        if let Err(e) = tokio::fs::rename(part_path, &final_path).await {
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(DownloadFailure::Fatal(format!(
                 "failed to move {} into {}: {e}",
                 part_path.display(),
                 final_path.display()
@@ -1176,6 +1351,235 @@ mod tests {
         server2.await.unwrap();
 
         server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn loopback_spec(url: String) -> DefaultModelSpec {
+        DefaultModelSpec {
+            task: ModelType::Vad,
+            id: "loopback-test".into(),
+            display_name: "Loopback Test".into(),
+            task_label: "Test".into(),
+            filename: "loopback-test.onnx".into(),
+            runtime: "ort (ONNX)".into(),
+            license: "MIT".into(),
+            download_url: url,
+            sha256: String::new(),
+            size_bytes: 0,
+            tier: tinycut_core_domain::DeviceTier::Mobile,
+        }
+    }
+
+    #[tokio::test]
+    async fn download_retries_transient_server_failures_then_succeeds() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = vec![0x7E_u8; 2048];
+        let payload_server = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests_server = requests.clone();
+
+        // Two 503s, then the payload: the download must succeed on its third attempt.
+        let server = tokio::spawn(async move {
+            for expected_status in [503_u16, 503, 200] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                requests_server.fetch_add(1, Ordering::SeqCst);
+                if expected_status == 200 {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_server.len()
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                    sock.write_all(&payload_server).await.unwrap();
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 {expected_status} Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                }
+            }
+        });
+
+        let dir = temp_dir("retry_ok");
+        // An orphaned `.part` file from an older run must be reclaimed by the sweep that
+        // runs at download start.
+        let orphan = dir.join("loopback-test.onnx.999.0.part");
+        std::fs::write(&orphan, vec![0u8; 4096]).unwrap();
+        let stale_time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(24 * 60 * 60);
+        std::fs::File::open(&orphan)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(stale_time))
+            .unwrap();
+
+        let mgr = ModelManager::with_dir(&dir);
+        let spec = loopback_spec(format!("http://{addr}/weights/test.onnx"));
+        let installed = mgr
+            .download_spec_with_progress(&spec, |_, _| {})
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&installed).unwrap(), payload);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            3,
+            "exactly two retries then success"
+        );
+        assert!(!orphan.exists(), "stale .part file must be reclaimed");
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_gives_up_after_bounded_attempts() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests_server = requests.clone();
+
+        // The peer never recovers: the download must stop after DOWNLOAD_MAX_ATTEMPTS.
+        let server = tokio::spawn(async move {
+            for _ in 0..DOWNLOAD_MAX_ATTEMPTS {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                requests_server.fetch_add(1, Ordering::SeqCst);
+                let header = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(header.as_bytes()).await;
+            }
+        });
+
+        let dir = temp_dir("retry_giveup");
+        let mgr = ModelManager::with_dir(&dir);
+        let spec = loopback_spec(format!("http://{addr}/weights/test.onnx"));
+        let err = mgr
+            .download_spec_with_progress(&spec, |_, _| {})
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains(&format!("after {} attempts", DOWNLOAD_MAX_ATTEMPTS)),
+            "give-up error must report the bounded attempts, got: {err}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), DOWNLOAD_MAX_ATTEMPTS);
+        assert!(
+            !dir.join("loopback-test.onnx").exists(),
+            "a failed download never installs a file"
+        );
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn digest_mismatch_is_never_retried() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = vec![0x42_u8; 2048];
+        let payload_server = payload.clone();
+        let wrong_sha = "0".repeat(64);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests_server = requests.clone();
+
+        // Wrong digest is a deterministic refusal: the client must ask exactly once, and
+        // this server would hang forever on a second request if it did.
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            requests_server.fetch_add(1, Ordering::SeqCst);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_server.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&payload_server).await.unwrap();
+        });
+
+        let dir = temp_dir("no_retry_sha");
+        let mgr = ModelManager::with_dir(&dir);
+        let mut spec = loopback_spec(format!("http://{addr}/weights/test.onnx"));
+        spec.sha256 = wrong_sha;
+        let err = mgr
+            .download_spec_with_progress(&spec, |_, _| {})
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("SHA-256 mismatch"), "got: {err}");
+        assert!(
+            !err.to_string().contains("after"),
+            "a fatal failure must not read as a bounded retry"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cleanup_partial_downloads_reclaims_only_stale_parts() {
+        let dir = temp_dir("part_sweep");
+
+        // Stale orphan (old mtime), fresh in-flight part, an installed model, and a file
+        // that does not belong to the hub at all.
+        let stale_part = dir.join("model.onnx.111.0.part");
+        std::fs::write(&stale_part, vec![0u8; 2000]).unwrap();
+        let stale_time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(7 * 60 * 60);
+        std::fs::File::open(&stale_part)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(stale_time))
+            .unwrap();
+
+        let fresh_part = dir.join("model.onnx.222.0.part");
+        std::fs::write(&fresh_part, vec![0u8; 500]).unwrap();
+        std::fs::write(dir.join("model.onnx"), vec![0u8; 4096]).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"leave me alone").unwrap();
+
+        let mgr = ModelManager::with_dir(&dir);
+        let sweep = mgr
+            .cleanup_partial_downloads(Duration::from_secs(60 * 60))
+            .await
+            .unwrap();
+
+        assert_eq!(sweep.reclaimed_files, 1);
+        assert_eq!(sweep.reclaimed_bytes, 2000);
+        assert_eq!(sweep.remaining_files, 1);
+        assert!(!stale_part.exists());
+        assert!(fresh_part.exists(), "a fresh part may be a live download");
+        assert!(dir.join("model.onnx").exists());
+        assert!(dir.join("notes.txt").exists(), "foreign files are never touched");
+
+        // Sweeping a missing directory is not a failure.
+        let missing = std::env::temp_dir().join(format!("tinycut_hub_missing_{}", std::process::id()));
+        let mgr_missing = ModelManager::with_dir(&missing);
+        let sweep_missing = mgr_missing.cleanup_partial_downloads(Duration::ZERO).await.unwrap();
+        assert_eq!(sweep_missing, PartialDownloadSweep::default());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
