@@ -1164,6 +1164,126 @@ mod tests {
         assert!(!TelemetryErasureResponse::new(false, 0, 0).removed_anything());
     }
 
+    /// The Cloud Boost job handshake, transcribed as golden fixtures shared with `tinycut-cloud`.
+    ///
+    /// A job is created with `CreateCloudBoostJobRequest`, acknowledged with
+    /// `CreateCloudBoostJobResponse`, and progressed with `JobProgressEvent` SSE frames — the three
+    /// DTOs whose wire shape the open client and the control plane must agree on, because the client
+    /// *parses* the response and the frames into these very types at runtime
+    /// (`CloudBoostBackend::run_job_with_progress`). A field renamed, added, or dropped on either
+    /// side would keep both crates compiling (they share these types) while breaking a deployed
+    /// client's parse, so each body is pinned here and mirrored in
+    /// `tinycut-cloud/control-plane/tests/v1_wire_parity.rs`, which asserts the served bodies decode
+    /// into these exact shapes.
+    ///
+    /// The `job_id` and presigned `upload_url` are minted per request, so the response and progress
+    /// fixtures pin the field set, types, and a representative value rather than a real one; the
+    /// request is wholly the client's to send, so it is pinned as the exact POST body.
+    const GOLDEN_CREATE_REQUEST: &str = r#"{"task":"transcribe","locale":"vi-VN","media_duration_ms":600000,"proxy_content_type":"audio/ogg","proxy_size_bytes":3600000,"glossary_terms":["TinyCut"],"shield_config":null}"#;
+    const GOLDEN_CREATE_RESPONSE: &str = r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","upload_url":"https://tinycut-cloud-temp.r2.dev/cloud-boost/proxies/9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e?X-Amz-Algorithm=AWS4-HMAC-SHA256","upload_expires_in_secs":300,"stream_path":"/v1/jobs/9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e/stream"}"#;
+    const GOLDEN_PROGRESS_FRAME: &str = r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","stage":"transcribing","percent":60,"message":"whisper-base"}"#;
+
+    /// The exact body the client POSTs to `/v1/jobs/cloud-boost` decodes into the published DTO and
+    /// re-renders unchanged, so a field the control plane does not know about cannot slip in or out.
+    #[test]
+    fn golden_create_request_round_trips_through_json() {
+        let request: CreateCloudBoostJobRequest =
+            serde_json::from_str(GOLDEN_CREATE_REQUEST).expect("golden create request must decode");
+        assert_eq!(request.task, CloudBoostTaskKind::Transcribe);
+        assert_eq!(request.locale, "vi-VN");
+        assert_eq!(request.media_duration_ms, 600_000);
+        assert_eq!(request.glossary_terms, vec!["TinyCut".to_string()]);
+        assert!(
+            request.shield_config.is_none(),
+            "a transcribe job carries no privacy config"
+        );
+
+        // Re-rendering reproduces the golden key for key (values and key set), so a renamed, added,
+        // or dropped field fails here rather than shipping a body the server rejects.
+        let rendered = serde_json::to_value(&request).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(GOLDEN_CREATE_REQUEST).unwrap();
+        assert_eq!(rendered, expected, "the wire shape drifted from {GOLDEN_CREATE_REQUEST}");
+
+        // And a serialize/parse cycle is stable, so an upgrade cannot quietly reshape the body.
+        // (`CreateCloudBoostJobRequest` deliberately does not implement `PartialEq`, so the cycle is
+        // pinned through the rendered JSON rather than the struct.)
+        let rendered_str = serde_json::to_string(&request).unwrap();
+        let again: CreateCloudBoostJobRequest =
+            serde_json::from_str(&rendered_str).unwrap();
+        assert_eq!(rendered_str, serde_json::to_string(&again).unwrap());
+    }
+
+    /// A `detect_privacy` job carries a nested `ShieldConfig`, and a job that omits the key entirely
+    /// still decodes — `shield_config` and `glossary_terms` are `#[serde(default)]`, so an older
+    /// client's body stays readable by a newer server.
+    #[test]
+    fn a_create_request_carries_a_shield_config_only_when_a_task_needs_one() {
+        let privacy: CreateCloudBoostJobRequest = serde_json::from_str(
+            r#"{"task":"detect_privacy","locale":"vi-VN","media_duration_ms":12000,"proxy_content_type":"video/mp4","proxy_size_bytes":84000000,"glossary_terms":[],"shield_config":{"detect_plates":true,"detect_faces":true,"detect_screen_pii":false,"detect_qr":true,"blur_style":"gaussian","spatial_padding_ratio":0.1,"temporal_padding_frames":3}}"#,
+        )
+        .expect("a detect_privacy request decodes");
+        assert_eq!(privacy.task, CloudBoostTaskKind::DetectPrivacy);
+        let shield = privacy.shield_config.expect("a privacy job carries its config");
+        assert!(shield.detect_plates && shield.detect_faces && shield.detect_qr);
+        assert!(!shield.detect_screen_pii);
+        assert_eq!(shield.temporal_padding_frames, 3);
+        assert_eq!(shield.spatial_padding_ratio, 0.1);
+
+        // The same DTO reads a body with neither optional key present.
+        let bare: CreateCloudBoostJobRequest = serde_json::from_str(
+            r#"{"task":"transcribe","locale":"en-US","media_duration_ms":1000,"proxy_content_type":"audio/ogg","proxy_size_bytes":16}"#,
+        )
+        .expect("a body without the optional keys still decodes");
+        assert!(bare.shield_config.is_none());
+        assert!(bare.glossary_terms.is_empty());
+    }
+
+    /// The `201 Created` body the control plane answers is the very `CreateCloudBoostJobResponse`
+    /// the client parses in `run_job_with_progress`: exactly these four keys, no more.
+    #[test]
+    fn golden_create_response_decodes_into_the_published_dto() {
+        let response: CreateCloudBoostJobResponse =
+            serde_json::from_str(GOLDEN_CREATE_RESPONSE).expect("golden create response must decode");
+        assert_eq!(
+            response.job_id.to_string(),
+            "9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"
+        );
+        assert_eq!(response.upload_expires_in_secs, 300);
+        assert_eq!(
+            response.stream_path,
+            "/v1/jobs/9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e/stream"
+        );
+
+        let rendered = serde_json::to_value(&response).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(GOLDEN_CREATE_RESPONSE).unwrap();
+        assert_eq!(rendered, expected, "the wire shape drifted from {GOLDEN_CREATE_RESPONSE}");
+
+        // Exactly the four published keys: a server-internal field must not leak into the handshake,
+        // and a renamed one must not go unnoticed (the value comparison above already fails on that).
+        let mut keys: Vec<&String> = rendered.as_object().expect("object").keys().collect();
+        keys.sort();
+        let mut expected_keys =
+            vec!["job_id", "stream_path", "upload_expires_in_secs", "upload_url"];
+        expected_keys.sort();
+        assert_eq!(keys, expected_keys, "the handshake exposed an unexpected key set");
+    }
+
+    /// One SSE `progress` frame's `data:` payload is the `JobProgressEvent` the client's SSE parser
+    /// reads on every update, with `percent` a `u8` and all four keys present.
+    #[test]
+    fn golden_progress_frame_decodes_into_the_published_dto() {
+        let event: JobProgressEvent =
+            serde_json::from_str(GOLDEN_PROGRESS_FRAME).expect("golden progress frame must decode");
+        assert_eq!(event.job_id.to_string(), "9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e");
+        assert_eq!(event.stage, "transcribing");
+        assert_eq!(event.percent, 60);
+        assert_eq!(event.message, "whisper-base");
+
+        let rendered = serde_json::to_value(&event).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(GOLDEN_PROGRESS_FRAME).unwrap();
+        assert_eq!(rendered, expected, "the wire shape drifted from {GOLDEN_PROGRESS_FRAME}");
+    }
+
     /// A catalog as a backend serves it before any promotion, transcribed as a golden fixture:
     /// the two slots a release registry can fill, in the order [`default_model_manifest`] emits
     /// them. Key order and whitespace are the decoder's problem, not this test's — what is pinned
