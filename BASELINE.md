@@ -212,10 +212,17 @@ bare status. These details are worth pinning because they surprise:
   shared failure envelope like every other row.
 - **The version header is enforced, not just published.** A backend stamps
   `x-tinycut-protocol-version` on ordinary responses, and every Cloud Boost call checks it: an
-  explicit foreign version refuses the job-creation handshake and the SSE stream with one clear
-  error — before the response body is parsed or a smart proxy is uploaded — and is never retried.
-  An absent, empty, or exactly-`v1` header stays compatible, so a stripping proxy never wedges
-  jobs (`protocol_version_mismatch`).
+  explicit foreign version refuses the job-creation handshake, the SSE stream and the
+  `GET /v1/jobs/{job_id}` recovery poll with one clear error — before the response body is parsed
+  or a smart proxy is uploaded — and is never retried. An absent, empty, or exactly-`v1` header
+  stays compatible, so a stripping proxy never wedges jobs (`protocol_version_mismatch`).
+
+  The recovery poll is gated for the same reason as the handshake, and the reason is stronger
+  there: it is the call a client makes precisely when it is reading a job it did not start, and
+  the reconnect loop treats a snapshot it cannot read as "reconnecting cannot help either". A
+  `v2` backend answering with a differently-shaped snapshot would therefore surface as an opaque
+  *invalid job status JSON* — the very confusion the gate exists to prevent — reported as though
+  the stream had merely dropped.
 
 ### Failure envelope
 

@@ -1302,12 +1302,26 @@ impl CloudBoostBackend {
     /// persisted one) is enough to learn `stage`, `percent`, the terminal `status`, and any
     /// `error` without re-running the job. A well-formed but unknown id is `job_not_found`; the
     /// server validates the id, so this never needs a client-side UUID check.
+    ///
+    /// The [`PROTOCOL_VERSION_HEADER`] gate applies here too, so a version-drifted backend is
+    /// refused on the recovery path exactly as it is on the handshake and the stream.
     pub async fn fetch_job_status(&self, job_id: Uuid) -> DomainResult<CloudBoostJobStatus> {
         let url = self.endpoint.endpoint(&format!("/v1/jobs/{job_id}"));
         let resp = with_optional_auth(self.client.get(&url), self.endpoint.auth_token.as_deref())
             .send()
             .await
             .map_err(|e| DomainError::Inference(format!("job status request {url} failed: {e}")))?;
+
+        // The same protocol gate as the handshake, on the one call a client makes precisely when it
+        // is recovering a job it did not start. Without it a `v2` backend's differently-shaped
+        // snapshot surfaces as an opaque "invalid job status JSON" — the exact confusion the gate
+        // exists to prevent — and the reconnect loop above would report a protocol problem as a
+        // transient stream failure and keep retrying it.
+        if let Some(version) = protocol_version_mismatch(resp.headers()) {
+            return Err(DomainError::Inference(format!(
+                "cloud boost backend {url} speaks /v1 protocol {version}, but this client implements {PROTOCOL_VERSION}; refusing to read the status of job {job_id} from it"
+            )));
+        }
 
         if !resp.status().is_success() {
             return Err(rejection_error("job status endpoint", &url, resp).await);
@@ -2444,6 +2458,102 @@ mod tests {
             message.contains("v2") && message.contains(PROTOCOL_VERSION),
             "the refusal must quote both versions: {message}"
         );
+
+        server.await.unwrap();
+    }
+
+    /// The recovery poll is gated too: `GET /v1/jobs/{job_id}` is the call a client makes exactly
+    /// when it is reading a job it did not start, so a version-drifted backend must answer with one
+    /// clear protocol refusal instead of a `CloudBoostJobStatus` decode failure — which the
+    /// reconnect loop would otherwise report as a transient stream drop and retry forever.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn a_foreign_protocol_header_refuses_the_job_status_recovery_poll() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let job_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _headers, _body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}"));
+
+            // A `v2` snapshot: well-formed JSON of a shape this client was never written for.
+            let body = r#"{"phase":"running"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{PROTOCOL_VERSION_HEADER}: v2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None);
+        let err = backend.fetch_job_status(job_id).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("v2") && message.contains(PROTOCOL_VERSION),
+            "the refusal must quote both versions: {message}"
+        );
+        assert!(
+            message.contains(&job_id.to_string()),
+            "the refusal must name the job it refused to read: {message}"
+        );
+        assert!(
+            !message.contains("invalid job status JSON"),
+            "a protocol refusal must not surface as a DTO decode failure: {message}"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// A backend stamping the *compatible* version on the recovery poll rides through — the gate
+    /// refuses an explicit foreign version only, never the `v1` echo the official control plane
+    /// stamps on every ordinary response.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn a_matching_protocol_header_rides_through_the_job_status_recovery_poll() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let job_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _headers, _body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}"));
+
+            let snapshot = CloudBoostJobStatus {
+                job_id,
+                task: CloudBoostTaskKind::Transcribe,
+                status: CloudBoostJobState::Succeeded,
+                stage: "done".into(),
+                percent: 100,
+                message: "complete".into(),
+                error: None,
+            };
+            let body = serde_json::to_string(&snapshot).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{PROTOCOL_VERSION_HEADER}: v1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let status = CloudBoostBackend::new(&base_url, None)
+            .fetch_job_status(job_id)
+            .await
+            .expect("a v1 echo must not trip the recovery gate");
+        assert_eq!(status.status, CloudBoostJobState::Succeeded);
+        assert_eq!(status.percent, 100);
 
         server.await.unwrap();
     }
