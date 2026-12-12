@@ -346,7 +346,7 @@ impl FrameVideoWriter {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| DomainError::Media(format!("failed to spawn {ffmpeg_bin}: {e}")))?;
+            .map_err(|e| toolchain_spawn_error(ffmpeg_bin, FFMPEG_BIN_ENV, &e))?;
 
         let stdin = child
             .stdin
@@ -1136,6 +1136,80 @@ pub trait MediaExtractor: Send + Sync {
     ) -> DomainResult<Vec<u8>>;
 }
 
+/// Environment override for the `ffmpeg` executable: a non-empty value replaces the bare
+/// `ffmpeg` PATH lookup for every media operation, so a custom or bundled install can be
+/// pointed at without rebuilding.
+pub const FFMPEG_BIN_ENV: &str = "TINYCUT_FFMPEG_BIN";
+/// Environment override for the `ffprobe` executable (see [`FFMPEG_BIN_ENV`]).
+pub const FFPROBE_BIN_ENV: &str = "TINYCUT_FFPROBE_BIN";
+
+/// Resolves one toolchain binary from its environment override: the value is trimmed, an
+/// unset/empty/blank value falls back to the bare PATH name, so a stray `TINYCUT_FFMPEG_BIN=`
+/// never turns every media call into a spawn of the empty string.
+fn resolve_toolchain_bin(env_value: Option<String>, fallback: &str) -> String {
+    env_value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Maps a process-spawn failure to an actionable [`DomainError`]: a missing binary names the
+/// environment override that can point TinyCut at it, so a machine without FFmpeg on PATH
+/// reads as install-or-configure instructions instead of a bare `os error 2`.
+fn toolchain_spawn_error(bin: &str, env_key: &str, e: &io::Error) -> DomainError {
+    if e.kind() == io::ErrorKind::NotFound {
+        DomainError::Media(format!(
+            "{bin} executable not found: install FFmpeg (https://ffmpeg.org) and keep it on PATH, or set {env_key} to its full path"
+        ))
+    } else {
+        DomainError::Media(format!("failed to spawn {bin}: {e}"))
+    }
+}
+
+/// Resolution state of one configured toolchain binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolchainBinaryStatus {
+    /// The configured binary name or path exactly as TinyCut would spawn it.
+    pub bin: String,
+    /// `true` when the binary can be located: a configured path that exists, or a bare name
+    /// found on `PATH`.
+    pub resolved: bool,
+    /// First line of `<bin> -version`, when the binary spawned and exited successfully.
+    pub version: Option<String>,
+}
+
+/// Snapshot of both halves of the FFmpeg toolchain, for a diagnostics surface that can
+/// explain a media failure before the user hits one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FfmpegToolchainStatus {
+    pub ffmpeg: ToolchainBinaryStatus,
+    pub ffprobe: ToolchainBinaryStatus,
+}
+
+/// `true` when `bin` is locatable: an explicit path (contains a separator) must exist as a
+/// file; a bare name is searched across every `PATH` directory.
+fn find_toolchain_on_path(bin: &str) -> bool {
+    if bin.contains('/') || bin.contains('\\') {
+        return Path::new(bin).is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+fn probe_toolchain_version(bin: &str) -> Option<String> {
+    let output = Command::new(bin).arg("-version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
 /// Desktop LGPL FFmpeg / ffprobe media extractor.
 #[derive(Debug, Clone)]
 pub struct FfmpegMediaExtractor {
@@ -1144,10 +1218,29 @@ pub struct FfmpegMediaExtractor {
 }
 
 impl Default for FfmpegMediaExtractor {
+    /// Builds the extractor from [`FFMPEG_BIN_ENV`] / [`FFPROBE_BIN_ENV`] when set,
+    /// otherwise from the bare `ffmpeg` / `ffprobe` PATH names.
     fn default() -> Self {
         Self {
-            ffmpeg_bin: "ffmpeg".into(),
-            ffprobe_bin: "ffprobe".into(),
+            ffmpeg_bin: resolve_toolchain_bin(std::env::var(FFMPEG_BIN_ENV).ok(), "ffmpeg"),
+            ffprobe_bin: resolve_toolchain_bin(std::env::var(FFPROBE_BIN_ENV).ok(), "ffprobe"),
+        }
+    }
+}
+
+impl FfmpegMediaExtractor {
+    /// Reports whether each configured binary can be found and captures its version banner.
+    /// A missing binary surfaces here as `resolved: false` instead of only later, as a spawn
+    /// failure inside an unrelated media operation.
+    pub fn toolchain_status(&self) -> FfmpegToolchainStatus {
+        let status_for = |bin: &str| ToolchainBinaryStatus {
+            bin: bin.to_string(),
+            resolved: find_toolchain_on_path(bin),
+            version: probe_toolchain_version(bin),
+        };
+        FfmpegToolchainStatus {
+            ffmpeg: status_for(&self.ffmpeg_bin),
+            ffprobe: status_for(&self.ffprobe_bin),
         }
     }
 }
@@ -1240,7 +1333,7 @@ impl FfmpegMediaExtractor {
         let output = Command::new(&self.ffmpeg_bin)
             .args(args)
             .output()
-            .map_err(|e| DomainError::Media(format!("failed to spawn {}: {e}", self.ffmpeg_bin)))?;
+            .map_err(|e| toolchain_spawn_error(&self.ffmpeg_bin, FFMPEG_BIN_ENV, &e))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1305,7 +1398,7 @@ impl FfmpegMediaExtractor {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| DomainError::Media(format!("failed to spawn {}: {e}", self.ffmpeg_bin)))?;
+            .map_err(|e| toolchain_spawn_error(&self.ffmpeg_bin, FFMPEG_BIN_ENV, &e))?;
 
         let stdout = child
             .stdout
@@ -1355,7 +1448,7 @@ impl FfmpegMediaExtractor {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| DomainError::Media(format!("failed to spawn {}: {e}", self.ffmpeg_bin)))?;
+            .map_err(|e| toolchain_spawn_error(&self.ffmpeg_bin, FFMPEG_BIN_ENV, &e))?;
 
         let stdout = child
             .stdout
@@ -1477,7 +1570,7 @@ impl FfmpegMediaExtractor {
             .output()
             .map_err(|e| {
                 let _ = std::fs::remove_file(&tmp_path);
-                DomainError::Media(format!("failed to spawn {}: {e}", self.ffmpeg_bin))
+                toolchain_spawn_error(&self.ffmpeg_bin, FFMPEG_BIN_ENV, &e)
             })?;
 
         if !output.status.success() {
@@ -1798,7 +1891,7 @@ impl FfmpegMediaExtractor {
         let output = Command::new(&self.ffmpeg_bin)
             .args(&args)
             .output()
-            .map_err(|e| DomainError::Media(format!("failed to spawn {}: {e}", self.ffmpeg_bin)))?;
+            .map_err(|e| toolchain_spawn_error(&self.ffmpeg_bin, FFMPEG_BIN_ENV, &e))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1895,9 +1988,7 @@ impl MediaExtractor for FfmpegMediaExtractor {
                 path_str,
             ])
             .output()
-            .map_err(|e| {
-                DomainError::Media(format!("failed to spawn {}: {e}", self.ffprobe_bin))
-            })?;
+            .map_err(|e| toolchain_spawn_error(&self.ffprobe_bin, FFPROBE_BIN_ENV, &e))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3470,5 +3561,90 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn toolchain_bin_env_override_resolution() {
+        // Unset falls back to the bare PATH name.
+        assert_eq!(resolve_toolchain_bin(None, "ffmpeg"), "ffmpeg");
+        // An empty or blank override never turns every call into a spawn of "".
+        assert_eq!(resolve_toolchain_bin(Some(String::new()), "ffprobe"), "ffprobe");
+        assert_eq!(resolve_toolchain_bin(Some("   ".into()), "ffprobe"), "ffprobe");
+        // A real value wins and is trimmed of surrounding whitespace.
+        assert_eq!(
+            resolve_toolchain_bin(Some("  /opt/homebrew/bin/ffmpeg ".into()), "ffmpeg"),
+            "/opt/homebrew/bin/ffmpeg"
+        );
+    }
+
+    #[test]
+    fn missing_ffmpeg_binaries_produce_actionable_errors() {
+        let extractor = FfmpegMediaExtractor::new(
+            "/nonexistent-tinycut-test/ffmpeg",
+            "/nonexistent-tinycut-test/ffprobe",
+        );
+
+        let err = extractor
+            .run_ffmpeg_bytes(&["-version"])
+            .expect_err("a missing ffmpeg must fail");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("not found"), "unexpected error: {msg}");
+        assert!(
+            msg.contains(FFMPEG_BIN_ENV),
+            "error must name the override: {msg}"
+        );
+
+        let err = extractor
+            .probe_media(Path::new("/tmp/tinycut-missing-toolchain.mp4"))
+            .expect_err("a missing ffprobe must fail");
+        let msg = format!("{err:?}");
+        assert!(msg.contains("not found"), "unexpected error: {msg}");
+        assert!(
+            msg.contains(FFPROBE_BIN_ENV),
+            "error must name the override: {msg}"
+        );
+
+        // The streaming reader path reports the same actionable diagnosis.
+        let media = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/tmp/tinycut-missing-toolchain.mp4".into(),
+            duration_ms: 1_000,
+            width: 640,
+            height: 360,
+            fps: 30.0,
+        };
+        let err = extractor
+            .stream_sampled_frames_rgba(&media, 2.0, 320)
+            .err()
+            .expect("a missing ffmpeg must fail");
+        assert!(
+            format!("{err:?}").contains(FFMPEG_BIN_ENV),
+            "stream error must name the override"
+        );
+    }
+
+    #[test]
+    fn toolchain_status_reports_missing_and_present_bins() {
+        let extractor = FfmpegMediaExtractor::new(
+            "/nonexistent-tinycut-test/ffmpeg",
+            "/nonexistent-tinycut-test/ffprobe",
+        );
+        let status = extractor.toolchain_status();
+        assert!(!status.ffmpeg.resolved);
+        assert!(!status.ffprobe.resolved);
+        assert!(status.ffmpeg.version.is_none());
+        assert_eq!(status.ffmpeg.bin, "/nonexistent-tinycut-test/ffmpeg");
+
+        // A present executable resolves; a bare name is found through PATH.
+        let exe = std::env::current_exe().expect("test binary path");
+        let exe_extractor = FfmpegMediaExtractor::new(exe.to_string_lossy().as_ref(), "ffmpeg");
+        let status = exe_extractor.toolchain_status();
+        assert!(status.ffmpeg.resolved, "the running test binary must resolve");
+        #[cfg(unix)]
+        assert!(
+            find_toolchain_on_path("sh"),
+            "a bare PATH name must resolve when present"
+        );
+        assert!(!find_toolchain_on_path("tinycut-definitely-not-a-binary"));
     }
 }

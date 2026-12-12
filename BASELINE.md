@@ -70,6 +70,10 @@ tinycut/
     └── ui-shell/          # Tauri v2 native desktop host (macOS, Win, Linux); mobile shells use UniFFI + SwiftUI/Compose
 ```
 
+### FFmpeg Toolchain (`media-engine`)
+
+- **Configurable & diagnosable:** `ffmpeg` / `ffprobe` resolve from `TINYCUT_FFMPEG_BIN` / `TINYCUT_FFPROBE_BIN` when set (trimmed; empty falls back to the bare PATH name), else from PATH. A missing binary fails every media operation with install-or-configure instructions naming the override — never a bare `os error 2` — and `FfmpegMediaExtractor::toolchain_status()` reports resolution plus each version banner for diagnostics.
+
 ### Unified Inference Abstraction (`core-domain`)
 ```rust
 #[async_trait::async_trait]
