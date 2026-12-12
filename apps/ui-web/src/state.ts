@@ -39,6 +39,7 @@ import {
   dedupeTranscriptSegments,
   deleteTranscriptSegment,
   duplicateTranscriptSegment,
+  findAdjacentShieldTrack,
   findAdjacentSpokenPiiSegment,
   formatHistoryJumpToast,
   formatHistoryToast,
@@ -249,6 +250,20 @@ export function sampleTracks(): RedactionTrack[] {
       confidence: kf.confidence,
     })),
   }));
+}
+
+/** Short human label for a redaction track kind, used by the shield flag-nav toast. */
+function shieldTrackKindLabel(kind: RedactionKind): string {
+  switch (kind) {
+    case "license_plate":
+      return "license-plate";
+    case "face":
+      return "face";
+    case "screen_pii":
+      return "screen-PII";
+    case "qr_code":
+      return "QR-code";
+  }
 }
 
 export function sampleTrackVerdicts(tracks: RedactionTrack[]): Record<number, TrackVerdict> {
@@ -1981,6 +1996,44 @@ export function createStudioState() {
   }
 
   /**
+   * Jumps the playhead and selection to the nearest shield track that still
+   * speaks privacy (`G` / `⇧G` and the command palette) — the Shield-side
+   * mirror of `P` / `⇧P`: a QR code or on-screen PII crop can flash for a
+   * handful of frames in an hour-long screen recording, and every flagged
+   * track (never a dismissed `not_pii` row or a whitelisted face) is one press
+   * away. The track is selected, the Shield panel opens, and the playhead seeks
+   * to the track's start; neither direction wraps.
+   */
+  function jumpToAdjacentShieldTrack(direction: 1 | -1): void {
+    const target = findAdjacentShieldTrack(
+      tracks(),
+      trackVerdicts(),
+      currentMs(),
+      direction,
+      Math.max(1, project().media.fps)
+    );
+    if (!target) {
+      notify(
+        "info",
+        direction === 1
+          ? "No privacy track after the playhead (G jumps forward)"
+          : "No privacy track before the playhead (⇧G jumps backward)"
+      );
+      return;
+    }
+    if (mode() !== "shield") setMode("shield");
+    setSelectedSegmentId(null);
+    setSelectedTrackId(target.track.track_id);
+    seekMs(target.startMs);
+    notify(
+      "info",
+      `Jumped to ${direction === 1 ? "next" : "previous"} ${shieldTrackKindLabel(
+        target.track.kind
+      )} track #${target.track.track_id} — toggle its blur or dismiss it in the Shield panel`
+    );
+  }
+
+  /**
    * Moves a subtitle line up or down past its neighbour (Alt+↑ / Alt+↓ and the
    * command palette). The line keeps its selection; the transcript stays sorted
    * because the whole line swaps with the adjacent one.
@@ -2879,6 +2932,7 @@ export function createStudioState() {
     armAllSpokenPii,
     disarmAllSpokenPii,
     jumpToAdjacentSpokenPii,
+    jumpToAdjacentShieldTrack,
     moveSegmentById,
     copySelectedSegmentText,
     focusSubtitleFilter,

@@ -4059,6 +4059,71 @@ export function collectBlurredShieldTracks(
   return active;
 }
 
+/** A shield track resolved into a playable jump target for the flag navigation. */
+export type ShieldTrackJumpTarget = {
+  track: RedactionTrack;
+  startMs: number;
+  endMs: number;
+};
+
+/**
+ * Finds the nearest shield track that still speaks privacy (`G` / `⇧G` and the
+ * command palette) — the Shield-side mirror of `findAdjacentSpokenPiiSegment`:
+ * a screen recording can flash a QR code or an on-screen PII crop for a handful
+ * of frames an hour in, and scrubbing the timeline hunting for the Shield lane
+ * bars does not scale.
+ *
+ * Only tracks the user has not settled are targets: a track dismissed as
+ * `not_pii` or whitelisted to stay unblurred is a deliberate decision and is
+ * skipped, while a flagged track whose blur is merely switched off still counts
+ * (it is exactly the unblurred-sensitive-region case worth revisiting). Tracks
+ * with no keyframes are skipped, keyframe order does not matter (the min/max
+ * frame index defines the span), and ties on start time resolve by track id so
+ * the walk is deterministic. Forward returns the first track starting strictly
+ * after `fromMs`; backward returns the latest track that has fully ended at or
+ * before `fromMs`; neither direction wraps.
+ */
+export function findAdjacentShieldTrack(
+  tracks: readonly RedactionTrack[],
+  verdicts: Readonly<Record<number, ShieldTrackVerdict>>,
+  fromMs: number,
+  direction: 1 | -1,
+  fps: number
+): ShieldTrackJumpTarget | null {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const candidates: ShieldTrackJumpTarget[] = [];
+  for (const track of tracks) {
+    if (track.keyframes.length === 0) continue;
+    if (!isShieldTrackPrivacyFlagged(track, verdicts)) continue;
+    let firstFrame = track.keyframes[0].frame_index;
+    let lastFrame = firstFrame;
+    for (const kf of track.keyframes) {
+      if (kf.frame_index < firstFrame) firstFrame = kf.frame_index;
+      if (kf.frame_index > lastFrame) lastFrame = kf.frame_index;
+    }
+    candidates.push({
+      track,
+      startMs: frameToMs(firstFrame, safeFps),
+      endMs: frameToMs(lastFrame, safeFps),
+    });
+  }
+  candidates.sort(
+    (a, b) => a.startMs - b.startMs || a.track.track_id - b.track.track_id
+  );
+  if (direction >= 0) {
+    for (const candidate of candidates) {
+      if (candidate.startMs > fromMs) return candidate;
+    }
+    return null;
+  }
+  let best: ShieldTrackJumpTarget | null = null;
+  for (const candidate of candidates) {
+    if (candidate.endMs > fromMs) continue;
+    if (best === null || candidate.startMs > best.startMs) best = candidate;
+  }
+  return best;
+}
+
 // ============================================================================
 // Client-side Multi-Format Export Previewer (mirrors export-engine)
 // ============================================================================

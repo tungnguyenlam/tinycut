@@ -501,6 +501,12 @@ const StudioWorkspace: Component = () => {
         // on fullscreen preview, so the flag-nav pair takes the free P.
         evt.preventDefault();
         state.jumpToAdjacentSpokenPii(evt.shiftKey ? -1 : 1);
+      } else if (lower === "g") {
+        // Jump to the nearest privacy-shield track: G forward, ⇧G backward
+        // (SHIELD NAV — the mirror of the P/⇧P spoken-PII flag skip, so a QR
+        // code or PII crop that flashes for a few frames is one press away).
+        evt.preventDefault();
+        state.jumpToAdjacentShieldTrack(evt.shiftKey ? -1 : 1);
       } else if (lower === "c") {
         // Copy the selected subtitle line text to the clipboard (COPY, C).
         evt.preventDefault();

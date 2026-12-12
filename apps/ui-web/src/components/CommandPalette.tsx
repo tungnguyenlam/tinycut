@@ -347,6 +347,28 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "jump-next-shield-track",
+      title: "Jump to next privacy track",
+      keywords: "jump next privacy shield track flag redaction face plate qr screen pii seek playhead review forward g",
+      section: "Edit",
+      hint: "G",
+      run: () => {
+        state.closeOverlays();
+        state.jumpToAdjacentShieldTrack(1);
+      },
+    },
+    {
+      id: "jump-prev-shield-track",
+      title: "Jump to previous privacy track",
+      keywords: "jump previous back privacy shield track flag redaction face plate qr screen pii seek playhead review backward shift g",
+      section: "Edit",
+      hint: "⇧G",
+      run: () => {
+        state.closeOverlays();
+        state.jumpToAdjacentShieldTrack(-1);
+      },
+    },
+    {
       id: "blur-all-shield-tracks",
       title: "Blur all privacy tracks that are not blurred yet",
       keywords: "blur all redact shield privacy track face plate pii qr unblurred one click undo vision",

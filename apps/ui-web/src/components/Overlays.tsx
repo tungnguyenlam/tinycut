@@ -204,6 +204,7 @@ const SHORTCUTS: [string, string][] = [
   ["Copy Selected Subtitle Text", "C / ⌘C"],
   ["Beep / Censor Selected Subtitle", "B"],
   ["Jump to Next / Previous Spoken-PII Line", "P / ⇧P"],
+  ["Jump to Next / Previous Privacy Track", "G / ⇧G"],
   ["Fullscreen Preview", "F"],
   ["Search Subtitles", "⌘F"],
   ["Next / Prev Search Match", "Enter / ⇧Enter in search"],
