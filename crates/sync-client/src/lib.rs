@@ -40,14 +40,17 @@ pub const MAX_HARD_NEGATIVE_CROP_PX: u32 = 256;
 /// private-key blocks, compact JWTs, plaintext credential assignments (`password=…`,
 /// `api_key: …`), and long numeric sequences — including spaced phone numbers (`0901 234 567`),
 /// bank/card numbers, and 12-digit IDs (CCCD), plus numbers dictated digit by digit
-/// (`zero nine one two triple four …`, `double oh`) the way ASR transcribes them as words.
+/// (`zero nine one two triple four …`, `double oh`) and email addresses read word by word
+/// (`john dot doe at gmail dot com`, underscore-joined variants) the way ASR transcribes them.
 ///
 /// These categories mirror the screen-recording PII classifier in `tinycut-vision-shield`, so a
 /// secret shown on screen and the same secret typed into a subtitle are scrubbed identically.
 pub fn scrub_pii(input: &str) -> String {
     // Private-key bodies are multi-line base64, which whitespace tokenization would otherwise
     // scatter onto one line and lose the `BEGIN`/`END` markers, so they are collapsed first.
-    let armored = redact_armored_private_keys(input);
+    // Underscore-joined spoken email runs (`john_doe_at_gmail_dot_com`) are split onto word
+    // boundaries so the spoken-email scan sees the same tokens the detector normalizes.
+    let armored = normalize_spoken_email_underscores(&redact_armored_private_keys(input));
     let tokens: Vec<&str> = armored.split_whitespace().collect();
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0;
@@ -68,6 +71,15 @@ pub fn scrub_pii(input: &str) -> String {
                 i = value_at + 1;
                 continue;
             }
+        }
+
+        // Collapse an email address read word by word ("john dot doe at gmail dot com", or the
+        // underscore-joined run some ASR engines emit) into one marker, mirroring the spoken-email
+        // detector so a read-aloud address cannot ride through the scrubber as ordinary prose.
+        if let Some(end) = scan_spoken_email_run(&tokens, i) {
+            out.push("[REDACTED_EMAIL]".into());
+            i = end;
+            continue;
         }
 
         // Collapse a spoken digit-by-digit dictation ("zero nine one two triple four …", "double
@@ -232,6 +244,136 @@ fn scan_spoken_digit_run(tokens: &[&str], start: usize) -> Option<(usize, usize)
         Some((i, digits.len()))
     } else {
         None
+    }
+}
+
+/// Known top-level domains a spoken address may end with. Requiring a real TLD keeps ordinary
+/// sentences out: "dropped at five dot five dollars" or "meet at the office" never matches, while
+/// "at tinycut dot dev" does. Mirrors the client-side detector's `EMAIL_TLD_ALTERNATIVES`.
+const SPOKEN_EMAIL_TLDS: [&str; 36] = [
+    "com", "net", "org", "edu", "gov", "mil", "int", "io", "dev", "app", "ai", "co", "me", "tv",
+    "fm", "info", "biz", "xyz", "online", "site", "space", "tech", "store", "cloud", "vn", "uk",
+    "us", "ca", "au", "nz", "de", "fr", "jp", "cn", "in", "sg",
+];
+
+/// Splits `_+(at|dot)_+` runs — the underscore-joined spoken-email shape some ASR engines emit
+/// (`john_doe_at_gmail_dot_com` → `john_doe at gmail dot com`) — onto whitespace token boundaries,
+/// so the spoken-email scan tokenizes them exactly like the spaces the client-side detector's
+/// normalization produces.
+fn normalize_spoken_email_underscores(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut copied_until = 0usize;
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'_' {
+            cursor += 1;
+            continue;
+        }
+        let mut run_end = cursor;
+        while run_end < bytes.len() && bytes[run_end] == b'_' {
+            run_end += 1;
+        }
+        let rest = &lower[run_end..];
+        // "dot_" is checked first so `_dot_` is never mistaken for a bare `_` run followed by "ot".
+        let word = if rest.starts_with("dot_") {
+            Some("dot")
+        } else if rest.starts_with("at_") {
+            Some("at")
+        } else {
+            None
+        };
+        if let Some(word) = word {
+            let mut word_end = run_end + word.len();
+            while word_end < bytes.len() && bytes[word_end] == b'_' {
+                word_end += 1;
+            }
+            out.push_str(&input[copied_until..cursor]);
+            out.push(' ');
+            out.push_str(word);
+            out.push(' ');
+            copied_until = word_end;
+            cursor = word_end;
+        } else {
+            cursor = run_end;
+        }
+    }
+    out.push_str(&input[copied_until..]);
+    out
+}
+
+/// `true` when `token` is a piece of a spoken email's local part — letters, digits, and the
+/// `. _ % + -` connectors ASR keeps when it spells a name out ("john dot doe", "john_doe").
+fn is_spoken_email_local_part(token: &str) -> bool {
+    let trimmed = trim_token_delimiters(token);
+    !trimmed.is_empty()
+        && trimmed.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
+        })
+}
+
+/// `true` when `token` is a spoken domain label: it starts and ends with an alphanumeric and may
+/// contain hyphens in between ("tinycut", "my-site").
+fn is_spoken_email_domain_label(token: &str) -> bool {
+    let chars: Vec<char> = trim_token_delimiters(token).chars().collect();
+    !chars.is_empty()
+        && chars.first().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.last().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == '-')
+}
+
+fn is_spoken_keyword(token: &str, word: &str) -> bool {
+    trim_token_delimiters(token).eq_ignore_ascii_case(word)
+}
+fn is_spoken_email_tld(token: &str) -> bool {
+    let trimmed = trim_token_delimiters(token);
+    SPOKEN_EMAIL_TLDS
+        .iter()
+        .any(|tld| tld.eq_ignore_ascii_case(trimmed))
+}
+
+/// Scans a spoken-email run starting at `tokens[start]` — `<local part> (dot <part>)* at <domain>
+/// (dot <known TLD>)+`, e.g. "john dot doe at gmail dot com" — and returns the index just past
+/// the run. The trailing `dot <TLD>` group is mandatory and its TLD must be a known one, so
+/// ordinary sentences ("meet at the office", "dropped at five dot five dollars") never match.
+/// Tokens are matched delimiter-trimmed and case-insensitively.
+fn scan_spoken_email_run(tokens: &[&str], start: usize) -> Option<usize> {
+    let mut i = start;
+    if !is_spoken_email_local_part(tokens.get(i)?) {
+        return None;
+    }
+    i += 1;
+    while is_spoken_keyword(tokens.get(i)?, "dot") {
+        if is_spoken_email_local_part(tokens.get(i + 1)?) {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    if !is_spoken_keyword(tokens.get(i)?, "at") {
+        return None;
+    }
+    i += 1;
+    if !is_spoken_email_domain_label(tokens.get(i)?) {
+        return None;
+    }
+    i += 1;
+    let mut tld_groups = 0usize;
+    while is_spoken_keyword(tokens.get(i)?, "dot") {
+        if is_spoken_email_tld(tokens.get(i + 1)?) {
+            i += 2;
+            tld_groups += 1;
+        } else {
+            break;
+        }
+    }
+    if tld_groups == 0 {
+        None
+    } else {
+        Some(i)
     }
 }
 
@@ -2082,6 +2224,48 @@ mod tests {
             "oh no the double oh is gone",
             "plus minus equals zero",
             "double check the separator",
+        ] {
+            assert_eq!(scrub_pii(safe), safe, "must not scrub: {safe}");
+        }
+    }
+
+    #[test]
+    fn scrubs_spoken_email_addresses() {
+        // An address read word by word collapses to one marker, matching the detector that flags it.
+        assert_eq!(
+            scrub_pii("reach me john dot doe at gmail dot com please"),
+            "reach me [REDACTED_EMAIL] please"
+        );
+
+        // Underscore-joined runs some ASR engines emit are split onto word boundaries first.
+        assert_eq!(
+            scrub_pii("email john_doe_at_gmail_dot_com ok"),
+            "email [REDACTED_EMAIL] ok"
+        );
+        assert_eq!(
+            scrub_pii("write john_dot_doe_at_gmail_dot_com now"),
+            "write [REDACTED_EMAIL] now"
+        );
+
+        // Matching is case-insensitive, and a written address next to a spoken one scrubs both.
+        assert_eq!(
+            scrub_pii("John Dot Doe At Gmail Dot Com or me@tinycut.dev"),
+            "[REDACTED_EMAIL] or [REDACTED_EMAIL]"
+        );
+
+        // A spoken email and a spoken digit dictation in one line each collapse to their own marker.
+        assert_eq!(
+            scrub_pii("write to john dot doe at gmail dot com or call zero nine one two triple four five six seven eight nine"),
+            "write to [REDACTED_EMAIL] or call [REDACTED_NUMBER]"
+        );
+
+        // Ordinary sentences and unknown TLDs survive untouched (the TLD guard does its job).
+        for safe in [
+            "meet at the office",
+            "dropped at five dot five dollars",
+            "john dot doe at gmail dot zzzz",
+            "my_var_name and other_words stay",
+            "the office at corner dot",
         ] {
             assert_eq!(scrub_pii(safe), safe, "must not scrub: {safe}");
         }

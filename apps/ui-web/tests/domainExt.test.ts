@@ -740,6 +740,49 @@ test("scrubPiiLocal redacts digit-by-digit dictated numbers", () => {
   }
 });
 
+test("scrubPiiLocal redacts spoken email addresses", () => {
+  // An address read word by word collapses to one marker, matching the detector that flags it.
+  assert.equal(
+    scrubPiiLocal("reach me john dot doe at gmail dot com please"),
+    "reach me [REDACTED_EMAIL] please"
+  );
+
+  // Underscore-joined runs some ASR engines emit are split onto word boundaries first.
+  assert.equal(
+    scrubPiiLocal("email john_doe_at_gmail_dot_com ok"),
+    "email [REDACTED_EMAIL] ok"
+  );
+  assert.equal(
+    scrubPiiLocal("write john_dot_doe_at_gmail_dot_com now"),
+    "write [REDACTED_EMAIL] now"
+  );
+
+  // Matching is case-insensitive, and a written address next to a spoken one scrubs both.
+  assert.equal(
+    scrubPiiLocal("John Dot Doe At Gmail Dot Com or me@tinycut.dev"),
+    "[REDACTED_EMAIL] or [REDACTED_EMAIL]"
+  );
+
+  // A spoken email and a spoken digit dictation in one line each collapse to their own marker.
+  assert.equal(
+    scrubPiiLocal(
+      "write to john dot doe at gmail dot com or call zero nine one two triple four five six seven eight nine"
+    ),
+    "write to [REDACTED_EMAIL] or call [REDACTED_NUMBER]"
+  );
+
+  // Ordinary sentences and unknown TLDs survive untouched (the TLD guard does its job).
+  for (const safe of [
+    "meet at the office",
+    "dropped at five dot five dollars",
+    "john dot doe at gmail dot zzzz",
+    "my_var_name and other_words stay",
+    "the office at corner dot",
+  ]) {
+    assert.equal(scrubPiiLocal(safe), safe, `must not scrub: ${safe}`);
+  }
+});
+
 test("scrubPiiLocal collapses PEM private-key blocks end to end", () => {
   // A complete multi-line PEM block collapses to one marker: no base64 line survives.
   assert.equal(

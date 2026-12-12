@@ -3522,6 +3522,65 @@ function redactArmoredPrivateKeys(input: string): string {
   return out + input.slice(cursor);
 }
 
+/** Known top-level domains a spoken email may end with; mirrors the Rust scrubber's `SPOKEN_EMAIL_TLDS`. */
+const SPOKEN_EMAIL_TLDS: ReadonlySet<string> = new Set(
+  EMAIL_TLD_ALTERNATIVES.split("|")
+);
+
+/** Splits `_+(at|dot)_+` runs onto word boundaries, as the Rust scrubber's normalizer does. */
+function normalizeSpokenEmailUnderscores(input: string): string {
+  return input.replace(/_+(at|dot)_+/gi, (_match, word: string) => ` ${word.toLowerCase()} `);
+}
+
+/** `true` when `token` is a piece of a spoken email's local part (mirrors the Rust scrubber). */
+function isSpokenEmailLocalPart(token: string): boolean {
+  const trimmed = trimTokenDelimiters(token);
+  return trimmed.length > 0 && /^[A-Za-z0-9._%+-]+$/.test(trimmed);
+}
+
+/** `true` when `token` is a spoken domain label: alphanumeric edges, hyphens allowed inside. */
+function isSpokenEmailDomainLabel(token: string): boolean {
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(trimTokenDelimiters(token));
+}
+
+function isSpokenKeyword(token: string, word: string): boolean {
+  return trimTokenDelimiters(token).toLowerCase() === word;
+}
+
+/**
+ * Scans a spoken-email run starting at `tokens[start]` — `<local part> (dot <part>)* at <domain>
+ * (dot <known TLD>)+` — and returns the index just past the run, mirroring
+ * `scan_spoken_email_run` in `tinycut_sync_client`. The trailing `dot <TLD>` group is mandatory,
+ * so ordinary sentences never match.
+ */
+function scanSpokenEmailRun(tokens: readonly string[], start: number): number | null {
+  let i = start;
+  if (!isSpokenEmailLocalPart(tokens[i] ?? "")) return null;
+  i += 1;
+  while (isSpokenKeyword(tokens[i] ?? "", "dot")) {
+    if (isSpokenEmailLocalPart(tokens[i + 1] ?? "")) {
+      i += 2;
+    } else {
+      break;
+    }
+  }
+  if (!isSpokenKeyword(tokens[i] ?? "", "at")) return null;
+  i += 1;
+  if (!isSpokenEmailDomainLabel(tokens[i] ?? "")) return null;
+  i += 1;
+  let tldGroups = 0;
+  while (isSpokenKeyword(tokens[i] ?? "", "dot")) {
+    const next = tokens[i + 1] ?? "";
+    if (SPOKEN_EMAIL_TLDS.has(trimTokenDelimiters(next).toLowerCase())) {
+      i += 2;
+      tldGroups += 1;
+    } else {
+      break;
+    }
+  }
+  return tldGroups > 0 ? i : null;
+}
+
 /** Detects compact JWTs (`eyJ….eyJ….signature`); mirrors the Rust scrubber. */
 function isJwtToken(trimmed: string): boolean {
   const parts = trimmed.split(".");
@@ -3618,7 +3677,9 @@ export function scrubPiiLocal(input: string): string {
 
   // Private-key bodies are multi-line base64, which whitespace tokenization would otherwise
   // scatter onto one line and lose the `BEGIN`/`END` markers, so they are collapsed first.
-  const armoredInput = redactArmoredPrivateKeys(input);
+  // Underscore-joined spoken email runs (`john_doe_at_gmail_dot_com`) are split onto word
+  // boundaries so the spoken-email scan sees the same tokens the detector normalizes.
+  const armoredInput = normalizeSpokenEmailUnderscores(redactArmoredPrivateKeys(input));
   const tokens =
     armoredInput.trim().length > 0 ? armoredInput.trim().split(/\s+/) : [];
   const out: string[] = [];
@@ -3636,6 +3697,15 @@ export function scrubPiiLocal(input: string): string {
         i = valueAt + 1;
         continue;
       }
+    }
+
+    // An email read word by word ("john dot doe at gmail dot com", or the underscore-joined run
+    // some ASR engines emit) collapses to one marker, mirroring the Rust scrubber.
+    const emailRun = scanSpokenEmailRun(tokens, i);
+    if (emailRun !== null) {
+      out.push("[REDACTED_EMAIL]");
+      i = emailRun;
+      continue;
     }
 
     // A spoken digit-by-digit dictation ("zero nine one two triple four …", "double oh")
