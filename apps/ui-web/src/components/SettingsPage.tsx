@@ -3,6 +3,7 @@ import {
   Show,
   createMemo,
   createSignal,
+  onMount,
   type Component,
   type JSX,
 } from "solid-js";
@@ -157,6 +158,32 @@ export const SettingsPage: Component = () => {
     const needle = q();
     if (!needle) return true;
     return parts.some((p) => p.toLowerCase().includes(needle));
+  };
+
+  /** Desktop-only: measures the on-disk preview proxy cache when Settings opens. */
+  onMount(() => {
+    void state.refreshPreviewCacheUsage();
+  });
+
+  const [clearingCache, setClearingCache] = createSignal(false);
+
+  /** What the cache row says: footprint when known, an honest note in the browser demo. */
+  const previewCacheLabel = (): string => {
+    if (!isTauriRuntime()) {
+      return "Preview proxies are a desktop-only disk cache — nothing to free in the browser demo";
+    }
+    const usage = state.previewCacheUsage();
+    if (!usage) return "Checking the on-disk preview proxy cache…";
+    if (usage.proxy_files === 0 && usage.temp_files === 0) {
+      return "No cached preview proxies on disk — they are created automatically as clips are opened";
+    }
+    return `${state.describePreviewCacheUsage(usage)} — cached proxies speed up reopening clips and rebuild automatically after clearing`;
+  };
+
+  const clearPreviewCacheNow = (): void => {
+    if (clearingCache()) return;
+    setClearingCache(true);
+    void state.clearPreviewCache().finally(() => setClearingCache(false));
   };
 
   const showSection = (cat: Exclude<SettingsCategoryId, "all">, keywords: string): boolean => {
@@ -769,6 +796,29 @@ export const SettingsPage: Component = () => {
                       state.updateSettings({ restoreLastSession: v })
                     }
                   />
+
+                  <Show
+                    when={matchesQuery(
+                      "Preview Cache",
+                      "disk space proxies free up storage temp",
+                      previewCacheLabel()
+                    )}
+                  >
+                    <div class="tc-form-row">
+                      <div class="tc-settings-row__info">
+                        <div class="tc-form-row__label">Preview cache storage</div>
+                        <div class="tc-form-row__sub">{previewCacheLabel()}</div>
+                      </div>
+                      <button
+                        class="tc-btn tc-btn--sm"
+                        disabled={!isTauriRuntime() || clearingCache()}
+                        onClick={() => clearPreviewCacheNow()}
+                      >
+                        <IconRotateCcw />
+                        {clearingCache() ? "Clearing…" : "Free Up Space"}
+                      </button>
+                    </div>
+                  </Show>
 
                   <SwitchRow
                     title="Single-key NLE shortcuts"

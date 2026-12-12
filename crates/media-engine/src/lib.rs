@@ -945,6 +945,54 @@ pub fn sweep_preview_proxy_cache(
     Ok(sweep)
 }
 
+/// Point-in-time disk footprint of the preview proxy cache directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreviewCacheUsage {
+    /// `preview_*.mp4` proxy files currently on disk.
+    pub proxy_files: usize,
+    /// Bytes those proxies occupy.
+    pub proxy_bytes: u64,
+    /// Orphaned or in-flight `.preview_*.tmp.mp4` / `.waveform_*.tmp.json` temps.
+    pub temp_files: usize,
+    /// Bytes those temp files occupy.
+    pub temp_bytes: u64,
+}
+
+/// Reports what the preview proxy cache currently occupies on disk.
+///
+/// Finished `waveform_*.json` rows are deliberately not counted: they are a few KB
+/// each, bounded by the number of media paths ever opened, and neither the automatic
+/// sweep nor [`purge_preview_proxy_cache`] removes them — the figure must not
+/// suggest it does.
+pub fn preview_cache_usage(cache_dir: &Path) -> DomainResult<PreviewCacheUsage> {
+    let (entries, temps, waveform_temps) = scan_cache_dir(cache_dir)?;
+    Ok(PreviewCacheUsage {
+        proxy_files: entries.len(),
+        proxy_bytes: entries.iter().map(|f| f.bytes).sum(),
+        temp_files: temps.len() + waveform_temps.len(),
+        temp_bytes: temps.iter().chain(waveform_temps.iter()).map(|f| f.bytes).sum(),
+    })
+}
+
+/// The user-triggered "free up space" purge: deletes **every** `preview_*.mp4`
+/// proxy and every preview/waveform temp file regardless of age — including a
+/// temp an encode is still writing, so a build racing this purge fails and
+/// rebuilds on next open instead of shipping a half-written proxy — while keeping
+/// the finished `waveform_*.json` rows (a few KB each, and re-decoding their audio
+/// to rebuild them would cost more than they save).
+pub fn purge_preview_proxy_cache(cache_dir: &Path) -> DomainResult<PreviewCacheSweep> {
+    sweep_preview_proxy_cache(
+        cache_dir,
+        &PreviewCachePolicy {
+            max_entries: 0,
+            max_total_bytes: 0,
+            // Zero age reclaims every temp, not just the 6-hour-stale orphans.
+            stale_tmp_max_age: Duration::ZERO,
+        },
+        None,
+    )
+}
+
 /// Bumped whenever the on-disk waveform cache layout changes; a file written by an
 /// older build is treated as a miss and rewritten instead of decoded.
 const WAVEFORM_CACHE_VERSION: u32 = 1;
@@ -2324,6 +2372,62 @@ mod tests {
         );
 
         std::fs::remove_file(&tmp_wav).unwrap();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn preview_cache_usage_counts_proxies_and_temps_but_not_waveform_rows() {
+        let cache_dir = std::env::temp_dir().join(format!("tinycut_usage_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        write_aged_cache_file(&cache_dir, "preview_aaaa.mp4", 1_000, hours(2));
+        write_aged_cache_file(&cache_dir, "preview_bbbb.mp4", 2_500, hours(1));
+        write_aged_cache_file(&cache_dir, ".preview_orphan.tmp.mp4", 300, hours(24));
+        write_aged_cache_file(&cache_dir, ".waveform_orphan.tmp.json", 100, hours(24));
+        write_aged_cache_file(&cache_dir, "waveform_real.json", 2_000, hours(1));
+
+        let usage = preview_cache_usage(&cache_dir).unwrap();
+        assert_eq!(usage.proxy_files, 2);
+        assert_eq!(usage.proxy_bytes, 3_500);
+        assert_eq!(usage.temp_files, 2);
+        assert_eq!(usage.temp_bytes, 400);
+
+        // A cache directory that never existed is an empty cache, not an error.
+        let missing = std::env::temp_dir().join(format!("tinycut_usage_missing_{}", Uuid::new_v4()));
+        let usage = preview_cache_usage(&missing).unwrap();
+        assert_eq!(usage, PreviewCacheUsage::default());
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn purge_preview_proxy_cache_empties_proxies_and_temps_but_keeps_waveform_rows() {
+        let cache_dir = std::env::temp_dir().join(format!("tinycut_purge_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        write_aged_cache_file(&cache_dir, "preview_aaaa.mp4", 1_000, hours(2));
+        write_aged_cache_file(&cache_dir, "preview_bbbb.mp4", 2_500, hours(1));
+        // A fresh temp is purged too: the user asked for the space back now.
+        write_aged_cache_file(&cache_dir, ".preview_live.tmp.mp4", 300, Duration::from_secs(5));
+        let waveform =
+            write_aged_cache_file(&cache_dir, "waveform_real.json", 2_000, hours(1));
+
+        let sweep = purge_preview_proxy_cache(&cache_dir).unwrap();
+        assert_eq!(sweep.evicted_entries, 2);
+        assert_eq!(sweep.evicted_bytes, 3_500);
+        assert_eq!(sweep.reclaimed_tmp_files, 1);
+        assert_eq!(sweep.reclaimed_tmp_bytes, 300);
+        assert_eq!(sweep.freed_bytes(), 3_800);
+        assert_eq!(sweep.remaining_entries, 0);
+        assert_eq!(sweep.remaining_bytes, 0);
+
+        assert_eq!(cache_entries(&cache_dir), vec!["waveform_real.json"]);
+        assert!(waveform.exists(), "finished waveform rows survive the purge");
+
+        // Purging an empty (or never-created) cache is a no-op, not a failure.
+        let again = purge_preview_proxy_cache(&cache_dir).unwrap();
+        assert_eq!(again.freed_bytes(), 0);
+
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 

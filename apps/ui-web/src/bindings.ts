@@ -24,6 +24,13 @@ export const commands = {
 	loadWorkspaceState: (projectId: string, options?: InvokeOptions) => __TAURI_INVOKE<ProjectWorkspaceState | null>("load_workspace_state", { projectId }, options),
 	preparePreviewProxy: (media: MediaRef, options?: InvokeOptions) => __TAURI_INVOKE<string>("prepare_preview_proxy", { media }, options),
 	extractWaveform: (media: MediaRef, buckets: number, options?: InvokeOptions) => __TAURI_INVOKE<number[]>("extract_waveform", { media, buckets }, options),
+	previewCacheUsage: (options?: InvokeOptions) => __TAURI_INVOKE<PreviewCacheUsageInfo>("preview_cache_usage", undefined, options),
+	/**
+	 *  Deletes every cached preview proxy and temp file (the user-facing "free up
+	 *  space" purge); the tiny finished waveform rows survive. Cached proxies are
+	 *  rebuilt on next open, so nothing is lost but disk space.
+	 */
+	clearPreviewCache: (options?: InvokeOptions) => __TAURI_INVOKE<PreviewCacheClearResult>("clear_preview_cache", undefined, options),
 	transcribeLocal: (media: MediaRef, locale: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Transcript>("transcribe_local", { media, locale }, options),
 	fixSubtitlesLocal: (transcript: Transcript, options?: InvokeOptions) => __TAURI_INVOKE<Transcript>("fix_subtitles_local", { transcript }, options),
 	detectSilencesLocal: (media: MediaRef, minSilenceMs: number, options?: InvokeOptions) => __TAURI_INVOKE<CutSpan[]>("detect_silences_local", { media, minSilenceMs }, options),
@@ -245,6 +252,27 @@ export type NormalizedBox = {
 	y: number,
 	w: number,
 	h: number,
+};
+
+/**  Outcome of a user-triggered preview cache purge. */
+export type PreviewCacheClearResult = {
+	freed_bytes: number,
+	removed_proxies: number,
+	removed_temp_files: number,
+	remaining_files: number,
+	remaining_bytes: number,
+};
+
+/**
+ *  Disk footprint of the on-device preview proxy cache, for the Studio's
+ *  "free up space" action. Finished waveform rows are not counted (they are a
+ *  few KB each and the purge keeps them).
+ */
+export type PreviewCacheUsageInfo = {
+	proxy_files: number,
+	proxy_bytes: number,
+	temp_files: number,
+	temp_bytes: number,
 };
 
 export type Project = {

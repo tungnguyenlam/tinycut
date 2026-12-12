@@ -63,6 +63,9 @@ import {
   resolveTelemetryErasureNotice,
   resolveTooFastSubtitleDurations,
   resolveTooShortSubtitleDurations,
+  resolvePreviewCacheClearNotice,
+  describePreviewCacheUsage,
+  type PreviewCacheUsageLike,
   toggleSpokenPiiMarker,
   resolveABLoopRegion,
   resolveSegmentPreview,
@@ -589,6 +592,11 @@ export function createStudioState() {
   const [modelIntegrity, setModelIntegrity] = createSignal<
     Record<string, ModelIntegrityReport>
   >({});
+
+  // Preview proxy cache disk footprint (desktop only; null until the first read).
+  const [previewCacheUsage, setPreviewCacheUsage] = createSignal<PreviewCacheUsageLike | null>(
+    null
+  );
 
   // Status, Jobs, Progress & Toasts
   const [seekNonce, setSeekNonce] = createSignal<number>(0);
@@ -1165,6 +1173,50 @@ export function createStudioState() {
       notify(notice.tone, notice.message);
     } catch (e) {
       notify("error", `Failed to erase telemetry: ${String(e)}`);
+    }
+  }
+
+  /**
+   * Reads the on-device preview proxy cache footprint for the settings row.
+   * Desktop-only: the browser demo has no cache to report, so the signal stays
+   * `null` and the row renders its unavailable state instead of a wrong "0 B".
+   */
+  async function refreshPreviewCacheUsage(): Promise<void> {
+    if (!isTauriRuntime()) {
+      setPreviewCacheUsage(null);
+      return;
+    }
+    try {
+      const usage = await commands.previewCacheUsage();
+      setPreviewCacheUsage({
+        proxy_files: usage.proxy_files,
+        proxy_bytes: usage.proxy_bytes,
+        temp_files: usage.temp_files,
+        temp_bytes: usage.temp_bytes,
+      });
+    } catch (e) {
+      setPreviewCacheUsage(null);
+      notify("warning", `Could not read the preview cache size: ${String(e)}`);
+    }
+  }
+
+  /**
+   * One-click "free up space": deletes every cached preview proxy and temp file.
+   * Nothing is lost — proxies rebuild automatically the next time each clip is
+   * opened — and the toast reports exactly what the purge removed.
+   */
+  async function clearPreviewCache(): Promise<void> {
+    if (!isTauriRuntime()) {
+      notify("info", "Preview caching is a desktop-only feature — nothing to clear here.");
+      return;
+    }
+    try {
+      const result = await commands.clearPreviewCache();
+      const notice = resolvePreviewCacheClearNotice(result);
+      notify(notice.tone, notice.message);
+      await refreshPreviewCacheUsage();
+    } catch (e) {
+      notify("error", `Failed to clear the preview cache: ${String(e)}`);
     }
   }
 
@@ -2860,6 +2912,12 @@ export function createStudioState() {
     setModels,
     modelIntegrity,
     setModelIntegrity,
+
+    // Preview Proxy Cache Storage
+    previewCacheUsage,
+    refreshPreviewCacheUsage,
+    clearPreviewCache,
+    describePreviewCacheUsage,
 
     // Status, Jobs, Progress & Toasts
     busyJob,

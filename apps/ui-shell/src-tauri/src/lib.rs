@@ -23,7 +23,10 @@ use tinycut_export_engine::{
 };
 use tinycut_gpu_compositor::{CompositorFrameTask, create_best_compositor};
 use tinycut_local_store::{GlossaryStore, SqliteStore, WhitelistedFace};
-use tinycut_media_engine::{FfmpegMediaExtractor, MediaExtractor};
+use tinycut_media_engine::{
+    FfmpegMediaExtractor, MediaExtractor, preview_cache_usage as media_preview_cache_usage,
+    purge_preview_proxy_cache,
+};
 use tinycut_model_hub::ModelManager;
 use tinycut_sync_client::{ApiEndpointConfig, TelemetryClient, scrub_label_correction, scrub_pii};
 use tinycut_vision_shield::{
@@ -630,6 +633,67 @@ async fn extract_waveform(
     })
     .await
     .map_err(|e| format!("waveform worker failed: {e}"))?
+}
+
+/// Disk footprint of the on-device preview proxy cache, for the Studio's
+/// "free up space" action. Finished waveform rows are not counted (they are a
+/// few KB each and the purge keeps them).
+#[derive(serde::Serialize, specta::Type)]
+struct PreviewCacheUsageInfo {
+    proxy_files: usize,
+    proxy_bytes: u64,
+    temp_files: usize,
+    temp_bytes: u64,
+}
+
+/// Outcome of a user-triggered preview cache purge.
+#[derive(serde::Serialize, specta::Type)]
+struct PreviewCacheClearResult {
+    freed_bytes: u64,
+    removed_proxies: usize,
+    removed_temp_files: usize,
+    remaining_files: usize,
+    remaining_bytes: u64,
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn preview_cache_usage(state: State<'_, AppState>) -> Result<PreviewCacheUsageInfo, String> {
+    let cache_dir = state.proxy_cache_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        media_preview_cache_usage(&cache_dir)
+            .map(|u| PreviewCacheUsageInfo {
+                proxy_files: u.proxy_files,
+                proxy_bytes: u.proxy_bytes,
+                temp_files: u.temp_files,
+                temp_bytes: u.temp_bytes,
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("preview cache worker failed: {e}"))?
+}
+
+/// Deletes every cached preview proxy and temp file (the user-facing "free up
+/// space" purge); the tiny finished waveform rows survive. Cached proxies are
+/// rebuilt on next open, so nothing is lost but disk space.
+#[tauri::command]
+#[specta::specta]
+async fn clear_preview_cache(state: State<'_, AppState>) -> Result<PreviewCacheClearResult, String> {
+    let cache_dir = state.proxy_cache_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        purge_preview_proxy_cache(&cache_dir)
+            .map(|s| PreviewCacheClearResult {
+                freed_bytes: s.freed_bytes(),
+                removed_proxies: s.evicted_entries,
+                removed_temp_files: s.reclaimed_tmp_files,
+                remaining_files: s.remaining_entries,
+                remaining_bytes: s.remaining_bytes,
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("preview cache worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1581,6 +1645,8 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             load_workspace_state,
             prepare_preview_proxy,
             extract_waveform,
+            preview_cache_usage,
+            clear_preview_cache,
             transcribe_local,
             fix_subtitles_local,
             detect_silences_local,
@@ -1676,6 +1742,8 @@ mod tests {
         assert!(content.contains("eraseMyTelemetry") || content.contains("erase_my_telemetry"));
         assert!(content.contains("getStudioSettings") || content.contains("get_studio_settings"));
         assert!(content.contains("saveStudioSettings") || content.contains("save_studio_settings"));
+        assert!(content.contains("previewCacheUsage") || content.contains("preview_cache_usage"));
+        assert!(content.contains("clearPreviewCache") || content.contains("clear_preview_cache"));
     }
 
     #[test]

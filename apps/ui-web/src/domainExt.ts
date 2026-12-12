@@ -6348,3 +6348,92 @@ export function describeSubtitleImport(
   }
   return msg;
 }
+
+// ============================================================================
+// Preview Proxy Cache Storage (Settings → General & Workspace → free up space)
+// ============================================================================
+
+/** The slice of a `PreviewCacheUsageInfo` the UI actually reads. */
+export interface PreviewCacheUsageLike {
+  proxy_files: number;
+  proxy_bytes: number;
+  temp_files: number;
+  temp_bytes: number;
+}
+
+/** The slice of a `PreviewCacheClearResult` the UI actually reads. */
+export interface PreviewCacheClearResultLike {
+  freed_bytes: number;
+  removed_proxies: number;
+  removed_temp_files: number;
+}
+
+/** Formats a byte count for the cache row with binary units and one decimal below 10. */
+export function formatCacheBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  if (unit === 0) return `${Math.round(value)} ${units[unit]}`;
+  const text = value >= 10 ? Math.round(value).toString() : value.toFixed(1);
+  return `${text} ${units[unit]}`;
+}
+
+/**
+ * One-line disk footprint for the settings row: proxies first (they are the space
+ * hogs), then orphaned temp files. Finished waveform rows are intentionally absent —
+ * the purge keeps them, so the figure never suggests otherwise.
+ */
+export function describePreviewCacheUsage(usage: PreviewCacheUsageLike): string {
+  const proxies = Number.isFinite(usage.proxy_files) ? Math.max(0, Math.floor(usage.proxy_files)) : 0;
+  const proxyBytes = Number.isFinite(usage.proxy_bytes) ? Math.max(0, usage.proxy_bytes) : 0;
+  const temps = Number.isFinite(usage.temp_files) ? Math.max(0, Math.floor(usage.temp_files)) : 0;
+  const tempBytes = Number.isFinite(usage.temp_bytes) ? Math.max(0, usage.temp_bytes) : 0;
+
+  if (proxies === 0 && temps === 0) return "Preview cache is empty";
+  const parts: string[] = [];
+  if (proxies > 0) {
+    parts.push(`${proxies} ${proxies === 1 ? "proxy" : "proxies"} · ${formatCacheBytes(proxyBytes)}`);
+  }
+  if (temps > 0) {
+    parts.push(`${temps} temp ${temps === 1 ? "file" : "files"} · ${formatCacheBytes(tempBytes)}`);
+  }
+  return parts.join(" · ");
+}
+
+export interface PreviewCacheClearNotice {
+  tone: "info" | "success";
+  message: string;
+}
+
+/**
+ * Turns a purge result into the toast the user is told. An empty cache reads as
+ * a quiet "already empty" info, never as a failed clear; a real purge counts
+ * exactly what the sweep deleted (proxies and orphaned temps alike).
+ */
+export function resolvePreviewCacheClearNotice(
+  result: PreviewCacheClearResultLike
+): PreviewCacheClearNotice {
+  const freed = Number.isFinite(result.freed_bytes) ? Math.max(0, result.freed_bytes) : 0;
+  const proxies = Number.isFinite(result.removed_proxies) ? Math.max(0, Math.floor(result.removed_proxies)) : 0;
+  const temps = Number.isFinite(result.removed_temp_files) ? Math.max(0, Math.floor(result.removed_temp_files)) : 0;
+
+  if (freed === 0 && proxies === 0 && temps === 0) {
+    return { tone: "info", message: "Preview cache is already empty — nothing to free up." };
+  }
+  const removed: string[] = [];
+  if (proxies > 0) {
+    removed.push(`${proxies} ${proxies === 1 ? "proxy" : "proxies"}`);
+  }
+  if (temps > 0) {
+    removed.push(`${temps} temp ${temps === 1 ? "file" : "files"}`);
+  }
+  return {
+    tone: "success",
+    message: `Freed ${formatCacheBytes(freed)} from the preview cache (${removed.join(" and ")} removed). Proxies rebuild automatically the next time each clip is opened.`,
+  };
+}
