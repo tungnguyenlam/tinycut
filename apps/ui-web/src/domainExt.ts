@@ -4407,9 +4407,17 @@ export function renderExportLocal(
     case "csv": {
       // CSV export (parity with Rust `export_csv`): UTF-8 BOM for spreadsheet
       // UTF-8 detection, header row, then RFC 4180-escaped rows; chronological
-      // order, empty cues skipped, zero-length ends bumped by 1 ms.
-      const escCsv = (raw: string): string =>
-        /[,"\n\r]/.test(raw) ? `"${raw.replace(/"/g, "\"\"")}"` : raw;
+      // order, empty cues skipped, zero-length ends bumped by 1 ms. Cells that
+      // would be parsed as a spreadsheet formula (leading `=`, `+`, `-`, or
+      // `@`, even behind spaces/tabs) get a literal `'` prefix so opening the
+      // file cannot execute a payload (OWASP CSV injection; parity with
+      // `escape_csv_field` in export-engine).
+      const escCsv = (raw: string): string => {
+        const guarded = /^[ \t]*[=+\-@]/.test(raw) ? `'${raw}` : raw;
+        return /[,"\n\r]/.test(guarded)
+          ? `"${guarded.replace(/"/g, "\"\"")}"`
+          : guarded;
+      };
       const fmtCsvTs = (ms: number): string => {
         const safe = Math.max(0, Math.floor(ms));
         const h = Math.floor(safe / 3_600_000);

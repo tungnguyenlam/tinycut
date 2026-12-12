@@ -2134,6 +2134,64 @@ test("renderExportLocal csv emits BOM, header, sorted RFC 4180 rows, guards zero
   );
 });
 
+test("renderExportLocal csv neutralizes spreadsheet formula-injection cells", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 1250,
+        end_ms: 4500,
+        raw_asr: "",
+        llm_draft: null,
+        // `=HYPERLINK(...)` payload with commas + quotes: guarded inside RFC 4180 quotes.
+        text: '=HYPERLINK("http://evil","click")',
+        speaker: "@admin",
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 5000,
+        end_ms: 6000,
+        raw_asr: "",
+        llm_draft: null,
+        // Line-trimmed `-` prefix is still a formula shape.
+        text: "  - and then we shipped",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 7000,
+        end_ms: 8000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "safe text stays untouched",
+        speaker: "Host",
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 8000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const csv = renderExportLocal(transcript as never, media as never, "csv");
+  // `'` guard on the `=`/`@` cells, RFC 4180 quotes with doubled inner quotes,
+  // trimmed dash cell guarded, ordinary text untouched (parity with Rust
+  // export-engine `csv_neutralizes_formula_injection_cells`).
+  assert.equal(
+    csv,
+    "\u{feff}index,start_ms,end_ms,start_timecode,end_timecode,speaker,text\n" +
+      '1,1250,4500,00:00:01.250,00:00:04.500,\'@admin,"\'=HYPERLINK(""http://evil"",""click"")"\n' +
+      '2,5000,6000,00:00:05.000,00:00:06.000,,\'- and then we shipped\n' +
+      "3,7000,8000,00:00:07.000,00:00:08.000,Host,safe text stays untouched\n"
+  );
+});
+
 test("renderExportLocal json emits versioned cues, sorts chronologically, guards zero-length", () => {
   const transcript = {
     locale: "en-US",

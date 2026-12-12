@@ -377,11 +377,35 @@ pub fn export_webvtt(transcript: &Transcript) -> String {
 
 /// Escapes a field per RFC 4180: wraps it in double quotes when it contains a
 /// comma, quote, CR, or LF, and doubles any embedded double quotes.
+/// Returns true when a CSV field could be evaluated as a spreadsheet formula.
+///
+/// Excel, Numbers, and Google Sheets treat a cell whose text begins with `=`,
+/// `+`, `-`, or `@` as a formula, and a leading space or tab can hide that
+/// character without stopping the evaluation. ASR text or speaker names that
+/// merely *say* `=HYPERLINK(...)` or `@SUM(...)` would then execute inside the
+/// viewer's spreadsheet the moment the exported CSV is opened (CSV/formula
+/// injection, OWASP). Kept in parity with `renderExportLocal` in `apps/ui-web`.
+fn is_formula_injection_risk(raw: &str) -> bool {
+    matches!(
+        raw.trim_start_matches([' ', '\t']).chars().next(),
+        Some('=' | '+' | '-' | '@')
+    )
+}
+
 fn escape_csv_field(raw: &str) -> String {
-    if raw.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", raw.replace('"', "\"\""))
+    // Neutralize formula injection first: the `'` guard goes on the outside of
+    // the RFC 4180 quoting so a quoted payload like `"=cmd|..."` is defused
+    // too. Every major spreadsheet renders the prefixed apostrophe as literal
+    // text instead of evaluating the cell.
+    let guarded = if is_formula_injection_risk(raw) {
+        format!("'{raw}")
     } else {
         raw.to_string()
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
     }
 }
 
@@ -393,6 +417,9 @@ fn escape_csv_field(raw: &str) -> String {
 /// [`export_srt`], cues are emitted in chronological order (stable by start
 /// time), empty cues are skipped, and zero-length cue ends are bumped by 1 ms.
 /// `start_ms`/`end_ms` stay machine-readable for scripts and data analysis.
+/// Speaker and text cells that would be parsed as a spreadsheet formula (a
+/// leading `=`, `+`, `-`, or `@`, even behind spaces or tabs) are prefixed
+/// with a literal `'` so opening the file cannot execute a payload.
 pub fn export_csv(transcript: &Transcript) -> String {
     let mut cues: Vec<(u64, u64, Vec<String>, String)> = Vec::new();
     for seg in &transcript.segments {
@@ -1562,6 +1589,43 @@ mod tests {
     }
 
     #[test]
+    fn csv_neutralizes_formula_injection_cells() {
+        let mut tr = sample_transcript();
+        tr.segments[0].text = "=HYPERLINK(\"http://evil\",\"click\")".into();
+        tr.segments[0].speaker = Some("@admin".into());
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 5_000,
+            end_ms: 6_000,
+            raw_asr: "dash".into(),
+            llm_draft: None,
+            text: "  - and then we shipped".into(),
+            speaker: None,
+            words: vec![],
+        });
+        tr.segments.push(TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms: 7_000,
+            end_ms: 8_000,
+            raw_asr: "plus".into(),
+            llm_draft: None,
+            text: "safe text stays untouched".into(),
+            speaker: Some("Host".into()),
+            words: vec![],
+        });
+        let csv = export_csv(&tr);
+        // `=...` cell: guarded with `'` inside the RFC 4180 quotes.
+        assert!(csv.contains(",\"'=HYPERLINK(\"\"http://evil\"\",\"\"click\"\")\""));
+        // `@...` speaker cell is guarded and stays unquoted.
+        assert!(csv.contains(",'@admin,\""));
+        // Leading spaces + `-` are still a formula shape (the text is line-trimmed
+        // before escaping, so the guard sees the trimmed `-`).
+        assert!(csv.contains(",,'- and then we shipped\n"));
+        // Ordinary text is never touched.
+        assert!(csv.contains("Host,safe text stays untouched"));
+    }
+
+    #[test]
     fn csv_quotes_embedded_newlines_per_rfc4180() {
         let mut tr = sample_transcript();
         tr.segments[0].text = "line one\nline two".into();
@@ -2357,4 +2421,5 @@ mod tests {
         assert!(cut_fcp.contains("src=\"file:///C:/Users/Creator/My%20Video.mp4\""));
     }
 }
+
 
