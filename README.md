@@ -36,7 +36,19 @@ cargo check -p tinycut-sync-client --no-default-features
 Install `pnpm` and the Tauri v2 CLI (`cargo-tauri`), then launch dev mode:
 ```bash
 pnpm --dir apps/ui-web install
-cargo install tauri-cli
+cargo install tauri-cli --locked
 cd apps/ui-shell/src-tauri
 cargo tauri dev
 ```
+
+Two gotchas worth knowing before you run this:
+
+- **`--locked` is required.** `tauri-cli` depends on `minisign = "0.10"`, but the
+  semver-compatible patch `minisign 0.10.1` changed
+  `generate_encrypted_keypair` to take an extra `KeyAlgorithm` argument, so a
+  fresh dependency resolution fails to compile with `E0061` in
+  `tauri-cli/src/helpers/updater_signature.rs`. `--locked` reuses the CLI's own
+  published lockfile, which pins the working `minisign 0.10.0`.
+- **Run `cargo tauri dev` from `apps/ui-shell/src-tauri`, not the repo root.**
+  The root workspace `exclude`s that crate, so it is its own workspace root and
+  the only place `tauri.conf.json` is reachable from.
