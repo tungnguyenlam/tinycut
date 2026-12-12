@@ -75,7 +75,7 @@ pub struct LabelCorrectionTelemetryBatch {
 }
 
 /// Request to upload a user-confirmed visual false-positive ("hard negative") crop
-/// (`<= 256x256px`) to `POST /v1/telemetry/vision-negatives`.
+/// (`<= 256x256px`, i.e. [`MAX_HARD_NEGATIVE_CROP_PX`]) to `POST /v1/telemetry/vision-negatives`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct VisionHardNegativeRequest {
@@ -86,6 +86,18 @@ pub struct VisionHardNegativeRequest {
     pub crop_width: u32,
     pub crop_height: u32,
 }
+
+/// Largest accepted edge, in pixels, of an opt-in vision hard-negative crop.
+///
+/// This is the single source of truth for the privacy bound on [`VisionHardNegativeRequest`]: the
+/// open client's on-device scrubber (`tinycut-sync-client`), the control-plane validator, and the
+/// GPU worker's safety pass all source it from here rather than restating a private literal, so the
+/// number a crop is refused at cannot drift apart between the layers that enforce it. The bound is a
+/// property of the *shared* request contract, not of any one consumer, which is why it lives in the
+/// wire crate rather than in the sync client — exactly as [`MAX_CORRECTIONS_PER_BATCH`] does for
+/// telemetry batches. A crop at exactly this edge is the largest legal upload; one pixel over is
+/// refused by every enforcing layer.
+pub const MAX_HARD_NEGATIVE_CROP_PX: u32 = 256;
 
 /// Presigned upload slot returned for a vision hard-negative crop.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -963,6 +975,35 @@ mod tests {
             TELEMETRY_DETAIL_BATCH_TOO_LARGE, "batch_too_large",
             "the refusal reason is part of the published contract"
         );
+    }
+
+    #[test]
+    fn the_hard_negative_crop_bound_is_pinned() {
+        // The privacy bound is a property of the shared contract, so it is published once and every
+        // enforcing layer sources it from here: the client's on-device scrubber, the control-plane
+        // validator, and the GPU worker's safety pass. Pinning the number means a widened or narrowed
+        // bound fails here rather than silently letting a crop past (or over-refusing) one layer.
+        assert_eq!(
+            MAX_HARD_NEGATIVE_CROP_PX, 256,
+            "the hard-negative privacy bound is published; changing it is a contract change"
+        );
+
+        // A request sized exactly to the bound is well-formed and survives a serde round trip
+        // unchanged, so the published ceiling describes a real, encodable upload rather than a dead
+        // limit no client can actually reach.
+        let req = VisionHardNegativeRequest {
+            anonymous_client_id: "77777777-7777-7777-7777-777777777777".into(),
+            app_version: "0.1.0".into(),
+            model_version: "rtdetrv2-r18-plate".into(),
+            rejected_label: "license_plate".into(),
+            crop_width: MAX_HARD_NEGATIVE_CROP_PX,
+            crop_height: MAX_HARD_NEGATIVE_CROP_PX,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: VisionHardNegativeRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, req);
+        assert_eq!(back.crop_width, MAX_HARD_NEGATIVE_CROP_PX);
+        assert_eq!(back.crop_height, MAX_HARD_NEGATIVE_CROP_PX);
     }
 
     #[test]

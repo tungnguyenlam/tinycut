@@ -31,8 +31,10 @@ use tinycut_media_engine::{AudioProxySpec, FfmpegMediaExtractor, MediaExtractor,
 /// (e.g. `http://127.0.0.1:8080` when co-developing with a local control-plane server).
 pub const API_BASE_URL_ENV: &str = "TINYCUT_API_BASE_URL";
 
-/// Maximum allowed crop dimension (pixels) for opt-in vision hard-negative feedback.
-pub const MAX_HARD_NEGATIVE_CROP_PX: u32 = 256;
+// Re-exported from the shared wire contract: the crop privacy bound is a property of
+// `VisionHardNegativeRequest` itself, so this crate, the control-plane validator, and the GPU worker
+// all source it from `tinycut_core_domain::MAX_HARD_NEGATIVE_CROP_PX` and cannot drift apart.
+pub use tinycut_core_domain::MAX_HARD_NEGATIVE_CROP_PX;
 
 /// On-device PII scrubber run BEFORE any opt-in text diff leaves the device.
 /// Redacts emails, URLs, credential-bearing connection strings (`scheme://user:pass@host`),
