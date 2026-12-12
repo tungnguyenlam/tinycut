@@ -2758,7 +2758,7 @@ export function computeThreeWayDiff(
 }
 
 // ============================================================================
-// Spoken PII Detection (phone numbers, emails, API keys, card & ID numbers)
+// Spoken PII Detection (phone numbers, emails, API keys, secret leaks, card & ID numbers)
 // ============================================================================
 
 export interface SpokenPiiDetectOptions {
@@ -3104,6 +3104,103 @@ function labelSpokenNumber(
   return options?.idNumber !== false ? "ID / Number" : null;
 }
 
+/**
+ * True when a PEM private-key block opens in `text`: a `-----BEGIN` marker
+ * whose label carries "private", including a clipped `-----BEGIN` paste with
+ * no closing marker. Certificates and public keys (no "private" in the label)
+ * never match. Mirrors the armored-block scan in `redactArmoredPrivateKeys`.
+ */
+function hasPrivateArmorBlock(text: string): boolean {
+  const lower = lowerAscii(text);
+  let cursor = 0;
+  for (;;) {
+    const rel = lower.indexOf(ARMOR_BEGIN, cursor);
+    if (rel < 0) return false;
+    const labelAt = rel + ARMOR_BEGIN.length;
+    const closeRel = lower.indexOf(ARMOR_MARK, labelAt);
+    const label =
+      closeRel < 0
+        ? lower.slice(labelAt)
+        : lower.slice(labelAt, closeRel);
+    if (label.includes("private")) return true;
+    cursor = closeRel < 0 ? lower.length : closeRel + ARMOR_MARK.length;
+  }
+}
+
+/**
+ * True when a whitespace token pairs a credential key with a real (non-masked,
+ * non-redacted) secret value — `password: hunter2`, `api_key = abc123…` — the
+ * same pairing rule the local scrubber applies before it redacts.
+ */
+function hasPlaintextCredential(tokens: readonly string[], start: number): boolean {
+  const raw = (tokens[start] as string).replace(/\s+$/, "");
+  const carriesSeparator = raw.endsWith(":") || raw.endsWith("=");
+  let valueAt = start + 1;
+  if (!carriesSeparator && tokens[valueAt] !== "=") return false;
+  if (tokens[valueAt] === "=") valueAt += 1;
+  const value = tokens[valueAt];
+  if (value === undefined) return false;
+  return isPlaintextSecretValue(value);
+}
+
+/** `true` when a token holds a real (non-masked, non-redacted) secret value. */
+function isPlaintextSecretValue(value: string): boolean {
+  // The scrubber's own markers (`[REDACTED_KEY]`, …) are checked raw too:
+  // delimiter trimming would strip the brackets and expose `REDACTED_KEY`.
+  if (value.trim().startsWith("[REDACTED")) return false;
+  const trimmedValue = trimTokenDelimiters(value);
+  return (
+    [...trimmedValue].length >= 4 &&
+    !isMaskedPlaceholder(trimmedValue)
+  );
+}
+
+/**
+ * Detects text-level secret leaks a spoken-number scan cannot see: compact
+ * JWT tokens, PEM private-key blocks, plaintext credential assignments
+ * (`password=…`, `api_key: …`), and connection strings carrying `user:pass@`
+ * userinfo — the same categories the on-device scrubber (`scrubPiiLocal`) and
+ * the screen classifier treat as secrets, so a pasted secret in a transcript
+ * line is offered for beeping instead of only being scrubbed from telemetry.
+ * JWTs are access tokens and label `API Key`; keys, credentials, and
+ * connection strings label `Sensitive`.
+ */
+function detectSecretLeak(text: string): "API Key" | "Sensitive" | null {
+  const tokens = text.split(/\s+/);
+  for (const token of tokens) {
+    if (isJwtToken(trimTokenDelimiters(token))) {
+      return "API Key";
+    }
+  }
+  if (hasPrivateArmorBlock(text)) {
+    return "Sensitive";
+  }
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i] as string;
+    const trimmed = trimTokenDelimiters(token);
+    if (trimmed.includes("://") && hasUrlUserinfoPassword(lowerAscii(trimmed))) {
+      return "Sensitive";
+    }
+    const bare = lowerAscii(trimmed);
+    if (CREDENTIAL_KEYS.includes(bare) && hasPlaintextCredential(tokens, i)) {
+      return "Sensitive";
+    }
+    // Single-token `password=hunter2` / `api_key=abc123…` pairs, split on the
+    // first `=` like the scrubber does (URLs are left to the userinfo check).
+    const eqIdx = !lowerAscii(trimmed).startsWith("http") ? trimmed.indexOf("=") : -1;
+    if (eqIdx > 0) {
+      const lhsKey = lowerAscii(trimTokenDelimiters(trimmed.slice(0, eqIdx)));
+      if (
+        CREDENTIAL_KEYS.includes(lhsKey) &&
+        isPlaintextSecretValue(trimmed.slice(eqIdx + 1))
+      ) {
+        return "Sensitive";
+      }
+    }
+  }
+  return null;
+}
+
 export function detectSpokenPii(
   text: string,
   options?: SpokenPiiDetectOptions
@@ -3111,17 +3208,23 @@ export function detectSpokenPii(
   if (options?.enabled === false) {
     return null;
   }
+  // Secret leaks are checked before email: a credential-bearing connection
+  // string (`postgres://user:pass@host/db`) also matches the email shape, and
+  // the leak is the more specific — and more urgent — label for it.
+  if (options?.apiKey !== false) {
+    if (/\b(?:sk-|pk_live_|ghp_|gho_|AIza|AKIA|xoxb-)/i.test(text)) {
+      return "API Key";
+    }
+    const secretLeak = detectSecretLeak(text);
+    if (secretLeak !== null) {
+      return secretLeak;
+    }
+  }
   if (
     options?.email !== false &&
     (/\S+@\S+\.\S+/.test(text) || detectSpokenEmail(text))
   ) {
     return "Email";
-  }
-  if (
-    options?.apiKey !== false &&
-    /\b(?:sk-|pk_live_|ghp_|gho_|AIza|AKIA|xoxb-)/i.test(text)
-  ) {
-    return "API Key";
   }
   if (
     options?.phone === false &&

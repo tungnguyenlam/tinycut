@@ -969,6 +969,54 @@ test("detectSpokenPii and resolveSpokenPii honor master and per-category disable
   );
 });
 
+test("detectSpokenPii flags pasted secret leaks (JWT, PEM, credentials, connection strings)", () => {
+  const jwt =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+    + ".dGhpc0lzQVNpZ25hdHVyZU9TS0V4YW1wbGU";
+  // A compact JWT pasted into a line is an access token → API Key.
+  assert.equal(detectSpokenPii(`paste this ${jwt} please`), "API Key");
+  // PEM private-key blocks (complete and clipped `BEGIN` pastes) → Sensitive.
+  assert.equal(
+    detectSpokenPii(
+      "-----BEGIN PRIVATE KEY----- MIIBVADANBgkqhkiG9w0BAQEFAAOCAQ8 baselinekeymaterial"
+    ),
+    "Sensitive"
+  );
+  assert.equal(
+    detectSpokenPii("-----BEGIN RSA PRIVATE KEY-----"),
+    "Sensitive"
+  );
+  // Certificates and public keys are not private-key leaks.
+  assert.equal(detectSpokenPii("-----BEGIN CERTIFICATE-----"), null);
+  // Plaintext credential assignments, however they are punctuated.
+  assert.equal(detectSpokenPii("set password: hunter2 right"), "Sensitive");
+  assert.equal(detectSpokenPii("api_key = abc123xyz ok"), "Sensitive");
+  assert.equal(detectSpokenPii("password=hunter2"), "Sensitive");
+  // Connection strings with `user:pass@` userinfo leak credentials even when
+  // the host also matches the email shape — the leak label wins over Email.
+  assert.equal(
+    detectSpokenPii("postgres://admin:supersafe@dbhost:5432/app"),
+    "Sensitive"
+  );
+  assert.equal(
+    detectSpokenPii("connect mysql://root:rootpw@db.internal:3306/prod"),
+    "Sensitive"
+  );
+  // Masked or already-redacted values are not leaks.
+  assert.equal(detectSpokenPii("password: ****"), null);
+  assert.equal(detectSpokenPii("password: [REDACTED]"), null);
+  // Ordinary sentences that merely contain credential words are not leaks.
+  assert.equal(detectSpokenPii("the secret is safe with me"), null);
+  assert.equal(detectSpokenPii("my password is gone from my head"), null);
+  assert.equal(detectSpokenPii("see https://tinycut.dev/docs for details"), null);
+  // The API-key toggle governs secret-leak detection, and the master switch wins.
+  assert.equal(detectSpokenPii("password=hunter2", { apiKey: false }), null);
+  assert.equal(detectSpokenPii(`paste ${jwt}`, { apiKey: false }), null);
+  assert.equal(detectSpokenPii("password=hunter2", { enabled: false }), null);
+  // A spoken phone number on the same line as no secret still labels Phone #.
+  assert.equal(detectSpokenPii("call me at 415 555 0132 tomorrow"), "Phone #");
+});
+
 test("detectSpokenPii flags email addresses spoken word by word", () => {
   // "dot"-joined local parts and domains.
   assert.equal(

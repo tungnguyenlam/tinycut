@@ -1451,11 +1451,11 @@ export const SettingsPage: Component = () => {
                   />
 
                   <SwitchRow
-                    title="Detect API keys & access tokens"
-                    desc="Flag sk-, ghp_, gho_, pk_live_, AIza, AKIA, and xoxb- prefixes"
+                    title="Detect API keys, tokens & credentials"
+                    desc="Flag sk-, ghp_, gho_, pk_live_, AIza, AKIA, and xoxb- prefixes, JWT tokens, PEM private-key blocks, password/secret assignments, and connection strings with embedded passwords"
                     checked={s().piiDetectApiKey}
                     disabled={!s().enableSpokenPiiDetection}
-                    keywords="api key secret token"
+                    keywords="api key secret token jwt pem private key password credential connection string"
                     onToggle={(v) => state.updateSettings({ piiDetectApiKey: v })}
                   />
 
