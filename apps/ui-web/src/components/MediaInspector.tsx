@@ -1,10 +1,15 @@
 import { For, Show, createEffect, createSignal, type Component } from "solid-js";
 import type { ModelType, Project, ProjectWorkspaceState } from "../bindings";
 import { commands, isTauriRuntime } from "../bridge";
-import { formatSegTime, restoreProjectIntoRecent } from "../domainExt";
-import { DEMO_MEDIA_PATH, useStudio } from "../state";
+import {
+  copyTitleFor,
+  formatSegTime,
+  insertDuplicateIntoRecent,
+  restoreProjectIntoRecent,
+} from "../domainExt";
+import { DEMO_MEDIA_PATH, newUuid, useStudio } from "../state";
 import { LOCALE_OPTIONS } from "../settings";
-import { IconClose, IconLock, IconUpload } from "./Icons";
+import { IconClose, IconDuplicate, IconLock, IconUpload } from "./Icons";
 
 function formatModelSize(bytes: number): string {
   if (bytes >= 1_000_000) {
@@ -189,6 +194,41 @@ export const MediaInspector: Component = () => {
       }
     } catch (err) {
       state.notify("error", `Delete project failed: ${String(err)}`);
+    }
+  }
+
+  /**
+   * Copies a project under a fresh id: the Tauri runtime duplicates the library
+   * row *and* its saved workspace (transcript, cuts, shield tracks, beeps) in
+   * one atomic store call; the web preview duplicates the list entry alone.
+   * The copy lands directly below its source with a unique "(copy)" title.
+   */
+  async function onDuplicateRecentProject(
+    proj: Project,
+    e: MouseEvent
+  ): Promise<void> {
+    e.stopPropagation();
+    try {
+      if (isTauriRuntime()) {
+        const duplicate = await commands.duplicateProject(proj.id);
+        state.setRecentProjects((rec) =>
+          insertDuplicateIntoRecent(rec, proj, duplicate)
+        );
+        state.notify("success", `Duplicated as ${duplicate.title}`);
+      } else {
+        const recents = state.recentProjects();
+        const title = copyTitleFor(
+          proj.title,
+          recents.map((p) => p.title)
+        );
+        const duplicate: Project = { ...proj, id: newUuid(), title };
+        state.setRecentProjects((rec) =>
+          insertDuplicateIntoRecent(rec, proj, duplicate)
+        );
+        state.notify("success", `Duplicated as ${title}`);
+      }
+    } catch (err) {
+      state.notify("error", `Duplicate failed: ${String(err)}`);
     }
   }
 
@@ -605,6 +645,14 @@ export const MediaInspector: Component = () => {
                         </span>
                       </Show>
                       <Show when={!isDemoProj()}>
+                        <button
+                          class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                          title={`Duplicate ${proj.title}`}
+                          aria-label={`Duplicate ${proj.title}`}
+                          onClick={(e) => void onDuplicateRecentProject(proj, e)}
+                        >
+                          <IconDuplicate />
+                        </button>
                         <button
                           class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
                           title={`Remove ${proj.title}`}

@@ -419,6 +419,166 @@ impl SqliteStore {
         }
     }
 
+    /// Longest project title accepted in the copy title (mirrors the UI rename cap),
+    /// so `"<title> (copy)"` suffixes never push a duplicated title past the cap.
+    const MAX_DUPLICATE_TITLE_CHARS: usize = 120;
+
+    /// Derives the title for a duplicate of `source_title` that is unique against
+    /// `existing_titles`: `"<title> (copy)"`, then `"<title> (copy 2)"`, `" (copy 3)"`, …
+    /// The result is capped at [`Self::MAX_DUPLICATE_TITLE_CHARS`] so long source titles
+    /// still get a suffix inside the rename cap.
+    fn copy_title(source_title: &str, existing_titles: &[String]) -> String {
+        let base = source_title.trim();
+        let base = if base.is_empty() { "untitled" } else { base };
+        let cap = Self::MAX_DUPLICATE_TITLE_CHARS;
+        let candidate = |n: usize| -> String {
+            let suffix = if n == 1 {
+                " (copy)".to_string()
+            } else {
+                format!(" (copy {n})")
+            };
+            // Truncate the *base* so the suffix always survives intact: different
+            // copy numbers must stay different strings even for long titles,
+            // otherwise the uniqueness loop below could never terminate.
+            let max_base = cap.saturating_sub(suffix.chars().count());
+            let mut base_head: String = base.chars().take(max_base).collect();
+            while base_head.ends_with(' ') {
+                base_head.pop();
+            }
+            format!("{base_head}{suffix}")
+        };
+        let mut n = 1;
+        loop {
+            let title = candidate(n);
+            if !existing_titles.iter().any(|t| t == &title) {
+                return title;
+            }
+            n += 1;
+        }
+    }
+
+    /// Duplicates a project (and its saved workspace state) under a fresh id,
+    /// atomically: the new row copies every media/inference field of the source
+    /// but gets a fresh project id and a unique `"<title> (copy)"` title, and the
+    /// workspace JSON is re-pointed at the new id so transcript, cuts, shield
+    /// tracks, and beeps carry over. A source with no workspace duplicates as a
+    /// bare project, and a source whose stored workspace JSON is corrupt is
+    /// still duplicated (project row only) instead of failing the copy.
+    /// Returns the new [`Project`], or `Ok(None)` when no such project exists.
+    pub fn duplicate_project(&self, source_id: Uuid) -> DomainResult<Option<Project>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| {
+            DomainError::Storage(format!("failed to begin duplicate transaction: {e}"))
+        })?;
+
+        let source: Option<Project> = tx
+            .query_row(
+                "SELECT id, title, media_id, media_path, duration_ms, width, height, fps,
+                        is_nda_private, inference_mode, locale, content_domain
+                 FROM projects WHERE id = ?1",
+                params![source_id.to_string()],
+                Self::project_from_row,
+            )
+            .optional()
+            .map_err(|e| {
+                // Dropping the uncommitted transaction rolls it back.
+                DomainError::Storage(format!("failed to query project for duplication: {e}"))
+            })?;
+        let Some(source) = source else { return Ok(None) };
+
+        let existing_titles: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT title FROM projects")
+                .map_err(|e| {
+                    DomainError::Storage(format!("failed to query project titles: {e}"))
+                })?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| {
+                    DomainError::Storage(format!("failed to map project titles: {e}"))
+                })?;
+            let mut titles = Vec::new();
+            for title in rows {
+                match title {
+                    Ok(title) => titles.push(title),
+                    // Unreadable titles are skipped, mirroring list_projects.
+                    Err(_unreadable) => continue,
+                }
+            }
+            titles
+        };
+
+        let new_id = Uuid::new_v4();
+        let title = Self::copy_title(&source.title, &existing_titles);
+        let duplicate = Project {
+            id: new_id,
+            title: title.clone(),
+            ..source.clone()
+        };
+        let mode = match duplicate.inference_mode {
+            InferenceMode::Local => "local",
+            InferenceMode::CloudBoost => "cloud_boost",
+        };
+        tx.execute(
+            "INSERT INTO projects (
+                id, title, media_id, media_path, duration_ms, width, height, fps,
+                is_nda_private, inference_mode, locale, content_domain, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, unixepoch())",
+            params![
+                duplicate.id.to_string(),
+                duplicate.title,
+                duplicate.media.id.to_string(),
+                duplicate.media.path,
+                duplicate.media.duration_ms as i64,
+                duplicate.media.width as i64,
+                duplicate.media.height as i64,
+                duplicate.media.fps as f64,
+                if duplicate.is_nda_private { 1 } else { 0 },
+                mode,
+                duplicate.locale,
+                duplicate.content_domain,
+            ],
+        )
+        .map_err(|e| {
+            DomainError::Storage(format!("failed to insert duplicated project: {e}"))
+        })?;
+
+        // Carry the saved workspace over when one exists. A corrupt stored JSON
+        // degrades to a bare project copy rather than failing the whole duplicate.
+        let workspace_json: Option<String> = tx
+            .query_row(
+                "SELECT state_json FROM project_workspaces WHERE project_id = ?1",
+                params![source_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to load source workspace: {e}"))
+            })?;
+        // A corrupt stored JSON degrades to a bare project copy rather than
+        // failing the whole duplicate.
+        let duplicated_workspace_json = workspace_json.and_then(|raw| {
+            let mut state = serde_json::from_str::<ProjectWorkspaceState>(&raw).ok()?;
+            state.project_id = new_id;
+            serde_json::to_string(&state).ok()
+        });
+        if let Some(json) = duplicated_workspace_json {
+            tx.execute(
+                "INSERT INTO project_workspaces (project_id, state_json, updated_at)
+                 VALUES (?1, ?2, unixepoch())",
+                params![new_id.to_string(), json],
+            )
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to insert duplicated workspace: {e}"))
+            })?;
+        }
+
+        tx.commit().map_err(|e| {
+            DomainError::Storage(format!("failed to commit duplicate transaction: {e}"))
+        })?;
+        Ok(Some(duplicate))
+    }
+
     /// Deletes a project and its persisted workspace state atomically.
     pub fn delete_project(&self, project_id: Uuid) -> DomainResult<()> {
         let id_str = project_id.to_string();
@@ -1174,6 +1334,125 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, project_b.id);
         assert!(store.load_workspace_state(project_b.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn duplicate_project_copies_row_and_workspace_under_fresh_ids() {
+        use tinycut_core_domain::{ShieldConfig, Transcript};
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let project = Project {
+            id: Uuid::new_v4(),
+            title: "Street Vlog".into(),
+            media: MediaRef {
+                id: Uuid::new_v4(),
+                path: "/videos/vlog.mp4".into(),
+                duration_ms: 60_000,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+            },
+            is_nda_private: true,
+            inference_mode: InferenceMode::Local,
+            locale: "en-US".into(),
+            content_domain: Some("vlog".into()),
+        };
+        store.save_project(&project).unwrap();
+        let seg_id = Uuid::new_v4();
+        let workspace = ProjectWorkspaceState {
+            project_id: project.id,
+            transcript: Transcript {
+                locale: "en-US".into(),
+                asr_model_version: "whisper-base".into(),
+                llm_model_version: None,
+                segments: vec![tinycut_core_domain::TranscriptSegment {
+                    id: seg_id,
+                    start_ms: 0,
+                    end_ms: 1_500,
+                    raw_asr: "hello".into(),
+                    llm_draft: None,
+                    text: "Hello.".into(),
+                    speaker: None,
+                    words: Vec::new(),
+                }],
+            },
+            tracks: Vec::new(),
+            shield_config: ShieldConfig::default(),
+            beeped_segment_ids: vec![seg_id.to_string()],
+            cut_spans: Vec::new(),
+            spoken_pii_overrides: Vec::new(),
+            manual_track_ids: Vec::new(),
+        };
+        store.save_workspace_state(&workspace).unwrap();
+
+        let duplicate = store
+            .duplicate_project(project.id)
+            .unwrap()
+            .expect("source project exists");
+        assert_ne!(duplicate.id, project.id);
+        assert_eq!(duplicate.title, "Street Vlog (copy)");
+        assert_eq!(duplicate.media.path, project.media.path);
+        assert_eq!(duplicate.media.duration_ms, project.media.duration_ms);
+        assert_eq!(duplicate.media.fps, project.media.fps);
+        assert!(duplicate.is_nda_private);
+        assert_eq!(duplicate.locale, "en-US");
+
+        // The copy's workspace carries the transcript, cuts, and beeps over,
+        // re-pointed at the fresh project id; the source workspace is untouched.
+        let copied_ws = store
+            .load_workspace_state(duplicate.id)
+            .unwrap()
+            .expect("workspace copied");
+        assert_eq!(copied_ws.project_id, duplicate.id);
+        assert_eq!(copied_ws.transcript.segments[0].text, "Hello.");
+        assert_eq!(copied_ws.beeped_segment_ids, vec![seg_id.to_string()]);
+        let source_ws = store.load_workspace_state(project.id).unwrap().unwrap();
+        assert_eq!(source_ws.project_id, project.id);
+
+        // Duplicating a second time steps the title to "(copy 2)".
+        let second = store
+            .duplicate_project(project.id)
+            .unwrap()
+            .expect("source project exists");
+        assert_eq!(second.title, "Street Vlog (copy 2)");
+        assert_eq!(store.list_projects().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn duplicate_project_missing_source_and_long_titles() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        assert!(store
+            .duplicate_project(Uuid::new_v4())
+            .unwrap()
+            .is_none());
+
+        // A title at the rename cap still gets a suffix within the cap: the copy
+        // title never grows past MAX_PROJECT_TITLE_CHARS (120).
+        let long_title = "x".repeat(120);
+        let project = Project {
+            id: Uuid::new_v4(),
+            title: long_title.clone(),
+            media: MediaRef {
+                id: Uuid::new_v4(),
+                path: "/videos/long.mp4".into(),
+                duration_ms: 1_000,
+                width: 1280,
+                height: 720,
+                fps: 30.0,
+            },
+            is_nda_private: false,
+            inference_mode: InferenceMode::Local,
+            locale: "en-US".into(),
+            content_domain: None,
+        };
+        store.save_project(&project).unwrap();
+        let duplicate = store
+            .duplicate_project(project.id)
+            .unwrap()
+            .expect("source project exists");
+        assert_eq!(duplicate.title.chars().count(), 120);
+        assert!(duplicate.title.ends_with("(copy)"));
+        assert!(duplicate.title.starts_with(&long_title[..100]));
     }
 
     #[test]

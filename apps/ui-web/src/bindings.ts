@@ -13,6 +13,13 @@ export const commands = {
 	listRecentProjects: (options?: InvokeOptions) => __TAURI_INVOKE<Project[]>("list_recent_projects", undefined, options),
 	saveProject: (project: Project, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_project", { project }, options),
 	deleteProject: (projectId: string, options?: InvokeOptions) => __TAURI_INVOKE<Project[]>("delete_project", { projectId }, options),
+	/**
+	 *  Duplicates a project (row + saved workspace) under a fresh id with a unique
+	 *  `"<title> (copy)"` name, returning the new project. The Studio lists the copy
+	 *  right below its source, so an edited take can be compared or re-cut without
+	 *  losing the original.
+	 */
+	duplicateProject: (projectId: string, options?: InvokeOptions) => __TAURI_INVOKE<Project>("duplicate_project", { projectId }, options),
 	saveWorkspaceState: (workspace: ProjectWorkspaceState, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_workspace_state", { workspace }, options),
 	loadWorkspaceState: (projectId: string, options?: InvokeOptions) => __TAURI_INVOKE<ProjectWorkspaceState | null>("load_workspace_state", { projectId }, options),
 	preparePreviewProxy: (media: MediaRef, options?: InvokeOptions) => __TAURI_INVOKE<string>("prepare_preview_proxy", { media }, options),

@@ -4029,6 +4029,54 @@ export function restoreProjectIntoRecent(
   return next;
 }
 
+/**
+ * Derives a duplicate title for `sourceTitle` that is unique against
+ * `existingTitles`: `"<title> (copy)"`, then `"<title> (copy 2)"`,
+ * `"<title> (copy 3)"`, … The base is truncated so the suffix always survives
+ * intact (different copy numbers stay different strings), and the result never
+ * exceeds `MAX_PROJECT_TITLE_CHARS` — mirroring the store-side rule so the web
+ * preview fallback and the SQLite duplicate agree on the name.
+ */
+export function copyTitleFor(
+  sourceTitle: string,
+  existingTitles: readonly string[]
+): string {
+  const trimmed = sourceTitle.trim();
+  const base = trimmed.length > 0 ? trimmed : "untitled";
+  const cap = MAX_PROJECT_TITLE_CHARS;
+  const candidate = (n: number): string => {
+    const suffix = n === 1 ? " (copy)" : ` (copy ${n})`;
+    const head = base
+      .slice(0, Math.max(0, cap - suffix.length))
+      .replace(/\s+$/, "");
+    return `${head}${suffix}`;
+  };
+  let n = 1;
+  while (existingTitles.includes(candidate(n))) n += 1;
+  return candidate(n);
+}
+
+/**
+ * Puts a freshly duplicated project into the recent-projects list directly
+ * below its source row, so the copy is one click away from what it was taken
+ * from. Shared by the Tauri path (the authoritative copy returned by the
+ * store) and the web-preview fallback (a local copy). A stale row with the
+ * same id as the duplicate — a double-clicked button, say — is replaced rather
+ * than duplicated, and a source that left the list falls back to the front
+ * instead of dropping the copy.
+ */
+export function insertDuplicateIntoRecent(
+  recents: readonly Project[],
+  source: Project,
+  duplicate: Project
+): Project[] {
+  const next = recents.filter((p) => p.id !== duplicate.id);
+  const idx = next.findIndex((p) => p.id === source.id);
+  if (idx < 0) return [duplicate, ...next];
+  next.splice(idx + 1, 0, duplicate);
+  return next;
+}
+
 /** Converts `#RRGGBB` / `#RGB` to ASS `&HAABBGGRR`, falling back to opaque black. */
 export function hexToAssColor(raw: string): string {
   const hex = raw

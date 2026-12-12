@@ -552,6 +552,23 @@ fn delete_project(state: State<'_, AppState>, project_id: Uuid) -> Result<Vec<Pr
     state.store.list_projects().map_err(|e| e.to_string())
 }
 
+/// Duplicates a project (row + saved workspace) under a fresh id with a unique
+/// `"<title> (copy)"` name, returning the new project. The Studio lists the copy
+/// right below its source, so an edited take can be compared or re-cut without
+/// losing the original.
+#[tauri::command]
+#[specta::specta]
+fn duplicate_project(
+    state: State<'_, AppState>,
+    project_id: Uuid,
+) -> Result<Project, String> {
+    state
+        .store
+        .duplicate_project(project_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("project {project_id} not found"))
+}
+
 #[tauri::command]
 #[specta::specta]
 fn save_workspace_state(
@@ -1559,6 +1576,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             list_recent_projects,
             save_project,
             delete_project,
+            duplicate_project,
             save_workspace_state,
             load_workspace_state,
             prepare_preview_proxy,
