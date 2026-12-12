@@ -37,7 +37,8 @@ pub const MAX_HARD_NEGATIVE_CROP_PX: u32 = 256;
 /// API key/token prefixes (`sk-...`, `pk_live_`, `ghp_`, `AIza`, `AKIA`, `xoxb-`), PEM
 /// private-key blocks, compact JWTs, plaintext credential assignments (`password=…`,
 /// `api_key: …`), and long numeric sequences — including spaced phone numbers (`0901 234 567`),
-/// bank/card numbers, and 12-digit IDs (CCCD).
+/// bank/card numbers, and 12-digit IDs (CCCD), plus numbers dictated digit by digit
+/// (`zero nine one two triple four …`, `double oh`) the way ASR transcribes them as words.
 ///
 /// These categories mirror the screen-recording PII classifier in `tinycut-vision-shield`, so a
 /// secret shown on screen and the same secret typed into a subtitle are scrubbed identically.
@@ -65,6 +66,15 @@ pub fn scrub_pii(input: &str) -> String {
                 i = value_at + 1;
                 continue;
             }
+        }
+
+        // Collapse a spoken digit-by-digit dictation ("zero nine one two triple four …", "double
+        // oh") into the identifier it dictates, mirroring the client-side detection so a read-aloud
+        // number cannot ride through the scrubber as ordinary prose.
+        if let Some((end, _)) = scan_spoken_digit_run(&tokens, i) {
+            out.push("[REDACTED_NUMBER]".into());
+            i = end;
+            continue;
         }
 
         // Detect multi-token spaced phone / credit card / ID numbers (e.g. "0901 234 567" or "+84 90 123 4567").
@@ -111,6 +121,116 @@ fn trim_token_delimiters(token: &str) -> &str {
                 | '?'
         )
     })
+}
+
+/// Single spoken digits, including the "oh" / "o" readings ASR transcribes for zero in phone and
+/// card dictation. "ten" is deliberately absent: it is not a single digit, so it always breaks a
+/// dictation run. Mirrors the client-side detector's `SPOKEN_DIGIT_WORDS`.
+const SPOKEN_DIGIT_WORDS: [(&str, u8); 12] = [
+    ("zero", 0),
+    ("oh", 0),
+    ("o", 0),
+    ("one", 1),
+    ("two", 2),
+    ("three", 3),
+    ("four", 4),
+    ("five", 5),
+    ("six", 6),
+    ("seven", 7),
+    ("eight", 8),
+    ("nine", 9),
+];
+
+/// "double nine" → 99, "triple four" → 444, the way people dictate numbers.
+const SPOKEN_DIGIT_REPETITIONS: [(&str, usize); 2] = [("double", 2), ("triple", 3)];
+
+/// Words that may sit inside a dictation run without breaking it: written separators spoken
+/// aloud.
+const SPOKEN_RUN_SEPARATORS: [&str; 3] = ["dash", "hyphen", "separator"];
+
+/// Minimum collapsed length before a spoken-digit run counts as an identifier.
+const SPOKEN_DIGIT_RUN_MIN_DIGITS: usize = 9;
+
+/// Scans a run of spoken digit words starting at `tokens[start]` — "zero nine one two triple
+/// four …", "double oh", "plus one four one five …" — and returns the index just past the run
+/// plus the number of digits it collapses to. A leading "plus" marks an international dial-in;
+/// "double"/"triple" repeat the next digit; a spoken separator does not break the run. Only
+/// runs of at least [`SPOKEN_DIGIT_RUN_MIN_DIGITS`] collapsed digits count, so ordinary
+/// sentences like "I counted one two three items" are never consumed. Tokens are matched
+/// delimiter-trimmed and case-insensitively.
+fn scan_spoken_digit_run(tokens: &[&str], start: usize) -> Option<(usize, usize)> {
+    let digit_of = |token: &str| -> Option<u8> {
+        let trimmed = trim_token_delimiters(token);
+        SPOKEN_DIGIT_WORDS
+            .iter()
+            .find(|(word, _)| trimmed.eq_ignore_ascii_case(word))
+            .map(|(_, digit)| *digit)
+    };
+    let repetition_of = |token: &str| -> Option<usize> {
+        let trimmed = trim_token_delimiters(token);
+        SPOKEN_DIGIT_REPETITIONS
+            .iter()
+            .find(|(word, _)| trimmed.eq_ignore_ascii_case(word))
+            .map(|(_, count)| *count)
+    };
+    let is_separator = |token: &str| {
+        let trimmed = trim_token_delimiters(token);
+        SPOKEN_RUN_SEPARATORS
+            .iter()
+            .any(|word| trimmed.eq_ignore_ascii_case(word))
+    };
+
+    let mut i = start;
+    let mut digits = String::new();
+    let mut pending_repetition = 0usize;
+    let mut active = false;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if pending_repetition > 0 {
+            if let Some(digit) = digit_of(token) {
+                for _ in 0..pending_repetition {
+                    digits.push(char::from(b'0' + digit));
+                }
+                pending_repetition = 0;
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if !active {
+            if trim_token_delimiters(token).eq_ignore_ascii_case("plus") {
+                active = true;
+                i += 1;
+                continue;
+            }
+            if digit_of(token).is_some() || repetition_of(token).is_some() || is_separator(token) {
+                // Start the run on this token; the active branch consumes it.
+                active = true;
+                continue;
+            }
+            break;
+        }
+        if let Some(digit) = digit_of(token) {
+            digits.push(char::from(b'0' + digit));
+            i += 1;
+            continue;
+        }
+        if let Some(repetition) = repetition_of(token) {
+            pending_repetition = repetition;
+            i += 1;
+            continue;
+        }
+        if is_separator(token) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if digits.len() >= SPOKEN_DIGIT_RUN_MIN_DIGITS && i > start {
+        Some((i, digits.len()))
+    } else {
+        None
+    }
 }
 
 fn is_numeric_sequence_token(token: &str) -> bool {
@@ -1737,6 +1857,47 @@ mod tests {
         assert!(!scrubbed_edge.contains("sk-1234567890abcdef"));
         assert!(!scrubbed_edge.contains("ghp_xyz987654"));
         assert!(scrubbed_edge.contains("token=[REDACTED_KEY]"));
+    }
+
+    #[test]
+    fn scrubs_spoken_digit_by_digit_numbers() {
+        // A read-aloud phone number collapses to one marker, matching the detector that flags it.
+        assert_eq!(
+            scrub_pii("my number is zero nine one two triple four five six seven eight nine"),
+            "my number is [REDACTED_NUMBER]"
+        );
+
+        // "double"/"triple" repetitions and a spoken "+" dial-in are consumed with the run.
+        assert_eq!(
+            scrub_pii("call plus one four one five five five one two three four now"),
+            "call [REDACTED_NUMBER] now"
+        );
+        assert_eq!(
+            scrub_pii("card double oh nine one two three four five six seven please"),
+            "card [REDACTED_NUMBER] please"
+        );
+
+        // A spoken separator does not break the run, and punctuation on the last word is kept.
+        assert_eq!(
+            scrub_pii("read zero nine dash one two separator three four five six seven eight"),
+            "read [REDACTED_NUMBER]"
+        );
+
+        // A dictation next to a written number scrubs both, each as its own span.
+        assert_eq!(
+            scrub_pii("zero zero zero one two three four five six seven or 0912345678"),
+            "[REDACTED_NUMBER] or [REDACTED_NUMBER]"
+        );
+
+        // Short runs and ordinary sentences survive untouched.
+        for safe in [
+            "I counted one two three items",
+            "oh no the double oh is gone",
+            "plus minus equals zero",
+            "double check the separator",
+        ] {
+            assert_eq!(scrub_pii(safe), safe, "must not scrub: {safe}");
+        }
     }
 
     #[test]

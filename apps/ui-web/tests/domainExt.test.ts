@@ -700,6 +700,46 @@ test("scrubPiiLocal redacts emails, URLs, API keys, and spaced phone numbers", (
   );
 });
 
+test("scrubPiiLocal redacts digit-by-digit dictated numbers", () => {
+  // A read-aloud phone number collapses to one marker, matching the detector that flags it.
+  assert.equal(
+    scrubPiiLocal("my number is zero nine one two triple four five six seven eight nine"),
+    "my number is [REDACTED_NUMBER]"
+  );
+
+  // "double"/"triple" repetitions and a spoken "+" dial-in are consumed with the run.
+  assert.equal(
+    scrubPiiLocal("call plus one four one five five five one two three four now"),
+    "call [REDACTED_NUMBER] now"
+  );
+  assert.equal(
+    scrubPiiLocal("card double oh nine one two three four five six seven please"),
+    "card [REDACTED_NUMBER] please"
+  );
+
+  // A spoken separator does not break the run.
+  assert.equal(
+    scrubPiiLocal("read zero nine dash one two separator three four five six seven eight"),
+    "read [REDACTED_NUMBER]"
+  );
+
+  // A dictation next to a written number scrubs both, each as its own span.
+  assert.equal(
+    scrubPiiLocal("zero zero zero one two three four five six seven or 0912345678"),
+    "[REDACTED_NUMBER] or [REDACTED_NUMBER]"
+  );
+
+  // Short runs and ordinary sentences survive untouched.
+  for (const safe of [
+    "I counted one two three items",
+    "oh no the double oh is gone",
+    "plus minus equals zero",
+    "double check the separator",
+  ]) {
+    assert.equal(scrubPiiLocal(safe), safe, `must not scrub: ${safe}`);
+  }
+});
+
 test("scrubPiiLocal collapses PEM private-key blocks end to end", () => {
   // A complete multi-line PEM block collapses to one marker: no base64 line survives.
   assert.equal(

@@ -2964,8 +2964,94 @@ const SPOKEN_RUN_SEPARATORS: ReadonlySet<string> = new Set([
 /** Minimum collapsed length before a spoken-digit run counts as an identifier. */
 const SPOKEN_DIGIT_RUN_MIN_DIGITS = 9;
 
-function spokenDigitValue(token: string): string | undefined {
-  return SPOKEN_DIGIT_WORDS[token];
+/** Trims surrounding sentence punctuation from a whitespace token, as the scrubbers do. */
+const TOKEN_DELIMITER_RE = /^[,.;:)("'`<>[\]{}!?]+|[,.;:)("'`<>[\]{}!?]+$/g;
+function trimTokenDelimiters(token: string): string {
+  return token.replace(TOKEN_DELIMITER_RE, "");
+}
+
+/**
+ * Scans a run of spoken digit words starting at `tokens[start]` — "zero nine
+ * one two triple four five six seven eight nine", "double oh", "plus one four
+ * one five …" — returning the index just past the run and the digits it
+ * collapses to. A leading "plus" marks an international dial-in; "double" /
+ * "triple" repeat the next digit; a spoken separator does not break the run.
+ * Tokens are matched delimiter-trimmed and case-insensitively so raw sentence
+ * tokens work as well as pre-normalized ones. Returns `null` when the run
+ * collapses to fewer than `SPOKEN_DIGIT_RUN_MIN_DIGITS` digits.
+ *
+ * Shared by the detection path (`collapseSpokenDigitRun`) and the local PII
+ * scrubber (`scrubPiiLocal`), mirroring `scan_spoken_digit_run` in
+ * `tinycut_sync_client`.
+ */
+function scanSpokenDigitRun(
+  tokens: readonly string[],
+  start: number
+): { end: number; digits: string; international: boolean } | null {
+  const word = (token: string) => trimTokenDelimiters(token).toLowerCase();
+  const digitOf = (token: string) => SPOKEN_DIGIT_WORDS[word(token)];
+  const repetitionOf = (token: string) =>
+    SPOKEN_DIGIT_REPETITIONS[word(token)];
+  const isSeparator = (token: string) =>
+    SPOKEN_RUN_SEPARATORS.has(word(token));
+
+  let i = start;
+  let digits = "";
+  let international = false;
+  let pendingRepetition = 0;
+  let active = false;
+  while (i < tokens.length) {
+    const token = tokens[i] as string;
+    if (pendingRepetition > 0) {
+      const digit = digitOf(token);
+      if (digit !== undefined) {
+        digits += digit.repeat(pendingRepetition);
+        pendingRepetition = 0;
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (!active) {
+      if (word(token) === "plus") {
+        active = true;
+        international = true;
+        i += 1;
+        continue;
+      }
+      if (
+        digitOf(token) !== undefined ||
+        repetitionOf(token) !== undefined ||
+        isSeparator(token)
+      ) {
+        // Start the run on this token; the active branch consumes it.
+        active = true;
+        continue;
+      }
+      break;
+    }
+    const digit = digitOf(token);
+    if (digit !== undefined) {
+      digits += digit;
+      i += 1;
+      continue;
+    }
+    const repetition = repetitionOf(token);
+    if (repetition !== undefined) {
+      pendingRepetition = repetition;
+      i += 1;
+      continue;
+    }
+    if (isSeparator(token)) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  if (digits.length >= SPOKEN_DIGIT_RUN_MIN_DIGITS && i > start) {
+    return { end: i, digits, international };
+  }
+  return null;
 }
 
 /**
@@ -2983,77 +3069,18 @@ function collapseSpokenDigitRun(
   const normalized = text.toLowerCase().replace(/_+/g, " ");
   const tokens = normalized.match(/[a-z0-9]+/g) ?? [];
   let best: { digits: string; international: boolean } | null = null;
-  let digits = "";
-  let international = false;
-  let pendingRepetition = 0;
-  let active = false;
-
-  const flush = () => {
-    if (
-      digits.length >= SPOKEN_DIGIT_RUN_MIN_DIGITS &&
-      (best === null || digits.length > best.digits.length)
-    ) {
-      best = { digits, international };
-    }
-    digits = "";
-    international = false;
-    pendingRepetition = 0;
-    active = false;
-  };
-
   let i = 0;
   while (i < tokens.length) {
-    const token = tokens[i] as string;
-    if (pendingRepetition > 0) {
-      const digit = spokenDigitValue(token);
-      if (digit !== undefined) {
-        digits += digit.repeat(pendingRepetition);
-        pendingRepetition = 0;
-        i += 1;
-        continue;
+    const run = scanSpokenDigitRun(tokens, i);
+    if (run !== null) {
+      if (best === null || run.digits.length > best.digits.length) {
+        best = { digits: run.digits, international: run.international };
       }
-      flush();
-      continue;
-    }
-    if (!active) {
-      if (token === "plus") {
-        active = true;
-        international = true;
-        i += 1;
-        continue;
-      }
-      if (
-        spokenDigitValue(token) !== undefined ||
-        SPOKEN_DIGIT_REPETITIONS[token] !== undefined ||
-        SPOKEN_RUN_SEPARATORS.has(token)
-      ) {
-        // Start the run on this token; the active branch consumes it.
-        active = true;
-        continue;
-      }
+      i = run.end;
+    } else {
       i += 1;
-      continue;
     }
-    const digit = spokenDigitValue(token);
-    if (digit !== undefined) {
-      digits += digit;
-      i += 1;
-      continue;
-    }
-    const repetition = SPOKEN_DIGIT_REPETITIONS[token];
-    if (repetition !== undefined) {
-      pendingRepetition = repetition;
-      i += 1;
-      continue;
-    }
-    if (SPOKEN_RUN_SEPARATORS.has(token)) {
-      i += 1;
-      continue;
-    }
-    flush();
-    i += 1;
   }
-  flush();
   return best;
 }
 
@@ -3421,11 +3448,11 @@ function isMaskedPlaceholder(value: string): boolean {
  * Client-side mirror of `tinycut_sync_client::scrub_pii` used for browser preview mode
  * and UI transparency previews. Rust backend always runs `scrub_pii` independently.
  * Redacts emails, URLs, credential-bearing connection strings, API key prefixes, PEM
- * private-key blocks, compact JWTs, plaintext credential assignments, and long digit runs.
+ * private-key blocks, compact JWTs, plaintext credential assignments, long digit runs, and
+ * numbers dictated digit by digit ("zero nine one two triple four …").
  */
 export function scrubPiiLocal(input: string): string {
-  const trimDelims = (tok: string) =>
-    tok.replace(/^[,.;:)("'`<>[\]{}!?]+|[,.;:)("'`<>[\]{}!?]+$/g, "");
+  const trimDelims = (tok: string) => trimTokenDelimiters(tok);
   const isNumericSeq = (tok: string) => {
     const t = trimDelims(tok);
     if (!t || !/^[0-9.\-+()]+$/.test(t)) return false;
@@ -3506,6 +3533,15 @@ export function scrubPiiLocal(input: string): string {
         i = valueAt + 1;
         continue;
       }
+    }
+
+    // A spoken digit-by-digit dictation ("zero nine one two triple four …", "double oh")
+    // collapses to the identifier it dictates, mirroring the Rust scrubber.
+    const spokenRun = scanSpokenDigitRun(tokens, i);
+    if (spokenRun !== null) {
+      out.push("[REDACTED_NUMBER]");
+      i = spokenRun.end;
+      continue;
     }
 
     if (isNumericSeq(tokens[i])) {
