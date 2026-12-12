@@ -1080,12 +1080,27 @@ export function createStudioState() {
       } else {
         void refreshTelemetryStatus();
       }
-      notify(
-        "info",
-        status.total_pending === 0
-          ? "Synced all queued feedback to the configured telemetry endpoint"
-          : `Synced what the server accepted — ${status.total_pending} item(s) still queued`
-      );
+      const failures = status.last_flush_failures ?? [];
+      if (failures.length > 0) {
+        // One rejected group (a poisoned locale batch, a flaky endpoint) must
+        // not read as a total sync failure: healthy groups already drained.
+        const shown = failures.slice(0, 2).join("; ");
+        const more =
+          failures.length > 2 ? ` (+${failures.length - 2} more group(s))` : "";
+        notify(
+          status.total_pending === 0
+            ? "info"
+            : "warning",
+          `Telemetry sync kept ${status.total_pending} item(s) queued — ${shown}${more}. They retry on the next sync.`
+        );
+      } else {
+        notify(
+          "info",
+          status.total_pending === 0
+            ? "Synced all queued feedback to the configured telemetry endpoint"
+            : `Synced what the server accepted — ${status.total_pending} item(s) still queued`
+        );
+      }
     } catch (e) {
       notify("error", `Telemetry sync failed: ${String(e)}`);
     }

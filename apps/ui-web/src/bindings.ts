@@ -362,6 +362,13 @@ export type TelemetryStatus = {
 	pending_text_diffs: number,
 	pending_label_corrections: number,
 	total_pending: number,
+	/**
+	 *  Human-readable per-group failures from the most recent queue flush
+	 *  attempt (e.g. `"text diffs [en-US / vlog]: HTTP 500 …"`). Empty for
+	 *  every status read that did not just attempt a flush; absent on the
+	 *  wire decodes as empty so older servers and builds stay compatible.
+	 */
+	last_flush_failures?: string[],
 };
 
 export type Transcript = {

@@ -282,6 +282,12 @@ pub struct TelemetryStatus {
     pub pending_text_diffs: u32,
     pub pending_label_corrections: u32,
     pub total_pending: u32,
+    /// Human-readable per-group failures from the most recent queue flush
+    /// attempt (e.g. `"text diffs [en-US / vlog]: HTTP 500 …"`). Empty for
+    /// every status read that did not just attempt a flush; absent on the
+    /// wire decodes as empty so older servers and builds stay compatible.
+    #[serde(default)]
+    pub last_flush_failures: Vec<String>,
 }
 
 /// Whether the server-side half of a Right-to-Erasure (`DELETE /v1/telemetry/me`) ran.

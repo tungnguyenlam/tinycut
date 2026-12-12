@@ -57,10 +57,27 @@ fn anonymous_client_id(store: &SqliteStore) -> Result<String, String> {
     Ok(generated)
 }
 
+/// Formats a queue-group label for a flush failure message: the queue kind plus
+/// the group's locale and content domain (`text diffs [en-US / vlog]`).
+fn flush_group_label(kind: &str, locale: &str, content_domain: Option<&str>) -> String {
+    match content_domain {
+        Some(domain) => format!("{kind} [{locale} / {domain}]"),
+        None => format!("{kind} [{locale} / any domain]"),
+    }
+}
+
 /// Flushes the offline opt-in telemetry queues to a compatible `/v1` server:
 /// queued PII-scrubbed text diffs and label corrections are grouped by their
 /// enqueue-time project context, uploaded, and only then deleted from SQLite.
 /// Rows survive any transport or HTTP failure so nothing is silently lost.
+///
+/// Groups are flushed **independently**: one group the server rejects (or an
+/// unreachable endpoint for that request) no longer aborts the flush, so a
+/// single poisoned locale group can never block healthy groups from draining.
+/// Per-group failures are reported in `TelemetryStatus::last_flush_failures`
+/// and their rows stay queued for the next attempt; the command only returns
+/// `Err` when the flush could not start at all (opt-in off, no endpoint, or a
+/// local store error).
 async fn flush_telemetry_queue_impl(
     store: &SqliteStore,
     endpoint: Option<ApiEndpointConfig>,
@@ -93,14 +110,15 @@ async fn flush_telemetry_queue_impl(
             None => groups.push((key, vec![(item.id, item.diff)])),
         }
     }
+    let mut failures: Vec<String> = Vec::new();
     for ((locale, content_domain), rows) in groups {
         let batch = TextDiffTelemetryBatch {
             anonymous_client_id: client_id.clone(),
             app_version: app_version.clone(),
             asr_model_version: asr_model_version.clone(),
             llm_model_version: llm_model_version.clone(),
-            locale,
-            content_domain,
+            locale: locale.clone(),
+            content_domain: content_domain.clone(),
             corrections: rows
                 .iter()
                 .map(|(_, diff)| EditDiff {
@@ -114,12 +132,18 @@ async fn flush_telemetry_queue_impl(
                 })
                 .collect(),
         };
-        client
-            .submit_text_diff_batch(&batch)
-            .await
-            .map_err(|e| e.to_string())?;
-        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        store.delete_telemetry_ids(&ids).map_err(|e| e.to_string())?;
+        match client.submit_text_diff_batch(&batch).await {
+            Ok(()) => {
+                let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+                store
+                    .delete_telemetry_ids(&ids)
+                    .map_err(|e| e.to_string())?;
+            }
+            Err(e) => {
+                let label = flush_group_label("text diffs", &locale, content_domain.as_deref());
+                failures.push(format!("{label}: {e}"));
+            }
+        }
     }
 
     // Label corrections carry their own locale/content-domain inside each payload;
@@ -139,19 +163,28 @@ async fn flush_telemetry_queue_impl(
         let batch = LabelCorrectionTelemetryBatch {
             anonymous_client_id: client_id.clone(),
             app_version: app_version.clone(),
-            locale,
-            content_domain,
+            locale: locale.clone(),
+            content_domain: content_domain.clone(),
             corrections: rows.iter().map(|(_, fb)| scrub_label_correction(fb)).collect(),
         };
-        client
-            .submit_label_correction_batch(&batch)
-            .await
-            .map_err(|e| e.to_string())?;
-        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        store.delete_label_correction_ids(&ids).map_err(|e| e.to_string())?;
+        match client.submit_label_correction_batch(&batch).await {
+            Ok(()) => {
+                let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+                store
+                    .delete_label_correction_ids(&ids)
+                    .map_err(|e| e.to_string())?;
+            }
+            Err(e) => {
+                let label =
+                    flush_group_label("label corrections", &locale, content_domain.as_deref());
+                failures.push(format!("{label}: {e}"));
+            }
+        }
     }
 
-    build_telemetry_status(store)
+    let mut status = build_telemetry_status(store)?;
+    status.last_flush_failures = failures;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1359,6 +1392,7 @@ fn build_telemetry_status(store: &SqliteStore) -> Result<TelemetryStatus, String
         pending_text_diffs,
         pending_label_corrections,
         total_pending: pending_text_diffs.saturating_add(pending_label_corrections),
+        last_flush_failures: Vec::new(),
     })
 }
 
@@ -1740,10 +1774,11 @@ mod tests {
     }
 
     /// Minimal loopback `/v1` telemetry server: records each request's full head (request line
-    /// plus headers) and body, replies with `status_line`. Returns the bound address and a
-    /// handle to the recorded requests.
+    /// plus headers) and body, and replies with `statuses[i]` for the i-th request (the last
+    /// entry repeats once the list runs out). Returns the bound address and a handle to the
+    /// recorded requests.
     async fn spawn_telemetry_server(
-        status_line: &'static str,
+        statuses: &'static [&'static str],
         max_requests: usize,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<(String, String)>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1777,6 +1812,8 @@ mod tests {
                 // Right-to-Erasure request.
                 let head_joined = head.replace("\r\n", "\n");
                 recorded.push((head_joined, String::from_utf8_lossy(&body).to_string()));
+                let status_line =
+                    statuses[recorded.len().saturating_sub(1).min(statuses.len() - 1)];
                 let response = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
@@ -1825,9 +1862,10 @@ mod tests {
             .unwrap();
 
         // Two text-diff batches (one per locale/domain group) + one label-correction batch.
-        let (addr, server) = spawn_telemetry_server("200 OK", 3).await;
+        let (addr, server) = spawn_telemetry_server(&["200 OK"], 3).await;
         let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
         let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
+        assert!(status.last_flush_failures.is_empty());
 
         assert_eq!(status.total_pending, 0);
         assert_eq!(store.pending_telemetry_count().unwrap(), 0);
@@ -1871,17 +1909,76 @@ mod tests {
             .enqueue_label_correction(&make_label_feedback("en-US", None))
             .unwrap();
 
-        let (addr, server) = spawn_telemetry_server("500 Internal Server Error", 1).await;
+        let (addr, server) = spawn_telemetry_server(&["500 Internal Server Error"], 1).await;
         let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
-        let err = flush_telemetry_queue_impl(&store, Some(endpoint))
-            .await
-            .unwrap_err();
-        assert!(err.contains("HTTP 500"), "unexpected error: {err}");
+        let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
 
-        // Failed upload must not lose queued rows; they retry on the next flush.
+        // Failed uploads must not lose queued rows; they retry on the next flush.
         assert_eq!(store.pending_telemetry_count().unwrap(), 1);
         assert_eq!(store.pending_label_correction_count().unwrap(), 1);
+        assert_eq!(status.total_pending, 2);
+        // Both groups report why they were kept: the rejected batch quotes the
+        // server's status, and the label batch that could not even reach the
+        // server (its listener stopped after one reply) is reported too.
+        assert_eq!(status.last_flush_failures.len(), 2);
+        assert!(
+            status.last_flush_failures[0].starts_with("text diffs [en-US / any domain]"),
+            "unexpected failure: {}",
+            status.last_flush_failures[0]
+        );
+        assert!(
+            status.last_flush_failures[0].contains("HTTP 500"),
+            "unexpected failure: {}",
+            status.last_flush_failures[0]
+        );
+        assert!(
+            status.last_flush_failures[1].starts_with("label corrections [en-US / any domain]"),
+            "unexpected failure: {}",
+            status.last_flush_failures[1]
+        );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn flush_telemetry_queue_isolates_a_rejected_group_from_healthy_ones() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_telemetry_opt_in(true).unwrap();
+        // en-US is enqueued first, so it leads the group order and gets the
+        // server's one refusal; every later request succeeds.
+        store
+            .enqueue_text_diff(&make_text_diff("raw us", "final us"), "en-US", Some("vlog"))
+            .unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw gb", "final gb"), "en-GB", Some("vlog"))
+            .unwrap();
+        store
+            .enqueue_label_correction(&make_label_feedback("en-GB", Some("vlog")))
+            .unwrap();
+
+        let (addr, server) =
+            spawn_telemetry_server(&["500 Internal Server Error", "200 OK"], 3).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
+
+        // The poisoned group stays queued and named; the healthy ones drained
+        // in the same flush instead of waiting behind the refusal.
+        assert_eq!(store.pending_telemetry_count().unwrap(), 1);
+        assert_eq!(store.pending_label_correction_count().unwrap(), 0);
+        assert_eq!(status.pending_text_diffs, 1);
+        assert_eq!(status.last_flush_failures.len(), 1);
+        assert!(
+            status.last_flush_failures[0].starts_with("text diffs [en-US / vlog]"),
+            "unexpected failure: {}",
+            status.last_flush_failures[0]
+        );
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3, "every group is attempted, not just the first");
+        let gb_post = requests
+            .iter()
+            .find(|(_, body)| body.contains("raw gb"))
+            .expect("healthy en-GB group must still be uploaded");
+        assert!(gb_post.1.contains(&anonymous_client_id(&store).unwrap()));
     }
 
     /// Seeds both opt-in queues plus a persisted anonymous client id.
@@ -1957,7 +2054,7 @@ mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         let client_id = seed_opt_in_telemetry(&store);
 
-        let (addr, server) = spawn_telemetry_server("204 No Content", 1).await;
+        let (addr, server) = spawn_telemetry_server(&["204 No Content"], 1).await;
         let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
         let receipt = erase_my_telemetry_impl(&store, Some(endpoint)).await.unwrap();
 
@@ -1984,7 +2081,7 @@ mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         seed_opt_in_telemetry(&store);
 
-        let (addr, server) = spawn_telemetry_server("500 Internal Server Error", 1).await;
+        let (addr, server) = spawn_telemetry_server(&["500 Internal Server Error"], 1).await;
         let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
         let receipt = erase_my_telemetry_impl(&store, Some(endpoint)).await.unwrap();
 

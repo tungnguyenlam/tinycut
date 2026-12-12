@@ -150,6 +150,12 @@ bare status. Four details are worth pinning because they surprise:
   not retryable. An offline queue that outgrew the bound must therefore be drained in wire-sized
   steps: `split_text_diff_batch` / `split_label_correction_batch` cut one batch into that many
   requests, preserving correction order and the caller's identity and model metadata.
+- **A queue flush isolates groups.** The Studio flushes queued rows as one batch per
+  (locale, content-domain) group, and each group is attempted independently: a group the server
+  rejects keeps its rows queued and is named in `TelemetryStatus::last_flush_failures` (surfaced
+  in the sync toast), while the healthy groups still drain in the same flush — one poisoned group
+  can never block the rest. Only the local precondition failures (opt-in off, no endpoint,
+  store error) fail the command outright.
 
 - **Erasure is idempotent and reports a receipt.** A second `DELETE /v1/telemetry/me` for the same
   id succeeds with `erased: false, records_deleted: 0, objects_purged: 0` instead of `404`, so a
