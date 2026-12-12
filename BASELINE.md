@@ -210,6 +210,12 @@ bare status. These details are worth pinning because they surprise:
   call fail with a confusing per-endpoint error. A version is an exact tag, not a range: a `v2`
   backend reads as incompatible to a `v1` client. The probe is unauthenticated and answers the
   shared failure envelope like every other row.
+- **The version header is enforced, not just published.** A backend stamps
+  `x-tinycut-protocol-version` on ordinary responses, and every Cloud Boost call checks it: an
+  explicit foreign version refuses the job-creation handshake and the SSE stream with one clear
+  error — before the response body is parsed or a smart proxy is uploaded — and is never retried.
+  An absent, empty, or exactly-`v1` header stays compatible, so a stripping proxy never wedges
+  jobs (`protocol_version_mismatch`).
 
 ### Failure envelope
 

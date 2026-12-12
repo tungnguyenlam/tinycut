@@ -13,9 +13,10 @@ use tinycut_core_domain::ApiErrorEnvelope;
 use tinycut_core_domain::{
     CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind, CreateCloudBoostJobRequest,
     CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent, MediaRef,
-    ModelManifestResponse, PROTOCOL_VERSION, RedactionTrack, ServerVersionInfo, ShieldConfig,
-    Transcript, Uuid,
+    ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript, Uuid,
 };
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+use tinycut_core_domain::{PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ServerVersionInfo};
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
     EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, TelemetryErasureResponse,
@@ -686,6 +687,30 @@ async fn read_error_body(resp: reqwest::Response) -> Vec<u8> {
     }
     body.truncate(MAX_ERROR_BODY_BYTES);
     body
+}
+
+/// Reads the `/v1` protocol version a peer announced in its [`PROTOCOL_VERSION_HEADER`] response
+/// header, returning `Some(version)` when it is a version this client does **not** implement
+/// (everything except an exact [`PROTOCOL_VERSION`] match).
+///
+/// A compatible backend stamps the version it speaks on ordinary responses — the same value
+/// `GET /v1/version` returns in its body — so a client that never ran the startup probe still
+/// gets one clear "backend speaks v2" refusal instead of a confusing DTO decode failure against
+/// a contract it was never written for. An absent, empty, or non-UTF-8 header stays compatible:
+/// a stripping proxy or a peer older than the convention must not wedge jobs over an *unknown*
+/// version, only an *explicitly different* one refuses the backend.
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+pub fn protocol_version_mismatch(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let raw = headers.get(PROTOCOL_VERSION_HEADER)?.to_str().ok()?;
+    let version = raw.trim();
+    if version.is_empty() {
+        return None;
+    }
+    if ServerVersionInfo::new(version).supports(PROTOCOL_VERSION) {
+        None
+    } else {
+        Some(version.to_string())
+    }
 }
 
 /// Turns a failed `/v1` response into the `DomainError` every client call already returns, with
@@ -1495,6 +1520,15 @@ impl CloudBoostBackend {
                 DomainError::Inference(format!("cloud boost create job {create_url} failed: {e}"))
             })?;
 
+            // Protocol gate: a backend that explicitly announces a different `/v1` version is
+            // refused before its body is parsed — the mismatch is deterministic, so it is never
+            // retried and no smart proxy is uploaded to a contract this client cannot read.
+            if let Some(version) = protocol_version_mismatch(create_resp.headers()) {
+                return Err(DomainError::Inference(format!(
+                    "cloud boost backend {create_url} speaks /v1 protocol {version}, but this client implements {PROTOCOL_VERSION}; refusing to run the job against it"
+                )));
+            }
+
             if !create_resp.status().is_success() {
                 let status = create_resp.status().as_u16();
                 let body = read_error_body(create_resp).await;
@@ -1686,6 +1720,14 @@ impl CloudBoostBackend {
                 )));
             }
         };
+
+        // The same protocol gate on the stream itself: a version announced mid-job is a protocol
+        // violation no reconnect can repair, so it is fatal rather than transient.
+        if let Some(version) = protocol_version_mismatch(sse_resp.headers()) {
+            return SseAttempt::Fatal(DomainError::Inference(format!(
+                "cloud boost SSE stream {stream_url} speaks /v1 protocol {version}, but this client implements {PROTOCOL_VERSION}"
+            )));
+        }
 
         if !sse_resp.status().is_success() {
             return SseAttempt::Fatal(
@@ -2321,6 +2363,149 @@ mod tests {
             !backend.is_protocol_compatible().await.unwrap(),
             "a v2 backend must not read as compatible to a v1 client merely for answering"
         );
+
+        server.await.unwrap();
+    }
+
+    /// The response-header gate reads exactly the announced version: absent, empty, padded, or
+    /// exact-`v1` headers stay compatible; any other explicit version refuses the backend.
+    #[cfg(feature = "cloud-boost")]
+    #[test]
+    fn the_protocol_header_gate_only_refuses_an_explicit_foreign_version() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            protocol_version_mismatch(&headers),
+            None,
+            "a peer that never stamps the header stays compatible"
+        );
+
+        headers.insert(PROTOCOL_VERSION_HEADER, HeaderValue::from_static("v1"));
+        assert_eq!(protocol_version_mismatch(&headers), None);
+
+        headers.insert(PROTOCOL_VERSION_HEADER, HeaderValue::from_static("  v1  "));
+        assert_eq!(
+            protocol_version_mismatch(&headers),
+            None,
+            "surrounding whitespace is not a different version"
+        );
+
+        headers.insert(PROTOCOL_VERSION_HEADER, HeaderValue::from_static(""));
+        assert_eq!(protocol_version_mismatch(&headers), None, "an empty header is unknown, not foreign");
+
+        headers.insert(PROTOCOL_VERSION_HEADER, HeaderValue::from_static("v2"));
+        assert_eq!(protocol_version_mismatch(&headers).as_deref(), Some("v2"));
+
+        headers.insert(PROTOCOL_VERSION_HEADER, HeaderValue::from_static("v0"));
+        assert_eq!(
+            protocol_version_mismatch(&headers).as_deref(),
+            Some("v0"),
+            "an older tag is as incompatible as a newer one"
+        );
+    }
+
+    /// A backend that stamps a different `/v1` version on the create response is refused before
+    /// its body is parsed — one clear protocol error instead of a confusing DTO decode failure —
+    /// and the mismatch is never retried or uploaded against.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn a_foreign_protocol_header_refuses_the_cloud_boost_handshake() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _headers, _body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/v1/jobs/cloud-boost");
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{PROTOCOL_VERSION_HEADER}: v2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None);
+        let err = backend
+            .run_job_with_progress::<serde_json::Value, _>(
+                &sample_create_job_request(),
+                b"proxy".to_vec(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("v2") && message.contains(PROTOCOL_VERSION),
+            "the refusal must quote both versions: {message}"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// A backend that stamps the *compatible* version on every response rides through the whole
+    /// handshake untouched — the gate refuses only explicit mismatches, never a v1 echo.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn a_matching_protocol_header_rides_through_the_full_handshake() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let job_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            // POST /v1/jobs/cloud-boost — answered with the protocol header stamped in.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _headers, _body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/v1/jobs/cloud-boost");
+            let resp_dto = CreateCloudBoostJobResponse {
+                job_id,
+                upload_url: format!("/uploads/{job_id}"),
+                upload_expires_in_secs: 300,
+                stream_path: format!("/v1/jobs/{job_id}/stream"),
+            };
+            let resp_body = serde_json::to_string(&resp_dto).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{PROTOCOL_VERSION_HEADER}: v1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // PUT /uploads/{job_id}
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _headers, _body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "PUT");
+            assert_eq!(path, format!("/uploads/{job_id}"));
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // GET /v1/jobs/{job_id}/stream — also stamped with the compatible version.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _headers, _body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}/stream"));
+            let sse_body = "event: result\ndata: {}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{PROTOCOL_VERSION_HEADER}: v1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                sse_body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let out: serde_json::Value = CloudBoostBackend::new(&base_url, None)
+            .run_job_with_progress(&sample_create_job_request(), b"proxy".to_vec(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(out, serde_json::json!({}));
 
         server.await.unwrap();
     }
