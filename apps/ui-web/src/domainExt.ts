@@ -4182,18 +4182,42 @@ function wrapChars(text: string, maxChars: number): string {
   return lines.join("\n");
 }
 
+/**
+ * Export formats whose renderer already prints the cue's `speaker` field
+ * natively (ASS `Name`, plain-text/Markdown `Speaker:` label, WebVTT `<v>`
+ * voice span, CSV/JSON `speaker` column). For these formats the "Include
+ * speaker label" option must NOT also bake `[Speaker] ` into the cue text,
+ * or the label appears twice (`[00:00:01] Host: [Host] …`, `<v Host>[Host] …`).
+ */
+export function formatHasNativeSpeaker(format: string): boolean {
+  return (
+    format === "ass" ||
+    format === "txt" ||
+    format === "markdown" ||
+    format === "vtt" ||
+    format === "csv" ||
+    format === "json"
+  );
+}
+
 export function prepareExportTranscript(
   transcript: Transcript,
   stripFillers: boolean,
   includeSpeaker: boolean,
-  maxCharsPerLine: number
+  maxCharsPerLine: number,
+  format: string = "srt"
 ): Transcript {
+  // Formats without a native speaker field (SRT, EDL, FCPXML, Premiere XML)
+  // get the `[Speaker] ` prefix baked into the cue text; native-speaker
+  // formats keep the speaker on the segment and let their renderer label it,
+  // so the toggle never double-labels a line.
+  const bakeSpeaker = includeSpeaker && !formatHasNativeSpeaker(format);
   return {
     ...transcript,
     segments: transcript.segments.map((seg) => {
       let txt = stripFillers ? stripFillersText(seg.text) : seg.text.trim();
       txt = wrapChars(txt, maxCharsPerLine);
-      if (includeSpeaker && seg.speaker && seg.speaker.trim().length > 0) {
+      if (bakeSpeaker && seg.speaker && seg.speaker.trim().length > 0) {
         txt = `[${seg.speaker}] ${txt}`;
       }
       return { ...seg, text: txt };

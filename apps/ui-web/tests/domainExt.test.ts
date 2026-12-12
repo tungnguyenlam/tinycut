@@ -48,6 +48,7 @@ import {
   splitTranscriptSegment,
   splitTranscriptSegmentAtMs,
   prepareExportTranscript,
+  formatHasNativeSpeaker,
   RECOMMENDED_MAX_CPS,
   RECOMMENDED_MAX_LINE_CHARS,
   remapTranscriptForCuts,
@@ -444,6 +445,72 @@ test("detectSpokenPii and prepareExportTranscript handle PII and SRT rendering",
   );
   assert.ok(srt.includes("00:00:01,000 --> 00:00:03,500"));
   assert.ok(srt.includes("[Host] Xin chào mọi người"));
+});
+
+test("prepareExportTranscript never double-labels speakers in native-speaker formats", () => {
+  const transcript = {
+    locale: "en-US",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: [
+      {
+        id: "1",
+        start_ms: 1000,
+        end_ms: 3500,
+        raw_asr: "hello world",
+        llm_draft: null,
+        text: "hello world",
+        speaker: "Host",
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/a.mp4",
+    duration_ms: 5000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+
+  // The native-speaker set: these renderers print seg.speaker themselves.
+  for (const fmt of ["ass", "txt", "markdown", "vtt", "csv", "json"]) {
+    assert.ok(formatHasNativeSpeaker(fmt), `${fmt} should carry a native speaker`);
+  }
+  for (const fmt of ["srt", "edl", "fcpxml", "premiere_xml"]) {
+    assert.ok(!formatHasNativeSpeaker(fmt), `${fmt} has no speaker field`);
+  }
+
+  // Native-speaker formats: no `[Speaker] ` baked into the text, and exactly
+  // one native label per rendered line (no `[Host] Host:` doubling).
+  for (const fmt of ["txt", "markdown", "vtt", "csv", "json", "ass"]) {
+    const tr = prepareExportTranscript(transcript, false, true, 0, fmt);
+    assert.equal(tr.segments[0].text, "hello world", `${fmt} text stays clean`);
+    assert.equal(tr.segments[0].speaker, "Host", `${fmt} keeps the speaker field`);
+    const out = renderExportLocal(tr, media, fmt);
+    assert.ok(!out.includes("[Host]"), `${fmt} must not carry the baked prefix`);
+    assert.ok(out.includes("Host"), `${fmt} still labels the speaker natively`);
+    if (fmt === "txt" || fmt === "markdown") {
+      assert.ok(!out.includes("Host: [Host]") && !out.includes("Host:** [Host"), `${fmt} not doubled`);
+    }
+    if (fmt === "vtt") {
+      assert.ok(out.includes("<v Host>hello world"), "vtt voice span intact");
+    }
+  }
+
+  // Non-native formats keep the baked `[Speaker] ` prefix (SRT default and
+  // the new explicit argument agree).
+  const bakedDefault = prepareExportTranscript(transcript, false, true, 0);
+  const bakedSrt = prepareExportTranscript(transcript, false, true, 0, "srt");
+  const bakedEdl = prepareExportTranscript(transcript, false, true, 0, "edl");
+  assert.equal(bakedDefault.segments[0].text, "[Host] hello world");
+  assert.equal(bakedSrt.segments[0].text, "[Host] hello world");
+  assert.equal(bakedEdl.segments[0].text, "[Host] hello world");
+
+  // Toggle off: no prefix anywhere, native formats still render the speaker.
+  const off = prepareExportTranscript(transcript, false, false, 0, "srt");
+  assert.equal(off.segments[0].text, "hello world");
 });
 
 test("resolveSpokenPii supports dismissing false positives and adding missed PII labels", () => {

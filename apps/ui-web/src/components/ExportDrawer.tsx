@@ -102,7 +102,8 @@ export const ExportDrawer: Component = () => {
       state.transcript(),
       state.exportStripFillers(),
       state.exportIncludeSpeaker(),
-      state.exportMaxChars()
+      state.exportMaxChars(),
+      state.exportFormat()
     )
   );
 
@@ -570,7 +571,13 @@ export const ExportDrawer: Component = () => {
                 />
               </div>
               <div class="tc-form-row">
-                <span class="tc-form-row__label">Include speaker label</span>
+                <div>
+                  <span class="tc-form-row__label">Include speaker label</span>
+                  <div class="tc-form-row__sub">
+                    Prefixes formats without a speaker field; TXT, Markdown,
+                    WebVTT, ASS, CSV &amp; JSON are labeled natively either way
+                  </div>
+                </div>
                 <button
                   class={
                     state.exportIncludeSpeaker()
