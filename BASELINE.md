@@ -56,7 +56,7 @@ tinycut/
 ├── crates/
 │   ├── core-domain/       # Shared structs (optional specta derives), InferenceBackend trait, & v1 wire protocol
 │   ├── model-hub/         # Default MIT/Apache-2.0 lightweight model downloader, SHA-256 verifier & local cache integrity sweep
-│   ├── media-engine/      # Streaming frame decode/encode, self-pruning preview proxy cache, waveform peaks, smart proxy builder
+│   ├── media-engine/      # Streaming frame decode/encode, self-pruning preview proxy cache, disk-cached waveform peaks, smart proxy builder
 │   ├── ai-audio/          # whisper-rs (GGML ASR) + Silero-VAD (ort ONNX) + extensible SubtitleFixer trait
 │   ├── vision-shield/     # Streaming ONNX Runtime (ort) detectors + PP-OCR + ByteTrack/Kalman tracker
 │   ├── gpu-compositor/    # wgpu shaders (Gaussian blur, pixelate, solid mask) with buffer reuse + CPU fallback
@@ -84,6 +84,7 @@ pub trait InferenceBackend: Send + Sync {
 
 ### Studio Session Persistence
 
+- **Cached waveform rendering:** timeline waveform peaks are persisted as one small JSON row per media file (next to the preview proxies), stamped with the file's size and mtime, so reopening a project is a disk read instead of a full ffmpeg audio decode; a replaced clip or a different bucket count invalidates the row automatically and cache writes never fail an extraction.
 - **Resume Last Session:** the project opened most recently is recorded as a resume pointer in the persisted Studio settings (`studio_settings`), so a restart reopens that workspace — transcript, cuts, shield tracks, and spoken-PII arms — instead of the demo. Toggle off in *Settings → General & Workspace* to always cold-start on the demo.
 - **No stale-pointer resurrection:** a pointer to a project the library no longer knows about is reported once ("no longer in the library") and then dropped; a project library that failed to load is treated as *unknown*, never *missing*, so a transient store read cannot discard a good pointer. The bundled demo never becomes a pointer.
 - **Autosave survives a failed write:** autosave is scheduled by the store, not by an effect keyed on the dirty flag, so one transient SQLite error no longer disables it for the rest of the session. Failures retry on a bounded ladder (1.5 s → 4 s → 10 s); the user is told twice, not once per retry, and the store's own error text is quoted in the give-up notice instead of a generic guess.

@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -801,6 +801,10 @@ fn is_preview_tmp(file_name: &str) -> bool {
     file_name.starts_with(".preview_") && file_name.ends_with(".tmp.mp4")
 }
 
+fn is_waveform_tmp(file_name: &str) -> bool {
+    file_name.starts_with(".waveform_") && file_name.ends_with(".tmp.json")
+}
+
 /// A proxy or temp file found while scanning the cache directory.
 struct CacheFile {
     path: PathBuf,
@@ -808,15 +812,20 @@ struct CacheFile {
     modified: Option<SystemTime>,
 }
 
-fn scan_cache_dir(cache_dir: &Path) -> DomainResult<(Vec<CacheFile>, Vec<CacheFile>)> {
+fn scan_cache_dir(
+    cache_dir: &Path,
+) -> DomainResult<(Vec<CacheFile>, Vec<CacheFile>, Vec<CacheFile>)> {
     let mut entries = Vec::new();
     let mut temps = Vec::new();
+    let mut waveform_temps = Vec::new();
 
     let read_dir = match std::fs::read_dir(cache_dir) {
         Ok(rd) => rd,
         // No cache yet is not a failure; a "free up space" action may run before
         // the first proxy is ever built.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((entries, temps)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((entries, temps, waveform_temps));
+        }
         Err(e) => {
             return Err(DomainError::Media(format!(
                 "failed to read preview cache dir {}: {e}",
@@ -845,13 +854,17 @@ fn scan_cache_dir(cache_dir: &Path) -> DomainResult<(Vec<CacheFile>, Vec<CacheFi
 
         if is_preview_tmp(&name) {
             temps.push(file);
+        } else if is_waveform_tmp(&name) {
+            waveform_temps.push(file);
         } else if is_preview_entry(&name) {
             entries.push(file);
         }
-        // Anything else in the directory belongs to the user; leave it alone.
+        // Anything else — including finished `waveform_*.json` caches, which are
+        // bounded by the number of media paths ever opened and are a few KB each —
+        // belongs to the cache layout or the user; leave it alone here.
     }
 
-    Ok((entries, temps))
+    Ok((entries, temps, waveform_temps))
 }
 
 /// Brings the on-disk preview proxy cache back within `policy`.
@@ -859,7 +872,8 @@ fn scan_cache_dir(cache_dir: &Path) -> DomainResult<(Vec<CacheFile>, Vec<CacheFi
 /// Evicts oldest `preview_*.mp4` files until both the entry count and the total
 /// size fit, then reclaims `.preview_*.tmp.mp4` leftovers older than
 /// `policy.stale_tmp_max_age` — those are orphans of an encode that never reached
-/// its atomic rename, and without this they leak forever.
+/// its atomic rename, and without this they leak forever. The same rule reclaims
+/// orphaned `.waveform_*.tmp.json` waveform-cache temps.
 ///
 /// Ordering is by mtime, i.e. when a proxy was *built*. A cache hit deliberately
 /// leaves the file untouched, so returning to an old clip does not protect it;
@@ -873,7 +887,7 @@ pub fn sweep_preview_proxy_cache(
     policy: &PreviewCachePolicy,
     protect: Option<&Path>,
 ) -> DomainResult<PreviewCacheSweep> {
-    let (mut entries, temps) = scan_cache_dir(cache_dir)?;
+    let (mut entries, temps, waveform_temps) = scan_cache_dir(cache_dir)?;
     let mut sweep = PreviewCacheSweep::default();
 
     // Oldest first so eviction reclaims the least recently built proxy; the path
@@ -910,7 +924,7 @@ pub fn sweep_preview_proxy_cache(
     }
 
     let now = SystemTime::now();
-    for temp in &temps {
+    for temp in temps.iter().chain(waveform_temps.iter()) {
         let Some(modified) = temp.modified else { continue };
         // An unreadable or future-dated mtime means "leave it alone".
         let Ok(age) = now.duration_since(modified) else {
@@ -929,6 +943,123 @@ pub fn sweep_preview_proxy_cache(
     sweep.remaining_entries = remaining;
     sweep.remaining_bytes = total_bytes;
     Ok(sweep)
+}
+
+/// Bumped whenever the on-disk waveform cache layout changes; a file written by an
+/// older build is treated as a miss and rewritten instead of decoded.
+const WAVEFORM_CACHE_VERSION: u32 = 1;
+
+/// On-disk payload of a cached waveform peak row.
+///
+/// The media file's size and mtime are stored *inside* the payload rather than in the
+/// file name, so one media path always owns exactly one `waveform_<hash>.json` file:
+/// re-encoding a clip, or reopening the Studio at a different bucket count, overwrites
+/// the same file instead of orphaning a new one. Cache growth is therefore bounded by
+/// the number of distinct media paths ever opened, at a few KB each.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WaveformCacheFile {
+    version: u32,
+    media_path: String,
+    size_bytes: u64,
+    mtime_nanos: u64,
+    num_buckets: usize,
+    peaks: Vec<f32>,
+}
+
+fn waveform_cache_key(media_path: &str) -> String {
+    fnv1a_128_hex(&[media_path.as_bytes()])
+}
+
+fn waveform_cache_path(cache_dir: &Path, media_path: &str) -> PathBuf {
+    cache_dir.join(format!("waveform_{}.json", waveform_cache_key(media_path)))
+}
+
+/// `(size, mtime_nanos)` stamp of a media file, used to invalidate a cached waveform row
+/// when the source is replaced. `None` when the file cannot be stat'd.
+fn media_stamp(media_path: &str) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(media_path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    Some((meta.len(), mtime_nanos))
+}
+
+/// Returns the cached peaks for `media` only when the cache file was written by the
+/// current layout *and* still describes this exact media file at this exact bucket
+/// count. Anything else — missing file, corrupt JSON, replaced media, a stale bucket
+/// count, a peak outside `[0.0, 1.0]` — is a miss, never a wrong picture.
+fn load_cached_waveform_peaks(
+    cache_dir: &Path,
+    media: &MediaRef,
+    num_buckets: usize,
+) -> Option<Vec<f32>> {
+    let (size_bytes, mtime_nanos) = media_stamp(&media.path)?;
+    let raw = std::fs::read(waveform_cache_path(cache_dir, &media.path)).ok()?;
+    let cached: WaveformCacheFile = serde_json::from_slice(&raw).ok()?;
+    if cached.version != WAVEFORM_CACHE_VERSION {
+        return None;
+    }
+    if cached.media_path != media.path {
+        return None;
+    }
+    if cached.size_bytes != size_bytes || cached.mtime_nanos != mtime_nanos {
+        return None;
+    }
+    if cached.num_buckets != num_buckets || cached.peaks.len() != num_buckets {
+        return None;
+    }
+    if !cached
+        .peaks
+        .iter()
+        .all(|p| p.is_finite() && (0.0..=1.0).contains(p))
+    {
+        return None;
+    }
+    Some(cached.peaks)
+}
+
+/// Best-effort cache write: a cache directory that cannot be created or a temp file
+/// that cannot be renamed simply means the next open recomputes the peaks, so no
+/// write failure is ever surfaced as an extraction failure.
+fn store_cached_waveform_peaks(
+    cache_dir: &Path,
+    media: &MediaRef,
+    num_buckets: usize,
+    peaks: &[f32],
+) {
+    let Some((size_bytes, mtime_nanos)) = media_stamp(&media.path) else {
+        return;
+    };
+    let payload = WaveformCacheFile {
+        version: WAVEFORM_CACHE_VERSION,
+        media_path: media.path.clone(),
+        size_bytes,
+        mtime_nanos,
+        num_buckets,
+        peaks: peaks.to_vec(),
+    };
+    let Ok(json) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let tmp_path = cache_dir.join(format!(
+        ".waveform_{}_{}.tmp.json",
+        waveform_cache_key(&media.path),
+        Uuid::new_v4()
+    ));
+    if std::fs::write(&tmp_path, &json).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    // Atomic swap: a reader either sees the old row or the new one, never a torn file.
+    if std::fs::rename(&tmp_path, waveform_cache_path(cache_dir, &media.path)).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
 }
 
 /// Smart Proxy Offloading & local media extraction interface.
@@ -1352,6 +1483,32 @@ impl FfmpegMediaExtractor {
             }
         }
 
+        Ok(peaks)
+    }
+
+    /// [`Self::extract_waveform_peaks`] with a persistent on-disk cache in `cache_dir`
+    /// (the same directory the preview proxies live in).
+    ///
+    /// Reopening a project otherwise re-decodes the whole audio track through ffmpeg for
+    /// every Studio launch; the cache makes the second and later opens a single small JSON
+    /// read. A row is reused only when it still matches the media file's size, mtime, and
+    /// requested bucket count exactly, so a replaced clip or a new bucket count can never
+    /// paint a stale waveform. Cache writes are best-effort: a failure to write leaves the
+    /// computed peaks intact and only costs the next open its hit.
+    pub fn extract_waveform_peaks_cached(
+        &self,
+        media: &MediaRef,
+        num_buckets: usize,
+        cache_dir: &Path,
+    ) -> DomainResult<Vec<f32>> {
+        if num_buckets == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(peaks) = load_cached_waveform_peaks(cache_dir, media, num_buckets) {
+            return Ok(peaks);
+        }
+        let peaks = self.extract_waveform_peaks(media, num_buckets)?;
+        store_cached_waveform_peaks(cache_dir, media, num_buckets, &peaks);
         Ok(peaks)
     }
 
@@ -2039,6 +2196,167 @@ mod tests {
         assert!((max_peak - 1.0).abs() < 1e-4, "expected normalized max 1.0, got {max_peak}");
 
         let _ = std::fs::remove_file(&tmp_wav);
+    }
+
+    fn sample_media_ref(path: impl Into<String>) -> MediaRef {
+        MediaRef {
+            id: Uuid::new_v4(),
+            path: path.into(),
+            duration_ms: 1_000,
+            width: 16,
+            height: 16,
+            fps: 30.0,
+        }
+    }
+
+    #[test]
+    fn waveform_cache_row_validates_stamp_buckets_and_payload() {
+        let tmp_dir = std::env::temp_dir().join(format!("tinycut_wf_cache_{}", Uuid::new_v4()));
+        let cache_dir = tmp_dir.join("proxies");
+        let media_file = tmp_dir.join("clip.bin");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(&media_file, b"original bytes").unwrap();
+        let media = sample_media_ref(media_file.to_string_lossy().into_owned());
+        let row = waveform_cache_path(&cache_dir, &media.path);
+
+        // Nothing cached yet is a miss, not an error.
+        assert!(load_cached_waveform_peaks(&cache_dir, &media, 8).is_none());
+
+        // A stored row round-trips exactly.
+        let peaks: Vec<f32> = (0..8).map(|i| i as f32 / 8.0).collect();
+        store_cached_waveform_peaks(&cache_dir, &media, 8, &peaks);
+        assert_eq!(load_cached_waveform_peaks(&cache_dir, &media, 8), Some(peaks.clone()));
+
+        // A different bucket count is a miss, never a wrongly-sized picture.
+        assert!(load_cached_waveform_peaks(&cache_dir, &media, 16).is_none());
+
+        // A row from an older layout version is rewritten, not trusted.
+        let mut stale: serde_json::Value = serde_json::from_slice(&std::fs::read(&row).unwrap()).unwrap();
+        stale["version"] = serde_json::json!(WAVEFORM_CACHE_VERSION + 1);
+        std::fs::write(&row, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(load_cached_waveform_peaks(&cache_dir, &media, 8).is_none());
+
+        // Peaks outside [0.0, 1.0] or of the wrong length are corrupt, not peaks.
+        let mut tampered: serde_json::Value = serde_json::from_slice(&std::fs::read(&row).unwrap()).unwrap();
+        tampered["version"] = serde_json::json!(WAVEFORM_CACHE_VERSION);
+        tampered["peaks"] = serde_json::json!([0.0, 1.5, 3.0, -0.2]);
+        std::fs::write(&row, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(load_cached_waveform_peaks(&cache_dir, &media, 4).is_none());
+
+        // Replacing the media file (size or content stamp changed) invalidates the row.
+        store_cached_waveform_peaks(&cache_dir, &media, 8, &peaks);
+        std::fs::write(&media_file, b"a different, longer set of bytes").unwrap();
+        assert!(load_cached_waveform_peaks(&cache_dir, &media, 8).is_none());
+
+        // A corrupt (non-JSON) row is a miss, not a panic.
+        store_cached_waveform_peaks(&cache_dir, &media, 8, &peaks);
+        std::fs::write(&row, b"{ not json").unwrap();
+        assert!(load_cached_waveform_peaks(&cache_dir, &media, 8).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn extract_waveform_peaks_cached_hits_disk_and_invalidates_replaced_media() {
+        let tmp_wav = std::env::temp_dir().join(format!("tinycut_wf_e2e_{}.wav", Uuid::new_v4()));
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                tmp_wav.to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg must be installed");
+        assert!(status.success());
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("tinycut_wf_e2e_cache_{}", Uuid::new_v4()));
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor.probe_media(&tmp_wav).expect("probe should succeed");
+
+        let first = extractor
+            .extract_waveform_peaks_cached(&media, 64, &cache_dir)
+            .expect("first extraction should succeed");
+        assert_eq!(first.len(), 64);
+
+        // Exactly one cache row and no leftover temp files.
+        let names: Vec<String> = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "expected one cache row, got {names:?}");
+        assert!(names[0].starts_with("waveform_") && names[0].ends_with(".json"));
+
+        // Plant a distinctive marker row with the *valid* stamp fields kept intact:
+        // a call that comes back with the marker was served from disk, not recomputed.
+        let row = cache_dir.join(&names[0]);
+        let mut cached: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&row).unwrap()).unwrap();
+        let marker: Vec<f32> = vec![0.5; 64];
+        cached["peaks"] = serde_json::to_value(&marker).unwrap();
+        std::fs::write(&row, serde_json::to_vec(&cached).unwrap()).unwrap();
+        let served = extractor
+            .extract_waveform_peaks_cached(&media, 64, &cache_dir)
+            .expect("the planted row must validate");
+        assert!(
+            served.iter().all(|&p| (p - 0.5).abs() < 1e-6),
+            "expected the cached marker row to be served from disk"
+        );
+
+        // A different bucket count is a miss: the row is never silently reused at the
+        // wrong resolution — it recomputes and overwrites the same file.
+        let rerolled = extractor
+            .extract_waveform_peaks_cached(&media, 32, &cache_dir)
+            .expect("recompute at a new bucket count should succeed");
+        assert_eq!(rerolled.len(), 32);
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&row).unwrap()).unwrap();
+        assert_eq!(rewritten["num_buckets"], serde_json::json!(32));
+        assert_eq!(
+            std::fs::read_dir(&cache_dir).unwrap().count(),
+            1,
+            "the same media path keeps exactly one row"
+        );
+
+        std::fs::remove_file(&tmp_wav).unwrap();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn sweep_reclaims_aged_waveform_temp_files() {
+        let cache_dir = std::env::temp_dir().join(format!("tinycut_sweep_wf_tmp_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // A crashed cache write left this behind; a live write owns the fresh one.
+        let orphan =
+            write_aged_cache_file(&cache_dir, ".waveform_orphan.tmp.json", 400, hours(24));
+        let fresh =
+            write_aged_cache_file(&cache_dir, ".waveform_live.tmp.json", 400, Duration::from_secs(30));
+        write_aged_cache_file(&cache_dir, "waveform_real.json", 200, hours(1));
+
+        let policy = PreviewCachePolicy {
+            max_entries: 10,
+            max_total_bytes: u64::MAX,
+            stale_tmp_max_age: hours(6),
+        };
+        let sweep = sweep_preview_proxy_cache(&cache_dir, &policy, None).unwrap();
+
+        assert_eq!(sweep.reclaimed_tmp_files, 1);
+        assert_eq!(sweep.reclaimed_tmp_bytes, 400);
+        assert!(!orphan.exists(), "an abandoned waveform temp must be reclaimed");
+        assert!(fresh.exists(), "a temp file from a live write must be left alone");
+        assert_eq!(
+            cache_entries(&cache_dir),
+            vec![".waveform_live.tmp.json", "waveform_real.json"],
+            "finished waveform rows are not evicted by the proxy sweep"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[test]

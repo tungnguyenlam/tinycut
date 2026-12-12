@@ -602,10 +602,13 @@ async fn extract_waveform(
     buckets: u32,
 ) -> Result<Vec<f32>, String> {
     let extractor = state.media.clone();
+    let cache_dir = state.proxy_cache_dir.clone();
     let count = (buckets as usize).clamp(16, 2048);
     tokio::task::spawn_blocking(move || {
+        // Disk-cached: reopening a project no longer re-decodes the audio track;
+        // a replaced file or a new bucket count invalidates the row automatically.
         extractor
-            .extract_waveform_peaks(&media, count)
+            .extract_waveform_peaks_cached(&media, count, &cache_dir)
             .map_err(|e| e.to_string())
     })
     .await
