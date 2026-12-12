@@ -19,7 +19,7 @@ use tinycut_core_domain::{
 use tinycut_core_domain::{
     CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind, CreateCloudBoostJobRequest,
     CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent, MediaRef, ModelManifestResponse,
-    RedactionTrack, ShieldConfig, Transcript, Uuid,
+    PROTOCOL_VERSION, RedactionTrack, ServerVersionInfo, ShieldConfig, Transcript, Uuid,
 };
 use tinycut_core_domain::{LabelCorrectionFeedback, Project};
 #[cfg(feature = "cloud-boost")]
@@ -1243,6 +1243,41 @@ impl CloudBoostBackend {
             .map_err(|e| DomainError::Inference(format!("invalid job status JSON: {e}")))
     }
 
+    /// Probes `GET /v1/version` to learn which `/v1` protocol version the configured backend
+    /// speaks, so a client can detect a version mismatch before any job or telemetry call.
+    ///
+    /// A fresh install, a self-hosted server, or a changed `TINYCUT_API_BASE_URL` can all point at
+    /// a backend that answers a different contract than this client implements; this is the cheap,
+    /// unauthenticated probe that turns "every call fails confusingly" into one clear check. The
+    /// server also echoes the version in [`PROTOCOL_VERSION_HEADER`], but the JSON body is the
+    /// contract the client parses.
+    pub async fn server_version(&self) -> DomainResult<ServerVersionInfo> {
+        let url = self.endpoint.endpoint("/v1/version");
+        let resp = with_optional_auth(
+            self.client.get(&url),
+            self.endpoint.auth_token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|e| DomainError::Inference(format!("version probe {url} failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(rejection_error("version endpoint", &url, resp).await);
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| DomainError::Inference(format!("failed reading version body: {e}")))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| DomainError::Inference(format!("invalid version JSON: {e}")))
+    }
+
+    /// `true` when the configured backend speaks exactly the [`PROTOCOL_VERSION`] this client
+    /// implements. Convenience over [`Self::server_version`] for a startup compatibility gate.
+    pub async fn is_protocol_compatible(&self) -> DomainResult<bool> {
+        Ok(self.server_version().await?.supports(PROTOCOL_VERSION))
+    }
+
     /// Runs Cloud Boost transcription with live SSE `JobProgressEvent` callbacks after verifying
     /// the project's NDA privacy lock.
     pub async fn transcribe_for_project<F>(
@@ -2117,6 +2152,78 @@ mod tests {
         assert!(
             !status.status.is_terminal(),
             "a processing job is still running"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// `GET /v1/version` decodes into the typed [`ServerVersionInfo`] the cloud emits, and the
+    /// convenience gate reports compatibility against the version this client implements.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn the_version_probe_reports_the_backend_protocol_version() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _headers, _body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, "/v1/version");
+
+            let body = serde_json::to_string(&ServerVersionInfo::new("v1")).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None);
+        let info = backend.server_version().await.unwrap();
+        assert_eq!(info.protocol_version, "v1");
+        assert!(info.supports(PROTOCOL_VERSION));
+        assert!(
+            !info.supports("v2"),
+            "a v2 backend is not the /v1 contract this client implements"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// A backend that speaks a different version is reported incompatible, not trusted merely for
+    /// answering — the whole reason the probe exists.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn a_version_mismatch_is_reported_incompatible() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_method, _path, _headers, _body) = read_http_request(&mut sock).await;
+            let body = serde_json::to_string(&ServerVersionInfo::new("v2")).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None);
+        assert!(
+            !backend.is_protocol_compatible().await.unwrap(),
+            "a v2 backend must not read as compatible to a v1 client merely for answering"
         );
 
         server.await.unwrap();

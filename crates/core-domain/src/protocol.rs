@@ -11,6 +11,40 @@ use crate::{EditDiff, LabelCorrectionFeedback, ModelManifest, ShieldConfig};
 /// and training pipelines decoupled from the open-source client.
 pub const PROTOCOL_VERSION: &str = "v1";
 
+/// Version-handshake response from `GET /v1/version`, the endpoint a client probes before it
+/// commits to a Cloud Boost job or a telemetry upload.
+///
+/// The two sides negotiate on the open [`PROTOCOL_VERSION`] tag: a client that has never talked to
+/// a given backend — a fresh install, a self-hosted server, or one whose `TINYCUT_API_BASE_URL`
+/// just changed — can ask what the server speaks and refuse early with an actionable message,
+/// instead of letting every later call fail with a confusing per-endpoint error. The field is a
+/// plain string rather than an enum, so a backend running a version tag this client has never
+/// heard of still answers cleanly and the client compares it to [`PROTOCOL_VERSION`] itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ServerVersionInfo {
+    /// The `/v1` protocol version this backend speaks, e.g. `"v1"`.
+    pub protocol_version: String,
+}
+
+impl ServerVersionInfo {
+    /// Builds the shape directly, for a backend rendering it by hand and for tests.
+    pub fn new(protocol_version: impl Into<String>) -> Self {
+        Self {
+            protocol_version: protocol_version.into(),
+        }
+    }
+
+    /// `true` when this backend speaks exactly the `version` the caller implements.
+    ///
+    /// A protocol version is an exact tag, not a range: a `v2` backend must not read as compatible
+    /// with a `v1`-only client, because the `/v1` payload shapes are what the client was written
+    /// against. This is the check a client runs on the probe response.
+    pub fn supports(&self, version: &str) -> bool {
+        self.protocol_version == version
+    }
+}
+
 /// Batch of locally PII-scrubbed, opt-in subtitle corrections sent to
 /// `POST /v1/telemetry/text-diffs`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -284,6 +318,16 @@ pub type ModelManifestResponse = ModelManifest;
 /// Right-to-Erasure.
 pub const ANONYMOUS_CLIENT_ID_HEADER: &str = "x-tinycut-anonymous-client-id";
 
+/// Response header a compatible backend uses to surface the `/v1` protocol version it speaks,
+/// e.g. `x-tinycut-protocol-version: v1`.
+///
+/// It carries the same value `GET /v1/version` returns in its body, and is also set on ordinary
+/// responses so a client (or an operator reading a proxy log) can confirm which contract a
+/// deployment answers with without a second round trip. A client that does not recognise the
+/// value treats the backend as incompatible rather than guessing, exactly as for an unknown
+/// `error.code`.
+pub const PROTOCOL_VERSION_HEADER: &str = "x-tinycut-protocol-version";
+
 // Stable `error.code` values of the `/v1` failure envelope.
 //
 // These are identifiers, not prose: a compatible server keeps them forever, and a client may
@@ -444,6 +488,50 @@ mod tests {
             ANONYMOUS_CLIENT_ID_HEADER, "x-tinycut-anonymous-client-id",
             "the header name is part of the published /v1 contract"
         );
+    }
+
+    #[test]
+    fn the_protocol_version_header_name_is_pinned() {
+        assert_eq!(
+            PROTOCOL_VERSION_HEADER, "x-tinycut-protocol-version",
+            "the header name is part of the published /v1 contract"
+        );
+    }
+
+    #[test]
+    fn golden_version_probe_round_trips_through_json() {
+        // The exact body the control plane renders for `GET /v1/version`, transcribed as a golden
+        // fixture: both sides must agree the probe carries the protocol version under this key.
+        let golden = r#"{"protocol_version":"v1"}"#;
+        let info: ServerVersionInfo = serde_json::from_str(golden).expect("golden probe must decode");
+        assert_eq!(info.protocol_version, PROTOCOL_VERSION);
+        assert!(info.supports(PROTOCOL_VERSION));
+
+        // Key order and whitespace may differ, but the decoded shape must survive a
+        // serialize/parse cycle untouched, or the two sides would drift on an upgrade.
+        let rendered = serde_json::to_string(&info).unwrap();
+        let again: ServerVersionInfo = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(info, again, "round trip changed the version probe");
+    }
+
+    #[test]
+    fn a_version_probe_stays_readable_when_a_backend_adds_fields() {
+        // A backend that later reports more about itself (build, region, …) must still answer a
+        // client that predates those fields: an unknown key is skipped, not a decode failure.
+        let forward: ServerVersionInfo = serde_json::from_str(
+            r#"{"protocol_version":"v1","build":"2026.1","region":"local"}"#,
+        )
+        .unwrap();
+        assert_eq!(forward.protocol_version, "v1");
+    }
+
+    #[test]
+    fn a_backend_speaking_another_version_is_not_compatible() {
+        // The whole point of the probe: a `v2` backend must read as incompatible to a `v1` client
+        // rather than being trusted just because "it answered".
+        let v2 = ServerVersionInfo::new("v2");
+        assert!(!v2.supports(PROTOCOL_VERSION));
+        assert!(v2.supports("v2"));
     }
 
     #[test]

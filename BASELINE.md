@@ -126,6 +126,7 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | Endpoint | Request / Response DTO | Purpose |
 | :--- | :--- | :--- |
 | `GET /health` | `200 OK` | Liveness check |
+| `GET /v1/version` | `ServerVersionInfo` | Version probe: the `/v1` protocol version the backend speaks, for a compatibility check before any job or telemetry call |
 | `GET /v1/models/manifest` | `ModelManifest` | Versioned local model catalog URLs + SHA-256 checksums |
 | `POST /v1/jobs/cloud-boost` | `CreateCloudBoostJobRequest` → `CreateCloudBoostJobResponse` | Request ephemeral proxy upload slot + `job_id` |
 | `GET /v1/jobs/{job_id}/stream` | SSE `JobProgressEvent` + final JSON | Stream progress and final `Transcript` / `Vec<RedactionTrack>` |
@@ -177,6 +178,15 @@ bare status. Four details are worth pinning because they surprise:
   endpoint with the `job_id` it already holds and reads a `CloudBoostJobStatus` (`status`,
   `stage`, `percent`, `message`, and an `error` that is `null` until the job fails) instead of
   re-running the job. It answers the same failure envelope as every other `/v1` row.
+- **The protocol version is negotiable, not assumed.** `GET /v1/version` answers a
+  `ServerVersionInfo` — `{ "protocol_version": "v1" }` — and the same value rides in the
+  `x-tinycut-protocol-version` response header (`PROTOCOL_VERSION_HEADER`). A client that has never
+  talked to a backend — a fresh install, a self-hosted server, or one whose `TINYCUT_API_BASE_URL`
+  just changed — probes it with `CloudBoostBackend::server_version` / `is_protocol_compatible` and
+  refuses a backend that does not speak exactly `PROTOCOL_VERSION`, instead of letting every later
+  call fail with a confusing per-endpoint error. A version is an exact tag, not a range: a `v2`
+  backend reads as incompatible to a `v1` client. The probe is unauthenticated and answers the
+  shared failure envelope like every other row.
 
 ### Failure envelope
 
