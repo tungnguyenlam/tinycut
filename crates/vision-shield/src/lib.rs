@@ -237,6 +237,9 @@ pub struct ByteTracker {
     /// the same dimension; plates, PII, and QR tracks carry no embeddings and associate by
     /// IoU alone.
     pub identity_gate: f32,
+    /// IoU at which a lower-confidence detection is treated as a duplicate of a
+    /// higher-confidence detection of the same kind and suppressed before association.
+    pub nms_iou_thresh: f32,
     next_id: u64,
     active: Vec<ActiveTrackState>,
     finished: Vec<ActiveTrackState>,
@@ -250,6 +253,7 @@ impl Default for ByteTracker {
             iou_thresh: 0.25,
             max_lost_frames: 15,
             identity_gate: 0.30,
+            nms_iou_thresh: 0.60,
             next_id: 1,
             active: Vec::new(),
             finished: Vec::new(),
@@ -274,7 +278,49 @@ impl ByteTracker {
         cosine_similarity(det_emb, &track_mean) >= self.identity_gate
     }
 
+    /// Greedy confidence-ordered NMS within one frame, applied per `RedactionKind`: a
+    /// lower-confidence detection whose box overlaps a higher-confidence detection of the
+    /// same kind by at least `nms_iou_thresh` is dropped as a duplicate. Detectors (YuNet,
+    /// RT-DETRv2, PP-OCRv4) occasionally return two boxes for one object in a single frame;
+    /// without this the unmatched twin spawns a second track for the same plate or face —
+    /// duplicated Shield-lane chips, double blur, and a redundant "Blur all" target.
+    /// Different kinds never suppress each other (a face overlapping a plate stays tracked),
+    /// and distinct objects side by side (IoU below the threshold) both survive.
+    fn suppress_duplicate_detections(&self, detections: &[FrameDetection]) -> Vec<FrameDetection> {
+        if detections.len() < 2 {
+            return detections.to_vec();
+        }
+        let mut order: Vec<usize> = (0..detections.len()).collect();
+        order.sort_by(|&a, &b| {
+            detections[b]
+                .confidence
+                .total_cmp(&detections[a].confidence)
+        });
+        let mut kept = vec![true; detections.len()];
+        for (i, &keep_idx) in order.iter().enumerate() {
+            if !kept[keep_idx] {
+                continue;
+            }
+            for &other_idx in &order[i + 1..] {
+                if kept[other_idx]
+                    && detections[keep_idx].kind == detections[other_idx].kind
+                    && box_iou(detections[keep_idx].bbox, detections[other_idx].bbox)
+                        >= self.nms_iou_thresh
+                {
+                    kept[other_idx] = false;
+                }
+            }
+        }
+        detections
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| kept[*idx])
+            .map(|(_, det)| det.clone())
+            .collect()
+    }
+
     pub fn update_frame(&mut self, frame_index: u64, detections: &[FrameDetection]) {
+        let detections = self.suppress_duplicate_detections(detections);
         let mut high_dets = Vec::new();
         let mut low_dets = Vec::new();
         for det in detections {
@@ -309,7 +355,7 @@ impl ByteTracker {
         high_pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
         for (t_idx, d_idx, _) in high_pairs {
             if !matched_tracks[t_idx] && !matched_high[d_idx] {
-                self.active[t_idx].update(high_dets[d_idx]);
+                self.active[t_idx].update(&high_dets[d_idx]);
                 matched_tracks[t_idx] = true;
                 matched_high[d_idx] = true;
             }
@@ -335,7 +381,7 @@ impl ByteTracker {
         low_pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
         for (t_idx, d_idx, _) in low_pairs {
             if !matched_tracks[t_idx] && !matched_low[d_idx] {
-                self.active[t_idx].update(low_dets[d_idx]);
+                self.active[t_idx].update(&low_dets[d_idx]);
                 matched_tracks[t_idx] = true;
                 matched_low[d_idx] = true;
             }
@@ -852,6 +898,86 @@ mod tests {
         let (tracks, _) = tracker.finish();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].keyframes.len(), 2);
+    }
+
+    fn face_det(frame: u64, x: f32, conf: f32) -> FrameDetection {
+        FrameDetection {
+            frame_index: frame,
+            kind: RedactionKind::Face,
+            bbox: NormalizedBox {
+                x,
+                y: 0.50,
+                w: 0.15,
+                h: 0.08,
+            },
+            confidence: conf,
+            embedding: None,
+        }
+    }
+
+    #[test]
+    fn bytetracker_nms_collapses_duplicate_detections_into_one_track() {
+        let mut tracker = ByteTracker::default();
+        // YuNet-style duplicate: two boxes over the same face in one frame (IoU ~1.0).
+        tracker.update_frame(0, &[face_det(0, 0.20, 0.93), face_det(0, 0.205, 0.71)]);
+        tracker.update_frame(2, &[face_det(2, 0.22, 0.88)]);
+        let (tracks, _) = tracker.finish();
+        assert_eq!(
+            tracks.len(),
+            1,
+            "the duplicate twin must not spawn a second track"
+        );
+        // The surviving track follows the higher-confidence box (IoU with it stays above the
+        // association threshold, so no second track is born on the next frame either).
+        assert_eq!(tracks[0].keyframes.len(), 2);
+    }
+
+    #[test]
+    fn bytetracker_nms_keeps_distinct_nearby_objects() {
+        let mut tracker = ByteTracker::default();
+        // Two faces side by side (IoU 0) must both be tracked.
+        tracker.update_frame(0, &[face_det(0, 0.10, 0.90), face_det(0, 0.60, 0.85)]);
+        let (tracks, _) = tracker.finish();
+        assert_eq!(tracks.len(), 2);
+    }
+
+    #[test]
+    fn bytetracker_nms_never_suppresses_across_kinds() {
+        let mut tracker = ByteTracker::default();
+        // A plate detected inside a face's box is a different object class: both survive.
+        tracker.update_frame(
+            0,
+            &[
+                face_det(0, 0.30, 0.90),
+                FrameDetection {
+                    frame_index: 0,
+                    kind: RedactionKind::LicensePlate,
+                    bbox: NormalizedBox {
+                        x: 0.30,
+                        y: 0.50,
+                        w: 0.15,
+                        h: 0.08,
+                    },
+                    confidence: 0.60,
+                    embedding: None,
+                },
+            ],
+        );
+        let (tracks, _) = tracker.finish();
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks.iter().any(|t| t.kind == RedactionKind::Face));
+        assert!(tracks.iter().any(|t| t.kind == RedactionKind::LicensePlate));
+    }
+
+    #[test]
+    fn bytetracker_nms_low_confidence_twin_does_not_steal_from_high_confidence() {
+        let mut tracker = ByteTracker::default();
+        // Duplicate pair where the weaker box arrives first: suppression is confidence-ordered,
+        // so the stronger detection still wins the track even when it is not first in the batch.
+        tracker.update_frame(0, &[face_det(0, 0.20, 0.30), face_det(0, 0.202, 0.95)]);
+        let (tracks, _) = tracker.finish();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].keyframes[0].confidence, 0.95);
     }
 
     #[test]
