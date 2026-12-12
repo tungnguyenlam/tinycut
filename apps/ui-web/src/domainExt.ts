@@ -1620,6 +1620,117 @@ export function countConsecutiveDuplicateLines(
 }
 
 // ============================================================================
+// One-Click Cleanup: Merge Lines Split Mid-Sentence
+// ============================================================================
+
+/**
+ * Largest gap (ms) between two cues that still counts as "the same breath":
+ * ASR window seams land within a few hundred milliseconds of each other, while
+ * a real pause between sentences is usually longer. Merges never bridge a gap
+ * wider than this.
+ */
+export const SPLIT_MERGE_MAX_GAP_MS = 250;
+
+/** One merge the planner wants to perform: `nextId` folds into `keptId`. */
+export interface SplitLineMerge {
+  /** Id of the surviving (earlier) cue, which grows to span the pair. */
+  keptId: string;
+  /** Id of the cue that disappears into `keptId`. */
+  removedId: string;
+}
+
+export interface SplitLineMergePlan {
+  /** Transcript with every planned merge applied, in timeline order. */
+  segments: TranscriptSegment[];
+  /** The merges, in timeline order. */
+  merges: SplitLineMerge[];
+  /** Ids removed by the merges (each one folded into a kept cue). */
+  removedIds: string[];
+}
+
+/**
+ * True when a line reads as a finished sentence: it ends with `.`, `!`, `?`,
+ * or `…`, optionally followed by closing quotes or brackets (`word."`,
+ * `word!)`). A line ending with a comma, colon, or nothing at all is a
+ * continuation, so it never blocks a merge.
+ */
+function endsWithSentencePunctuation(text: string): boolean {
+  let trimmed = text.trim();
+  while (trimmed.length > 0 && /["'”’)\]]$/.test(trimmed)) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  return /[.!?…]$/u.test(trimmed);
+}
+
+/** Speaker compatibility for a merge: both unset, or the same name (case-insensitive). */
+function speakersCompatible(a: string | null, b: string | null): boolean {
+  const na = (a ?? "").trim().toLowerCase();
+  const nb = (b ?? "").trim().toLowerCase();
+  return na === nb;
+}
+
+/**
+ * Plans the one-click "merge split lines" cleanup: adjacent cue pairs that are
+ * really one sentence the ASR pass cut in half get folded back together, the
+ * way a person would read them. A pair merges when ALL of these hold:
+ *
+ *  - both lines carry non-blank text (blank placeholder rows break the chain
+ *    and are never absorbed),
+ *  - the gap from the earlier cue's end to the next cue's start is at most
+ *    `SPLIT_MERGE_MAX_GAP_MS` (negative/overlapping gaps count as adjacent),
+ *  - the speakers match (both unset, or the same name case-insensitively), and
+ *  - the earlier line does not already end a sentence with `.`, `!`, `?`, or
+ *    `…` — a completed sentence is a boundary, not a split.
+ *
+ * Merges are greedy and chain left to right: `A + B + C` in one breath becomes
+ * one cue via the existing `mergeTranscriptSegments` rules (the surviving cue
+ * keeps its id, speaker, and llm-draft policy; text, raw ASR, and word
+ * timings are joined). The source array is never mutated and untouched lines
+ * keep object identity.
+ */
+export function planSplitLineMerges(
+  segments: TranscriptSegment[]
+): SplitLineMergePlan {
+  const out: TranscriptSegment[] = [];
+  const merges: SplitLineMerge[] = [];
+  for (const seg of segments) {
+    const prev = out[out.length - 1];
+    const curText = seg.text.trim();
+    const prevText = prev?.text.trim() ?? "";
+    const gapOk =
+      prev !== undefined && seg.start_ms - prev.end_ms <= SPLIT_MERGE_MAX_GAP_MS;
+    const canMerge =
+      prev !== undefined &&
+      curText.length > 0 &&
+      prevText.length > 0 &&
+      gapOk &&
+      speakersCompatible(prev.speaker, seg.speaker) &&
+      !endsWithSentencePunctuation(prev.text);
+    if (canMerge && prev !== undefined) {
+      out[out.length - 1] = mergeTranscriptSegments(prev, seg);
+      merges.push({ keptId: prev.id, removedId: seg.id });
+    } else {
+      out.push(seg);
+    }
+  }
+  return {
+    segments: out,
+    merges,
+    removedIds: merges.map((m) => m.removedId),
+  };
+}
+
+/**
+ * Counts the merges `planSplitLineMerges` would perform — powers the
+ * inspector's "Splits (n)" toolbar badge.
+ */
+export function countSplitLineMerges(
+  segments: TranscriptSegment[]
+): number {
+  return planSplitLineMerges(segments).merges.length;
+}
+
+// ============================================================================
 // One-Click Case Cleanup: Capitalize Subtitle Lines
 // ============================================================================
 

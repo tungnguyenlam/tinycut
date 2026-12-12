@@ -49,6 +49,7 @@ import {
   normalizeUndoLabel,
   planFillerCleanup,
   planHistoryJump,
+  planSplitLineMerges,
   planSubtitleSearchReplacement,
   subtitleReplaceUndoLabel,
   RECOMMENDED_MIN_CUE_DURATION_MS,
@@ -1312,6 +1313,77 @@ export function createStudioState() {
     notify(
       "success",
       `Removed ${n} consecutive duplicate subtitle line${n === 1 ? "" : "s"} — Ctrl/⌘+Z to undo`
+    );
+  }
+
+  /**
+   * Folds subtitle cues the ASR pass split mid-sentence back together in one
+   * undoable step — the inspector's "Splits" button and the command palette.
+   * A pair merges only when the gap between the cues is tiny, the speakers
+   * match, and the earlier line does not already end a sentence, so a real
+   * pause or a speaker change is never collapsed. Beep flags and spoken-PII
+   * overrides on absorbed lines are cleaned up, and the selection falls to the
+   * nearest surviving neighbour.
+   */
+  function mergeSplitSubtitleLines(): void {
+    const segs = transcript().segments;
+    const plan = planSplitLineMerges(segs);
+    if (plan.merges.length === 0) {
+      notify("info", "No mid-sentence split subtitle lines found");
+      return;
+    }
+    const removed = new Set(plan.removedIds);
+    const keptOf = new Map(plan.merges.map((m) => [m.removedId, m.keptId]));
+    pushUndo("Merge mid-sentence split subtitle lines");
+    // An absorbed line's beep arm and PII override transfer to the cue that
+    // now spans its text, so arming a flagged sentence can never be lost by
+    // merging the sentence back together.
+    if (beepedSegments().size > 0) {
+      const nextBeeped = new Set(beepedSegments());
+      for (const id of [...nextBeeped]) {
+        if (removed.has(id)) {
+          nextBeeped.delete(id);
+          const keptId = keptOf.get(id);
+          if (keptId) nextBeeped.add(keptId);
+        }
+      }
+      setBeepedSegments(nextBeeped);
+    }
+    setSpokenPiiOverrides((prev) => {
+      const next: typeof prev = {};
+      let changed = false;
+      const moved: Record<string, string | null> = {};
+      for (const [key, value] of Object.entries(prev)) {
+        if (!removed.has(key)) {
+          next[key] = value;
+          continue;
+        }
+        changed = true;
+        const keptId = keptOf.get(key);
+        // First absorbed override for a cue wins; a kept cue's own entry (if
+        // any) is never overwritten by an absorbed one.
+        if (keptId && !Object.prototype.hasOwnProperty.call(moved, keptId)) {
+          moved[keptId] = value;
+        }
+      }
+      for (const [key, value] of Object.entries(moved)) {
+        if (!Object.prototype.hasOwnProperty.call(next, key)) {
+          next[key] = value;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setTranscript((tr) => ({ ...tr, segments: plan.segments }));
+    const selId = selectedSegmentId();
+    if (selId && removed.has(selId)) {
+      // Selection moves to the cue that absorbed the deleted line.
+      const absorbed = plan.merges.find((m) => m.removedId === selId);
+      setSelectedSegmentId(absorbed?.keptId ?? null);
+    }
+    const n = plan.merges.length;
+    notify(
+      "success",
+      `Merged ${n} mid-sentence split line${n === 1 ? "" : "s"} — Ctrl/⌘+Z to undo`
     );
   }
 
@@ -2717,6 +2789,7 @@ export function createStudioState() {
     // Subtitle segment actions
     deleteSegmentById,
     dedupeSubtitleSegments,
+    mergeSplitSubtitleLines,
     stripFillerWords,
     resolveSubtitleOverlaps,
     fixTooFastSubtitleDurations,

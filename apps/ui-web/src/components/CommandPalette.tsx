@@ -478,6 +478,16 @@ function buildCommands(state: StudioState): PaletteCommand[] {
       },
     },
     {
+      id: "merge-split-subtitles",
+      title: "Merge subtitle lines split mid-sentence",
+      keywords: "merge split combine join sentence asr seam fragment breath cleanup subtitle lines",
+      section: "Edit",
+      run: () => {
+        state.closeOverlays();
+        state.mergeSplitSubtitleLines();
+      },
+    },
+    {
       id: "fix-subtitle-overlaps",
       title: "Fix overlapping subtitle timings",
       keywords: "overlap overlapping collision conflict trim clamp retime subtitle cues timings fix",

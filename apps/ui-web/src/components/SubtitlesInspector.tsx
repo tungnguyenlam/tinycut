@@ -21,6 +21,7 @@ import {
   countCapitalizableLines,
   countLongSubtitleLines,
   countOverlappingSubtitles,
+  countSplitLineMerges,
   countTooFastSubtitles,
   countSearchMatches,
   countTooShortSubtitles,
@@ -389,6 +390,8 @@ export const SubtitlesInspector: Component = () => {
   });
   // Consecutive identical lines (ASR stutter takes) the "Dups" button would clean.
   const dupCount = createMemo(() => countConsecutiveDuplicateLines(segments()));
+  // Adjacent cues that are really one sentence split by the ASR pass.
+  const splitCount = createMemo(() => countSplitLineMerges(segments()));
   const capCount = createMemo(() => countCapitalizableLines(segments()));
   // Cues whose time windows collide (a player would double-render or drop lines).
   const overlapCount = createMemo(() => countOverlappingSubtitles(segments()));
@@ -641,6 +644,10 @@ export const SubtitlesInspector: Component = () => {
 
   function onDedupeConsecutive(): void {
     state.dedupeSubtitleSegments();
+  }
+
+  function onMergeSplits(): void {
+    state.mergeSplitSubtitleLines();
   }
 
   // Key <For> strictly by primitive segment IDs so reactive text edits NEVER unmount
@@ -1021,6 +1028,16 @@ export const SubtitlesInspector: Component = () => {
             onClick={onDedupeConsecutive}
           >
             Dups ({dupCount()})
+          </button>
+        </Show>
+
+        <Show when={splitCount() > 0}>
+          <button aria-label="Merge subtitle lines the ASR split mid-sentence in one undoable step"
+            class="tc-filter-btn"
+            title="Some cues are one sentence the ASR pass cut in half — fold each pair back together (same breath, same speaker, no full stop yet) in one undoable step"
+            onClick={onMergeSplits}
+          >
+            Splits ({splitCount()})
           </button>
         </Show>
 
