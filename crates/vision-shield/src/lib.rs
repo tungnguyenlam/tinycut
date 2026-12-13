@@ -226,6 +226,11 @@ impl ActiveTrackState {
 /// Without this gate the bystander's embeddings would pollute the track mean, which the
 /// Creator Face Whitelist scores — and a polluted mean can leak an unwhitelisted bystander's
 /// face unblurred (or wrongly blur the creator's).
+///
+/// **Fragment rejoin:** a detection that would spawn a new track first tries to rejoin the
+/// most recent *retired* track of the same kind (`rejoin_window_frames`, overlapping its held
+/// box, identity-compatible). One object the detector lost and found again stays one track —
+/// one Shield-lane chip, one blur toggle, one whitelist click — instead of a twin fragment.
 #[derive(Debug, Clone)]
 pub struct ByteTracker {
     pub high_conf_thresh: f32,
@@ -240,6 +245,14 @@ pub struct ByteTracker {
     /// IoU at which a lower-confidence detection is treated as a duplicate of a
     /// higher-confidence detection of the same kind and suppressed before association.
     pub nms_iou_thresh: f32,
+    /// Decoded frames after a track's last confirmed detection during which a same-kind,
+    /// IoU-overlapping, identity-compatible re-appearance **rejoins** that retired track
+    /// instead of spawning a fresh one. An object the detector lost for longer than
+    /// `max_lost_frames` but that reappears nearby shortly after is visually still the same
+    /// plate or face; without the rejoin the Shield lane grows twin chips for one object and
+    /// the Creator Face Whitelist would need one "Keep Unblurred" click per fragment of the
+    /// same face. Zero disables the behaviour.
+    pub rejoin_window_frames: u64,
     next_id: u64,
     active: Vec<ActiveTrackState>,
     finished: Vec<ActiveTrackState>,
@@ -254,6 +267,7 @@ impl Default for ByteTracker {
             max_lost_frames: 15,
             identity_gate: 0.30,
             nms_iou_thresh: 0.60,
+            rejoin_window_frames: 30,
             next_id: 1,
             active: Vec::new(),
             finished: Vec::new(),
@@ -317,6 +331,27 @@ impl ByteTracker {
             .filter(|(idx, _)| kept[*idx])
             .map(|(_, det)| det.clone())
             .collect()
+    }
+
+    /// Locates the most recent retired track a detection can rejoin: same kind, re-appearing
+    /// within `rejoin_window_frames` of its last confirmed detection, overlapping its held box
+    /// by at least `iou_thresh`, and identity-compatible with it (the same gate that stops a
+    /// bystander from hijacking the creator's track also stops a bystander from rejoining it).
+    fn find_rejoin_candidate(&self, det: &FrameDetection) -> Option<usize> {
+        if self.rejoin_window_frames == 0 {
+            return None;
+        }
+        (0..self.finished.len())
+            .rev()
+            .find(|&idx| {
+                let track = &self.finished[idx];
+                track.kind == det.kind
+                    && det.frame_index >= track.last_frame
+                    && det.frame_index.saturating_sub(track.last_frame)
+                        <= self.rejoin_window_frames
+                    && box_iou(track.last_bbox, det.bbox) >= self.iou_thresh
+                    && self.identity_compatible(track, det)
+            })
     }
 
     pub fn update_frame(&mut self, frame_index: u64, detections: &[FrameDetection]) {
@@ -387,9 +422,17 @@ impl ByteTracker {
             }
         }
 
-        // Spawn new tracks for unmatched high-confidence detections.
+        // Spawn new tracks for unmatched high-confidence detections — unless the detection
+        // re-identifies a recently retired track (fragment rejoin), in which case the object
+        // continues its original track instead of forking a twin.
         for (d_idx, det) in high_dets.iter().enumerate() {
             if !matched_high[d_idx] {
+                if let Some(pos) = self.find_rejoin_candidate(det) {
+                    let mut track = self.finished.remove(pos);
+                    track.update(det);
+                    self.active.push(track);
+                    continue;
+                }
                 let id = self.next_id;
                 self.next_id += 1;
                 self.active.push(ActiveTrackState {
@@ -651,10 +694,14 @@ impl LocalVisionEngine {
         };
         let sample_fps = 6.0_f64;
         let frame_step = (fps / sample_fps).max(1.0);
+        let lost_patience = fps.round().max((3.0 * frame_step).ceil()).max(15.0) as u64;
         let mut tracker = ByteTracker {
             // Scale lost-frame patience to ~1 second (at least 3 sampled frames) so 60/120fps videos
             // recover across brief occlusions instead of retiring after 1–2 missed samples.
-            max_lost_frames: fps.round().max((3.0 * frame_step).ceil()).max(15.0) as u64,
+            max_lost_frames: lost_patience,
+            // A detector drop-out longer than the recovery window still usually means one
+            // object, so the rejoin window scales with the same ~1 second of decoded frames.
+            rejoin_window_frames: lost_patience,
             ..ByteTracker::default()
         };
         let path = PathBuf::from(&media.path);
@@ -1381,6 +1428,171 @@ mod tests {
             2,
             "an opposite-identity face must spawn a new track"
         );
+    }
+
+    #[test]
+    fn bytetracker_rejoins_a_retired_fragment_instead_of_spawning_a_twin() {
+        // The detector drops a plate for longer than the recovery window (retirement), then
+        // finds the *same* plate nearby shortly after. Visually it is still one object, so
+        // the re-appearance continues the original track instead of forking a twin chip.
+        let mut tracker = ByteTracker {
+            max_lost_frames: 10,
+            rejoin_window_frames: 30,
+            ..ByteTracker::default()
+        };
+        let plate = |f: u64| FrameDetection {
+            frame_index: f,
+            kind: RedactionKind::LicensePlate,
+            bbox: NormalizedBox {
+                x: 0.30,
+                y: 0.60,
+                w: 0.16,
+                h: 0.08,
+            },
+            confidence: 0.9,
+            embedding: None,
+        };
+        for f in (0..=50_u64).step_by(5) {
+            tracker.update_frame(f, &[plate(f)]);
+        }
+        // No detections: the track retires at frame 65 (gap 15 > 10), holding its box.
+        for f in (55..=70_u64).step_by(5) {
+            tracker.update_frame(f, &[]);
+        }
+        // The plate re-appears within the rejoin window of its last confirmed detection
+        // (75 - 50 = 25 ≤ 30).
+        tracker.update_frame(75, &[plate(75)]);
+
+        let (tracks, _) = tracker.finish();
+        assert_eq!(
+            tracks.len(),
+            1,
+            "the re-appearing plate must rejoin its retired track, not fork a twin"
+        );
+        let last_kf = tracks[0].keyframes.last().unwrap();
+        assert_eq!(last_kf.frame_index, 75);
+        // The held box bridges retirement to re-appearance, so no frame leaks unblurred.
+        for f in 65..=75_u64 {
+            assert_eq!(
+                interpolate_boxes_for_frame(&tracks, f).len(),
+                1,
+                "frame {f} would export with the plate unblurred"
+            );
+        }
+    }
+
+    #[test]
+    fn bytetracker_rejoin_respects_the_window_and_the_identity_gate() {
+        let face = |f: u64, x: f32, emb: Vec<f32>| FrameDetection {
+            frame_index: f,
+            kind: RedactionKind::Face,
+            bbox: NormalizedBox {
+                x,
+                y: 0.20,
+                w: 0.10,
+                h: 0.15,
+            },
+            confidence: 0.9,
+            embedding: Some(emb),
+        };
+
+        // Beyond the rejoin window: a re-appearance starts a genuinely new track.
+        let mut tracker = ByteTracker {
+            max_lost_frames: 10,
+            rejoin_window_frames: 30,
+            ..ByteTracker::default()
+        };
+        for f in (0..=50_u64).step_by(5) {
+            tracker.update_frame(f, &[face(f, 0.40, vec![0.6, 0.8])]);
+        }
+        for f in (55..=80_u64).step_by(5) {
+            tracker.update_frame(f, &[]);
+        }
+        tracker.update_frame(100, &[face(100, 0.40, vec![0.6, 0.8])]); // 100-50 = 50 > 30 window
+        let (tracks, _) = tracker.finish();
+        assert_eq!(tracks.len(), 2, "a late re-appearance is a new track");
+
+        // Inside the window but a DIFFERENT identity: the gate refuses the rejoin too.
+        let mut tracker = ByteTracker {
+            max_lost_frames: 10,
+            rejoin_window_frames: 30,
+            ..ByteTracker::default()
+        };
+        for f in (0..=30_u64).step_by(5) {
+            tracker.update_frame(f, &[face(f, 0.40, vec![0.6, 0.8])]);
+        }
+        // Retires at frame 45 (gap 15 > 10); the creator never comes back.
+        for f in (35..=50_u64).step_by(5) {
+            tracker.update_frame(f, &[]);
+        }
+        // A bystander stands exactly where the retired creator's box was held, inside the
+        // rejoin window (60 - 30 = 30 is the limit; use 55 to stay well inside it).
+        tracker.update_frame(55, &[face(55, 0.40, vec![-0.8, 0.6])]);
+        let (tracks, embs) = tracker.finish();
+        assert_eq!(
+            tracks.len(),
+            2,
+            "a bystander must never rejoin the retired creator's track"
+        );
+        let creator = tracks.iter().find(|t| t.track_id == 1).unwrap();
+        assert!(
+            cosine_similarity(&embs[&creator.track_id], &[0.6, 0.8]) > 0.99,
+            "the retired track must keep the creator's identity"
+        );
+        let bystander = tracks.iter().find(|t| t.track_id == 2).unwrap();
+        assert!(cosine_similarity(&embs[&bystander.track_id], &[-0.8, 0.6]) > 0.99);
+    }
+
+    #[test]
+    fn bytetracker_rejoin_never_crosses_kinds_and_zero_disables_it() {
+        let plate_det = |f: u64| FrameDetection {
+            frame_index: f,
+            kind: RedactionKind::LicensePlate,
+            bbox: NormalizedBox {
+                x: 0.30,
+                y: 0.60,
+                w: 0.16,
+                h: 0.08,
+            },
+            confidence: 0.9,
+            embedding: None,
+        };
+        let face_det = |f: u64| FrameDetection {
+            frame_index: f,
+            kind: RedactionKind::Face,
+            bbox: NormalizedBox {
+                x: 0.30,
+                y: 0.60,
+                w: 0.16,
+                h: 0.08,
+            },
+            confidence: 0.9,
+            embedding: None,
+        };
+
+        // Same box, different kind: no rejoin across kinds.
+        let mut tracker = ByteTracker {
+            max_lost_frames: 10,
+            rejoin_window_frames: 30,
+            ..ByteTracker::default()
+        };
+        tracker.update_frame(0, &[plate_det(0)]);
+        tracker.update_frame(20, &[]);
+        tracker.update_frame(25, &[face_det(25)]);
+        let (tracks, _) = tracker.finish();
+        assert_eq!(tracks.len(), 2, "a face never rejoins a plate's fragment");
+
+        // Zero window disables the rejoin entirely.
+        let mut tracker = ByteTracker {
+            max_lost_frames: 10,
+            rejoin_window_frames: 0,
+            ..ByteTracker::default()
+        };
+        tracker.update_frame(0, &[plate_det(0)]);
+        tracker.update_frame(20, &[]);
+        tracker.update_frame(21, &[plate_det(21)]);
+        let (tracks, _) = tracker.finish();
+        assert_eq!(tracks.len(), 2, "rejoin_window_frames = 0 disables the rejoin");
     }
 
     #[test]
