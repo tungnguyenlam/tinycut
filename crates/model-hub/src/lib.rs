@@ -45,6 +45,35 @@ fn is_safe_download_url(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Reads a manifest response body, capped at [`MAX_MANIFEST_BYTES`]: a `Content-Length` over the
+/// bound is refused before a single body byte is read, and a body that grows past the cap
+/// mid-stream aborts instead of being buffered whole.
+async fn read_manifest_body_capped(
+    resp: reqwest::Response,
+    manifest_url: &str,
+) -> DomainResult<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > MAX_MANIFEST_BYTES as u64
+    {
+        return Err(DomainError::Storage(format!(
+            "manifest at {manifest_url} announces {len} bytes, over this client's {MAX_MANIFEST_BYTES} byte cap for a manifest response; refusing to buffer a runaway response"
+        )));
+    }
+    let mut stream = std::pin::pin!(resp.bytes_stream());
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|e| DomainError::Storage(format!("failed reading manifest body: {e}")))?;
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_MANIFEST_BYTES {
+            return Err(DomainError::Storage(format!(
+                "manifest at {manifest_url} grew past this client's {MAX_MANIFEST_BYTES} byte cap; refusing to buffer a runaway response"
+            )));
+        }
+    }
+    Ok(body)
+}
+
 /// Returns `true` when an already-installed model file must be replaced by a fresh download:
 /// the file exists but its SHA-256 differs from `expected_sha256` (a truncated download, a
 /// half-copied cache folder, or bit-rot), or it cannot be read/hashed at all.
@@ -115,6 +144,11 @@ const ADOPTABLE_PART_QUIET: Duration = Duration::from_secs(30);
 /// covers the `.part` + final-file overlap window, temp scratch, and keeps the filesystem
 /// from filling to the last block mid-download (which fails writes opaquely).
 const DISK_SPACE_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest response body a remote OTA manifest may occupy. A catalog of model artifacts is a
+/// few kilobytes of JSON; anything near a megabyte is a misrouted or hostile peer, and
+/// `resp.bytes()` would happily buffer whatever it keeps streaming.
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 /// Widens a `statvfs` counter to `u64`; field widths differ per platform (`f_bavail` is
 /// `u32` on macOS, `u64` on Linux), so the conversion stays generic instead of casting.
@@ -485,6 +519,10 @@ impl ModelManager {
     }
 
     /// Polls a remote `/v1/models/manifest` endpoint, validates it, and persists a local cache copy.
+    ///
+    /// The response body is read through [`read_manifest_body_capped`], so a manifest endpoint
+    /// that streams gigabytes (misrouted, truncated-then-retried into a media file, or hostile)
+    /// fails with an actionable error instead of spending the client's memory.
     pub async fn fetch_remote_manifest(&self, manifest_url: &str) -> DomainResult<ModelManifest> {
         if !is_safe_download_url(manifest_url) {
             return Err(DomainError::Storage(format!(
@@ -507,10 +545,7 @@ impl ModelManager {
             )));
         }
 
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| DomainError::Storage(format!("failed reading manifest body: {e}")))?;
+        let bytes = read_manifest_body_capped(resp, manifest_url).await?;
         let manifest: ModelManifest = serde_json::from_slice(&bytes)
             .map_err(|e| DomainError::Storage(format!("invalid model manifest JSON: {e}")))?;
         Self::validate_manifest(&manifest)?;
@@ -1717,6 +1752,77 @@ mod tests {
         server2.await.unwrap();
 
         server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ota_manifest_fetch_refuses_oversized_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinycut_hub_manifest_cap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mgr = ModelManager::with_dir(&dir);
+
+        // 1. A Content-Length over the cap is refused before any body byte is read.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/v1/models/manifest");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_MANIFEST_BYTES as u64 + 1
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+            // The body is never written: the client must refuse on the announced length alone.
+        });
+        let err = mgr.fetch_remote_manifest(&url).await.unwrap_err();
+        assert!(
+            err.to_string().contains("byte cap"),
+            "expected an over-cap refusal, got: {err}"
+        );
+        server.await.unwrap();
+
+        // 2. A body that grows past the cap mid-stream (no Content-Length) aborts the read
+        // instead of buffering the whole runaway response.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let url2 = format!("http://{addr2}/v1/models/manifest");
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            // Chunked-free: no Content-Length, so the client must count bytes as they stream.
+            let header =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(header.as_bytes()).await;
+            let chunk = vec![b' '; 64 * 1024];
+            let mut written = 0usize;
+            while written <= MAX_MANIFEST_BYTES {
+                if sock.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                written += chunk.len();
+            }
+        });
+        let err = mgr.fetch_remote_manifest(&url2).await.unwrap_err();
+        assert!(
+            err.to_string().contains("byte cap"),
+            "expected a mid-stream cap refusal, got: {err}"
+        );
+        server2.await.unwrap();
+
+        // 3. Nothing was cached from either refusal.
+        assert!(mgr.load_cached_manifest().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

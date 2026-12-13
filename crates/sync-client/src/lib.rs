@@ -809,6 +809,52 @@ pub fn decode_server_error(status: u16, body: &[u8]) -> ServerRejection {
     }
 }
 
+/// Largest response body this client will buffer for the OTA model manifest
+/// (`GET /v1/models/manifest`). A catalog of model artifacts is a few kilobytes of JSON;
+/// anything near a megabyte is a misrouted or hostile peer, not a manifest.
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// Largest response body this client will buffer for a job status snapshot
+/// (`GET /v1/jobs/{id}`). The snapshot is a handful of scalar fields and one short message;
+/// 256 KiB is already orders of magnitude more than any real backend writes.
+pub const MAX_JOB_STATUS_BYTES: usize = 256 * 1024;
+
+/// Reads a **success** JSON response body, capped so a runaway or hostile backend can never
+/// spend the client's memory: `resp.bytes()` buffers whatever the peer keeps streaming, which
+/// is exactly the failure mode [`SseStreamLimits`] exists to prevent on the streaming path.
+///
+/// The cap is enforced twice: a `Content-Length` over the bound is refused before a single
+/// body byte is read, and a body that grows past the cap mid-stream aborts the read with an
+/// actionable error instead of being buffered. `fetch_job_result` passes the SSE path's own
+/// [`SseStreamLimits::max_frame_bytes`] so a stored payload too large to have arrived as an
+/// SSE frame is refused here identically, on the recovery path too.
+#[cfg(feature = "cloud-boost")]
+async fn read_json_body_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    what: &str,
+) -> DomainResult<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(DomainError::Inference(format!(
+            "{what} body announces {len} bytes, over this client's {max_bytes} byte cap for a {what} response; refusing to buffer a runaway response"
+        )));
+    }
+    let mut stream = std::pin::pin!(resp.bytes_stream());
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| DomainError::Inference(format!("failed reading {what} body: {e}")))?;
+        body.extend_from_slice(&chunk);
+        if body.len() > max_bytes {
+            return Err(DomainError::Inference(format!(
+                "{what} body grew past this client's {max_bytes} byte cap; refusing to buffer a runaway response"
+            )));
+        }
+    }
+    Ok(body)
+}
+
 /// Reads at most [`MAX_ERROR_BODY_BYTES`] of a failed response body.
 #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
 async fn read_error_body(resp: reqwest::Response) -> Vec<u8> {
@@ -1483,10 +1529,7 @@ impl CloudBoostBackend {
         if !resp.status().is_success() {
             return Err(rejection_error("manifest endpoint", &url, resp).await);
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| DomainError::Inference(format!("failed reading manifest body: {e}")))?;
+        let bytes = read_json_body_capped(resp, MAX_MANIFEST_BYTES, "manifest").await?;
         serde_json::from_slice(&bytes)
             .map_err(|e| DomainError::Inference(format!("invalid model manifest JSON: {e}")))
     }
@@ -1522,10 +1565,7 @@ impl CloudBoostBackend {
         if !resp.status().is_success() {
             return Err(rejection_error("job status endpoint", &url, resp).await);
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| DomainError::Inference(format!("failed reading job status body: {e}")))?;
+        let bytes = read_json_body_capped(resp, MAX_JOB_STATUS_BYTES, "job status").await?;
         serde_json::from_slice(&bytes)
             .map_err(|e| DomainError::Inference(format!("invalid job status JSON: {e}")))
     }
@@ -1577,10 +1617,12 @@ impl CloudBoostBackend {
         if !resp.status().is_success() {
             return Err(rejection_error("job result endpoint", &url, resp).await);
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| DomainError::Inference(format!("failed reading job result body: {e}")))?;
+        // The stored payload is the very same JSON the SSE result frame carries, and the stream
+        // path caps that frame at `max_frame_bytes` — a payload too large to have arrived over
+        // the stream was never deliverable, so the recovery read enforces the same bound here
+        // instead of letting a runaway server grow the client's heap on the recovery path.
+        let bytes =
+            read_json_body_capped(resp, self.sse_limits.max_frame_bytes, "job result").await?;
         let envelope: CloudBoostJobResult = serde_json::from_slice(&bytes)
             .map_err(|e| DomainError::Inference(format!("invalid job result JSON: {e}")))?;
 
@@ -2667,6 +2709,91 @@ mod tests {
         );
 
         server.await.unwrap();
+    }
+
+    /// Every non-streaming JSON read (`/v1/models/manifest`, `/v1/jobs/{id}`, `/v1/jobs/{id}/result`)
+    /// is capped, so a runaway or hostile backend fails with an actionable error instead of
+    /// growing the client's heap: an over-cap `Content-Length` is refused before the body is
+    /// read, and a body that grows past the cap mid-stream aborts the read.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn json_reads_refuse_runaway_bodies() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let job_id = Uuid::new_v4();
+
+        // 1. A job status snapshot announcing an over-cap Content-Length is refused before any
+        //    body byte is read.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let job_server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_JOB_STATUS_BYTES as u64 + 1
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let backend = CloudBoostBackend::new(format!("http://{addr}"), None);
+        let err = backend.fetch_job_status(job_id).await.unwrap_err();
+        assert!(
+            err.to_string().contains("byte cap"),
+            "expected an over-cap status refusal, got: {err}"
+        );
+        job_server.await.unwrap();
+
+        // 2. A stored job result that grows past the SSE frame cap mid-stream (no
+        //    Content-Length) aborts the recovery read instead of buffering the whole body.
+        let limits = SseStreamLimits {
+            max_frame_bytes: 4096,
+            ..SseStreamLimits::default()
+        };
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let result_server = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let header =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(header.as_bytes()).await;
+            let chunk = vec![b' '; 1024];
+            let mut written = 0usize;
+            while written <= 64 * 1024 {
+                if sock.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                written += chunk.len();
+            }
+        });
+        let backend2 = CloudBoostBackend::new(format!("http://{addr2}"), None).with_sse_limits(limits);
+        let err = backend2.fetch_job_result::<Transcript>(job_id).await.unwrap_err();
+        assert!(
+            err.to_string().contains("byte cap"),
+            "expected a mid-stream result refusal, got: {err}"
+        );
+        result_server.await.unwrap();
+
+        // 3. The OTA manifest read carries the same bound.
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let manifest_server = tokio::spawn(async move {
+            let (mut sock, _) = listener3.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_MANIFEST_BYTES as u64 + 1
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let backend3 = CloudBoostBackend::new(format!("http://{addr3}"), None);
+        let err = backend3.fetch_model_manifest().await.unwrap_err();
+        assert!(
+            err.to_string().contains("byte cap"),
+            "expected an over-cap manifest refusal, got: {err}"
+        );
+        manifest_server.await.unwrap();
     }
 
     /// Serves one canned HTTP response for `GET /v1/jobs/{job_id}/result`, substituting every

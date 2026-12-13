@@ -296,7 +296,13 @@ shortly [service_unavailable, HTTP 503]"* rather than an opaque *"returned HTTP 
 that is not the envelope at all — a load balancer's HTML `502`, an object store's XML `AccessDenied`
 on a presigned `PUT` — degrades to the synthesized code `http_<status>`, still retryable when the
 status is a 5xx. Failed response bodies are read only up to `MAX_ERROR_BODY_BYTES`, so a peer
-cannot spend the client's memory with a hostile error page.
+cannot spend the client's memory with a hostile error page. **Successful JSON reads are bounded
+the same way:** the OTA manifest (`MAX_MANIFEST_BYTES`, 1 MiB), the job-status snapshot
+(`MAX_JOB_STATUS_BYTES`, 256 KiB), and the stored job result (the stream's own
+`SseStreamLimits::max_frame_bytes` — a payload too large to have arrived as an SSE frame was
+never deliverable) each refuse a runaway body with an actionable error: a `Content-Length` over
+the cap is refused before the body is read, and a body that grows past the cap mid-stream aborts
+the read instead of being buffered whole.
 
 Bodyless requests (`DELETE /v1/telemetry/me`) name the caller with the
 `ANONYMOUS_CLIENT_ID_HEADER` (`x-tinycut-anonymous-client-id`) constant, which is likewise part of
