@@ -33,14 +33,17 @@ struct ShaderParams {
     _pad2: u32,
 }
 
-/// Resolution-adaptive Gaussian blur radius: scales from 4px (small/test frames) up to 24px (4K).
-pub fn adaptive_gaussian_radius(width: u32) -> u32 {
-    (width / 128).clamp(4, 24)
+/// Resolution-adaptive Gaussian blur radius: scales from 4px (small/test frames) up to 24px (4K)
+/// by the frame's **longest side**, so a 1080x1920 portrait clip redacts as strongly as a
+/// 1920x1080 landscape one instead of getting a weaker width-only radius.
+pub fn adaptive_gaussian_radius(width: u32, height: u32) -> u32 {
+    (width.max(height) / 128).clamp(4, 24)
 }
 
-/// Resolution-adaptive mosaic block size: scales from 8px (<=960px) up to 32px (4K).
-pub fn adaptive_pixelate_block(width: u32) -> u32 {
-    (width / 120).clamp(8, 32)
+/// Resolution-adaptive mosaic block size: scales from 8px (<=960px) up to 32px (4K)
+/// by the frame's **longest side** (portrait parity with the Gaussian radius).
+pub fn adaptive_pixelate_block(width: u32, height: u32) -> u32 {
+    (width.max(height) / 120).clamp(8, 32)
 }
 
 #[repr(C)]
@@ -330,8 +333,8 @@ impl GpuCompositor for WgpuCompositor {
             )));
         }
         let (style_id, radius) = match task.style {
-            BlurStyle::Gaussian => (0, adaptive_gaussian_radius(width)),
-            BlurStyle::Pixelate => (1, adaptive_pixelate_block(width)),
+            BlurStyle::Gaussian => (0, adaptive_gaussian_radius(width, height)),
+            BlurStyle::Pixelate => (1, adaptive_pixelate_block(width, height)),
             BlurStyle::SolidMask => (2, 0),
         };
         let params = ShaderParams {
@@ -510,7 +513,7 @@ impl GpuCompositor for CpuCompositor {
                 }
             }
             BlurStyle::Pixelate => {
-                let block = adaptive_pixelate_block(width);
+                let block = adaptive_pixelate_block(width, height);
                 for y in uy1..uy2 {
                     for x in ux1..ux2 {
                         if !is_inside(x, y) {
@@ -526,7 +529,7 @@ impl GpuCompositor for CpuCompositor {
                 }
             }
             BlurStyle::Gaussian => {
-                let radius_u = adaptive_gaussian_radius(width);
+                let radius_u = adaptive_gaussian_radius(width, height);
                 let radius = radius_u as i32;
                 let sigma = (radius as f32 * 0.45).max(1.5);
                 let inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
@@ -756,14 +759,75 @@ mod tests {
 
     #[test]
     fn adaptive_kernels_scale_for_4k_and_gpu_matches_cpu() {
-        assert_eq!(adaptive_gaussian_radius(320), 4);
-        assert_eq!(adaptive_gaussian_radius(1920), 15);
-        assert_eq!(adaptive_gaussian_radius(3840), 24);
+        assert_eq!(adaptive_gaussian_radius(320, 240), 4);
+        assert_eq!(adaptive_gaussian_radius(1920, 1080), 15);
+        assert_eq!(adaptive_gaussian_radius(3840, 2160), 24);
 
-        assert_eq!(adaptive_pixelate_block(640), 8);
-        assert_eq!(adaptive_pixelate_block(1920), 16);
-        assert_eq!(adaptive_pixelate_block(3840), 32);
+        assert_eq!(adaptive_pixelate_block(640, 360), 8);
+        assert_eq!(adaptive_pixelate_block(1920, 1080), 16);
+        assert_eq!(adaptive_pixelate_block(3840, 2160), 32);
+    }
 
+    #[test]
+    fn adaptive_kernels_use_the_longest_side_so_portrait_matches_landscape() {
+        // A 9:16 portrait clip redacts as strongly as the same-class landscape frame:
+        // 1080x1920 gets the 1920-class kernels, not the weaker 1080-wide ones.
+        assert_eq!(adaptive_gaussian_radius(1080, 1920), 15);
+        assert_eq!(adaptive_pixelate_block(1080, 1920), 16);
+        // ... and the tiny-end clamps still hold for small portrait test frames.
+        assert_eq!(adaptive_gaussian_radius(240, 320), 4);
+        assert_eq!(adaptive_pixelate_block(240, 320), 8);
+    }
+
+    #[test]
+    fn portrait_frames_render_consistently_between_cpu_and_best() {
+        let w = 36_u32;
+        let h = 64_u32; // portrait frame
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) as usize) * 4;
+                frame[off] = ((x * 11 + y * 3) % 256) as u8;
+                frame[off + 1] = ((x * 5 + y * 13) % 256) as u8;
+                frame[off + 2] = ((x * 17 + y * 7) % 256) as u8;
+                frame[off + 3] = 255;
+            }
+        }
+
+        let best = create_best_compositor();
+        for style in [
+            BlurStyle::Gaussian,
+            BlurStyle::Pixelate,
+            BlurStyle::SolidMask,
+        ] {
+            let task = CompositorFrameTask {
+                frame_index: 0,
+                style,
+                boxes: vec![NormalizedBox {
+                    x: 0.25,
+                    y: 0.35,
+                    w: 0.5,
+                    h: 0.3,
+                }],
+            };
+            let cpu_out = CpuCompositor
+                .render_frame_rgba8(w, h, &frame, &task)
+                .unwrap();
+            let best_out = best.render_frame_rgba8(w, h, &frame, &task).unwrap();
+            // Outside pixels stay bit-for-bit identical; inside is redacted the same way.
+            assert_eq!(&best_out[0..4], &frame[0..4]);
+            assert_eq!(&cpu_out[0..4], &frame[0..4]);
+            for (c, g) in cpu_out.iter().zip(best_out.iter()) {
+                assert!(
+                    c.abs_diff(*g) <= 2,
+                    "style {style:?} diverged on a portrait frame: cpu={c}, best={g}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn landscape_frame_renders_consistently_between_cpu_and_best() {
         let w = 32_u32;
         let h = 24_u32;
         let mut frame = vec![0u8; (w * h * 4) as usize];
