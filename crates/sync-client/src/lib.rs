@@ -13,8 +13,8 @@ use tinycut_core_domain::ApiErrorEnvelope;
 use tinycut_core_domain::{
     CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind,
     CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent,
-    MediaRef, ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript, Uuid,
-    cloud_boost_result_path,
+    MAX_GLOSSARY_TERM_CHARS, MAX_GLOSSARY_TERMS, MAX_MEDIA_DURATION_MS, MAX_PROXY_BYTES, MediaRef,
+    ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript, Uuid, cloud_boost_result_path,
 };
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
@@ -1323,6 +1323,60 @@ pub const DEFAULT_CREATE_JOB_ATTEMPTS: usize = 3;
 #[cfg(feature = "cloud-boost")]
 pub const DEFAULT_CREATE_JOB_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
+/// Refuses a Cloud Boost job whose media runs past the published [`MAX_MEDIA_DURATION_MS`] bound.
+///
+/// Checked *before* the smart proxy is encoded: a proxy build is minutes of ffmpeg work, and the
+/// refusal of an over-long job is certain — the `/v1` contract publishes the bound precisely so
+/// the client can say "trim the clip" instead of spending the encode to learn it from a
+/// `validation_failed` the server was always going to send.
+#[cfg(feature = "cloud-boost")]
+fn check_media_duration_bound(media_duration_ms: u64) -> DomainResult<()> {
+    if media_duration_ms > MAX_MEDIA_DURATION_MS {
+        return Err(DomainError::Inference(format!(
+            "media duration {media_duration_ms}ms exceeds the Cloud Boost bound of {MAX_MEDIA_DURATION_MS}ms ({}h); trim the clip or process it locally",
+            MAX_MEDIA_DURATION_MS / 3_600_000
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a glossary that breaks the published term bounds
+/// ([`MAX_GLOSSARY_TERMS`] / [`MAX_GLOSSARY_TERM_CHARS`]) before any handshake call: the
+/// server refuses the whole request, so pruning the glossary for this job is the user's only
+/// move and they deserve to hear it before the upload, not after.
+#[cfg(feature = "cloud-boost")]
+fn check_glossary_bound(glossary_terms: &[String]) -> DomainResult<()> {
+    if glossary_terms.len() > MAX_GLOSSARY_TERMS {
+        return Err(DomainError::Inference(format!(
+            "glossary holds {} terms, which exceeds the Cloud Boost bound of {MAX_GLOSSARY_TERMS}; prune the glossary for this job",
+            glossary_terms.len()
+        )));
+    }
+    if let Some(index) = glossary_terms
+        .iter()
+        .position(|term| term.chars().count() > MAX_GLOSSARY_TERM_CHARS)
+    {
+        return Err(DomainError::Inference(format!(
+            "glossary term #{index} exceeds the {MAX_GLOSSARY_TERM_CHARS}-character Cloud Boost bound"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a smart proxy over the published [`MAX_PROXY_BYTES`] bound before the create
+/// handshake: the server would refuse the reservation anyway, and a proxy that large means the
+/// offload settings (or the source) are wrong in a way the user should hear about directly.
+#[cfg(feature = "cloud-boost")]
+fn check_proxy_size_bound(proxy_size_bytes: u64) -> DomainResult<()> {
+    if proxy_size_bytes > MAX_PROXY_BYTES {
+        return Err(DomainError::Inference(format!(
+            "smart proxy is {proxy_size_bytes} bytes, which exceeds the Cloud Boost bound of {MAX_PROXY_BYTES} bytes ({} MiB)",
+            MAX_PROXY_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 /// Outcome of one `/v1/jobs/{id}/stream` connection attempt.
 ///
 /// A [`Transient`](SseAttempt::Transient) failure means the *connection* broke, not the job:
@@ -1505,15 +1559,11 @@ impl CloudBoostBackend {
     where
         T: serde::de::DeserializeOwned,
     {
-        let url = self
-            .endpoint
-            .endpoint(&cloud_boost_result_path(job_id));
+        let url = self.endpoint.endpoint(&cloud_boost_result_path(job_id));
         let resp = with_optional_auth(self.client.get(&url), self.endpoint.auth_token.as_deref())
             .send()
             .await
-            .map_err(|e| {
-                DomainError::Inference(format!("job result request {url} failed: {e}"))
-            })?;
+            .map_err(|e| DomainError::Inference(format!("job result request {url} failed: {e}")))?;
 
         // The same protocol gate as the status snapshot, for the same reason: this call is made
         // precisely when a client is recovering work it did not (or no longer is) streaming, and a
@@ -1531,9 +1581,8 @@ impl CloudBoostBackend {
             .bytes()
             .await
             .map_err(|e| DomainError::Inference(format!("failed reading job result body: {e}")))?;
-        let envelope: CloudBoostJobResult = serde_json::from_slice(&bytes).map_err(|e| {
-            DomainError::Inference(format!("invalid job result JSON: {e}"))
-        })?;
+        let envelope: CloudBoostJobResult = serde_json::from_slice(&bytes)
+            .map_err(|e| DomainError::Inference(format!("invalid job result JSON: {e}")))?;
 
         // A stale or cross-wired backend response must not decode into a plausible-but-wrong payload.
         if envelope.job_id != job_id {
@@ -1550,9 +1599,7 @@ impl CloudBoostBackend {
                 envelope.task.result_payload_hint()
             )));
         }
-        envelope
-            .payload::<T>()
-            .map_err(DomainError::Inference)
+        envelope.payload::<T>().map_err(DomainError::Inference)
     }
 
     /// Probes `GET /v1/version` to learn which `/v1` protocol version the configured backend
@@ -1630,6 +1677,11 @@ impl CloudBoostBackend {
     where
         F: FnMut(JobProgressEvent),
     {
+        // Published-bound gate *before* the proxy encode: an over-long job or an over-bound
+        // glossary is refused by the server with certainty, so the minutes-long ffmpeg build is
+        // never spent to discover it.
+        check_media_duration_bound(media.duration_ms)?;
+        check_glossary_bound(glossary)?;
         let proxy_bytes =
             FfmpegMediaExtractor::default().build_opus_proxy(media, &AudioProxySpec::default())?;
         let req = CreateCloudBoostJobRequest {
@@ -1686,6 +1738,8 @@ impl CloudBoostBackend {
     where
         F: FnMut(JobProgressEvent),
     {
+        // The same pre-encode gate as transcription (the vision request carries no glossary).
+        check_media_duration_bound(media.duration_ms)?;
         let proxy_bytes = FfmpegMediaExtractor::default()
             .build_vision_proxy(media, &VideoProxySpec::default())?;
         let req = CreateCloudBoostJobRequest {
@@ -1715,6 +1769,14 @@ impl CloudBoostBackend {
         T: serde::de::DeserializeOwned,
         F: FnMut(JobProgressEvent),
     {
+        // The published-bound gate at the one choke point every flow passes through: a request
+        // over any contract bound is refused before a byte goes on the wire, so the server's
+        // `validation_failed` stays a backstop for misbehaving peers rather than the first
+        // answer a user ever sees.
+        check_media_duration_bound(req.media_duration_ms)?;
+        check_glossary_bound(&req.glossary_terms)?;
+        check_proxy_size_bound(req.proxy_size_bytes)?;
+
         let create_url = self.endpoint.endpoint("/v1/jobs/cloud-boost");
         let req_body = serde_json::to_vec(req).map_err(|e| {
             DomainError::Inference(format!("failed serializing CloudBoost job request: {e}"))
@@ -2708,7 +2770,10 @@ mod tests {
         let (backend, server, job_id) =
             serve_job_result("409 Conflict", "application/json", body, "").await;
 
-        let err = backend.fetch_job_result::<Transcript>(job_id).await.unwrap_err();
+        let err = backend
+            .fetch_job_result::<Transcript>(job_id)
+            .await
+            .unwrap_err();
         let message = err.to_string();
         assert!(
             message.contains("conflict") && message.contains("has not succeeded yet"),
@@ -2732,7 +2797,10 @@ mod tests {
         )
         .await;
 
-        let err = backend.fetch_job_result::<Transcript>(job_id).await.unwrap_err();
+        let err = backend
+            .fetch_job_result::<Transcript>(job_id)
+            .await
+            .unwrap_err();
         let message = err.to_string();
         assert!(
             message.contains("v2") && message.contains(PROTOCOL_VERSION),
@@ -2748,15 +2816,18 @@ mod tests {
     #[cfg(feature = "cloud-boost")]
     #[tokio::test]
     async fn fetch_job_result_refuses_a_payload_that_does_not_match_its_task() {
-        let track_list = r#"[{"track_id":1,"kind":"face","enabled":true,"whitelisted":false,"keyframes":[]}]"#;
-        let body = format!(
-            r#"{{"job_id":"__JOB_ID__","task":"detect_privacy","result":{track_list}}}"#
-        );
+        let track_list =
+            r#"[{"track_id":1,"kind":"face","enabled":true,"whitelisted":false,"keyframes":[]}]"#;
+        let body =
+            format!(r#"{{"job_id":"__JOB_ID__","task":"detect_privacy","result":{track_list}}}"#);
 
         // Asking for a Transcript out of a detect_privacy job must fail, and name the task.
         let (backend, server, job_id) =
             serve_job_result("200 OK", "application/json", &body, "").await;
-        let err = backend.fetch_job_result::<Transcript>(job_id).await.unwrap_err();
+        let err = backend
+            .fetch_job_result::<Transcript>(job_id)
+            .await
+            .unwrap_err();
         let message = err.to_string();
         assert!(
             message.contains("detect_privacy"),
@@ -2783,7 +2854,10 @@ mod tests {
         let (backend, server, job_id) =
             serve_job_result("200 OK", "application/json", body, "").await;
 
-        let err = backend.fetch_job_result::<Transcript>(job_id).await.unwrap_err();
+        let err = backend
+            .fetch_job_result::<Transcript>(job_id)
+            .await
+            .unwrap_err();
         let message = err.to_string();
         assert!(
             message.contains("00000000-0000-0000-0000-000000000000"),
@@ -3609,6 +3683,117 @@ mod tests {
         }
     }
 
+    /// The published Cloud Boost bounds are enforced client-side *before* any expensive or
+    /// irreversible work: an over-bound request never reaches the network, so the user hears the
+    /// contract's number instead of waiting out a proxy build and a round trip only to be
+    /// refused with the server's `validation_failed`.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn published_bound_violations_are_refused_before_any_http_call() {
+        // Port 1 listens to nothing: if the gate ever let an over-bound request through, the
+        // error would be a connection refusal, not the bound refusal asserted below.
+        let backend = CloudBoostBackend::new("http://127.0.0.1:1", None);
+
+        let oversized_proxy = CreateCloudBoostJobRequest {
+            proxy_size_bytes: MAX_PROXY_BYTES + 1,
+            ..sample_create_job_request()
+        };
+        let err = backend
+            .run_job_with_progress::<Transcript, _>(&oversized_proxy, vec![0u8; 8], |_| {})
+            .await
+            .expect_err("an over-bound proxy must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("exceeds the Cloud Boost bound"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains(&(MAX_PROXY_BYTES + 1).to_string()),
+            "the refusal must name the offending size: {message}"
+        );
+
+        let over_long_media = CreateCloudBoostJobRequest {
+            media_duration_ms: MAX_MEDIA_DURATION_MS + 1,
+            ..sample_create_job_request()
+        };
+        let err = backend
+            .run_job_with_progress::<Transcript, _>(&over_long_media, vec![0u8; 8], |_| {})
+            .await
+            .expect_err("over-long media must be refused");
+        assert!(
+            err.to_string()
+                .contains(&(MAX_MEDIA_DURATION_MS + 1).to_string()),
+            "the refusal must name the offending duration: {err}"
+        );
+
+        let too_many_terms = CreateCloudBoostJobRequest {
+            glossary_terms: vec!["term".to_string(); MAX_GLOSSARY_TERMS + 1],
+            ..sample_create_job_request()
+        };
+        let err = backend
+            .run_job_with_progress::<Transcript, _>(&too_many_terms, vec![0u8; 8], |_| {})
+            .await
+            .expect_err("an over-bound glossary must be refused");
+        assert!(
+            err.to_string()
+                .contains(&(MAX_GLOSSARY_TERMS + 1).to_string()),
+            "the refusal must name the term count: {err}"
+        );
+
+        let over_long_term = CreateCloudBoostJobRequest {
+            glossary_terms: vec!["x".repeat(MAX_GLOSSARY_TERM_CHARS + 1)],
+            ..sample_create_job_request()
+        };
+        let err = backend
+            .run_job_with_progress::<Transcript, _>(&over_long_term, vec![0u8; 8], |_| {})
+            .await
+            .expect_err("an over-bound glossary term must be refused");
+        assert!(
+            err.to_string().contains("glossary term #0"),
+            "the refusal must name the offending term: {err}"
+        );
+    }
+
+    /// The duration and glossary gates fire *before* the smart proxy is encoded: the bogus media
+    /// path would fail inside ffmpeg first if the ordering ever regressed, so the bound error
+    /// proves the check ran first.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn over_long_media_is_refused_before_the_proxy_build() {
+        let backend = CloudBoostBackend::new("http://127.0.0.1:1", None);
+        let media = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/nonexistent/tinycut-bound-check.mp4".into(),
+            duration_ms: MAX_MEDIA_DURATION_MS + 1,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+        let err = backend
+            .transcribe_with_progress(&media, &[], |_| {})
+            .await
+            .expect_err("over-long media must be refused before any ffmpeg work");
+        assert!(
+            err.to_string().contains("exceeds the Cloud Boost bound"),
+            "unexpected error: {err}"
+        );
+
+        let short_media = MediaRef {
+            duration_ms: 10_000,
+            ..media
+        };
+        let many_terms = vec!["term".to_string(); MAX_GLOSSARY_TERMS + 1];
+        let err = backend
+            .transcribe_with_progress(&short_media, &many_terms, |_| {})
+            .await
+            .expect_err("an over-bound glossary must be refused before any ffmpeg work");
+        assert!(
+            err.to_string()
+                .contains("which exceeds the Cloud Boost bound"),
+            "unexpected error: {err}"
+        );
+    }
+
     /// A *retryable* rejection on either handshake call — `service_unavailable` on
     /// `POST /v1/jobs/cloud-boost`, a bare 5xx on the presigned `PUT` — is repeated within the
     /// bounded budget and the job still completes, instead of failing the whole export on one
@@ -4175,7 +4360,8 @@ mod tests {
             "event: result\ndata: {}\n\n",
             serde_json::to_string(&expected).unwrap()
         );
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 
         let server = tokio::spawn(async move {
             // Handshake, then a stream that closes with nothing.

@@ -268,6 +268,31 @@ impl CloudBoostTaskKind {
     }
 }
 
+// Published bounds of the `POST /v1/jobs/cloud-boost` handshake.
+//
+// Like `MAX_CORRECTIONS_PER_BATCH` and `MAX_HARD_NEGATIVE_CROP_PX`, these numbers are part of
+// the contract rather than one deployment's private: the open client sizes its smart-proxy
+// offloading against them — refusing a job the `/v1` service would only refuse later, after the
+// proxy was already encoded — and every compatible backend (the official control plane above
+// all, which enforces them by re-exporting these very constants) refuses the same way. A bound
+// that lived only inside one server could drift from the one every open client build assumes,
+// which is exactly the silent divergence these shared constants exist to prevent.
+
+/// Largest smart-proxy upload the handshake accepts, in bytes. 512 MiB covers hours of
+/// 48 kbps Opus audio or 720p video; a [`CreateCloudBoostJobRequest::proxy_size_bytes`] above
+/// it is refused with `validation_failed`.
+pub const MAX_PROXY_BYTES: u64 = 512 * 1024 * 1024;
+/// Longest media duration a Cloud Boost job may describe, in milliseconds (6 h). A
+/// [`CreateCloudBoostJobRequest::media_duration_ms`] above it is refused with
+/// `validation_failed`.
+pub const MAX_MEDIA_DURATION_MS: u64 = 6 * 60 * 60 * 1000;
+/// Most glossary terms one [`CreateCloudBoostJobRequest::glossary_terms`] may carry; above it
+/// the request is refused with `validation_failed`.
+pub const MAX_GLOSSARY_TERMS: usize = 64;
+/// Longest accepted characters in one [`CreateCloudBoostJobRequest::glossary_terms`] entry;
+/// above it the request is refused with `validation_failed`.
+pub const MAX_GLOSSARY_TERM_CHARS: usize = 64;
+
 /// Request payload for `POST /v1/jobs/cloud-boost`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -1373,14 +1398,16 @@ mod tests {
         // or dropped field fails here rather than shipping a body the server rejects.
         let rendered = serde_json::to_value(&request).unwrap();
         let expected: serde_json::Value = serde_json::from_str(GOLDEN_CREATE_REQUEST).unwrap();
-        assert_eq!(rendered, expected, "the wire shape drifted from {GOLDEN_CREATE_REQUEST}");
+        assert_eq!(
+            rendered, expected,
+            "the wire shape drifted from {GOLDEN_CREATE_REQUEST}"
+        );
 
         // And a serialize/parse cycle is stable, so an upgrade cannot quietly reshape the body.
         // (`CreateCloudBoostJobRequest` deliberately does not implement `PartialEq`, so the cycle is
         // pinned through the rendered JSON rather than the struct.)
         let rendered_str = serde_json::to_string(&request).unwrap();
-        let again: CreateCloudBoostJobRequest =
-            serde_json::from_str(&rendered_str).unwrap();
+        let again: CreateCloudBoostJobRequest = serde_json::from_str(&rendered_str).unwrap();
         assert_eq!(rendered_str, serde_json::to_string(&again).unwrap());
     }
 
@@ -1394,7 +1421,9 @@ mod tests {
         )
         .expect("a detect_privacy request decodes");
         assert_eq!(privacy.task, CloudBoostTaskKind::DetectPrivacy);
-        let shield = privacy.shield_config.expect("a privacy job carries its config");
+        let shield = privacy
+            .shield_config
+            .expect("a privacy job carries its config");
         assert!(shield.detect_plates && shield.detect_faces && shield.detect_qr);
         assert!(!shield.detect_screen_pii);
         assert_eq!(shield.temporal_padding_frames, 3);
@@ -1413,8 +1442,8 @@ mod tests {
     /// the client parses in `run_job_with_progress`: exactly these four keys, no more.
     #[test]
     fn golden_create_response_decodes_into_the_published_dto() {
-        let response: CreateCloudBoostJobResponse =
-            serde_json::from_str(GOLDEN_CREATE_RESPONSE).expect("golden create response must decode");
+        let response: CreateCloudBoostJobResponse = serde_json::from_str(GOLDEN_CREATE_RESPONSE)
+            .expect("golden create response must decode");
         assert_eq!(
             response.job_id.to_string(),
             "9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"
@@ -1427,16 +1456,26 @@ mod tests {
 
         let rendered = serde_json::to_value(&response).unwrap();
         let expected: serde_json::Value = serde_json::from_str(GOLDEN_CREATE_RESPONSE).unwrap();
-        assert_eq!(rendered, expected, "the wire shape drifted from {GOLDEN_CREATE_RESPONSE}");
+        assert_eq!(
+            rendered, expected,
+            "the wire shape drifted from {GOLDEN_CREATE_RESPONSE}"
+        );
 
         // Exactly the four published keys: a server-internal field must not leak into the handshake,
         // and a renamed one must not go unnoticed (the value comparison above already fails on that).
         let mut keys: Vec<&String> = rendered.as_object().expect("object").keys().collect();
         keys.sort();
-        let mut expected_keys =
-            vec!["job_id", "stream_path", "upload_expires_in_secs", "upload_url"];
+        let mut expected_keys = vec![
+            "job_id",
+            "stream_path",
+            "upload_expires_in_secs",
+            "upload_url",
+        ];
         expected_keys.sort();
-        assert_eq!(keys, expected_keys, "the handshake exposed an unexpected key set");
+        assert_eq!(
+            keys, expected_keys,
+            "the handshake exposed an unexpected key set"
+        );
     }
 
     /// One SSE `progress` frame's `data:` payload is the `JobProgressEvent` the client's SSE parser
@@ -1445,14 +1484,20 @@ mod tests {
     fn golden_progress_frame_decodes_into_the_published_dto() {
         let event: JobProgressEvent =
             serde_json::from_str(GOLDEN_PROGRESS_FRAME).expect("golden progress frame must decode");
-        assert_eq!(event.job_id.to_string(), "9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e");
+        assert_eq!(
+            event.job_id.to_string(),
+            "9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"
+        );
         assert_eq!(event.stage, "transcribing");
         assert_eq!(event.percent, 60);
         assert_eq!(event.message, "whisper-base");
 
         let rendered = serde_json::to_value(&event).unwrap();
         let expected: serde_json::Value = serde_json::from_str(GOLDEN_PROGRESS_FRAME).unwrap();
-        assert_eq!(rendered, expected, "the wire shape drifted from {GOLDEN_PROGRESS_FRAME}");
+        assert_eq!(
+            rendered, expected,
+            "the wire shape drifted from {GOLDEN_PROGRESS_FRAME}"
+        );
     }
 
     /// The result-retrieval endpoint, transcribed as golden fixtures shared with `tinycut-cloud`.
@@ -1475,8 +1520,8 @@ mod tests {
     /// unchanged, so a renamed key fails here rather than in a deployed client.
     #[test]
     fn golden_job_results_decode_into_the_published_dto() {
-        let transcript: CloudBoostJobResult =
-            serde_json::from_str(GOLDEN_RESULT_TRANSCRIPT).expect("golden transcript result must decode");
+        let transcript: CloudBoostJobResult = serde_json::from_str(GOLDEN_RESULT_TRANSCRIPT)
+            .expect("golden transcript result must decode");
         assert_eq!(transcript.job_id.to_string(), GOLDEN_JOB_ID);
         assert_eq!(transcript.task, CloudBoostTaskKind::Transcribe);
         assert!(
@@ -1492,8 +1537,8 @@ mod tests {
         assert_eq!(decoded.segments[0].text, "Xin chào");
         assert_eq!(decoded.segments[0].words.len(), 2);
 
-        let redactions: CloudBoostJobResult =
-            serde_json::from_str(GOLDEN_RESULT_REDACTIONS).expect("golden redaction result must decode");
+        let redactions: CloudBoostJobResult = serde_json::from_str(GOLDEN_RESULT_REDACTIONS)
+            .expect("golden redaction result must decode");
         assert_eq!(redactions.task, CloudBoostTaskKind::DetectPrivacy);
         assert!(
             redactions.matches_task_payload(),
@@ -1528,7 +1573,10 @@ mod tests {
         keys.sort();
         let mut expected_keys = vec!["job_id", "result", "task"];
         expected_keys.sort();
-        assert_eq!(keys, expected_keys, "the result exposed an unexpected key set");
+        assert_eq!(
+            keys, expected_keys,
+            "the result exposed an unexpected key set"
+        );
     }
 
     /// A backend that answers with a payload the task does not publish is caught by the check rather
@@ -1536,7 +1584,8 @@ mod tests {
     /// names both the job and the task instead of a bare serde message.
     #[test]
     fn a_result_whose_payload_does_not_match_its_task_is_detectable() {
-        let mismatched: CloudBoostJobResult = serde_json::from_str(GOLDEN_RESULT_REDACTIONS).unwrap();
+        let mismatched: CloudBoostJobResult =
+            serde_json::from_str(GOLDEN_RESULT_REDACTIONS).unwrap();
         // Right envelope, wrong task: the payload is a track list, not the Transcript `transcribe`
         // publishes.
         let relabelled = CloudBoostJobResult::new(
@@ -1558,8 +1607,7 @@ mod tests {
 
         // An empty segment list is still a valid `fix_subtitles` transcript, so a job that polished
         // nothing must not read as a shape mismatch.
-        let empty: CloudBoostJobResult =
-            serde_json::from_str(GOLDEN_RESULT_FIX_SUBTITLES).unwrap();
+        let empty: CloudBoostJobResult = serde_json::from_str(GOLDEN_RESULT_FIX_SUBTITLES).unwrap();
         assert!(empty.matches_task_payload());
         assert!(empty.payload::<Transcript>().is_ok());
     }
@@ -1580,9 +1628,7 @@ mod tests {
                 "{spelling} must round-trip through parse"
             );
             assert!(
-                spelling
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c == '_'),
+                spelling.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
                 "unstable task spelling: {spelling:?}"
             );
             // The wire spelling and serde's spelling must not drift apart.
@@ -1599,6 +1645,19 @@ mod tests {
             "/v1/jobs/9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e/result",
             "the result path is part of the published /v1 contract"
         );
+    }
+
+    /// The published Cloud Boost handshake bounds, pinned to the numbers every deployment
+    /// enforces today. `tinycut-cloud`'s control plane re-exports these constants instead of
+    /// restating literals, and its `test_contract_parity.py` fails if either side grows a private
+    /// copy — so editing a value here is a contract change that must be mirrored server-side,
+    /// not a silent drift.
+    #[test]
+    fn the_published_cloud_boost_bounds_pin_the_enforced_numbers() {
+        assert_eq!(MAX_PROXY_BYTES, 512 * 1024 * 1024);
+        assert_eq!(MAX_MEDIA_DURATION_MS, 6 * 60 * 60 * 1000);
+        assert_eq!(MAX_GLOSSARY_TERMS, 64);
+        assert_eq!(MAX_GLOSSARY_TERM_CHARS, 64);
     }
 
     /// A catalog as a backend serves it before any promotion, transcribed as a golden fixture:

@@ -15,11 +15,12 @@ pub use protocol::{
     ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID, ERROR_CODE_NOT_FOUND, ERROR_CODE_PAYLOAD_TOO_LARGE,
     ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_UNAUTHORIZED, ERROR_CODE_UNSUPPORTED_MEDIA_TYPE,
     ERROR_CODE_VALIDATION_FAILED, JobProgressEvent, LabelCorrectionTelemetryBatch,
-    MAX_CORRECTIONS_PER_BATCH, MAX_HARD_NEGATIVE_CROP_PX, ModelManifestResponse, ModelReleaseTask,
-    ModelReleaseTier, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ServerVersionInfo,
-    TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse, TelemetryIngestReceipt,
-    TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
-    cloud_boost_result_path, merge_model_releases,
+    MAX_CORRECTIONS_PER_BATCH, MAX_GLOSSARY_TERM_CHARS, MAX_GLOSSARY_TERMS,
+    MAX_HARD_NEGATIVE_CROP_PX, MAX_MEDIA_DURATION_MS, MAX_PROXY_BYTES, ModelManifestResponse,
+    ModelReleaseTask, ModelReleaseTier, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
+    ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse,
+    TelemetryIngestReceipt, TextDiffTelemetryBatch, VisionHardNegativeRequest,
+    VisionHardNegativeUploadResponse, cloud_boost_result_path, merge_model_releases,
 };
 
 #[derive(Debug, Error)]

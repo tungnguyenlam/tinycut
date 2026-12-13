@@ -167,6 +167,13 @@ bare status. These details are worth pinning because they surprise:
   not retryable. An offline queue that outgrew the bound must therefore be drained in wire-sized
   steps: `split_text_diff_batch` / `split_label_correction_batch` cut one batch into that many
   requests, preserving correction order and the caller's identity and model metadata.
+- **The Cloud Boost handshake publishes its bounds.** `MAX_PROXY_BYTES` (512 MiB),
+  `MAX_MEDIA_DURATION_MS` (6 h), `MAX_GLOSSARY_TERMS` (64) and `MAX_GLOSSARY_TERM_CHARS` (64)
+  are contract constants rather than one deployment's private. The client refuses a job over any
+  of them *before* encoding the smart proxy — a proxy build is minutes of work, and the server's
+  `validation_failed` is certain — and the official control plane enforces exactly these numbers
+  by re-exporting them, with `tinycut-cloud`'s parity tests failing if either side restates a
+  private literal instead.
 - **A queue flush isolates groups.** The Studio flushes queued rows as one batch per
   (locale, content-domain) group, and each group is attempted independently: a group the server
   rejects keeps its rows queued and is named in `TelemetryStatus::last_flush_failures` (surfaced
