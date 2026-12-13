@@ -1292,7 +1292,10 @@ pub struct SseStreamLimits {
     /// Total number of SSE connections one job may use. A transient drop (silence, transport
     /// error, or a close that carried no result) is recoverable: the client checks
     /// `GET /v1/jobs/{id}` and reconnects within this budget instead of failing the whole job.
-    /// Protocol violations (a runaway frame, a rejected stream request) stay fatal regardless.
+    /// When that snapshot already reads `succeeded`, the payload is stored server-side, so the
+    /// client recovers it directly from `GET /v1/jobs/{id}/result` rather than spending a
+    /// reconnect on a frame that may never replay. Protocol violations (a runaway frame, a
+    /// rejected stream request) stay fatal regardless.
     pub max_stream_attempts: usize,
     /// Pause before each reconnect so a flapping server is not hammered in a tight loop.
     pub stream_retry_backoff: Duration,
@@ -1845,8 +1848,9 @@ impl CloudBoostBackend {
         // A transient drop — a silent worker behind a load balancer, a reset connection, a close
         // that never carried the result — does not kill the job: the server keeps it alive, so the
         // client checks the recoverable `GET /v1/jobs/{id}` snapshot and reconnects within the
-        // `max_stream_attempts` budget. Protocol violations (runaway frames, a rejected stream
-        // request) fail immediately.
+        // `max_stream_attempts` budget. When that snapshot already reads `succeeded`, the client
+        // skips the reconnect and recovers the stored payload from `GET /v1/jobs/{id}/result`.
+        // Protocol violations (runaway frames, a rejected stream request) fail immediately.
         let limits = self.sse_limits;
         let attempts = limits.max_stream_attempts.max(1);
         let mut last_transient: Option<DomainError> = None;
@@ -1867,6 +1871,38 @@ impl CloudBoostBackend {
                             status.error.unwrap_or_else(|| status.message.clone()),
                             attempt - 1
                         )));
+                    }
+                    // The stream dropped right after the worker finished: the payload is
+                    // already stored server-side, so one non-streaming read of
+                    // `GET /v1/jobs/{id}/result` recovers it — instead of gambling the rest of
+                    // the budget on a reconnect that may not replay the frame, or replay one
+                    // larger than this client's own frame cap.
+                    Ok(status) if status.status == CloudBoostJobState::Succeeded => {
+                        match self.fetch_job_result::<T>(job.job_id).await {
+                            Ok(recovered) => {
+                                on_progress(JobProgressEvent {
+                                    job_id: job.job_id,
+                                    stage: status.stage.clone(),
+                                    percent: 100,
+                                    message: format!(
+                                        "stream dropped after the job finished; recovered the stored result directly (attempt {attempt} of {attempts})",
+                                    ),
+                                });
+                                return Ok(recovered);
+                            }
+                            // A backend without the result endpoint — or a payload of some
+                            // other shape — still gets the ordinary reconnect gamble.
+                            Err(recover_err) => {
+                                on_progress(JobProgressEvent {
+                                    job_id: job.job_id,
+                                    stage: status.stage.clone(),
+                                    percent: status.percent,
+                                    message: format!(
+                                        "stream interrupted and the job's stored result could not be read ({recover_err}); reconnecting, attempt {attempt} of {attempts}",
+                                    ),
+                                });
+                            }
+                        }
                     }
                     Ok(status) => {
                         on_progress(JobProgressEvent {
@@ -3991,6 +4027,226 @@ mod tests {
         );
         assert!(
             messages.iter().any(|m| m.contains("rewriting subtitles")),
+            "{messages:?}"
+        );
+    }
+
+    /// A stream that drops *after* the worker finished must not gamble the reconnect budget on
+    /// a replay: the snapshot reads `succeeded`, the payload is stored server-side, so the client
+    /// recovers it with one `GET /v1/jobs/{id}/result` read and never reopens the stream.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cloud_boost_recovers_a_succeeded_jobs_stored_result_instead_of_reconnecting() {
+        use tinycut_core_domain::{CloudBoostJobState, TranscriptSegment};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let job_id = Uuid::new_v4();
+
+        let expected = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "cloud-v1".into(),
+            llm_model_version: None,
+            segments: vec![TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 0,
+                end_ms: 900,
+                raw_asr: "hello world".into(),
+                llm_draft: None,
+                text: "Hello world.".into(),
+                speaker: None,
+                words: Vec::new(),
+            }],
+        };
+        let result_envelope = serde_json::to_string(&serde_json::json!({
+            "job_id": job_id,
+            "task": "transcribe",
+            "result": serde_json::to_value(&expected).unwrap(),
+        }))
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            // Handshake, then a stream that closes the instant it connects: the worker
+            // finished and pushed the result frame right as the connection dropped.
+            let mut sock = accept_cloud_boost_handshake(&listener, job_id).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            drop(sock);
+
+            // The status snapshot reports the job already succeeded.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}"));
+            let snapshot = CloudBoostJobStatus {
+                job_id,
+                task: CloudBoostTaskKind::Transcribe,
+                status: CloudBoostJobState::Succeeded,
+                stage: "done".into(),
+                percent: 100,
+                message: "job finished".into(),
+                error: None,
+            };
+            let body = serde_json::to_string(&snapshot).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // The stored-result endpoint hands back the payload; no second stream is served,
+            // so a client that reconnected instead would stall here and fail the test.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}/result"));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result_envelope}",
+                result_envelope.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None).with_sse_limits(SseStreamLimits {
+            max_stream_attempts: 3,
+            stream_retry_backoff: Duration::from_millis(1),
+            ..SseStreamLimits::default()
+        });
+        let mut messages = Vec::new();
+        let recovered: Transcript = backend
+            .run_job_with_progress(&sample_create_job_request(), b"proxy".to_vec(), |ev| {
+                messages.push(ev.message)
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(recovered.segments.len(), 1);
+        assert_eq!(recovered.segments[0].text, "Hello world.");
+        // The recovery is announced, and no reconnect was ever attempted.
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("recovered the stored result directly")),
+            "{messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|m| m.contains("reconnecting")),
+            "{messages:?}"
+        );
+    }
+
+    /// A backend that cannot serve the stored result (no result endpoint, unreadable payload)
+    /// still gets the ordinary reconnect gamble when the snapshot reports `succeeded`: the
+    /// client falls back to reopening the stream rather than failing the job on the recovery.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn a_failed_stored_result_recovery_falls_back_to_reconnecting_the_stream() {
+        use tinycut_core_domain::{CloudBoostJobState, TranscriptSegment};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let job_id = Uuid::new_v4();
+
+        let expected = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "cloud-v1".into(),
+            llm_model_version: None,
+            segments: vec![TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 0,
+                end_ms: 900,
+                raw_asr: "hello world".into(),
+                llm_draft: None,
+                text: "Hello world.".into(),
+                speaker: None,
+                words: Vec::new(),
+            }],
+        };
+        let refusal = r#"{"error":{"code":"not_found","message":"stored result unavailable"}}"#;
+        let result_frame = format!(
+            "event: result\ndata: {}\n\n",
+            serde_json::to_string(&expected).unwrap()
+        );
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+        let server = tokio::spawn(async move {
+            // Handshake, then a stream that closes with nothing.
+            let mut sock = accept_cloud_boost_handshake(&listener, job_id).await;
+            sock.write_all(head.as_bytes()).await.unwrap();
+            drop(sock);
+
+            // Snapshot: succeeded.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}"));
+            let snapshot = CloudBoostJobStatus {
+                job_id,
+                task: CloudBoostTaskKind::Transcribe,
+                status: CloudBoostJobState::Succeeded,
+                stage: "done".into(),
+                percent: 100,
+                message: "job finished".into(),
+                error: None,
+            };
+            let body = serde_json::to_string(&snapshot).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // The result endpoint refuses: a backend without the endpoint, or a payload
+            // this client cannot make sense of.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}/result"));
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
+                refusal.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // The fallback reconnect replays the result.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, format!("/v1/jobs/{job_id}/stream"));
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(result_frame.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None).with_sse_limits(SseStreamLimits {
+            max_stream_attempts: 3,
+            stream_retry_backoff: Duration::from_millis(1),
+            ..SseStreamLimits::default()
+        });
+        let mut messages = Vec::new();
+        let recovered: Transcript = backend
+            .run_job_with_progress(&sample_create_job_request(), b"proxy".to_vec(), |ev| {
+                messages.push(ev.message)
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(recovered.segments[0].text, "Hello world.");
+        // The refusal is quoted, and the reconnect that followed is announced.
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("stored result could not be read")
+                    && m.contains("stored result unavailable")
+                    && m.contains("reconnecting, attempt 2 of 3")),
             "{messages:?}"
         );
     }
