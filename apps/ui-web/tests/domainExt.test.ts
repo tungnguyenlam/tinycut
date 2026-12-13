@@ -1952,6 +1952,75 @@ test("renderExportLocal edl events are chronological, numbered, never zero-lengt
   assert.ok(!edl.includes("004"));
 });
 
+test("renderExportLocal NLE subtitle exports keep speaker attribution", () => {
+  // Parity with Rust `nle_subtitle_exports_keep_speaker_attribution`: the
+  // EDL clip name and Premiere marker comment carry `Speaker: text` (collapsed,
+  // skipped when blank), the FCPXML title name carries `Sub N — Speaker`, and
+  // no format alters the caption body itself.
+  const transcript = {
+    segments: [
+      {
+        id: "a",
+        start_ms: 5000,
+        end_ms: 6000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "No speaker line",
+        speaker: null,
+        words: [],
+      },
+      {
+        id: "b",
+        start_ms: 3000,
+        end_ms: 4000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Blank speaker line",
+        speaker: "   ",
+        words: [],
+      },
+      {
+        id: "c",
+        start_ms: 1000,
+        end_ms: 2000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Hello there",
+        speaker: "  Maria   Santos ",
+        words: [],
+      },
+    ],
+  };
+
+  const edl = renderExportLocal(
+    transcript as never,
+    nleMedia(30) as never,
+    "edl"
+  );
+  assert.ok(edl.includes("* FROM CLIP NAME: Maria Santos: Hello there"));
+  assert.ok(edl.includes("* FROM CLIP NAME: Blank speaker line"));
+  assert.ok(edl.includes("* FROM CLIP NAME: No speaker line"));
+  assert.ok(!edl.includes(": : Blank speaker line"));
+
+  const prem = renderExportLocal(
+    transcript as never,
+    nleMedia(30) as never,
+    "premiere_xml"
+  );
+  assert.ok(prem.includes("<comment>Maria Santos: Hello there</comment>"));
+  assert.ok(prem.includes("<comment>Blank speaker line</comment>"));
+
+  const fcp = renderExportLocal(
+    transcript as never,
+    nleMedia(30) as never,
+    "fcpxml"
+  );
+  assert.ok(fcp.includes('name="Sub 1 — Maria Santos"'));
+  assert.ok(fcp.includes('name="Sub 2"'));
+  assert.ok(fcp.includes('name="Sub 3"'));
+  assert.ok(!fcp.includes("Maria Santos: Hello there</text>"));
+});
+
 test("renderExportLocal NLE exports fall back to 30 fps for a bogus frame rate", () => {
   const transcript = messyNleTranscript();
   const edl = renderExportLocal(transcript as never, nleMedia(0) as never, "edl");

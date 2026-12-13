@@ -222,20 +222,53 @@ fn ordered_cues<'a>(
     cues
 }
 
+/// Returns a segment's speaker as a whitespace-collapsed label, or the empty
+/// string when the segment carries no non-blank speaker — the same sanitizing
+/// [`export_plain_text`] applies, so a multi-word name never breaks a
+/// one-line metadata field or smuggles a stray newline into it.
+fn speaker_label(speaker: Option<&str>) -> String {
+    speaker
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Prefixes `text` with the speaker attribution (`Speaker: text`) when the
+/// label is non-blank, mirroring the label shape of the plain-text, Markdown,
+/// CSV and JSON exports so an NLE metadata field and a transcript export
+/// attribute a line the same way.
+fn with_speaker_label(text: &str, speaker: &str) -> String {
+    if speaker.is_empty() {
+        text.to_string()
+    } else {
+        format!("{speaker}: {text}")
+    }
+}
+
 /// The [`ordered_cues`] list for subtitle-text exports, with cue ends held at
 /// least one whole frame past their start so no NLE sees a zero-length event.
-fn ordered_frame_cues(transcript: &Transcript, fps: f32) -> Vec<(u64, u64, String)> {
+/// Each entry carries the clean cue text plus its whitespace-collapsed speaker
+/// label (empty when absent), so the frame-based NLE formats can keep speaker
+/// attribution in their metadata fields without altering the caption body.
+fn ordered_frame_cues(transcript: &Transcript, fps: f32) -> Vec<(u64, u64, String, String)> {
     let min_dur_ms = frame_duration_ms(fps);
-    ordered_cues(transcript, |seg| seg.text.trim().to_string())
-        .into_iter()
-        .map(|(start_ms, end_ms, text)| {
-            (
-                start_ms,
-                end_ms.max(start_ms.saturating_add(min_dur_ms)),
-                text,
-            )
-        })
-        .collect()
+    let mut cues: Vec<(u64, u64, String, String)> = Vec::new();
+    for seg in &transcript.segments {
+        let text = seg.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        cues.push((
+            seg.start_ms,
+            seg.end_ms.max(seg.start_ms.saturating_add(min_dur_ms)),
+            text.to_string(),
+            speaker_label(seg.speaker.as_deref()),
+        ));
+    }
+    // `sort_by_key` is stable, so equal start times keep their original order.
+    cues.sort_by_key(|(start, end, _, _)| (*start, *end));
+    cues
 }
 
 fn escape_xml(input: &str) -> String {
@@ -645,14 +678,17 @@ pub fn export_ass_with_style(transcript: &Transcript, style: &SubtitleStyle) -> 
 /// cues are skipped, and each title is held for at least one whole frame so FCP
 /// never imports a sub-frame (and therefore invisible) caption. The sequence
 /// duration grows to cover a bumped title end, so a zero-length cue parked at
-/// the very end of the media still fits inside the timeline.
+/// the very end of the media still fits inside the timeline. A cue with a
+/// non-blank speaker keeps its attribution in the title's `name` attribute
+/// (`Sub N — Speaker`); the caption `<text>` body stays speaker-free so the
+/// rendered line is never altered.
 pub fn export_fcpxml(transcript: &Transcript, media: &MediaRef) -> String {
     let (width, height, fps_f, fps_int) = media_dims_and_fps(media);
     let frame_duration = fcpxml_frame_duration(fps_f, fps_int);
     let cues = ordered_frame_cues(transcript, fps_f);
     let total_ms = media
         .duration_ms
-        .max(cues.iter().map(|(_, end, _)| *end).max().unwrap_or(0));
+        .max(cues.iter().map(|(_, end, _, _)| *end).max().unwrap_or(0));
 
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -671,15 +707,21 @@ pub fn export_fcpxml(transcript: &Transcript, media: &MediaRef) -> String {
         height, fps_int, frame_duration, width, height, total_ms, total_ms
     );
 
-    for (idx, (start_ms, end_ms, text)) in cues.iter().enumerate() {
+    for (idx, (start_ms, end_ms, text, speaker)) in cues.iter().enumerate() {
         let dur_ms = end_ms.saturating_sub(*start_ms);
         let escaped = escape_xml(text);
+        // Attribution rides the title name, never the caption body, so the
+        // rendered line stays exactly what was said.
+        let title_name = if speaker.is_empty() {
+            format!("Sub {}", idx + 1)
+        } else {
+            format!("Sub {} — {}", idx + 1, escape_xml(speaker))
+        };
         out.push_str(&format!(
-            "                       <title ref=\"r2\" lane=\"1\" name=\"Sub {}\" offset=\"{}/1000s\" duration=\"{}/1000s\" start=\"{}/1000s\">\n\
+            "                       <title ref=\"r2\" lane=\"1\" name=\"{title_name}\" offset=\"{}/1000s\" duration=\"{}/1000s\" start=\"{}/1000s\">\n\
                                      <text><text-style ref=\"ts{}\">{}</text-style></text>\n\
                                      <text-style-def id=\"ts{}\"><text-style font=\"Inter\" fontSize=\"48\" alignment=\"center\"/></text-style-def>\n\
                                    </title>\n",
-            idx + 1,
             start_ms,
             dur_ms,
             start_ms,
@@ -707,18 +749,21 @@ pub fn export_fcpxml(transcript: &Transcript, media: &MediaRef) -> String {
 /// marker's `out` is always held at least one frame past its `in` — Premiere
 /// rejects a marker whose out point does not pass its in point. The sequence
 /// duration covers the last marker as well as the media, so nothing is cut off.
+/// A cue with a non-blank speaker keeps its attribution in the marker comment
+/// (`Speaker: text`), so moving a multi-speaker transcript into Resolve or
+/// Premiere does not flatten every voice into the same anonymous marker.
 pub fn export_premiere_xml(transcript: &Transcript, media: &MediaRef) -> String {
     let (_width, _height, fps_f, timebase) = media_dims_and_fps(media);
     let ntsc_flag = if is_ntsc_fps(fps_f) { "TRUE" } else { "FALSE" };
 
     let markers: Vec<(u64, u64, String)> = ordered_frame_cues(transcript, fps_f)
         .into_iter()
-        .map(|(start_ms, end_ms, text)| {
+        .map(|(start_ms, end_ms, text, speaker)| {
             let in_frame = ms_to_frames_f(start_ms, fps_f);
             // A cue can be shorter than one frame in milliseconds yet still round
             // to the same frame at both ends, so guard in frame space too.
             let out_frame = ms_to_frames_f(end_ms, fps_f).max(in_frame.saturating_add(1));
-            (in_frame, out_frame, text)
+            (in_frame, out_frame, with_speaker_label(&text, &speaker))
         })
         .collect();
 
@@ -762,7 +807,9 @@ pub fn export_premiere_xml(transcript: &Transcript, media: &MediaRef) -> String 
 ///
 /// Events are chronological and numbered from 1 in that order, blank cues are
 /// skipped, and each event's OUT timecode is held at least one frame past its
-/// IN so no conforming tool sees a zero-length event.
+/// IN so no conforming tool sees a zero-length event. A cue with a non-blank
+/// speaker keeps its attribution in the clip name (`Speaker: text`), so a
+/// multi-speaker conform does not lose who said what.
 pub fn export_edl(transcript: &Transcript, fps: f32) -> String {
     let fps_f = safe_fps(fps);
     let fps_int = fps_int_of(fps_f);
@@ -770,7 +817,8 @@ pub fn export_edl(transcript: &Transcript, fps: f32) -> String {
     let mut out = String::from("TITLE: TinyCut Subtitles\nFCM: NON-DROP FRAME\n\n");
     let mut event_idx = 0_usize;
     for (start_ms, end_ms, clip_comment) in ordered_cues(transcript, |seg| {
-        seg.text.split_whitespace().collect::<Vec<_>>().join(" ")
+        let text = seg.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        with_speaker_label(&text, &speaker_label(seg.speaker.as_deref()))
     }) {
         event_idx += 1;
         let src_in_frames = ms_to_frames_f(start_ms, fps_f);
@@ -2228,6 +2276,68 @@ mod tests {
         assert!(!edl.contains("004"));
     }
 
+    /// A transcript exercising the three speaker shapes every NLE export must
+    /// handle: a real (multi-word) speaker, no speaker, and a speaker that is
+    /// blank after trimming.
+    fn speakers_transcript() -> Transcript {
+        let mut with_speaker = seg(1_000, 2_000, "Hello there.");
+        with_speaker.speaker = Some("  Maria   Santos ".into());
+        let blank_speaker = seg(3_000, 4_000, "Blank speaker line.");
+        Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![seg(5_000, 6_000, "No speaker line."), blank_speaker, with_speaker],
+        }
+    }
+
+    #[test]
+    fn nle_subtitle_exports_keep_speaker_attribution() {
+        let tr = speakers_transcript();
+
+        // EDL: attribution rides the clip name, whitespace-collapsed, and a
+        // blank or absent speaker exports without a label.
+        let edl = export_edl(&tr, 30.0);
+        assert!(edl.contains("* FROM CLIP NAME: Maria Santos: Hello there."));
+        assert!(edl.contains("* FROM CLIP NAME: No speaker line."));
+        assert!(edl.contains("* FROM CLIP NAME: Blank speaker line."));
+        assert!(!edl.contains(": : Blank speaker line"));
+
+        // Premiere XML: the marker comment carries the same label shape.
+        let prem = export_premiere_xml(&tr, &sample_media());
+        assert!(prem.contains("<comment>Maria Santos: Hello there.</comment>"));
+        assert!(prem.contains("<comment>No speaker line.</comment>"));
+        assert!(prem.contains("<comment>Blank speaker line.</comment>"));
+
+        // FCPXML: attribution rides the title name, never the caption body.
+        let fcp = export_fcpxml(&tr, &sample_media());
+        assert!(fcp.contains("name=\"Sub 1 — Maria Santos\""));
+        assert!(fcp.contains("name=\"Sub 2\""));
+        assert!(fcp.contains("name=\"Sub 3\""));
+        assert!(fcp.contains(">Hello there.<"));
+        assert!(!fcp.contains(">Maria Santos: Hello there.<"));
+    }
+
+    #[test]
+    fn nle_exports_escape_a_hostile_speaker_label() {
+        let mut hostile = seg(1_000, 2_000, "Quoted line.");
+        hostile.speaker = Some("A & <B> \"C\"".into());
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![hostile],
+        };
+        // EDL is plain text: the label passes through verbatim.
+        assert!(export_edl(&tr, 30.0).contains("* FROM CLIP NAME: A & <B> \"C\": Quoted line."));
+        // Premiere XML: escaped inside the comment element.
+        let prem = export_premiere_xml(&tr, &sample_media());
+        assert!(prem.contains("<comment>A &amp; &lt;B&gt; &quot;C&quot;: Quoted line.</comment>"));
+        // FCPXML: escaped inside the title name attribute.
+        let fcp = export_fcpxml(&tr, &sample_media());
+        assert!(fcp.contains("name=\"Sub 1 — A &amp; &lt;B&gt; &quot;C&quot;\""));
+    }
+
     #[test]
     fn nle_exports_fall_back_to_30fps_for_a_bogus_frame_rate() {
         let tr = messy_transcript();
@@ -2552,7 +2662,9 @@ mod tests {
         assert!(ass.contains("Default,Host  Co-host X,0,0,0,,line1\\N\\Nline2 \\{tag\\}\n"));
 
         let edl = export_edl(&tr, 29.97);
-        assert!(edl.contains("* FROM CLIP NAME: line1 line2 {tag}\n"));
+        // A whitespace-collapsed speaker label prefixes the clip name, like
+        // every other speaker-aware export.
+        assert!(edl.contains("* FROM CLIP NAME: Host, Co-host X: line1 line2 {tag}\n"));
 
         let ntsc_media = MediaRef {
             id: Uuid::new_v4(),

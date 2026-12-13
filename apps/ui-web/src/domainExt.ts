@@ -56,6 +56,18 @@ interface NleCue {
   start_ms: number;
   end_ms: number;
   text: string;
+  /** Whitespace-collapsed speaker label, empty when the cue has none. */
+  speaker: string;
+}
+
+/**
+ * Prefixes `text` with the speaker attribution (`Speaker: text`) when the
+ * label is non-blank — the same label shape as the plain-text, Markdown, CSV
+ * and JSON exports (parity with the Rust `with_speaker_label` helper), so an
+ * NLE metadata field and a transcript export attribute a line the same way.
+ */
+function withSpeakerLabel(text: string, speaker: string): string {
+  return speaker.length > 0 ? `${speaker}: ${text}` : text;
 }
 
 /**
@@ -73,6 +85,9 @@ function orderedNleCues(transcript: Transcript, fps: number): NleCue[] {
       start_ms: Math.max(0, Math.round(seg.start_ms)),
       end_ms: Math.max(0, Math.round(seg.end_ms)),
       text: seg.text.trim(),
+      // Whitespace-collapsed so a multi-word name never breaks a one-line
+      // metadata field (parity with the Rust `speaker_label` helper).
+      speaker: (seg.speaker ?? "").split(/\s+/).filter(Boolean).join(" "),
     }))
     .filter((cue) => cue.text.length > 0)
     .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
@@ -4612,12 +4627,20 @@ export function renderExportLocal(
       // renumbered, blank cues are skipped, and each title is held for at least
       // one whole frame so Final Cut never imports a sub-frame (invisible)
       // caption. The subtitle track also grows to cover a bumped title end.
+      // A non-blank speaker rides the title name (`Sub N — Speaker`), never
+      // the caption body.
       const cues = orderedNleCues(transcript, fps);
       const lastCueEnd = cues.reduce((acc, cue) => Math.max(acc, cue.end_ms), 0);
       const dur = Math.max(media.duration_ms, 1000, lastCueEnd);
       let out = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n<fcpxml version="1.10">\n  <resources>\n    <format id="r1" name="FFVideoFormat${h}p${fps}" frameDuration="1/${fps}s" width="${w}" height="${h}"/>\n  </resources>\n  <library>\n    <event name="TinyCut Export">\n      <project name="TinyCut Subtitles">\n        <sequence format="r1" duration="${dur}/1000s">\n          <spine>\n            <gap name="Subtitle Track" offset="0/1000s" duration="${dur}/1000s">\n`;
       cues.forEach((cue, i) => {
-        out += `              <title lane="1" name="Sub ${i + 1}" offset="${cue.start_ms}/1000s" duration="${cue.end_ms - cue.start_ms}/1000s">\n                <text>${escapeXml(cue.text)}</text>\n              </title>\n`;
+        // Attribution rides the title name, never the caption body, so the
+        // rendered line stays exactly what was said.
+        const titleName =
+          cue.speaker.length > 0
+            ? `Sub ${i + 1} — ${escapeXml(cue.speaker)}`
+            : `Sub ${i + 1}`;
+        out += `              <title lane="1" name="${titleName}" offset="${cue.start_ms}/1000s" duration="${cue.end_ms - cue.start_ms}/1000s">\n                <text>${escapeXml(cue.text)}</text>\n              </title>\n`;
       });
       out +=
         "            </gap>\n          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n";
@@ -4629,13 +4652,14 @@ export function renderExportLocal(
       // renumbered, blank cues are skipped, and a marker's `out` is always held
       // at least one frame past its `in` — Premiere rejects a marker whose out
       // point does not pass its in point. The sequence duration also covers the
-      // last marker so nothing is cut off.
+      // last marker so nothing is cut off. A non-blank speaker prefixes the
+      // marker comment (`Speaker: text`).
       const markers = orderedNleCues(transcript, tb).map((cue) => {
         const inFrame = msToFrame(cue.start_ms, tb);
         return {
           in: inFrame,
           out: Math.max(msToFrame(cue.end_ms, tb), inFrame + 1),
-          text: cue.text,
+          text: withSpeakerLabel(cue.text, cue.speaker),
         };
       });
       const mediaFrames = Math.round((media.duration_ms / 1000) * tb);
@@ -4655,7 +4679,8 @@ export function renderExportLocal(
       // from 1 in that order, blank cues are skipped, and each OUT timecode is
       // held at least one frame past its IN so no conform sees a zero-length
       // event. Source IN/OUT doubles as the record IN/OUT (a same-as-source
-      // conform of the subtitle track).
+      // conform of the subtitle track). A non-blank speaker prefixes the clip
+      // name (`Speaker: text`), like every other speaker-aware export.
       let out = "TITLE: TinyCut Subtitles\nFCM: NON-DROP FRAME\n\n";
       const fps = Math.max(24, safeExportFps(media.fps));
       let eventIdx = 0;
@@ -4665,7 +4690,10 @@ export function renderExportLocal(
         const outFrame = Math.max(msToFrame(cue.end_ms, fps), inFrame + 1);
         const s = formatSmpteFromFrames(inFrame, fps);
         const e = formatSmpteFromFrames(outFrame, fps);
-        const clipName = cue.text.replace(/\s+/g, " ");
+        const clipName = withSpeakerLabel(
+          cue.text.replace(/\s+/g, " "),
+          cue.speaker
+        );
         out += `${pad3(eventIdx)}  AX       V     C        ${s} ${e} ${s} ${e}\n* FROM CLIP NAME: ${clipName}\n\n`;
       }
       return out;
