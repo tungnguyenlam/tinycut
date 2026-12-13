@@ -3,7 +3,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    EditDiff, LabelCorrectionFeedback, ModelArtifact, ModelManifest, ModelType, ShieldConfig,
+    EditDiff, LabelCorrectionFeedback, ModelArtifact, ModelManifest, ModelType, RedactionTrack,
+    ShieldConfig, Transcript,
 };
 
 /// Version tag for TinyCut's open client-server HTTP/JSON wire contract.
@@ -232,6 +233,41 @@ pub enum CloudBoostTaskKind {
     DetectPrivacy,
 }
 
+impl CloudBoostTaskKind {
+    /// The stable wire spelling of this task, as it appears in [`CreateCloudBoostJobRequest::task`]
+    /// and [`CloudBoostJobResult::task`].
+    ///
+    /// Published so a backend can name a task in a log line, an error `details` field, or a
+    /// diagnostic without re-deriving serde's `snake_case` rule, and so a self-hosted backend's
+    /// vocabulary is checkable against the client's instead of guessed at.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Transcribe => "transcribe",
+            Self::FixSubtitles => "fix_subtitles",
+            Self::DetectPrivacy => "detect_privacy",
+        }
+    }
+
+    /// The [`CloudBoostTaskKind`] a wire spelling names, or `None` for one this build has never
+    /// heard of. Never fails a decode: an unknown task must still reach a caller as an unknown task.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "transcribe" => Some(Self::Transcribe),
+            "fix_subtitles" => Some(Self::FixSubtitles),
+            "detect_privacy" => Some(Self::DetectPrivacy),
+            _ => None,
+        }
+    }
+
+    /// The payload shape this task's finished job stores, as a human-readable hint for diagnostics.
+    pub fn result_payload_hint(self) -> &'static str {
+        match self {
+            Self::Transcribe | Self::FixSubtitles => "a Transcript",
+            Self::DetectPrivacy => "a Vec<RedactionTrack>",
+        }
+    }
+}
+
 /// Request payload for `POST /v1/jobs/cloud-boost`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -318,6 +354,100 @@ pub struct CloudBoostJobStatus {
     /// server that omits it stays readable.
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// Builds the `GET /v1/jobs/{job_id}/result` path for a job id.
+///
+/// The path is published because both sides need to agree on it: the client builds it from a bare
+/// [`Uuid`] it recovered from a status snapshot (it has no `stream_path` left after a restart), and
+/// a self-hosted backend must serve the same URL a hosted one does.
+pub fn cloud_boost_result_path(job_id: Uuid) -> String {
+    format!("/v1/jobs/{job_id}/result")
+}
+
+/// Stored payload of a finished Cloud Boost job, returned by `GET /v1/jobs/{job_id}/result`.
+///
+/// This is the **non-streaming** companion to the SSE `result` frame, and it exists because the
+/// stream is the only channel that ever carried a payload. A job's output is worth real GPU work
+/// and a real upload, so a client that missed the frame must be able to ask for it again instead of
+/// re-running the job:
+///
+/// * the connection dropped right after the worker finished — the snapshot already reads
+///   [`CloudBoostJobState::Succeeded`], but the payload was in the frame that never arrived;
+/// * the app restarted mid-job, or the job was started on another device — the client holds a
+///   `job_id` and can poll [`CloudBoostJobStatus`], which stops at "succeeded" and says nothing
+///   about *what* succeeded;
+/// * the payload exceeded the client's own [`SseStreamLimits`](#) frame budget on a self-hosted
+///   backend, which the client must treat as fatal rather than grow its heap to accommodate.
+///
+/// A backend answers this endpoint only for a job that has **succeeded**; an unknown id is
+/// `job_not_found`, a malformed id is `validation_failed`, and a job that is still queued or
+/// processing — or one that failed, so there is no payload to serve — is `conflict`. Both are
+/// refusals in the shared failure envelope, so a client reads *"not available yet"* the same way it
+/// reads every other rejection rather than as a decode failure.
+///
+/// The payload itself stays opaque here on purpose. [`CloudBoostJobResult::result`] carries the
+/// worker's JSON verbatim, so a backend may serve a task shape this build has never heard of, and a
+/// newer client can decode it without a contract change; [`CloudBoostJobResult::payload`] narrows
+/// it to the type a [`CloudBoostTaskKind`] publishes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct CloudBoostJobResult {
+    /// The job this payload belongs to — the same id the handshake and the status snapshot use.
+    pub job_id: Uuid,
+    /// The task that produced it, so a caller can tell a transcript from a redaction track list
+    /// before decoding, and so a mismatched backend response is detectable rather than surprising.
+    pub task: CloudBoostTaskKind,
+    /// The worker's payload, verbatim: a [`Transcript`] for [`CloudBoostTaskKind::Transcribe`] and
+    /// [`CloudBoostTaskKind::FixSubtitles`], a `Vec<RedactionTrack>` for
+    /// [`CloudBoostTaskKind::DetectPrivacy`].
+    pub result: Value,
+}
+
+impl CloudBoostJobResult {
+    /// Builds the published envelope around a stored payload.
+    pub fn new(job_id: Uuid, task: CloudBoostTaskKind, result: Value) -> Self {
+        Self {
+            job_id,
+            task,
+            result,
+        }
+    }
+
+    /// `true` when [`Self::result`] carries the payload shape [`Self::task`] publishes.
+    ///
+    /// A cheap sanity check for a backend that echoed the wrong `task`, or a proxy that answered a
+    /// privacy job with someone's transcript: both decode as *some* JSON, and without this check the
+    /// mismatch would surface much later as an empty timeline.
+    pub fn matches_task_payload(&self) -> bool {
+        match self.task {
+            CloudBoostTaskKind::Transcribe | CloudBoostTaskKind::FixSubtitles => {
+                serde_json::from_value::<Transcript>(self.result.clone()).is_ok()
+            }
+            CloudBoostTaskKind::DetectPrivacy => {
+                serde_json::from_value::<Vec<RedactionTrack>>(self.result.clone()).is_ok()
+            }
+        }
+    }
+
+    /// Decodes the stored payload into the type the caller expects for [`Self::task`].
+    ///
+    /// The error names both the job and the task, because "the payload did not fit" is otherwise a
+    /// dead end: the two realistic causes are a backend serving a shape this build predates, and a
+    /// caller asking for a [`Transcript`] out of a `detect_privacy` job.
+    pub fn payload<T>(&self) -> Result<T, String>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        serde_json::from_value(self.result.clone()).map_err(|e| {
+            format!(
+                "cloud boost job {} ({}) returned a payload this client cannot decode as {}: {e}",
+                self.job_id,
+                self.task.as_str(),
+                std::any::type_name::<T>()
+            )
+        })
+    }
 }
 
 /// Response wrapper for `GET /v1/models/manifest`.
@@ -617,7 +747,7 @@ impl ApiErrorEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DeviceTier;
+    use crate::{DeviceTier, RedactionKind};
     use serde_json::json;
 
     /// The exact bodies `tinycut-cloud`'s control plane renders, transcribed as golden fixtures.
@@ -1323,6 +1453,152 @@ mod tests {
         let rendered = serde_json::to_value(&event).unwrap();
         let expected: serde_json::Value = serde_json::from_str(GOLDEN_PROGRESS_FRAME).unwrap();
         assert_eq!(rendered, expected, "the wire shape drifted from {GOLDEN_PROGRESS_FRAME}");
+    }
+
+    /// The result-retrieval endpoint, transcribed as golden fixtures shared with `tinycut-cloud`.
+    ///
+    /// `GET /v1/jobs/{job_id}/result` is the only way to read a finished job's payload *without*
+    /// reopening the SSE stream, so its envelope is pinned exactly like the handshake DTOs above:
+    /// the client parses it into this type and the control plane renders it, and a key renamed on
+    /// either side would keep both crates compiling while breaking a deployed client's parse.
+    ///
+    /// `result` is the worker's payload verbatim — the very `Transcript` / `Vec<RedactionTrack>` the
+    /// stream's `result` frame carries — so these fixtures double as the pinned shape of both
+    /// payloads. The `job_id` is the one the other handshake fixtures use, keeping one job's whole
+    /// wire history in a single readable id.
+    const GOLDEN_JOB_ID: &str = "9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e";
+    const GOLDEN_RESULT_TRANSCRIPT: &str = r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","task":"transcribe","result":{"locale":"vi-VN","asr_model_version":"whisper-base-q5_1","llm_model_version":"qwen2.5-0.5b-instruct-q4_k_m","segments":[{"id":"3c8f6a1b-7d2e-4c9a-b1f0-2e5d8a4c6b71","start_ms":1200,"end_ms":3400,"raw_asr":"xin chào","llm_draft":"Xin chào","text":"Xin chào","speaker":"S1","words":[{"word":"Xin","start_ms":1200,"end_ms":1800,"confidence":0.97},{"word":"chào","start_ms":1800,"end_ms":3400,"confidence":0.95}]}]}}"#;
+    const GOLDEN_RESULT_REDACTIONS: &str = r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","task":"detect_privacy","result":[{"track_id":1,"kind":"license_plate","enabled":true,"whitelisted":false,"keyframes":[{"frame_index":0,"bbox":{"x":0.42,"y":0.61,"w":0.18,"h":0.09},"confidence":0.93}]}]}"#;
+    const GOLDEN_RESULT_FIX_SUBTITLES: &str = r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","task":"fix_subtitles","result":{"locale":"vi-VN","asr_model_version":"whisper-base-q5_1","llm_model_version":null,"segments":[]}}"#;
+
+    /// Both published payload shapes decode out of the envelope, and the envelope round-trips
+    /// unchanged, so a renamed key fails here rather than in a deployed client.
+    #[test]
+    fn golden_job_results_decode_into_the_published_dto() {
+        let transcript: CloudBoostJobResult =
+            serde_json::from_str(GOLDEN_RESULT_TRANSCRIPT).expect("golden transcript result must decode");
+        assert_eq!(transcript.job_id.to_string(), GOLDEN_JOB_ID);
+        assert_eq!(transcript.task, CloudBoostTaskKind::Transcribe);
+        assert!(
+            transcript.matches_task_payload(),
+            "a transcribe result must carry a Transcript"
+        );
+
+        // The opaque payload narrows to the type the task publishes, and the decoded transcript is
+        // the real one — not merely *some* JSON that happens to parse.
+        let decoded: Transcript = transcript.payload().expect("transcript payload decodes");
+        assert_eq!(decoded.locale, "vi-VN");
+        assert_eq!(decoded.segments.len(), 1);
+        assert_eq!(decoded.segments[0].text, "Xin chào");
+        assert_eq!(decoded.segments[0].words.len(), 2);
+
+        let redactions: CloudBoostJobResult =
+            serde_json::from_str(GOLDEN_RESULT_REDACTIONS).expect("golden redaction result must decode");
+        assert_eq!(redactions.task, CloudBoostTaskKind::DetectPrivacy);
+        assert!(
+            redactions.matches_task_payload(),
+            "a detect_privacy result must carry a track list"
+        );
+        let tracks: Vec<RedactionTrack> = redactions.payload().expect("track list decodes");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].kind, RedactionKind::LicensePlate);
+        assert_eq!(tracks[0].keyframes[0].frame_index, 0);
+
+        for golden in [GOLDEN_RESULT_TRANSCRIPT, GOLDEN_RESULT_REDACTIONS] {
+            let parsed: CloudBoostJobResult =
+                serde_json::from_str(golden).expect("golden result must decode");
+            let rendered = serde_json::to_value(&parsed).unwrap();
+            let expected: serde_json::Value = serde_json::from_str(golden).unwrap();
+            assert_eq!(rendered, expected, "the wire shape drifted from {golden}");
+        }
+    }
+
+    /// The envelope carries exactly three keys. `result` is nested rather than the body being the
+    /// bare payload, because a client must be able to tell *which task* a payload belongs to before
+    /// decoding it — a transcript and a track list are both arrays-of-objects at a glance, and a
+    /// misrouted one would otherwise decode into an empty timeline instead of an error.
+    #[test]
+    fn a_job_result_exposes_exactly_the_published_key_set() {
+        let parsed: CloudBoostJobResult =
+            serde_json::from_str(GOLDEN_RESULT_FIX_SUBTITLES).expect("golden result must decode");
+        assert_eq!(parsed.task, CloudBoostTaskKind::FixSubtitles);
+
+        let rendered = serde_json::to_value(&parsed).unwrap();
+        let mut keys: Vec<&String> = rendered.as_object().expect("object").keys().collect();
+        keys.sort();
+        let mut expected_keys = vec!["job_id", "result", "task"];
+        expected_keys.sort();
+        assert_eq!(keys, expected_keys, "the result exposed an unexpected key set");
+    }
+
+    /// A backend that answers with a payload the task does not publish is caught by the check rather
+    /// than surfacing later as an empty timeline, and a decode into the wrong type is an error that
+    /// names both the job and the task instead of a bare serde message.
+    #[test]
+    fn a_result_whose_payload_does_not_match_its_task_is_detectable() {
+        let mismatched: CloudBoostJobResult = serde_json::from_str(GOLDEN_RESULT_REDACTIONS).unwrap();
+        // Right envelope, wrong task: the payload is a track list, not the Transcript `transcribe`
+        // publishes.
+        let relabelled = CloudBoostJobResult::new(
+            mismatched.job_id,
+            CloudBoostTaskKind::Transcribe,
+            mismatched.result.clone(),
+        );
+        assert!(
+            !relabelled.matches_task_payload(),
+            "a track list is not a Transcript"
+        );
+        let err = relabelled
+            .payload::<Transcript>()
+            .expect_err("the wrong payload type must not decode silently");
+        assert!(
+            err.contains(GOLDEN_JOB_ID) && err.contains("transcribe"),
+            "the decode error must name the job and the task, got: {err}"
+        );
+
+        // An empty segment list is still a valid `fix_subtitles` transcript, so a job that polished
+        // nothing must not read as a shape mismatch.
+        let empty: CloudBoostJobResult =
+            serde_json::from_str(GOLDEN_RESULT_FIX_SUBTITLES).unwrap();
+        assert!(empty.matches_task_payload());
+        assert!(empty.payload::<Transcript>().is_ok());
+    }
+
+    /// The task vocabulary is stable snake_case on the wire, and the published path builder agrees
+    /// with the URLs both sides route.
+    #[test]
+    fn the_task_vocabulary_and_result_path_are_pinned() {
+        for task in [
+            CloudBoostTaskKind::Transcribe,
+            CloudBoostTaskKind::FixSubtitles,
+            CloudBoostTaskKind::DetectPrivacy,
+        ] {
+            let spelling = task.as_str();
+            assert_eq!(
+                CloudBoostTaskKind::parse(spelling),
+                Some(task),
+                "{spelling} must round-trip through parse"
+            );
+            assert!(
+                spelling
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_'),
+                "unstable task spelling: {spelling:?}"
+            );
+            // The wire spelling and serde's spelling must not drift apart.
+            assert_eq!(
+                serde_json::to_string(&task).unwrap(),
+                format!("\"{spelling}\""),
+                "as_str drifted from the serde spelling of {task:?}"
+            );
+        }
+        assert_eq!(CloudBoostTaskKind::parse("subtitle_fixer"), None);
+
+        assert_eq!(
+            cloud_boost_result_path(Uuid::parse_str(GOLDEN_JOB_ID).unwrap()),
+            "/v1/jobs/9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e/result",
+            "the result path is part of the published /v1 contract"
+        );
     }
 
     /// A catalog as a backend serves it before any promotion, transcribed as a golden fixture:

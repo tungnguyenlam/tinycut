@@ -11,9 +11,10 @@ use tinycut_core_domain::{ANONYMOUS_CLIENT_ID_HEADER, DomainError, DomainResult}
 use tinycut_core_domain::ApiErrorEnvelope;
 #[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
-    CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind, CreateCloudBoostJobRequest,
-    CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent, MediaRef,
-    ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript, Uuid,
+    CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind,
+    CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent,
+    MediaRef, ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript, Uuid,
+    cloud_boost_result_path,
 };
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
@@ -1472,6 +1473,85 @@ impl CloudBoostBackend {
             .map_err(|e| DomainError::Inference(format!("invalid job status JSON: {e}")))
     }
 
+    /// Retrieves the stored payload of a finished Cloud Boost job from
+    /// `GET /v1/jobs/{job_id}/result`, without reopening the SSE stream.
+    ///
+    /// This is the recovery path for the one thing a [`CloudBoostJobStatus`] cannot tell you: *what*
+    /// succeeded. The stream is the only channel that ever carried a payload, so a job whose
+    /// `result` frame was lost — a connection that dropped right after the worker finished, an app
+    /// restart mid-job, a job started on another device, or a self-hosted backend whose payload is
+    /// larger than this client's own [`SseStreamLimits::max_frame_bytes`] — would otherwise mean
+    /// re-running the job and paying for the GPU work and the upload a second time. The server keeps
+    /// the payload, so the client only has to ask.
+    ///
+    /// Pair it with [`Self::fetch_job_status`]: a `queued` or `processing` job, and a `failed` one,
+    /// have no payload yet and are refused with `conflict` in the shared envelope, which
+    /// [`decode_server_error`] turns into the usual [`ServerRejection`]. A well-formed but unknown
+    /// id is `job_not_found`.
+    ///
+    /// `T` is the payload shape the task publishes — [`Transcript`] for `transcribe` and
+    /// `fix_subtitles`, `Vec<RedactionTrack>` for `detect_privacy`. A backend that answered with a
+    /// payload of some other shape is an error naming the job and the task, never a silent empty
+    /// result: an empty transcript out of a lost job is exactly the failure this method exists to
+    /// avoid.
+    ///
+    /// The [`PROTOCOL_VERSION_HEADER`] gate applies here as everywhere on this path, so a
+    /// version-drifted backend is refused before its body is parsed rather than reported as an
+    /// undecodable payload.
+    pub async fn fetch_job_result<T>(&self, job_id: Uuid) -> DomainResult<T>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let url = self
+            .endpoint
+            .endpoint(&cloud_boost_result_path(job_id));
+        let resp = with_optional_auth(self.client.get(&url), self.endpoint.auth_token.as_deref())
+            .send()
+            .await
+            .map_err(|e| {
+                DomainError::Inference(format!("job result request {url} failed: {e}"))
+            })?;
+
+        // The same protocol gate as the status snapshot, for the same reason: this call is made
+        // precisely when a client is recovering work it did not (or no longer is) streaming, and a
+        // `v2` backend's differently-shaped envelope must not surface as a payload decode failure.
+        if let Some(version) = protocol_version_mismatch(resp.headers()) {
+            return Err(DomainError::Inference(format!(
+                "cloud boost backend {url} speaks /v1 protocol {version}, but this client implements {PROTOCOL_VERSION}; refusing to read the result of job {job_id} from it"
+            )));
+        }
+
+        if !resp.status().is_success() {
+            return Err(rejection_error("job result endpoint", &url, resp).await);
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| DomainError::Inference(format!("failed reading job result body: {e}")))?;
+        let envelope: CloudBoostJobResult = serde_json::from_slice(&bytes).map_err(|e| {
+            DomainError::Inference(format!("invalid job result JSON: {e}"))
+        })?;
+
+        // A stale or cross-wired backend response must not decode into a plausible-but-wrong payload.
+        if envelope.job_id != job_id {
+            return Err(DomainError::Inference(format!(
+                "cloud boost answered the result of job {} for job {}",
+                envelope.job_id, job_id
+            )));
+        }
+        if !envelope.matches_task_payload() {
+            return Err(DomainError::Inference(format!(
+                "cloud boost job {} reported task {} but its stored payload is not {}",
+                job_id,
+                envelope.task.as_str(),
+                envelope.task.result_payload_hint()
+            )));
+        }
+        envelope
+            .payload::<T>()
+            .map_err(DomainError::Inference)
+    }
+
     /// Probes `GET /v1/version` to learn which `/v1` protocol version the configured backend
     /// speaks, so a client can detect a version mismatch before any job or telemetry call.
     ///
@@ -2486,6 +2566,192 @@ mod tests {
         assert!(
             !status.status.is_terminal(),
             "a processing job is still running"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// Serves one canned HTTP response for `GET /v1/jobs/{job_id}/result`, substituting every
+    /// `__JOB_ID__` placeholder in the body with the id it is asked for. Returns the backend that
+    /// reads it, the server task, and that id, so a test can build a body before the id exists.
+    #[cfg(feature = "cloud-boost")]
+    async fn serve_job_result(
+        status_line: &str,
+        content_type: &str,
+        body: &str,
+        extra_headers: &str,
+    ) -> (CloudBoostBackend, tokio::task::JoinHandle<()>, Uuid) {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let job_id = Uuid::new_v4();
+        let expected_path = format!("/v1/jobs/{job_id}/result");
+        let body = body.replace("__JOB_ID__", &job_id.to_string());
+        let status_line = status_line.to_string();
+        let content_type = content_type.to_string();
+        let extra_headers = extra_headers.to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, headers, _body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, expected_path);
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-token")
+            );
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\n{extra}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+                status = status_line,
+                ct = content_type,
+                extra = extra_headers,
+                len = body.len(),
+                body = body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        (
+            CloudBoostBackend::new(&base_url, Some("test-token".into())),
+            server,
+            job_id,
+        )
+    }
+
+    /// `GET /v1/jobs/{job_id}/result` hands back the stored payload of a finished job, so a client
+    /// that lost the SSE `result` frame recovers the transcript instead of re-running the job and
+    /// paying for the GPU work a second time.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn fetch_job_result_recovers_a_finished_jobs_payload() {
+        use tinycut_core_domain::TranscriptSegment;
+
+        let transcript = Transcript {
+            locale: "vi-VN".into(),
+            asr_model_version: "whisper-base-q5_1".into(),
+            llm_model_version: None,
+            segments: vec![TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 1200,
+                end_ms: 3400,
+                raw_asr: "xin chào".into(),
+                llm_draft: None,
+                text: "Xin chào".into(),
+                speaker: Some("S1".into()),
+                words: vec![],
+            }],
+        };
+        let body = serde_json::to_string(&serde_json::json!({
+            "job_id": "__JOB_ID__",
+            "task": "transcribe",
+            "result": serde_json::to_value(&transcript).unwrap(),
+        }))
+        .unwrap();
+
+        let (backend, server, job_id) =
+            serve_job_result("200 OK", "application/json", &body, "").await;
+
+        let recovered: Transcript = backend.fetch_job_result(job_id).await.unwrap();
+        assert_eq!(recovered.locale, "vi-VN");
+        assert_eq!(recovered.segments.len(), 1);
+        assert_eq!(recovered.segments[0].text, "Xin chào");
+
+        server.await.unwrap();
+    }
+
+    /// A job that has not succeeded yet has no payload, and the `conflict` refusal reads as the
+    /// usual [`ServerRejection`] — the server's own code and message quoted, not an opaque status.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn fetch_job_result_reports_a_not_finished_job_as_a_server_rejection() {
+        let body = r#"{"error":{"code":"conflict","message":"job __JOB_ID__ has not succeeded yet","details":{"status":"processing"}}}"#;
+        let (backend, server, job_id) =
+            serve_job_result("409 Conflict", "application/json", body, "").await;
+
+        let err = backend.fetch_job_result::<Transcript>(job_id).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("conflict") && message.contains("has not succeeded yet"),
+            "the refusal must quote the server's code and message, got: {message}"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// A version-drifted backend is refused on the result path before its body is parsed, exactly
+    /// as on the handshake, the stream and the status poll.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn a_foreign_protocol_header_refuses_the_job_result_read() {
+        let body = r#"{"job_id":"__JOB_ID__","task":"transcribe","result":{}}"#;
+        let (backend, server, job_id) = serve_job_result(
+            "200 OK",
+            "application/json",
+            body,
+            "x-tinycut-protocol-version: v2\r\n",
+        )
+        .await;
+
+        let err = backend.fetch_job_result::<Transcript>(job_id).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("v2") && message.contains(PROTOCOL_VERSION),
+            "the mismatch must name both versions, got: {message}"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// A payload that is not the shape the job's task publishes is refused loudly rather than
+    /// decoded into a plausible-but-empty result — an empty transcript out of a recovered job is
+    /// precisely the silent failure this endpoint exists to remove.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn fetch_job_result_refuses_a_payload_that_does_not_match_its_task() {
+        let track_list = r#"[{"track_id":1,"kind":"face","enabled":true,"whitelisted":false,"keyframes":[]}]"#;
+        let body = format!(
+            r#"{{"job_id":"__JOB_ID__","task":"detect_privacy","result":{track_list}}}"#
+        );
+
+        // Asking for a Transcript out of a detect_privacy job must fail, and name the task.
+        let (backend, server, job_id) =
+            serve_job_result("200 OK", "application/json", &body, "").await;
+        let err = backend.fetch_job_result::<Transcript>(job_id).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("detect_privacy"),
+            "the error must name the task, got: {message}"
+        );
+        server.await.unwrap();
+
+        // The same payload read as its published shape succeeds, so the refusal is about the task
+        // the backend reported, not about the JSON being unreadable.
+        let (backend2, server2, job_id2) =
+            serve_job_result("200 OK", "application/json", &body, "").await;
+        let tracks: Vec<RedactionTrack> = backend2.fetch_job_result(job_id2).await.unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].kind, tinycut_core_domain::RedactionKind::Face);
+        server2.await.unwrap();
+    }
+
+    /// An envelope whose `job_id` is not the one asked for is refused: a caching proxy or a
+    /// cross-wired backend answering with somebody else's payload must never land in a timeline.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn fetch_job_result_refuses_an_envelope_for_another_job() {
+        let body = r#"{"job_id":"00000000-0000-0000-0000-000000000000","task":"transcribe","result":{"locale":"en-US","asr_model_version":"whisper-base-q5_1","llm_model_version":null,"segments":[]}}"#;
+        let (backend, server, job_id) =
+            serve_job_result("200 OK", "application/json", body, "").await;
+
+        let err = backend.fetch_job_result::<Transcript>(job_id).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("00000000-0000-0000-0000-000000000000"),
+            "the error must name the job it actually got, got: {message}"
         );
 
         server.await.unwrap();

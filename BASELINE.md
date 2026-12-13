@@ -142,6 +142,7 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | `POST /v1/jobs/cloud-boost` | `CreateCloudBoostJobRequest` → `CreateCloudBoostJobResponse` | Request ephemeral proxy upload slot + `job_id`; carries `ANONYMOUS_CLIENT_ID_HEADER` when the caller's identity is known, so erasure can cancel in-flight work |
 | `GET /v1/jobs/{job_id}/stream` | SSE `JobProgressEvent` + final JSON | Stream progress and final `Transcript` / `Vec<RedactionTrack>` |
 | `GET /v1/jobs/{job_id}` | `CloudBoostJobStatus` | Point-in-time status snapshot for a job the client is not (or no longer) streaming |
+| `GET /v1/jobs/{job_id}/result` | `CloudBoostJobResult` | Retrieve the stored payload of a **finished** job without reopening the SSE stream |
 | `POST /v1/telemetry/text-diffs` | `TextDiffTelemetryBatch` → `202` `TelemetryIngestReceipt` | Strictly opt-in, locally PII-scrubbed subtitle diffs (≤ `MAX_CORRECTIONS_PER_BATCH` per batch) |
 | `POST /v1/telemetry/label-corrections` | `LabelCorrectionTelemetryBatch` → `202` `TelemetryIngestReceipt` | Strictly opt-in, locally PII-scrubbed manual label corrections across all features (missing labels, false positives, reclassifications, bound adjustments) (≤ `MAX_CORRECTIONS_PER_BATCH` per batch) |
 | `POST /v1/telemetry/vision-negatives` | `VisionHardNegativeRequest` → `VisionHardNegativeUploadResponse` | Strictly opt-in false-positive crops (`<= 256x256px`) |
@@ -193,6 +194,31 @@ bare status. These details are worth pinning because they surprise:
   endpoint with the `job_id` it already holds and reads a `CloudBoostJobStatus` (`status`,
   `stage`, `percent`, `message`, and an `error` that is `null` until the job fails) instead of
   re-running the job. It answers the same failure envelope as every other `/v1` row.
+- **The result of a finished job is retrievable without the stream.** The SSE feed is the only
+  channel that ever carried a payload, and the snapshot above stops at *"succeeded"* — it says
+  nothing about *what* succeeded. `GET /v1/jobs/{job_id}/result` is the missing half of recovery:
+  it answers a `CloudBoostJobResult` — `{ "job_id": uuid, "task": task, "result": <payload> }` —
+  carrying the worker's stored payload verbatim, a `Transcript` for `transcribe` / `fix_subtitles`
+  and a `Vec<RedactionTrack>` for `detect_privacy`. Without it a lost `result` frame means
+  re-running the job and paying for the GPU work and the upload twice, and the situations that lose
+  a frame are ordinary rather than exotic: a connection that drops right after the worker finished,
+  an app restart mid-job, a job started on another device, or a self-hosted backend whose payload
+  exceeds the client's own `SseStreamLimits::max_frame_bytes` (the client treats an oversized frame
+  as fatal rather than growing its heap to accommodate it). `CloudBoostBackend::fetch_job_result::<T>`
+  reads it and decodes `T`.
+
+  The envelope names the `task` beside the payload on purpose. A transcript and a track list are both
+  JSON, and a misrouted one would otherwise decode into an empty timeline instead of an error, so
+  `CloudBoostJobResult::matches_task_payload` checks the payload against the task it claims, and the
+  `job_id` is checked against the one asked for — a caching proxy answering with somebody else's
+  payload must never reach a timeline.
+
+  Only a **succeeded** job has a payload, and the refusals are ordinary envelope rows rather than a
+  decode failure: a malformed id is `validation_failed` (`400`, the same rule the stream applies), a
+  well-formed but unknown id is `job_not_found` (`404`), and a job still `queued` / `processing` — or
+  one that `failed`, so there is nothing to serve — is `conflict` (`409`) with `details.status`
+  naming where it actually got to. A client therefore reads "not available yet" through the same
+  path as every other rejection.
 - **A served catalog may carry promoted releases, and a promotion only lands if it replaces its
   slot.** `GET /v1/models/manifest` answers with the pinned default catalog (`default_model_manifest`,
   mirrored by every open client build) plus whatever a backend's operator has promoted. The mapping

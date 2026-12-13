@@ -8,8 +8,8 @@ pub use uuid::Uuid;
 
 pub mod protocol;
 pub use protocol::{
-    ANONYMOUS_CLIENT_ID_HEADER, ApiErrorBody, ApiErrorEnvelope, CloudBoostJobState,
-    CloudBoostJobStatus, CloudBoostTaskKind, CreateCloudBoostJobRequest,
+    ANONYMOUS_CLIENT_ID_HEADER, ApiErrorBody, ApiErrorEnvelope, CloudBoostJobResult,
+    CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind, CreateCloudBoostJobRequest,
     CreateCloudBoostJobResponse, ERROR_CODE_ANONYMOUS_ID_MISMATCH, ERROR_CODE_CONFLICT,
     ERROR_CODE_INTERNAL, ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MALFORMED_JSON,
     ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID, ERROR_CODE_NOT_FOUND, ERROR_CODE_PAYLOAD_TOO_LARGE,
@@ -19,7 +19,7 @@ pub use protocol::{
     ModelReleaseTier, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ServerVersionInfo,
     TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse, TelemetryIngestReceipt,
     TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
-    merge_model_releases,
+    cloud_boost_result_path, merge_model_releases,
 };
 
 #[derive(Debug, Error)]
