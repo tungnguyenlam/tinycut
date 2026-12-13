@@ -1,0 +1,90 @@
+/**
+ * Provider token shapes beyond the classic prefixes.
+ *
+ * The classic `sk-`/`ghp_`/`pk_live_`/`AIza`/`AKIA`/`xoxb-` set missed the
+ * shapes creators paste most in 2020s screen recordings and transcripts:
+ * Stripe *secret* keys (`sk_live_`/`rk_live_` — the publishable half was
+ * covered while the secret half was not), GitHub fine-grained PATs and app
+ * tokens (`github_pat_`, `ghu_`/`ghs_`/`ghr_`), Slack non-bot tokens
+ * (`xoxp-` family, `xapp-`), and Hugging Face tokens (`hf_`).
+ *
+ * The shape set is mirrored in the Rust scrubber (`scrub_pii`), the screen
+ * classifier (`has_secret_token`), and the TypeScript scrubber
+ * (`scrubPiiLocal`), so a secret is flagged and scrubbed identically in every
+ * path. `hf_` alone is too common in ordinary identifiers (`hf_model_path`),
+ * so it only counts with a real token-length floor.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  detectSpokenPii,
+  detectSpokenPiiSpans,
+  scrubPiiLocal,
+} from "../src/domainExt.ts";
+
+const STRIPE_SECRET = "sk_live_FIXTURE-not-a-real-key";
+const STRIPE_RESTRICTED = "rk_live_Mrk9xQ2bB7";
+const GITHUB_FINE_GRAINED = "github_pat_11ABCDEFG0someLongFineGrainedToken";
+const GITHUB_SERVER = "ghs_16C7e42F292c6912E7610c2f294c009a47aeb1c9";
+const SLACK_USER = "xoxp-user-token-here";
+const SLACK_APP = "xapp-1-A0SBHSD";
+const HF_TOKEN = "hf_qwRTyuiOPasdfGHjklZXcvbnnm1234567890";
+
+test("detectSpokenPii labels every modern provider token as an API Key", () => {
+  for (const secret of [
+    STRIPE_SECRET,
+    STRIPE_RESTRICTED,
+    GITHUB_FINE_GRAINED,
+    GITHUB_SERVER,
+    SLACK_USER,
+    SLACK_APP,
+    HF_TOKEN,
+  ]) {
+    assert.equal(
+      detectSpokenPii(`leaked ${secret} in the paste`),
+      "API Key",
+      `must flag: ${secret}`
+    );
+  }
+});
+
+test("detectSpokenPiiSpans spans exactly the modern provider tokens", () => {
+  const text = `stripe ${STRIPE_SECRET} and ${SLACK_APP} then ${HF_TOKEN}`;
+  const spans = detectSpokenPiiSpans(text);
+  const matched = spans
+    .filter((s) => s.kind === "API Key")
+    .map((s) => text.slice(s.charStart, s.charEnd));
+  assert.deepEqual(matched, [STRIPE_SECRET, SLACK_APP, HF_TOKEN]);
+});
+
+test("scrubPiiLocal redacts every modern provider token shape", () => {
+  const scrubbed = scrubPiiLocal(
+    `stripe ${STRIPE_SECRET} ${STRIPE_RESTRICTED} ${GITHUB_FINE_GRAINED} ${GITHUB_SERVER} ${SLACK_USER} ${SLACK_APP} ${HF_TOKEN}`
+  );
+  for (const secret of [
+    STRIPE_SECRET,
+    STRIPE_RESTRICTED,
+    GITHUB_FINE_GRAINED,
+    GITHUB_SERVER,
+    SLACK_USER,
+    SLACK_APP,
+    HF_TOKEN,
+  ]) {
+    assert.ok(!scrubbed.includes(secret), `must scrub: ${secret}`);
+  }
+  assert.equal(scrubbed.match(/\[REDACTED_KEY\]/g)?.length, 7);
+});
+
+test("ordinary provider words are never flagged or scrubbed", () => {
+  const safe = [
+    "set hf_model_path before training",
+    "the xoxo emoji ships with every message",
+    "github pages and github actions run ci",
+    "short hf_ tokens are just identifiers",
+  ];
+  for (const text of safe) {
+    assert.equal(detectSpokenPii(text), null, `must not flag: ${text}`);
+    assert.deepEqual(detectSpokenPiiSpans(text), [], `must not span: ${text}`);
+    assert.equal(scrubPiiLocal(text), text, `must not scrub: ${text}`);
+  }
+});

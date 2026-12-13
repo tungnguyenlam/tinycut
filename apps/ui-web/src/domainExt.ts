@@ -3254,6 +3254,18 @@ function isPlaintextSecretValue(value: string): boolean {
  * JWTs are access tokens and label `API Key`; keys, credentials, and
  * connection strings label `Sensitive`.
  */
+/**
+ * Well-known provider secret prefixes, in parity with the on-device scrubber
+ * (`scrub_pii` in `tinycut-sync-client`) and the screen classifier
+ * (`tinycut-vision-shield::image_ops`): OpenAI/Anthropic-style `sk-`, Stripe
+ * `sk_live_`/`rk_live_`/`pk_live_`, GitHub `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`/
+ * `github_pat_`, Google `AIza`, AWS `AKIA`, Slack `xox*`/`xapp-`, and real-length
+ * Hugging Face tokens. `hf_` alone is too common in ordinary identifiers, so it
+ * only counts with a token-length floor (HF tokens are 37 characters).
+ */
+const PROVIDER_SECRET_PREFIX_PATTERN =
+  "(?:sk-|sk_live_|rk_live_|pk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|AIza|AKIA|xox[baprs]-|xapp-|hf_\\S{16,})";
+
 function detectSecretLeak(text: string): "API Key" | "Sensitive" | null {
   const tokens = text.split(/\s+/);
   for (const token of tokens) {
@@ -3301,7 +3313,7 @@ export function detectSpokenPii(
   // string (`postgres://user:pass@host/db`) also matches the email shape, and
   // the leak is the more specific — and more urgent — label for it.
   if (options?.apiKey !== false) {
-    if (/\b(?:sk-|pk_live_|ghp_|gho_|AIza|AKIA|xoxb-)/i.test(text)) {
+    if (new RegExp(`\\b${PROVIDER_SECRET_PREFIX_PATTERN}`, "i").test(text)) {
       return "API Key";
     }
     const secretLeak = detectSecretLeak(text);
@@ -3420,7 +3432,7 @@ export function detectSpokenPiiSpans(
 
   if (options?.apiKey !== false) {
     // Key-prefix tokens (`sk-…`, `ghp_…`, …): span the whole token.
-    for (const m of text.matchAll(/\b(?:sk-|pk_live_|ghp_|gho_|AIza|AKIA|xoxb-)\S*/gi)) {
+    for (const m of text.matchAll(new RegExp(`\\b${PROVIDER_SECRET_PREFIX_PATTERN}\\S*`, "gi"))) {
       spans.push({
         kind: "API Key",
         charStart: m.index,
@@ -4086,12 +4098,25 @@ export function scrubPiiLocal(input: string): string {
     }
     if (
       (lower.startsWith("sk-") && trimmed.length >= 12) ||
+      lower.startsWith("sk_live_") ||
+      lower.startsWith("rk_live_") ||
       lower.startsWith("pk_live_") ||
       lower.startsWith("ghp_") ||
       lower.startsWith("gho_") ||
+      lower.startsWith("ghu_") ||
+      lower.startsWith("ghs_") ||
+      lower.startsWith("ghr_") ||
+      lower.startsWith("github_pat_") ||
       lower.startsWith("aiza") ||
       lower.startsWith("akia") ||
-      lower.startsWith("xoxb-")
+      lower.startsWith("xoxb-") ||
+      lower.startsWith("xoxp-") ||
+      lower.startsWith("xoxa-") ||
+      lower.startsWith("xoxr-") ||
+      lower.startsWith("xoxs-") ||
+      lower.startsWith("xapp-") ||
+      // `hf_` alone is too common in ordinary identifiers; only real-length tokens count.
+      (lower.startsWith("hf_") && trimmed.length >= 20)
     ) {
       return "[REDACTED_KEY]";
     }

@@ -49,7 +49,9 @@ pub use tinycut_core_domain::{CLOCK_SKEW_TOLERANCE_SECS, MAX_TELEMETRY_TEXT_CHAR
 
 /// On-device PII scrubber run BEFORE any opt-in text diff leaves the device.
 /// Redacts emails, URLs, credential-bearing connection strings (`scheme://user:pass@host`),
-/// API key/token prefixes (`sk-...`, `pk_live_`, `ghp_`, `AIza`, `AKIA`, `xoxb-`), PEM
+/// API key/token prefixes (OpenAI/Anthropic-style `sk-...`, Stripe `sk_live_`/`rk_live_`/
+/// `pk_live_`, GitHub `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`/`github_pat_`, Google `AIza`,
+/// AWS `AKIA`, Slack `xox*`/`xapp-`, Hugging Face `hf_`), PEM
 /// private-key blocks, compact JWTs, plaintext credential assignments (`password=…`,
 /// `api_key: …`), and long numeric sequences — including spaced phone numbers (`0901 234 567`),
 /// bank/card numbers, and 12-digit IDs (CCCD), plus numbers dictated digit by digit
@@ -397,16 +399,34 @@ fn is_numeric_sequence_token(token: &str) -> bool {
     digits > 0
 }
 
+/// True when `val` carries a well-known provider secret prefix. The shape set is mirrored by
+/// the on-screen classifier (`tinycut-vision-shield::image_ops::has_secret_token`) and the
+/// TypeScript scrubber/detector in `apps/ui-web`, so a secret is scrubbed, flagged, or left
+/// alone identically in every path.
 fn is_secret_value(val: &str) -> bool {
     let trimmed = trim_token_delimiters(val);
     let lower = trimmed.to_ascii_lowercase();
     (lower.starts_with("sk-") && trimmed.len() >= 12)
+        || lower.starts_with("sk_live_")
+        || lower.starts_with("rk_live_")
         || lower.starts_with("pk_live_")
         || lower.starts_with("ghp_")
         || lower.starts_with("gho_")
+        || lower.starts_with("ghu_")
+        || lower.starts_with("ghs_")
+        || lower.starts_with("ghr_")
+        || lower.starts_with("github_pat_")
         || lower.starts_with("aiza")
         || lower.starts_with("akia")
         || lower.starts_with("xoxb-")
+        || lower.starts_with("xoxp-")
+        || lower.starts_with("xoxa-")
+        || lower.starts_with("xoxr-")
+        || lower.starts_with("xoxs-")
+        || lower.starts_with("xapp-")
+        // `hf_` is short enough to appear in ordinary identifiers (`hf_model_path`), so only a
+        // real Hugging Face token's length (34+ characters past the prefix) counts.
+        || (lower.starts_with("hf_") && trimmed.len() >= 20)
 }
 
 /// Armor markers of a PEM-style block: `-----BEGIN … -----` and `-----END … -----`. Matched
@@ -2849,6 +2869,49 @@ mod tests {
             scrub_pii("see https://user@site.com/docs"),
             "see [REDACTED_URL]"
         );
+    }
+
+    #[test]
+    fn scrub_pii_covers_modern_provider_token_shapes() {
+        // Stripe secret/restricted keys, GitHub fine-grained + app tokens, Slack non-bot
+        // tokens, and Hugging Face tokens are as live as the classic `sk-`/`ghp_` shapes.
+        let leaked = concat!(
+            "stripe sk_live_FIXTURE-not-a-real-key and rk_live_Mrk9xQ2bB7, ",
+            "PAT github_pat_11ABCDEFG0someLongFineGrainedToken, ",
+            "ghs_16C7e42F292c6912E7610c2f294c009a47aeb1c9, ",
+            "slack xoxp-user-token-here and xapp-1-A0SBHSD, ",
+            "hf_qwRTyuiOPasdfGHjklZXcvbnnm1234567890"
+        );
+        let scrubbed = scrub_pii(leaked);
+        for secret in [
+            "sk_live_FIXTURE-not-a-real-key",
+            "rk_live_Mrk9xQ2bB7",
+            "github_pat_11ABCDEFG0someLongFineGrainedToken",
+            "ghs_16C7e42F292c6912E7610c2f294c009a47aeb1c9",
+            "xoxp-user-token-here",
+            "xapp-1-A0SBHSD",
+            "hf_qwRTyuiOPasdfGHjklZXcvbnnm1234567890",
+        ] {
+            assert!(
+                !scrubbed.contains(secret),
+                "must scrub {secret}, got: {scrubbed}"
+            );
+        }
+        assert_eq!(scrubbed.matches("[REDACTED_KEY]").count(), 7);
+    }
+
+    #[test]
+    fn scrub_pii_leaves_ordinary_provider_words_alone() {
+        // The extended shapes must not eat ordinary prose: short `hf_`-prefixed identifiers
+        // and words that merely resemble a prefix stay intact.
+        for safe in [
+            "set hf_model_path before training",
+            "the xoxo emoji ships with every message",
+            "github pages and github actions run ci",
+            "published via pk_live lookalike words only",
+        ] {
+            assert_eq!(scrub_pii(safe), safe, "must not scrub: {safe}");
+        }
     }
 
     #[test]

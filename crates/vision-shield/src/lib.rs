@@ -1188,6 +1188,24 @@ mod tests {
     }
 
     #[test]
+    fn screen_pii_classifier_flags_modern_provider_tokens() {
+        // Stripe secret/restricted keys (the publishable `pk_live_` was already covered — the
+        // *secret* half of the pair must not slip through), GitHub fine-grained & app tokens,
+        // Slack non-bot tokens, and real-length Hugging Face tokens.
+        assert!(image_ops::is_screen_pii_text("sk_live_FIXTURE-not-a-real-key"));
+        assert!(image_ops::is_screen_pii_text("rk_live_Mrk9xQ2bB7"));
+        assert!(image_ops::is_screen_pii_text("github_pat_11ABCDEFG0someLongToken"));
+        assert!(image_ops::is_screen_pii_text("ghs_16C7e42F292c6912E7610c2f294c"));
+        assert!(image_ops::is_screen_pii_text("xoxp-user-token-here"));
+        assert!(image_ops::is_screen_pii_text("xapp-1-A0SBHSD"));
+        assert!(image_ops::is_screen_pii_text("hf_qwRTyuiOPasdfGHjklZXcvbnnm1234567890"));
+        // Words that merely resemble a prefix — and the xoxo emoji — stay clean.
+        assert!(!image_ops::is_screen_pii_text("xoxo friends"));
+        assert!(!image_ops::is_screen_pii_text("github pages and github actions"));
+        assert!(!image_ops::is_screen_pii_text("set hf_model_path before training"));
+    }
+
+    #[test]
     fn screen_pii_classifier_flags_pem_keys_jwts_passwords_and_credential_urls() {
         // PEM private-key blocks (standard and lowercased OCR output).
         assert!(image_ops::is_screen_pii_text(

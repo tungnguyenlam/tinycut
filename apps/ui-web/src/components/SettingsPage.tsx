@@ -1460,7 +1460,7 @@ export const SettingsPage: Component = () => {
 
                   <SwitchRow
                     title="Detect API keys, tokens & credentials"
-                    desc="Flag sk-, ghp_, gho_, pk_live_, AIza, AKIA, and xoxb- prefixes, JWT tokens, PEM private-key blocks, password/secret assignments, and connection strings with embedded passwords"
+                    desc="Flag sk-, sk_live_/rk_live_, pk_live_, ghp_/gho_/ghu_/ghs_/ghr_/github_pat_, AIza, AKIA, xox*/xapp-, and long hf_ token prefixes, JWT tokens, PEM private-key blocks, password/secret assignments, and connection strings with embedded passwords"
                     checked={s().piiDetectApiKey}
                     disabled={!s().enableSpokenPiiDetection}
                     keywords="api key secret token jwt pem private key password credential connection string"

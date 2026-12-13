@@ -321,10 +321,23 @@ fn has_secret_token(trimmed: &str) -> bool {
         }
         let lower = raw_tok.to_ascii_lowercase();
         if (lower.starts_with("sk-") && raw_tok.len() >= 12)
+            || lower.starts_with("sk_live_")
+            || lower.starts_with("rk_live_")
             || lower.starts_with("pk_live_")
             || lower.starts_with("ghp_")
             || lower.starts_with("gho_")
+            || lower.starts_with("ghu_")
+            || lower.starts_with("ghs_")
+            || lower.starts_with("ghr_")
+            || lower.starts_with("github_pat_")
             || lower.starts_with("xoxb-")
+            || lower.starts_with("xoxp-")
+            || lower.starts_with("xoxa-")
+            || lower.starts_with("xoxr-")
+            || lower.starts_with("xoxs-")
+            || lower.starts_with("xapp-")
+            // `hf_` alone is too common in ordinary identifiers; only real-length tokens count.
+            || (lower.starts_with("hf_") && raw_tok.len() >= 20)
         {
             return true;
         }
