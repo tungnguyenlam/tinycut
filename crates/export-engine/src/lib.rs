@@ -1300,6 +1300,30 @@ pub fn render_alpha_mask_frame_rgba(width: u32, height: u32, boxes: &[Normalized
     buf
 }
 
+/// Normalizes a Smart Auto-Cut keep plan `(start_ms, end_ms)` for export:
+/// drops empty/reversed ranges, sorts chronologically, and merges overlapping
+/// or touching ranges into one. Every keep-range consumer applies this one rule
+/// — the cut EDL and FCPXML exporters and the censor report alike — so an
+/// unsorted, overlapping, or degenerate plan still exports well-formed output:
+/// chronological events with contiguous record timecodes, non-overlapping asset
+/// clips, and no zero-length entries.
+fn normalize_keep_ranges_ms(keep_ranges_ms: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut keeps: Vec<(u64, u64)> = keep_ranges_ms
+        .iter()
+        .copied()
+        .filter(|&(s, e)| e > s)
+        .collect();
+    keeps.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(keeps.len());
+    for (s, e) in keeps {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
+}
+
 /// Exports Smart Auto-Cut keep ranges `(start_ms, end_ms)` as a CMX 3600 EDL with source IN/OUT
 /// timecodes and contiguous record IN/OUT timecodes for DaVinci Resolve and Premiere Pro.
 pub fn export_cut_edl(keep_ranges_ms: &[(u64, u64)], fps: f32) -> String {
@@ -1310,10 +1334,7 @@ pub fn export_cut_edl(keep_ranges_ms: &[(u64, u64)], fps: f32) -> String {
     let mut record_cursor_frames = 0_u64;
     let mut event_idx = 0_usize;
 
-    for &(start_ms, end_ms) in keep_ranges_ms {
-        if end_ms <= start_ms {
-            continue;
-        }
+    for &(start_ms, end_ms) in &normalize_keep_ranges_ms(keep_ranges_ms) {
         event_idx += 1;
 
         let src_in_frames = ms_to_frames_f(start_ms, fps_f);
@@ -1343,11 +1364,7 @@ pub fn export_cut_edl(keep_ranges_ms: &[(u64, u64)], fps: f32) -> String {
 pub fn export_cut_fcpxml(keep_ranges_ms: &[(u64, u64)], media: &MediaRef) -> String {
     let (width, height, fps_f, fps_int) = media_dims_and_fps(media);
     let frame_duration = fcpxml_frame_duration(fps_f, fps_int);
-    let valid_ranges: Vec<(u64, u64)> = keep_ranges_ms
-        .iter()
-        .copied()
-        .filter(|&(start, end)| end > start)
-        .collect();
+    let valid_ranges = normalize_keep_ranges_ms(keep_ranges_ms);
 
     let total_keep_ms: u64 = valid_ranges.iter().map(|&(s, e)| e - s).sum();
     let max_range_end = valid_ranges.iter().map(|&(_, e)| e).max().unwrap_or(0);
@@ -1430,20 +1447,9 @@ pub fn export_pii_censor_report_with_cuts(
 ) -> String {
     let windows = pad_audio_redaction_ranges(ranges, AUDIO_REDACT_ZERO_LEAK_PAD_MS);
 
-    // Normalize the keep plan: drop empty ranges, sort, merge overlapping/touching ranges.
-    let mut keeps: Vec<(u64, u64)> = keep_ranges_ms
-        .iter()
-        .copied()
-        .filter(|&(s, e)| e > s)
-        .collect();
-    keeps.sort_unstable();
-    let mut merged_keeps: Vec<(u64, u64)> = Vec::with_capacity(keeps.len());
-    for (s, e) in keeps {
-        match merged_keeps.last_mut() {
-            Some(last) if s <= last.1 => last.1 = last.1.max(e),
-            _ => merged_keeps.push((s, e)),
-        }
-    }
+    // Normalize the keep plan through the one published rule every other keep-range
+    // export applies: drop empty ranges, sort, merge overlapping/touching ranges.
+    let merged_keeps = normalize_keep_ranges_ms(keep_ranges_ms);
 
     let mut out = String::from(
         "# Spoken PII Censor Report\n\n\\
@@ -2666,6 +2672,59 @@ mod tests {
             "003  AX       AA/V  C        00:00:06:00 00:00:08:15 00:00:02:15 00:00:05:00"
         ));
         assert!(!edl.contains("004  AX"));
+    }
+
+    #[test]
+    fn cut_exports_normalize_unsorted_and_overlapping_keep_ranges() {
+        // An unsorted, overlapping plan must still export chronologically and
+        // without duplicate record timecodes: (2000, 3500) and (3000, 5000)
+        // overlap and merge into one (2000, 5000) event; the empty (9000, 9000)
+        // and reversed (8000, 7000) ranges drop.
+        let keep_ranges = vec![(6000, 8000), (2000, 3500), (9000, 9000), (3000, 5000), (8000, 7000)];
+
+        let edl = export_cut_edl(&keep_ranges, 30.0);
+        // Merged plan: (0? no) -> [(2000, 5000), (6000, 8000)]
+        // Segment 1: src 2000-5000ms (00:00:02:00 - 00:00:05:00), rec 00:00:00:00 - 00:00:03:00
+        assert!(edl.contains(
+            "001  AX       AA/V  C        00:00:02:00 00:00:05:00 00:00:00:00 00:00:03:00"
+        ));
+        // Segment 2: src 6000-8000ms, rec continues contiguously at 00:00:03:00
+        assert!(edl.contains(
+            "002  AX       AA/V  C        00:00:06:00 00:00:08:00 00:00:03:00 00:00:05:00"
+        ));
+        assert!(!edl.contains("003  AX"));
+
+        let media = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/tmp/talk.mp4".into(),
+            duration_ms: 10_000,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+        let xml = export_cut_fcpxml(&keep_ranges, &media);
+        // Total kept duration = 3000 + 2000 = 5000ms across two clips.
+        assert!(xml.contains("<sequence format=\"r1\" duration=\"5000/1000s\">"));
+        assert!(xml.contains("offset=\"0/1000s\" start=\"2000/1000s\" duration=\"3000/1000s\""));
+        assert!(xml.contains("offset=\"3000/1000s\" start=\"6000/1000s\" duration=\"2000/1000s\""));
+        assert!(!xml.contains("#3"));
+    }
+
+    #[test]
+    fn touching_keep_ranges_merge_into_one_exported_event() {
+        // (0, 2000) and (2000, 4000) touch; the exported plan is one 4 s event,
+        // so the EDL never splits one continuous keep across two events.
+        let edl = export_cut_edl(&[(2000, 4000), (0, 2000)], 30.0);
+        assert!(edl.contains(
+            "001  AX       AA/V  C        00:00:00:00 00:00:04:00 00:00:00:00 00:00:04:00"
+        ));
+        assert!(!edl.contains("002  AX"));
+    }
+
+    #[test]
+    fn fully_degenerate_keep_plan_exports_header_only() {
+        let edl = export_cut_edl(&[(5000, 5000), (7000, 6000)], 30.0);
+        assert_eq!(edl, "TITLE: TinyCut Auto-Cut\nFCM: NON-DROP FRAME\n\n");
     }
 
     #[test]
