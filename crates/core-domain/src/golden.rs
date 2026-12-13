@@ -84,6 +84,22 @@ pub const ERROR_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed",
 pub const ERROR_SERVICE_UNAVAILABLE: &str =
     r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
 
+/// A `payload_too_large` refusal naming the published request-body ceiling.
+///
+/// The body a compatible backend answers a request over [`crate::MAX_REQUEST_BODY_BYTES`] with,
+/// `details.limit_bytes` carrying the bound itself. Unlike [`ERROR_BATCH_TOO_LARGE`], whose refusal
+/// tells a client to send fewer *rows*, this one says the *bytes* it already serialized cannot be
+/// sent at all — and it is **not** retryable, so a client that guesses the ceiling wrong wedges its
+/// offline queue on a payload it believes is legal instead of degrading gracefully.
+///
+/// The `33554432` below is [`crate::MAX_REQUEST_BODY_BYTES`] written out, because a `const` cannot
+/// interpolate. `the_published_body_ceiling_matches_its_golden_body` fails the moment the two
+/// disagree, which is the whole point: before this module published the ceiling, both repos
+/// transcribed a `26214400` (25 MiB) figure the official control plane never emitted, so the two
+/// suites agreed with each other while matching no server.
+pub const ERROR_REQUEST_BODY_TOO_LARGE: &str =
+    r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 33554432 byte limit","details":{"limit_bytes":33554432}}}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +121,7 @@ mod tests {
             ERROR_VALIDATION_NO_DETAILS,
             ERROR_BATCH_TOO_LARGE,
             ERROR_SERVICE_UNAVAILABLE,
+            ERROR_REQUEST_BODY_TOO_LARGE,
         ] {
             let value: serde_json::Value = serde_json::from_str(body)
                 .unwrap_or_else(|error| panic!("golden body is not valid JSON ({error}): {body}"));
@@ -166,6 +183,7 @@ mod tests {
             ERROR_VALIDATION_NO_DETAILS,
             ERROR_BATCH_TOO_LARGE,
             ERROR_SERVICE_UNAVAILABLE,
+            ERROR_REQUEST_BODY_TOO_LARGE,
         ] {
             let decoded: ApiErrorEnvelope = serde_json::from_str(golden).expect("decodes");
             assert_eq!(
@@ -195,5 +213,41 @@ mod tests {
             serde_json::from_str(ERROR_SERVICE_UNAVAILABLE).expect("decodes");
         assert_eq!(unavailable.error.code, ERROR_CODE_SERVICE_UNAVAILABLE);
         assert!(unavailable.error.is_retryable());
+    }
+
+    /// The cross-repo drift guard for the request-body ceiling.
+    ///
+    /// [`ERROR_REQUEST_BODY_TOO_LARGE`] spells the bound out as a literal because a `const` cannot
+    /// interpolate, so this test is the only thing tying the two together. It fails here the moment
+    /// [`crate::MAX_REQUEST_BODY_BYTES`] moves, and fails in `tinycut-cloud`'s wire-parity suite at
+    /// the same moment, because that suite asserts the live server's own `413` body equals this
+    /// constant — which is precisely the failure this module exists to replace, where two
+    /// hand-copied literals agreed with each other and with no server.
+    #[test]
+    fn the_published_body_ceiling_matches_its_golden_body() {
+        let envelope: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_REQUEST_BODY_TOO_LARGE).expect("decodes");
+        assert_eq!(envelope.error.code, crate::ERROR_CODE_PAYLOAD_TOO_LARGE);
+        // Not retryable: repeating the same bytes over the ceiling gets the same refusal, so a
+        // client must size against the bound rather than retry past it.
+        assert!(!envelope.error.is_retryable());
+        assert_eq!(
+            envelope
+                .error
+                .detail("limit_bytes")
+                .and_then(serde_json::Value::as_u64),
+            Some(crate::MAX_REQUEST_BODY_BYTES),
+            "the golden body's `limit_bytes` must be MAX_REQUEST_BODY_BYTES exactly"
+        );
+        // And the message quotes the same number, so the prose cannot drift from the field the
+        // client actually reads.
+        assert!(
+            envelope
+                .error
+                .message
+                .contains(&crate::MAX_REQUEST_BODY_BYTES.to_string()),
+            "the refusal message must quote the published ceiling: {}",
+            envelope.error.message
+        );
     }
 }

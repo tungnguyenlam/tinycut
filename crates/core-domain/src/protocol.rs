@@ -128,6 +128,28 @@ pub const MAX_CORRECTIONS_PER_BATCH: usize = 500;
 /// reasons, and an unknown one is simply ignored.
 pub const TELEMETRY_DETAIL_BATCH_TOO_LARGE: &str = "batch_too_large";
 
+/// Largest request body any `/v1` JSON endpoint accepts, in bytes (32 MiB).
+///
+/// This is the one bound the failure envelope quotes back to the caller and the contract did not
+/// used to carry: a body over it is refused **before parsing** with
+/// [`ERROR_CODE_PAYLOAD_TOO_LARGE`], whose `details.limit_bytes` names it, and the refusal is
+/// **non-retryable** — repeating the same bytes gets the same answer. Every other `/v1` limit is
+/// published here so a compatible backend cannot drift from the one the open client sizes against
+/// (see [`MAX_PROXY_BYTES`]); this one lived only inside the official control plane, which is
+/// exactly the silent divergence the published constants exist to prevent.
+///
+/// It matters most for the telemetry batches, whose *row* bound is [`MAX_CORRECTIONS_PER_BATCH`]:
+/// row count and byte size are independent bounds, and a batch that satisfies the row bound can
+/// still clear this one when a correction carries long text or a long opaque
+/// [`EditDiff::audio_clip_ref`] handle. [`MAX_CORRECTIONS_PER_BATCH`] alone therefore cannot make
+/// an offline-queue flush succeed — `tinycut_sync_client::split_text_diff_batch` and
+/// `split_label_correction_batch` drain the queue against **both**.
+///
+/// Hard-negative crops and Cloud Boost proxies are exempt by construction: they stream to a
+/// presigned upload URL and never arrive inline, which is why this ceiling is a few tens of
+/// megabytes rather than [`MAX_PROXY_BYTES`].
+pub const MAX_REQUEST_BODY_BYTES: u64 = 32 * 1024 * 1024;
+
 /// The `202 Accepted` body of `POST /v1/telemetry/text-diffs` and
 /// `POST /v1/telemetry/label-corrections`.
 ///
@@ -865,7 +887,10 @@ mod tests {
     /// `details: {"field": "locale"}`, which is what `GOLDEN_WITH_FIELD` covers.
     const GOLDEN_NO_DETAILS: &str = crate::golden::ERROR_VALIDATION_NO_DETAILS;
     const GOLDEN_WITH_FIELD: &str = r#"{"error":{"code":"validation_failed","message":"locale must be non-empty","details":{"field":"locale"}}}"#;
-    const GOLDEN_WITH_DETAILS: &str = r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 26214400 byte limit","details":{"limit_bytes":26214400}}}"#;
+    /// Sourced from the published golden body, not re-typed: this fixture used to quote a 25 MiB
+    /// limit that no compatible backend served while the control plane enforced 32 MiB, so the two
+    /// suites agreed with each other and with neither server.
+    const GOLDEN_WITH_DETAILS: &str = crate::golden::ERROR_REQUEST_BODY_TOO_LARGE;
     const GOLDEN_JOB_NOT_FOUND: &str = r#"{"error":{"code":"job_not_found","message":"unknown or expired Cloud Boost job","details":{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"}}}"#;
     const GOLDEN_UNAVAILABLE: &str = crate::golden::ERROR_SERVICE_UNAVAILABLE;
 
@@ -969,7 +994,8 @@ mod tests {
                 .error
                 .detail("limit_bytes")
                 .and_then(Value::as_u64),
-            Some(26_214_400)
+            Some(MAX_REQUEST_BODY_BYTES),
+            "the 413 body must name the published request-body ceiling, not a figure of its own"
         );
 
         let missing: ApiErrorEnvelope = serde_json::from_str(GOLDEN_JOB_NOT_FOUND).unwrap();
@@ -1207,6 +1233,25 @@ mod tests {
         assert_eq!(
             TELEMETRY_DETAIL_BATCH_TOO_LARGE, "batch_too_large",
             "the refusal reason is part of the published contract"
+        );
+    }
+
+    #[test]
+    fn the_request_body_ceiling_is_pinned() {
+        // The body ceiling is the bound the `413` envelope quotes back at the caller, so it is an
+        // identifier like every other published limit rather than one deployment's tuning knob:
+        // moving it here means the control plane, the client's splitter and both repos' golden
+        // fixtures move together or not at all. Pinning the number is what makes that reviewable.
+        assert_eq!(
+            MAX_REQUEST_BODY_BYTES, 32 * 1024 * 1024,
+            "the /v1 request-body ceiling is published; changing it is a contract change"
+        );
+        // A body ceiling is a *byte* bound and the batch bound above is a *row* bound. Neither
+        // implies the other, and a client that checked only rows could still send a body the
+        // server refuses whole and non-retryably — which is why both are published.
+        assert!(
+            MAX_REQUEST_BODY_BYTES > MAX_CORRECTIONS_PER_BATCH as u64,
+            "the two bounds are independent; this only guards against an absurd pairing"
         );
     }
 

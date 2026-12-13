@@ -17,10 +17,12 @@ use tinycut_core_domain::{
     ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript, Uuid, cloud_boost_result_path,
 };
 #[cfg(feature = "telemetry")]
+use serde::Serialize;
+#[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
-    EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, TelemetryErasureResponse,
-    TelemetryIngestReceipt, TextDiffTelemetryBatch, VisionHardNegativeRequest,
-    VisionHardNegativeUploadResponse, validate_model_manifest,
+    EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, MAX_REQUEST_BODY_BYTES,
+    TelemetryErasureResponse, TelemetryIngestReceipt, TextDiffTelemetryBatch,
+    VisionHardNegativeRequest, VisionHardNegativeUploadResponse, validate_model_manifest,
 };
 use tinycut_core_domain::{LabelCorrectionFeedback, Project};
 #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
@@ -978,31 +980,97 @@ pub fn build_scrubbed_label_correction_batch(
     })
 }
 
-/// Cuts `total` corrections into wire-sized windows, calling `build(offset, len)` per window.
+/// Serialized byte cost of one correction, not counting its separator.
+///
+/// `u64::MAX` for a correction that will not serialize, which parks it in a window of its own
+/// rather than letting an unmeasurable cost make every later window look free.
+#[cfg(feature = "telemetry")]
+fn correction_wire_costs<T: Serialize>(corrections: &[T]) -> Vec<u64> {
+    corrections
+        .iter()
+        .map(|correction| {
+            serde_json::to_vec(correction)
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or(u64::MAX)
+        })
+        .collect()
+}
+
+/// Cuts `total` corrections into windows that satisfy **both** published `/v1` request bounds:
+/// at most [`MAX_CORRECTIONS_PER_BATCH`] rows and at most [`MAX_REQUEST_BODY_BYTES`] serialized
+/// bytes, calling `build(offset, len)` per window.
 ///
 /// Returns nothing for an empty input, so a caller never emits a batch the endpoint would reject
 /// for holding no corrections.
+///
+/// The two bounds are independent, and honoring only the row bound is not enough: a correction's
+/// *width* is not bounded by the row count, so `MAX_CORRECTIONS_PER_BATCH` rows of long text or
+/// long opaque handles can still clear the byte ceiling — and a body over it is refused **whole**
+/// with a non-retryable `payload_too_large`, the same permanent wedge the row split exists to
+/// prevent, reached by a different door. `envelope_bytes` is the serialized size of the batch
+/// `build(0, 0)` produces, i.e. the fixed envelope with an empty `corrections` array; a window of
+/// `n` corrections therefore costs `envelope - 2 + sum(costs)`, exact rather than estimated,
+/// because serde's JSON output does not depend on surrounding context.
+///
+/// A single correction wider than the ceiling still gets a window of its own: dropping the row
+/// would silently lose telemetry the user asked to send, so the request goes out and the server's
+/// own `413` — which names the bound — is the honest answer.
+///
+/// `ceiling` is a parameter rather than a direct read of [`MAX_REQUEST_BODY_BYTES`] only so a test
+/// can drive the packing against a small, exact budget; both callers pass the published constant.
 #[cfg(feature = "telemetry")]
-fn chunk_corrections<T>(total: usize, limit: usize, build: impl Fn(usize, usize) -> T) -> Vec<T> {
-    if total == 0 || limit == 0 {
+fn chunk_corrections<T>(
+    total: usize,
+    costs: &[u64],
+    envelope_bytes: u64,
+    ceiling: u64,
+    build: impl Fn(usize, usize) -> T,
+) -> Vec<T> {
+    if total == 0 || costs.len() != total {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(total.div_ceil(limit));
-    let mut offset = 0;
-    while offset < total {
-        let len = limit.min(total - offset);
-        out.push(build(offset, len));
-        offset += len;
+    // The empty `corrections` array's two brackets are replaced by the elements themselves.
+    let envelope = envelope_bytes.saturating_sub(2);
+    let row_limit = MAX_CORRECTIONS_PER_BATCH.min(total).max(1);
+
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    // Sum of the corrections' own bytes only — the envelope and the separators are added when a
+    // window's total is costed, never carried in here.
+    let mut sum = 0u64;
+    let mut count = 0usize;
+    for (index, &cost) in costs.iter().take(total).enumerate() {
+        let next_sum = sum.saturating_add(cost);
+        let next_count = count + 1;
+        // The window this correction would join: the envelope with its empty `[]` removed, the
+        // corrections themselves, and the `count - 1` commas that separate them.
+        let bytes = envelope
+            .saturating_add(next_sum)
+            .saturating_add(next_count.saturating_sub(1) as u64);
+        let over_rows = count >= row_limit;
+        // `count > 0` keeps a lone oversized correction schedulable instead of looping forever.
+        let over_bytes = count > 0 && bytes > ceiling;
+        if over_rows || over_bytes {
+            out.push(build(start, count));
+            start = index;
+            sum = cost;
+            count = 1;
+        } else {
+            sum = next_sum;
+            count = next_count;
+        }
     }
+    out.push(build(start, count));
     out
 }
 
 /// Splits one text-diff batch into batches `POST /v1/telemetry/text-diffs` will accept, in order.
 ///
-/// The `/v1` bound is [`MAX_CORRECTIONS_PER_BATCH`], and an over-limit batch is refused **whole**
-/// with a non-retryable `validation_failed` — not trimmed and accepted. An offline queue that grew
-/// past the bound therefore has to be drained in wire-sized steps: sending it as one request fails
-/// every sync cycle, forever, on a payload the caller believes is legal.
+/// The `/v1` contract bounds this request twice — [`MAX_CORRECTIONS_PER_BATCH`] rows **and**
+/// [`MAX_REQUEST_BODY_BYTES`] serialized bytes — and an over-limit batch is refused **whole** with
+/// a non-retryable code, never trimmed and accepted. An offline queue that grew past either bound
+/// therefore has to be drained in wire-sized steps: sending it as one request fails every sync
+/// cycle, forever, on a payload the caller believes is legal. See [`chunk_corrections`].
 ///
 /// Each returned batch repeats the caller's anonymous id, app/ASR/LLM versions, locale and content
 /// domain, and keeps correction order, so a server may store the pieces back-to-back without
@@ -1011,7 +1079,19 @@ fn chunk_corrections<T>(total: usize, limit: usize, build: impl Fn(usize, usize)
 pub fn split_text_diff_batch(batch: &TextDiffTelemetryBatch) -> Vec<TextDiffTelemetryBatch> {
     chunk_corrections(
         batch.corrections.len(),
-        MAX_CORRECTIONS_PER_BATCH,
+        &correction_wire_costs(&batch.corrections),
+        serde_json::to_vec(&TextDiffTelemetryBatch {
+            anonymous_client_id: batch.anonymous_client_id.clone(),
+            app_version: batch.app_version.clone(),
+            asr_model_version: batch.asr_model_version.clone(),
+            llm_model_version: batch.llm_model_version.clone(),
+            locale: batch.locale.clone(),
+            content_domain: batch.content_domain.clone(),
+            corrections: Vec::new(),
+        })
+        .map(|bytes| bytes.len() as u64)
+        .unwrap_or(u64::MAX),
+        MAX_REQUEST_BODY_BYTES,
         |offset, len| TextDiffTelemetryBatch {
             anonymous_client_id: batch.anonymous_client_id.clone(),
             app_version: batch.app_version.clone(),
@@ -1031,7 +1111,17 @@ pub fn split_label_correction_batch(
 ) -> Vec<LabelCorrectionTelemetryBatch> {
     chunk_corrections(
         batch.corrections.len(),
-        MAX_CORRECTIONS_PER_BATCH,
+        &correction_wire_costs(&batch.corrections),
+        serde_json::to_vec(&LabelCorrectionTelemetryBatch {
+            anonymous_client_id: batch.anonymous_client_id.clone(),
+            app_version: batch.app_version.clone(),
+            locale: batch.locale.clone(),
+            content_domain: batch.content_domain.clone(),
+            corrections: Vec::new(),
+        })
+        .map(|bytes| bytes.len() as u64)
+        .unwrap_or(u64::MAX),
+        MAX_REQUEST_BODY_BYTES,
         |offset, len| LabelCorrectionTelemetryBatch {
             anonymous_client_id: batch.anonymous_client_id.clone(),
             app_version: batch.app_version.clone(),
@@ -1084,9 +1174,11 @@ impl TelemetryClient {
 
     /// Submits a locally PII-scrubbed subtitle correction batch to `POST /v1/telemetry/text-diffs`.
     ///
-    /// A batch holding more than [`MAX_CORRECTIONS_PER_BATCH`] corrections is rejected whole by the
-    /// server, so pass one through [`split_text_diff_batch`] first when the source is an unbounded
-    /// offline queue.
+    /// The endpoint bounds this request twice — [`MAX_CORRECTIONS_PER_BATCH`] rows **and**
+    /// [`MAX_REQUEST_BODY_BYTES`] serialized bytes — and refuses an over-limit batch whole with a
+    /// non-retryable code, so pass one through [`split_text_diff_batch`] first when the source is
+    /// an unbounded offline queue. The row bound alone is not enough: a maximum-size batch of wide
+    /// rows clears the byte ceiling too, and is refused the same way.
     pub async fn submit_text_diff_batch(&self, batch: &TextDiffTelemetryBatch) -> DomainResult<()> {
         self.submit_text_diff_batch_receipt(batch).await.map(|_| ())
     }
@@ -5068,7 +5160,11 @@ mod tests {
     #[cfg(feature = "telemetry")]
     const GOLDEN_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed","message":"batch holds 501 corrections, limit is 500","details":{"count":501,"limit":500,"reason":"batch_too_large"}}}"#;
     const GOLDEN_VALIDATION: &str = r#"{"error":{"code":"validation_failed","message":"locale must be a BCP-47 tag","details":{"field":"locale"}}}"#;
-    const GOLDEN_OVERSIZED: &str = r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 26214400 byte limit","details":{"limit_bytes":26214400}}}"#;
+    /// Sourced from the published golden module rather than re-typed. It used to carry a `26214400`
+    /// (25 MiB) ceiling that no compatible backend served — the control plane enforces
+    /// [`tinycut_core_domain::MAX_REQUEST_BODY_BYTES`], 32 MiB — so this fixture and the cloud's
+    /// own agreed with each other and with no server. Sourcing the constant makes that impossible.
+    const GOLDEN_OVERSIZED: &str = tinycut_core_domain::golden::ERROR_REQUEST_BODY_TOO_LARGE;
 
     #[test]
     fn a_service_unavailable_envelope_decodes_into_a_retryable_rejection() {
@@ -5128,8 +5224,9 @@ mod tests {
                 .error
                 .detail("limit_bytes")
                 .and_then(serde_json::Value::as_u64),
-            Some(26_214_400),
-            "the Studio needs the bound to tell the user how big the proxy may be"
+            Some(tinycut_core_domain::MAX_REQUEST_BODY_BYTES),
+            "the Studio needs the bound to tell the user how big a request may be, and it must be
+             the published ceiling rather than a figure copied from an older server"
         );
     }
 
@@ -5472,6 +5569,193 @@ mod tests {
             assert_eq!(chunk.locale, batch.locale);
             assert_eq!(chunk.content_domain, batch.content_domain);
         }
+    }
+
+    /// One correction whose serialized form dwarfs a deliberately tiny budget, so the packing can
+    /// be checked exactly rather than at a size no test should build.
+    #[cfg(feature = "telemetry")]
+    fn wide_text_diffs(count: usize, handle_chars: usize) -> TextDiffTelemetryBatch {
+        let handle = "clip-".to_owned() + &"a".repeat(handle_chars);
+        TextDiffTelemetryBatch {
+            anonymous_client_id: "anon-wide".into(),
+            app_version: "0.1.0".into(),
+            asr_model_version: "whisper-base".into(),
+            llm_model_version: None,
+            locale: "en-US".into(),
+            content_domain: None,
+            corrections: (0..count)
+                .map(|index| EditDiff {
+                    raw_asr: format!("raw take {index}"),
+                    llm_draft: None,
+                    user_final: format!("final take {index}"),
+                    edit_type: EditType::Rewrite,
+                    // An opaque handle, not a URL: the only shape the endpoint accepts, and the
+                    // one field of a text diff the server does not length-bound.
+                    audio_clip_ref: Some(handle.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn a_batch_under_the_row_bound_but_over_the_body_ceiling_still_splits() {
+        // The wedge the row split could not reach. 500 corrections is exactly
+        // MAX_CORRECTIONS_PER_BATCH, so the row bound is satisfied and a row-only splitter ships
+        // the batch whole — but the *body* clears MAX_REQUEST_BODY_BYTES, and a body over the
+        // ceiling is refused whole with a non-retryable `payload_too_large`. Every sync cycle then
+        // fails identically on a payload the caller believes is legal, which is exactly the
+        // permanent wedge the row split was written to prevent, reached through the one bound the
+        // published contract did not carry.
+        //
+        // Each row stays inside every bound the endpoint actually validates (short text, an
+        // opaque handle rather than a URL); only the total byte size is over. That is the point:
+        // the row bound and the byte bound are independent, and a compatible backend serving a
+        // tighter ceiling behind a proxy makes this reachable with ordinary rows too.
+        let batch = wide_text_diffs(MAX_CORRECTIONS_PER_BATCH, 68_000);
+
+        let whole = serde_json::to_vec(&batch).unwrap();
+        assert!(
+            whole.len() as u64 > MAX_REQUEST_BODY_BYTES,
+            "the fixture must actually clear the ceiling or it proves nothing: {} bytes",
+            whole.len()
+        );
+
+        let chunks = split_text_diff_batch(&batch);
+        assert!(
+            chunks.len() > 1,
+            "a body over the ceiling must be split, not shipped whole"
+        );
+        assert_eq!(
+            chunks.iter().map(|c| c.corrections.len()).sum::<usize>(),
+            batch.corrections.len(),
+            "no correction may be dropped by the split"
+        );
+        let rejoined: Vec<EditDiff> = chunks.iter().flat_map(|c| c.corrections.clone()).collect();
+        assert_eq!(rejoined, batch.corrections, "order must survive the split");
+        for chunk in &chunks {
+            assert!(
+                chunk.corrections.len() <= MAX_CORRECTIONS_PER_BATCH,
+                "the row bound still holds"
+            );
+            let bytes = serde_json::to_vec(chunk).unwrap().len() as u64;
+            assert!(
+                bytes <= MAX_REQUEST_BODY_BYTES,
+                "every piece must fit the published body ceiling, got {bytes} bytes"
+            );
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn a_wide_label_correction_batch_is_split_to_fit_the_body_ceiling_too() {
+        // Same wedge on the other telemetry endpoint. `machine_label` is an unbounded optional
+        // string on the wire — the endpoint length-bounds the *text* fields, not the labels — so a
+        // maximum-size legal batch can clear the byte ceiling here as well.
+        let batch = LabelCorrectionTelemetryBatch {
+            anonymous_client_id: "anon-wide".into(),
+            app_version: "0.1.0".into(),
+            locale: "en-US".into(),
+            content_domain: None,
+            corrections: (0..MAX_CORRECTIONS_PER_BATCH)
+                .map(|_| LabelCorrectionFeedback {
+                    id: Uuid::new_v4(),
+                    feature: tinycut_core_domain::FeatureArea::Subtitles,
+                    correction: tinycut_core_domain::CorrectionKind::ReclassifiedLabel,
+                    machine_label: Some("a".repeat(34_000)),
+                    user_label: Some("b".repeat(34_000)),
+                    machine_text: None,
+                    user_text: None,
+                    machine_bbox: None,
+                    user_bbox: None,
+                    machine_start_ms: None,
+                    machine_end_ms: None,
+                    user_start_ms: None,
+                    user_end_ms: None,
+                    model_version: None,
+                    machine_confidence: None,
+                    locale: "en-US".into(),
+                    content_domain: None,
+                    created_at_unix: 1_700_000_000,
+                })
+                .collect(),
+        };
+
+        assert!(
+            serde_json::to_vec(&batch).unwrap().len() as u64 > MAX_REQUEST_BODY_BYTES,
+            "the fixture must actually clear the ceiling or it proves nothing"
+        );
+        let chunks = split_label_correction_batch(&batch);
+        assert!(chunks.len() > 1, "a body over the ceiling must be split");
+        assert_eq!(
+            chunks.iter().map(|c| c.corrections.len()).sum::<usize>(),
+            batch.corrections.len()
+        );
+        for chunk in &chunks {
+            assert!(
+                serde_json::to_vec(chunk).unwrap().len() as u64 <= MAX_REQUEST_BODY_BYTES,
+                "every piece must fit the published body ceiling"
+            );
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn the_packer_is_exact_against_a_small_budget() {
+        // The production ceiling is 32 MiB, which no unit test should serialize. Driving
+        // `chunk_corrections` against a tiny budget checks the cost model itself: the estimate the
+        // packer makes from per-correction costs must equal what serde really writes, or the
+        // published-ceiling test above is only passing by luck of the fixture's size.
+        let batch = wide_text_diffs(12, 200);
+        let costs = correction_wire_costs(&batch.corrections);
+        let envelope = serde_json::to_vec(&TextDiffTelemetryBatch {
+            corrections: Vec::new(),
+            ..batch.clone()
+        })
+        .unwrap()
+        .len() as u64;
+
+        let ceiling = 600u64;
+        let chunks = chunk_corrections(batch.corrections.len(), &costs, envelope, ceiling, |o, l| {
+            TextDiffTelemetryBatch {
+                corrections: batch.corrections[o..o + l].to_vec(),
+                ..batch.clone()
+            }
+        });
+
+        assert!(chunks.len() > 1, "a 600-byte budget must force more than one window");
+        for chunk in &chunks {
+            let bytes = serde_json::to_vec(chunk).unwrap().len() as u64;
+            assert!(
+                bytes <= ceiling,
+                "the packer's estimate must be exact: built {} bytes over a {ceiling}-byte budget",
+                bytes
+            );
+        }
+        // …and it must be tight, not merely safe: a budget that fits every row has to take them
+        // all, or the client pays an extra request per sync cycle for nothing.
+        let one_shot = chunk_corrections(
+            batch.corrections.len(),
+            &costs,
+            envelope,
+            serde_json::to_vec(&batch).unwrap().len() as u64,
+            |o, l| TextDiffTelemetryBatch {
+                corrections: batch.corrections[o..o + l].to_vec(),
+                ..batch.clone()
+            },
+        );
+        assert_eq!(one_shot.len(), 1, "a batch that fits the budget must not be split");
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn splitting_leaves_a_batch_that_already_fits_untouched() {
+        // The byte bound must not cost an extra request on the common path: an ordinary batch that
+        // fits both bounds still leaves as exactly one.
+        let batch = text_diff_batch(MAX_CORRECTIONS_PER_BATCH);
+        let chunks = split_text_diff_batch(&batch);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].corrections.len(), MAX_CORRECTIONS_PER_BATCH);
     }
 
     #[cfg(feature = "telemetry")]
