@@ -48,6 +48,11 @@ export const commands = {
 	exportRedactedVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, audioRedactions: AudioRedactRange[], cutSpans: CutSpan[] | null, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redacted_video", { media, tracks, config, audioRedactions, cutSpans, outputPath }, options),
 	exportAlphaMaskVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_alpha_mask_video", { media, tracks, config, outputPath }, options),
 	exportSmartCutVideo: (media: MediaRef, cutSpans: CutSpan[], audioRedactions: AudioRedactRange[], outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_smart_cut_video", { media, cutSpans, audioRedactions, outputPath }, options),
+	/**
+	 *  Audio-only sibling of [`export_smart_cut_video`]: jump-cuts an audio file (podcast, voice
+	 *  memo) with the same keep ranges and spoken-PII censor, writing `.mp3` / `.m4a` / `.wav`.
+	 */
+	exportSmartCutAudio: (media: MediaRef, cutSpans: CutSpan[], audioRedactions: AudioRedactRange[], outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_smart_cut_audio", { media, cutSpans, audioRedactions, outputPath }, options),
 	saveTextFile: (path: string, contents: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("save_text_file", { path, contents }, options),
 	detectPrivacyLocal: (media: MediaRef, config: ShieldConfig, options?: InvokeOptions) => __TAURI_INVOKE<RedactionTrack[]>("detect_privacy_local", { media, config }, options),
 	listModels: (options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("list_models", undefined, options),

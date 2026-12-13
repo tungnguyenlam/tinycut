@@ -1172,6 +1172,46 @@ async fn export_smart_cut_video(
     .map_err(|e| format!("smart cut export worker failed: {e}"))?
 }
 
+/// Audio-only sibling of [`export_smart_cut_video`]: jump-cuts an audio file (podcast, voice
+/// memo) with the same keep ranges and spoken-PII censor, writing `.mp3` / `.m4a` / `.wav`.
+#[tauri::command]
+#[specta::specta]
+async fn export_smart_cut_audio(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    media: MediaRef,
+    cut_spans: Vec<CutSpan>,
+    audio_redactions: Vec<AudioRedactRange>,
+    output_path: String,
+) -> Result<String, String> {
+    let trimmed = output_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("output path cannot be empty".into());
+    }
+    let keep_ranges = compute_keep_ranges(media.duration_ms, &cut_spans);
+    if keep_ranges.is_empty() {
+        return Err("all media is cut; enable at least one kept range".into());
+    }
+    let extractor = state.media.clone();
+    emit_progress(
+        &app,
+        "export_cut",
+        "render",
+        25,
+        format!("Exporting jump-cut audio ({} kept clips)…", keep_ranges.len()),
+    );
+    tokio::task::spawn_blocking(move || {
+        let out_path = PathBuf::from(&trimmed);
+        let saved = extractor
+            .export_smart_cut_audio(&media, &keep_ranges, &audio_redactions, &out_path)
+            .map_err(|e| e.to_string())?;
+        emit_progress(&app, "export_cut", "done", 100, "Smart Auto-Cut audio exported");
+        Ok(saved.display().to_string())
+    })
+    .await
+    .map_err(|e| format!("smart cut audio export worker failed: {e}"))?
+}
+
 #[tauri::command]
 #[specta::specta]
 fn save_text_file(path: String, contents: String) -> Result<String, String> {
@@ -1670,6 +1710,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             export_redacted_video,
             export_alpha_mask_video,
             export_smart_cut_video,
+            export_smart_cut_audio,
             save_text_file,
             detect_privacy_local,
             list_models,
@@ -1745,6 +1786,7 @@ mod tests {
         assert!(content.contains("exportRedactedVideo") || content.contains("export_redacted_video"));
         assert!(content.contains("detectSilencesLocal") || content.contains("detect_silences_local"));
         assert!(content.contains("exportSmartCutVideo") || content.contains("export_smart_cut_video"));
+        assert!(content.contains("exportSmartCutAudio") || content.contains("export_smart_cut_audio"));
         assert!(content.contains("saveWorkspaceState") || content.contains("save_workspace_state"));
         assert!(content.contains("whitelistFaceFromTrack") || content.contains("whitelist_face_from_track"));
         assert!(content.contains("pickMediaFile") || content.contains("pick_media_file"));

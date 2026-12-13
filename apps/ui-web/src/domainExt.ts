@@ -4272,6 +4272,21 @@ export function prepareExportTranscript(
   };
 }
 
+/**
+ * Resolves how the Smart Auto-Cut export renders one media file: a file with a video stream
+ * exports a jump-cut MP4, while an audio-only file (podcast, voice memo) exports a jump-cut
+ * M4A with the same keep ranges and spoken-PII censor. Pure so the export sheet and its tests
+ * can never disagree about which pipeline an audio-only file takes.
+ */
+export function smartCutExportPlan(
+  mediaWidth: number,
+  mediaHeight: number
+): { kind: "audio" | "video"; extension: "m4a" | "mp4" } {
+  return mediaWidth > 0 && mediaHeight > 0
+    ? { kind: "video", extension: "mp4" }
+    : { kind: "audio", extension: "m4a" };
+}
+
 /** Characters that Windows, macOS, and Linux filesystems treat as unsafe inside a filename. */
 const FILENAME_UNSAFE_RE = /[\\/:*?"<>|\u0000-\u001f]/g;
 

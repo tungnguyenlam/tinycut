@@ -19,6 +19,7 @@ import {
   renderExportLocal,
   resolveExportPreviewWindow,
   sanitizeFileTitle,
+  smartCutExportPlan,
 } from "../domainExt";
 import { useFocusTrap } from "../focus";
 import {
@@ -47,6 +48,12 @@ function joinDir(dir: string, filename: string): string {
   return `${dir}${sep}${filename}`;
 }
 
+/** Default Smart Auto-Cut output name: jump-cut MP4 for video, jump-cut M4A for audio-only files. */
+function smartCutDefaultPath(dir: string, title: string, width: number, height: number): string {
+  const plan = smartCutExportPlan(width, height);
+  return joinDir(dir, `${title}_smartcut.${plan.extension}`);
+}
+
 export const ExportDrawer: Component = () => {
   const state = useStudio();
   const trapFocus = useFocusTrap();
@@ -65,7 +72,12 @@ export const ExportDrawer: Component = () => {
     joinDir(baseDir(), `${fileTitle()}_mask_alpha.mov`)
   );
   const [smartCutOutPath, setSmartCutOutPath] = createSignal(
-    joinDir(baseDir(), `${fileTitle()}_smartcut.mp4`)
+    smartCutDefaultPath(
+      baseDir(),
+      fileTitle(),
+      state.project().media.width,
+      state.project().media.height
+    )
   );
   const [exportingVideo, setExportingVideo] = createSignal(false);
   const [exportingAlpha, setExportingAlpha] = createSignal(false);
@@ -93,7 +105,14 @@ export const ExportDrawer: Component = () => {
       const title = fileTitle();
       setVideoOutPath(joinDir(dir, `${title}_redacted.mp4`));
       setAlphaOutPath(joinDir(dir, `${title}_mask_alpha.mov`));
-      setSmartCutOutPath(joinDir(dir, `${title}_smartcut.mp4`));
+      setSmartCutOutPath(
+        smartCutDefaultPath(
+          dir,
+          title,
+          state.project().media.width,
+          state.project().media.height
+        )
+      );
     }
   });
 
@@ -446,8 +465,26 @@ export const ExportDrawer: Component = () => {
       return;
     }
     const media = state.project().media;
-    if (media.width === 0 || media.height === 0) {
-      state.notify("warning", "Jump-Cut MP4 export requires a file with a video stream.");
+    const plan = smartCutExportPlan(media.width, media.height);
+    if (plan.kind === "audio") {
+      // Audio-only files (podcasts, voice memos) jump-cut to M4A with the same
+      // keep ranges and spoken-PII censor; there is no video stream to burn masks into.
+      setExportingSmartCut(true);
+      state.setBusyJob("Exporting Jump-Cut Audio (M4A)");
+      try {
+        const saved = await commands.exportSmartCutAudio(
+          media,
+          state.cutSpans(),
+          state.getAudioRedactionRanges(),
+          outPath
+        );
+        state.notify("success", `Exported Jump-Cut Audio → ${saved}`);
+      } catch (e) {
+        state.notify("error", `Jump-Cut Audio export failed: ${String(e)}`);
+      } finally {
+        setExportingSmartCut(false);
+        state.clearBusyJob();
+      }
       return;
     }
     const hasMasks = activeMasks() > 0;
@@ -1048,7 +1085,7 @@ export const ExportDrawer: Component = () => {
                     <input
                       class="tc-input tc-mono tc-grow"
                       value={smartCutOutPath()}
-                      placeholder="./output_smartcut.mp4"
+                      placeholder={`./output_smartcut.${smartCutExportPlan(state.project().media.width, state.project().media.height).extension}`}
                       onFocus={() => state.setEditingText(true)}
                       onBlur={() => state.setEditingText(false)}
                       onInput={(e) => setSmartCutOutPath(e.currentTarget.value)}
@@ -1056,13 +1093,17 @@ export const ExportDrawer: Component = () => {
                     <Show when={isTauriRuntime()}>
                       <button
                         class="tc-btn"
-                        onClick={() =>
+                        onClick={() => {
+                          const plan = smartCutExportPlan(
+                            state.project().media.width,
+                            state.project().media.height
+                          );
                           void onPickSave(
-                            `${fileTitle()}_smartcut.mp4`,
-                            "mp4",
+                            `${fileTitle()}_smartcut.${plan.extension}`,
+                            plan.extension,
                             setSmartCutOutPath
-                          )
-                        }
+                          );
+                        }}
                       >
                         Browse…
                       </button>
@@ -1076,10 +1117,20 @@ export const ExportDrawer: Component = () => {
                     >
                       <IconScissors />
                       {exportingSmartCut()
-                        ? "Rendering MP4…"
-                        : activeMasks() > 0
-                          ? `Jump-Cut + ${activeMasks()} Mask(s) MP4`
-                          : "Jump-Cut MP4"}
+                        ? smartCutExportPlan(
+                            state.project().media.width,
+                            state.project().media.height
+                          ).kind === "audio"
+                          ? "Rendering audio…"
+                          : "Rendering MP4…"
+                        : smartCutExportPlan(
+                            state.project().media.width,
+                            state.project().media.height
+                          ).kind === "audio"
+                          ? "Jump-Cut Audio (M4A)"
+                          : activeMasks() > 0
+                            ? `Jump-Cut + ${activeMasks()} Mask(s) MP4`
+                            : "Jump-Cut MP4"}
                     </button>
                     <button
                       class="tc-btn tc-btn--sm"

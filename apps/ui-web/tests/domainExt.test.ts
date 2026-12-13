@@ -83,6 +83,7 @@ import {
   scrubPiiLocal,
   shiftAllTranscriptTimes,
   shiftTranscriptSegment,
+  smartCutExportPlan,
   stepFrameSeek,
   stepMatchCursor,
   trimTranscriptSegmentEdge,
@@ -1382,6 +1383,19 @@ test("sanitizeFileTitle neutralizes reserved filename characters and pathologica
   assert.ok(!/[-. ]$/.test(long));
   // Capping never strips the whole title down to the fallback.
   assert.ok(long.startsWith("xxx"));
+});
+
+test("smartCutExportPlan routes video media to MP4 and audio-only media to M4A", () => {
+  // Any file with real video dimensions jump-cuts to MP4.
+  assert.deepEqual(smartCutExportPlan(1920, 1080), {
+    kind: "video",
+    extension: "mp4",
+  });
+  // Audio-only media (width/height 0) jump-cuts to M4A with the same keep ranges.
+  assert.deepEqual(smartCutExportPlan(0, 0), { kind: "audio", extension: "m4a" });
+  // A degenerate dimension on either side is still audio-shaped, never a broken MP4.
+  assert.deepEqual(smartCutExportPlan(0, 1080), { kind: "audio", extension: "m4a" });
+  assert.deepEqual(smartCutExportPlan(1920, 0), { kind: "audio", extension: "m4a" });
 });
 
 test("normalizeProjectTitle trims, collapses whitespace, caps length, and never blanks the title", () => {

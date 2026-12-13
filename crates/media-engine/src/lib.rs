@@ -1963,6 +1963,136 @@ impl FfmpegMediaExtractor {
         Ok(output_path.to_path_buf())
     }
 
+    /// Exports the keep ranges of an **audio-only** file (podcast / music bed / voice memo) with
+    /// the same Smart Auto-Cut + spoken-PII censor semantics as [`export_smart_cut_video`]: every
+    /// keep range is trimmed from the source audio, redaction ranges are beeped/muted with the
+    /// zero-leak padding applied before the trim, and the ranges are concatenated into one file.
+    ///
+    /// The output codec follows the output file's extension: `.mp3` → LAME, `.m4a`/`.mp4`/`.aac`
+    /// → AAC, `.wav` → PCM; anything else is refused up front instead of failing inside ffmpeg.
+    /// A file without an audio stream is refused before any encoding work starts.
+    pub fn export_smart_cut_audio(
+        &self,
+        media: &MediaRef,
+        keep_ranges_ms: &[(u64, u64)],
+        audio_redactions: &[AudioRedactRange],
+        output_path: &Path,
+    ) -> DomainResult<PathBuf> {
+        if !self.has_audio_stream(Path::new(&media.path)) {
+            return Err(DomainError::Media(
+                "export_smart_cut_audio requires a file with an audio stream".into(),
+            ));
+        }
+
+        let output_ext = output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let codec_args: &[&str] = match output_ext.as_str() {
+            "mp3" => &["-c:a", "libmp3lame", "-b:a", "192k"],
+            "m4a" | "mp4" | "aac" => &["-c:a", "aac", "-b:a", "192k"],
+            "wav" => &["-c:a", "pcm_s16le"],
+            _ => {
+                return Err(DomainError::Media(format!(
+                    "unsupported audio export extension '.{output_ext}': use .mp3, .m4a, .mp4, .aac, or .wav"
+                )));
+            }
+        };
+
+        let valid_ranges: Vec<(u64, u64)> = keep_ranges_ms
+            .iter()
+            .copied()
+            .filter(|&(start_ms, end_ms)| end_ms.saturating_sub(start_ms) >= 1)
+            .collect();
+        if valid_ranges.is_empty() {
+            return Err(DomainError::Media(
+                "export_smart_cut_audio requires at least one valid keep range".into(),
+            ));
+        }
+
+        let output_str = output_path
+            .to_str()
+            .ok_or_else(|| DomainError::Media("non-UTF-8 output path".into()))?;
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                DomainError::Media(format!(
+                    "failed to create output directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+
+        // Censor first (on source timestamps, with the zero-leak margin), then trim each keep
+        // range from the redacted audio so a beep can never survive inside a kept span.
+        let mut filter_parts: Vec<String> = Vec::new();
+        let mut audio_base = "[0:a]".to_string();
+        if let Some(audio_filter) = build_audio_redaction_filter_for(
+            "[0:a]",
+            "[ared]",
+            audio_redactions,
+            AUDIO_REDACT_ZERO_LEAK_PAD_MS,
+        ) {
+            filter_parts.push(audio_filter);
+            audio_base = "[ared]".to_string();
+        }
+
+        let k = valid_ranges.len();
+        if k > 1 {
+            let split_labels: String = (0..k).map(|i| format!("[asrc{i}]")).collect();
+            filter_parts.push(format!("{audio_base}asplit={k}{split_labels}"));
+        }
+        for (i, &(start_ms, end_ms)) in valid_ranges.iter().enumerate() {
+            let start_s = start_ms as f64 / 1000.0;
+            let end_s = end_ms as f64 / 1000.0;
+            let audio_in = if k > 1 {
+                format!("[asrc{i}]")
+            } else {
+                audio_base.clone()
+            };
+            filter_parts.push(format!(
+                "{audio_in}atrim=start={start_s:.6}:end={end_s:.6},asetpts=PTS-STARTPTS[a{i}]"
+            ));
+        }
+        let concat_inputs: String = (0..k).map(|i| format!("[a{i}]")).collect();
+        filter_parts.push(format!("{concat_inputs}concat=n={k}:v=0:a=1[aout]"));
+
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-v".into(),
+            "error".into(),
+            "-i".into(),
+            media.path.clone(),
+            "-filter_complex".into(),
+            filter_parts.join(";"),
+            "-map".into(),
+            "[aout]".into(),
+        ];
+        args.extend(codec_args.iter().map(|a| a.to_string()));
+        if matches!(output_ext.as_str(), "m4a" | "mp4") {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+        args.push(output_str.into());
+
+        let output = ffmpeg_one_shot(&self.ffmpeg_bin)
+            .args(&args)
+            .output()
+            .map_err(|e| toolchain_spawn_error(&self.ffmpeg_bin, FFMPEG_BIN_ENV, &e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(DomainError::Media(format!(
+                "ffmpeg smart-cut audio export exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+
+        Ok(output_path.to_path_buf())
+    }
+
     /// Extracts a single decoded RGBA frame at `frame_index`, downscaled to at most `max_width`
     /// while preserving aspect ratio (with even dimensions).
     pub fn extract_single_frame_rgba(
@@ -3414,6 +3544,128 @@ mod tests {
             "expected ~1000ms cut duration, got {}ms",
             cut_media.duration_ms
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn generate_test_audio(path: &Path, duration_s: u32) {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:duration={duration_s}"),
+                "-c:a",
+                "aac",
+                path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg must be installed to generate test audio");
+        assert!(status.success(), "ffmpeg failed to generate test audio");
+    }
+
+    #[test]
+    fn export_smart_cut_audio_trims_censors_and_concatenates_keep_ranges() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_smart_cut_audio_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_m4a = tmp_dir.join("source_2s.m4a");
+        generate_test_audio(&src_m4a, 2);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor
+            .probe_media(&src_m4a)
+            .expect("probe should succeed");
+        assert_eq!(media.width, 0, "test fixture must be audio-only");
+
+        // A video-only request on an audio file is not the audio path: it must still refuse,
+        // while the audio path accepts the same file.
+        let cut_m4a = tmp_dir.join("nested").join("smart_cut.m4a");
+        assert!(
+            extractor
+                .export_smart_cut_audio(&media, &[], &[], &cut_m4a)
+                .is_err(),
+            "empty keep ranges must be refused"
+        );
+
+        let keep_ranges = vec![(0, 500), (1200, 1700)];
+        let redactions = vec![AudioRedactRange {
+            start_ms: 100,
+            end_ms: 400,
+            mode: AudioRedactMode::Beep,
+        }];
+        let out_path = extractor
+            .export_smart_cut_audio(&media, &keep_ranges, &redactions, &cut_m4a)
+            .expect("export_smart_cut_audio should succeed");
+        assert_eq!(out_path, cut_m4a);
+        assert!(out_path.exists());
+
+        let cut_media = extractor
+            .probe_media(&out_path)
+            .expect("probe on smart-cut m4a should succeed");
+        assert_eq!(cut_media.width, 0);
+        assert!(
+            (850..=1200).contains(&cut_media.duration_ms),
+            "expected ~1000ms cut duration, got {}ms",
+            cut_media.duration_ms
+        );
+
+        // An unsupported extension is refused up front, before any encoding work.
+        let bogus = tmp_dir.join("smart_cut.xyz");
+        let err = extractor
+            .export_smart_cut_audio(&media, &keep_ranges, &[], &bogus)
+            .expect_err("unsupported extension should be refused");
+        assert!(
+            err.to_string().contains(".xyz"),
+            "error should name the rejected extension: {err}"
+        );
+        assert!(!bogus.exists(), "refused export must not create a file");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn export_smart_cut_audio_refuses_media_without_audio_stream() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_smart_cut_audio_noaud_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("silent_video.mp4");
+        // Video stream only, no audio at all.
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x64:rate=10",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                src_mp4.to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg must be installed to generate test video");
+        assert!(status.success());
+
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor
+            .probe_media(&src_mp4)
+            .expect("probe should succeed");
+        let out = tmp_dir.join("out.m4a");
+        let err = extractor
+            .export_smart_cut_audio(&media, &[(0, 500)], &[], &out)
+            .expect_err("audio-only export must refuse a file with no audio stream");
+        assert!(
+            err.to_string().contains("audio stream"),
+            "error should name the missing audio stream: {err}"
+        );
+        assert!(!out.exists(), "refused export must not create a file");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
