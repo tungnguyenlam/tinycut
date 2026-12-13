@@ -880,8 +880,19 @@ impl LocalAudioEngine {
             }
             // whisper.cpp refuses inputs shorter than 1 s; pad short chunks with trailing silence.
             let mut audio = pcm_16k[lo..hi].to_vec();
+            let real_chunk_end_ms = chunk_start + (audio.len() as u64 * 1000) / 16_000;
             if audio.len() < 17_600 {
                 audio.resize(17_600, 0.0);
+            }
+            // Whisper hallucinates YouTube boilerplate ("Thank you for watching.", "Subtitles
+            // by Amara.org") on non-speech, including the silent tail it just padded the chunk
+            // with — fold that tail into the detected silences so the segment filter can see it.
+            let mut non_speech = silences.clone();
+            if real_chunk_end_ms < chunk_end {
+                non_speech.push(SilenceSpan {
+                    start_ms: real_chunk_end_ms,
+                    end_ms: chunk_end,
+                });
             }
             state
                 .full(make_params(), &audio)
@@ -900,12 +911,15 @@ impl LocalAudioEngine {
                 if !seg_text.is_empty() && seg_text == prev_text {
                     continue;
                 }
-                prev_text = seg_text;
+                prev_text = seg_text.clone();
                 // Whisper timestamps are in 10 ms units, relative to the chunk start.
                 let seg_start =
                     (chunk_start + (seg.start_timestamp().max(0) as u64) * 10).min(chunk_end);
                 let seg_end = (chunk_start + (seg.end_timestamp().max(0) as u64) * 10)
                     .clamp(seg_start, chunk_end);
+                if is_hallucinated_asr_segment(&seg_text, seg_start, seg_end, &non_speech) {
+                    continue;
+                }
 
                 let mut tokens = Vec::with_capacity(seg.n_tokens().max(0) as usize);
                 for j in 0..seg.n_tokens() {
@@ -1088,6 +1102,111 @@ pub fn snap_words_to_speech(words: &mut [WordTiming], silences: &[SilenceSpan]) 
             w.end_ms = w.start_ms.saturating_add(1);
         }
     }
+}
+
+/// Well-known Whisper hallucination lines: boilerplate the model emits on non-speech regions
+/// (background music, breathing, the silent tail it pads short decode chunks with). Matched by
+/// [`is_known_asr_hallucination`] case- and punctuation-insensitively against the *whole* segment
+/// text, so a longer line that merely ends with one of these phrases is never dropped.
+pub const KNOWN_ASR_HALLUCINATION_PHRASES: &[&str] = &[
+    "thank you.",
+    "thank you very much.",
+    "thank you so much.",
+    "thanks.",
+    "thanks for watching.",
+    "thanks for watching!",
+    "thanks for watching everyone.",
+    "thank you for watching.",
+    "thank you for watching!",
+    "please like and subscribe.",
+    "please subscribe to my channel.",
+    "please subscribe to the channel.",
+    "subscribe to this channel!",
+    "bye.",
+    "bye bye.",
+    "see you next time.",
+    "you.",
+    "amara.org",
+    "subtitles by amara.org",
+    "subtitles by amara.org community",
+];
+
+/// A segment sits this deep inside non-speech (detected silences plus any silent tail the decoder
+/// padded a short chunk with) before a matching hallucination phrase is dropped. A real spoken
+/// line lives in a speech region, so its coverage stays low and it survives.
+pub const HALLUCINATION_SILENCE_COVERAGE: f64 = 0.6;
+
+/// Folds case, punctuation and whitespace so "Thank you for watching!", "THANK YOU FOR
+/// WATCHING" and "thank you for watching…" all normalize to the same shape.
+fn normalize_hallucination_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            out.extend(ch.to_lowercase());
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// `true` when the whole segment text is exactly one well-known Whisper hallucination line.
+pub fn is_known_asr_hallucination(text: &str) -> bool {
+    let normalized = normalize_hallucination_text(text);
+    if normalized.is_empty() {
+        return false;
+    }
+    KNOWN_ASR_HALLUCINATION_PHRASES
+        .iter()
+        .any(|phrase| normalize_hallucination_text(phrase) == normalized)
+}
+
+/// The fraction of `[start_ms, end_ms]` (in 0.0–1.0) covered by the union of `silences`.
+/// Overlapping spans count once; an empty span covers nothing.
+pub fn silence_coverage(start_ms: u64, end_ms: u64, silences: &[SilenceSpan]) -> f64 {
+    if end_ms <= start_ms {
+        return 0.0;
+    }
+    let total = end_ms - start_ms;
+    let mut spans: Vec<(u64, u64)> = silences
+        .iter()
+        .filter(|s| s.end_ms > s.start_ms)
+        .map(|s| (s.start_ms.max(start_ms), s.end_ms.min(end_ms)))
+        .filter(|(s, e)| e > s)
+        .collect();
+    spans.sort_unstable();
+    let mut covered = 0_u64;
+    let mut cursor = start_ms;
+    for (s, e) in spans {
+        if e <= cursor {
+            continue;
+        }
+        covered += e.saturating_sub(s.max(cursor));
+        cursor = cursor.max(e);
+    }
+    covered as f64 / total as f64
+}
+
+/// Decides whether an ASR segment is a Whisper hallucination rather than speech: the segment
+/// text is exactly a well-known hallucination line **and** the segment sits almost entirely in a
+/// non-speech region (the caller passes the detected silences, optionally extended with the
+/// silent tail Whisper pads a short decode chunk with). Real speech over a speech region keeps
+/// its line even when the words happen to match a phrase.
+pub fn is_hallucinated_asr_segment(
+    text: &str,
+    start_ms: u64,
+    end_ms: u64,
+    non_speech: &[SilenceSpan],
+) -> bool {
+    end_ms > start_ms
+        && is_known_asr_hallucination(text)
+        && silence_coverage(start_ms, end_ms, non_speech) >= HALLUCINATION_SILENCE_COVERAGE
 }
 
 /// Builds `(start_ms, end_ms)` ASR decode windows from VAD silences: speech runs separated by
@@ -2473,5 +2592,77 @@ mod tests {
                 sp.end_ms
             );
         }
+    }
+
+    #[test]
+    fn known_asr_hallucinations_match_case_and_punctuation_insensitively() {
+        for text in [
+            "Thank you for watching!",
+            "  THANK YOU FOR WATCHING ",
+            "thank you for watching…",
+            "Subtitles by Amara.org Community",
+            "amara.org",
+            "Please subscribe to my channel.",
+        ] {
+            assert!(is_known_asr_hallucination(text), "{text:?}");
+        }
+        // Whole-segment match only: a real line that merely contains a phrase survives.
+        for text in [
+            "",
+            "   ",
+            "Thanks for watching, and see you next week with more tips.",
+            "thank you very much for the amazing tutorial on TinyCut",
+            "and then he said thank you",
+        ] {
+            assert!(!is_known_asr_hallucination(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn silence_coverage_measures_union_overlap() {
+        let silences = [
+            SilenceSpan { start_ms: 100, end_ms: 300 },
+            SilenceSpan { start_ms: 200, end_ms: 500 }, // overlaps the first
+            SilenceSpan { start_ms: 800, end_ms: 900 },
+        ];
+        assert!((silence_coverage(0, 1_000, &silences) - 0.5).abs() < 1e-9);
+        assert!((silence_coverage(250, 450, &silences) - 1.0).abs() < 1e-9);
+        assert_eq!(silence_coverage(500, 800, &silences), 0.0);
+        assert_eq!(silence_coverage(600, 600, &silences), 0.0);
+        assert_eq!(silence_coverage(850, 700, &silences), 0.0); // inverted span
+    }
+
+    #[test]
+    fn hallucinated_segment_requires_phrase_and_quiet_region() {
+        let silences = [SilenceSpan { start_ms: 0, end_ms: 2_000 }];
+        // Boilerplate inside a quiet region (or a padded silent tail) is dropped.
+        assert!(is_hallucinated_asr_segment(
+            "Thank you for watching!",
+            200,
+            1_800,
+            &silences
+        ));
+        // The same words spoken over a speech region are real speech and stay.
+        assert!(!is_hallucinated_asr_segment(
+            "Thank you for watching!",
+            200,
+            1_800,
+            &[]
+        ));
+        // A quiet segment that is not boilerplate stays too.
+        assert!(!is_hallucinated_asr_segment(
+            "the deploy finished",
+            200,
+            1_800,
+            &silences
+        ));
+        // Half boilerplate, half speech is not dropped: coverage stays under the bound.
+        let half = [SilenceSpan { start_ms: 0, end_ms: 900 }];
+        assert!(!is_hallucinated_asr_segment(
+            "Thank you for watching!",
+            0,
+            2_000,
+            &half
+        ));
     }
 }
