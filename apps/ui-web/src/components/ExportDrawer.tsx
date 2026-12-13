@@ -390,16 +390,24 @@ export const ExportDrawer: Component = () => {
     }
 
     try {
+      // Cut-aware like the burn-in and report exports: when the "apply jump cuts" toggle is
+      // on, keyframes are remapped onto the post-cut timeline the Smart Cut exports build.
+      const cutsToApply =
+        state.exportApplyCuts() && hasEnabledCuts() ? state.cutSpans() : null;
       const xml = await commands.exportRedactionXml(
         state.tracks(),
         state.project().media,
         state.shieldCfg(),
-        format
+        format,
+        cutsToApply
       );
       const picked = await commands.pickSavePath(defaultName, ext);
       if (picked === null) return;
       const saved = await commands.saveTextFile(picked, xml);
-      state.notify("success", `Exported ${label} → ${saved}`);
+      state.notify(
+        "success",
+        `Exported ${label}${cutsToApply ? " (cut-aware)" : ""} → ${saved}`
+      );
     } catch (e) {
       state.notify("error", `${label} export failed: ${String(e)}`);
     }
@@ -1008,7 +1016,9 @@ export const ExportDrawer: Component = () => {
             <div class="tc-group__card">
               <div class="tc-form-row tc-form-row--stack">
                 <div class="tc-form-row__sub">
-                  Export keyframed blur metadata for Final Cut Pro, Premiere Pro, or DaVinci Resolve, or render a lossless transparent alpha matte (.mov).
+                  Export keyframed blur metadata for Final Cut Pro, Premiere Pro, or DaVinci
+                  Resolve, or render a lossless transparent alpha matte (.mov). With
+                  &ldquo;Apply jump cuts&rdquo; on, keyframed XML is remapped onto the cut timeline.
                 </div>
                 <div class="tc-export-btn-row">
                   <button

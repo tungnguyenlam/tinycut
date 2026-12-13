@@ -39,7 +39,7 @@ export const commands = {
 	deleteGlossaryTerm: (spokenVariant: string, options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("delete_glossary_term", { spokenVariant }, options),
 	listGlossary: (options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("list_glossary", undefined, options),
 	exportSubtitles: (transcript: Transcript, media: MediaRef, format: string, cutSpans: CutSpan[] | null, subtitleStyle: SubtitleStyle | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_subtitles", { transcript, media, format, cutSpans, subtitleStyle }, options),
-	exportRedactionXml: (tracks: RedactionTrack[], media: MediaRef, config: ShieldConfig, format: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redaction_xml", { tracks, media, config, format }, options),
+	exportRedactionXml: (tracks: RedactionTrack[], media: MediaRef, config: ShieldConfig, format: string, cutSpans: CutSpan[] | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redaction_xml", { tracks, media, config, format, cutSpans }, options),
 	/**
 	 *  Renders the Markdown Spoken PII censor report: the exact beep/mute windows
 	 *  the exporter will apply (Zero-Leak padded and coalesced), timings only.

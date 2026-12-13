@@ -1003,10 +1003,14 @@ fn export_redaction_xml(
     media: MediaRef,
     config: ShieldConfig,
     format: String,
+    cut_spans: Option<Vec<CutSpan>>,
 ) -> Result<String, String> {
+    // Cut-aware like every other export path: when the project carries enabled jump cuts,
+    // the keyframed overlay is remapped onto the post-cut timeline the export builds.
+    let cuts = cut_spans.unwrap_or_default();
     match format.as_str() {
-        "fcpxml" => Ok(export_redaction_fcpxml(&tracks, &media, &config)),
-        "premiere_xml" => Ok(export_redaction_premiere_xml(&tracks, &media, &config)),
+        "fcpxml" => Ok(export_redaction_fcpxml(&tracks, &media, &config, &cuts)),
+        "premiere_xml" => Ok(export_redaction_premiere_xml(&tracks, &media, &config, &cuts)),
         other => Err(format!("unsupported redaction XML format: {other}")),
     }
 }
@@ -1910,6 +1914,79 @@ mod tests {
         assert!(content.contains("previewCacheUsage") || content.contains("preview_cache_usage"));
         assert!(content.contains("clearPreviewCache") || content.contains("clear_preview_cache"));
         assert!(content.contains("exportPiiCensorReportCmd") || content.contains("export_pii_censor_report_cmd"));
+    }
+
+    #[test]
+    fn redaction_xml_command_remaps_keyframes_onto_cut_timeline() {
+        use tinycut_core_domain::{BlurStyle, CutReason, NormalizedBox, RedactionKeyframe, RedactionKind};
+
+        let make_inputs = || {
+            let media = MediaRef {
+                id: Uuid::new_v4(),
+                path: "/tmp/vlog.mp4".into(),
+                duration_ms: 10_000,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+            };
+            let config = ShieldConfig {
+                blur_style: BlurStyle::Gaussian,
+                spatial_padding_ratio: 0.0,
+                temporal_padding_frames: 0,
+                ..ShieldConfig::default()
+            };
+            let tracks = vec![RedactionTrack {
+                track_id: 1,
+                kind: RedactionKind::Face,
+                enabled: true,
+                whitelisted: false,
+                // Frame 33 (1100 ms) sits before the cut; frame 60 (2000 ms) sits inside it.
+                keyframes: vec![
+                    RedactionKeyframe {
+                        frame_index: 33,
+                        bbox: NormalizedBox {
+                            x: 0.2,
+                            y: 0.3,
+                            w: 0.2,
+                            h: 0.1,
+                        },
+                        confidence: 0.8,
+                    },
+                    RedactionKeyframe {
+                        frame_index: 60,
+                        bbox: NormalizedBox {
+                            x: 0.2,
+                            y: 0.3,
+                            w: 0.2,
+                            h: 0.1,
+                        },
+                        confidence: 0.9,
+                    },
+                ],
+            }];
+            (media, config, tracks)
+        };
+        let cut = CutSpan {
+            start_ms: 1500,
+            end_ms: 2500,
+            reason: CutReason::Manual,
+            enabled: true,
+        };
+
+        // Without cuts the keyframes stay on the raw pre-cut timeline (2000 ms @30fps).
+        let (media, config, tracks) = make_inputs();
+        let plain = export_redaction_xml(tracks, media, config, "fcpxml".into(), None).unwrap();
+        assert!(plain.contains("<keyframe time=\"2000/1000s\""));
+
+        // The cut removes 1500..2500 ms: frame 60 (2000 ms) projects to the nearer boundary
+        // 2500 ms -> post-cut 1500 ms (frame 45), while frame 33 is untouched.
+        let (media, config, tracks) = make_inputs();
+        let cut_xml =
+            export_redaction_xml(tracks, media, config, "premiere_xml".into(), Some(vec![cut]))
+                .unwrap();
+        assert!(cut_xml.contains("<keyframe><when>33</when>"));
+        assert!(cut_xml.contains("<keyframe><when>45</when>"));
+        assert!(!cut_xml.contains("<keyframe><when>60</when>"));
     }
 
     #[test]

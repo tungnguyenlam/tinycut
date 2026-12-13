@@ -1,8 +1,8 @@
 use std::path::Path;
 use tinycut_core_domain::{
-    AudioRedactMode, AudioRedactRange, BlurStyle, MediaRef, NormalizedBox, RedactionKeyframe,
-    RedactionKind, RedactionTrack, ShieldConfig, SubtitleStyle, Transcript, TranscriptSegment,
-    WordTiming,
+    AudioRedactMode, AudioRedactRange, BlurStyle, CutSpan, MediaRef, NormalizedBox,
+    RedactionKeyframe, RedactionKind, RedactionTrack, ShieldConfig, SubtitleStyle, Transcript,
+    TranscriptSegment, WordTiming,
 };
 use tinycut_media_engine::{AUDIO_REDACT_ZERO_LEAK_PAD_MS, pad_audio_redaction_ranges};
 
@@ -124,6 +124,143 @@ fn ms_to_frames_f(ms: u64, fps: f32) -> u64 {
         30.0
     };
     ((ms as f64 / 1000.0) * safe_fps).round() as u64
+}
+
+/// Normalizes enabled, non-empty [`CutSpan`]s into sorted, non-overlapping, merged
+/// millisecond intervals — the same rule `tinycut_ai_audio::normalize_enabled_cuts` applies,
+/// so redaction keyframes land on exactly the post-cut timeline the jump-cut exporters build.
+fn normalize_enabled_cuts(cuts: &[CutSpan]) -> Vec<(u64, u64)> {
+    let mut intervals: Vec<(u64, u64)> = cuts
+        .iter()
+        .filter(|c| c.enabled && c.end_ms > c.start_ms)
+        .map(|c| (c.start_ms, c.end_ms))
+        .collect();
+    if intervals.is_empty() {
+        return intervals;
+    }
+    intervals.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+/// Milliseconds of enabled cut time that ends at or before `ts_ms` (a cut straddling `ts_ms`
+/// contributes only its part before `ts_ms`).
+fn removed_ms_before(ts_ms: u64, merged: &[(u64, u64)]) -> u64 {
+    let mut removed = 0_u64;
+    for &(start, end) in merged {
+        if end <= ts_ms {
+            removed = removed.saturating_add(end - start);
+        } else if start < ts_ms {
+            removed = removed.saturating_add(ts_ms - start);
+            break;
+        } else {
+            break;
+        }
+    }
+    removed
+}
+
+/// Maps redaction tracks onto the **post-cut** timeline the jump-cut exports build: every
+/// keyframe's frame index is converted to milliseconds, shifted by the cut time preceding it,
+/// and converted back. A keyframe that lands inside a removed span is projected to the nearer
+/// surviving boundary (the last millisecond before the cut, or the first millisecond after it),
+/// so a track spanning a cut keeps an anchor on both surviving sides instead of interpolating
+/// a blind slide across the jump. A track whose keyframes all fall inside cuts — its object is
+/// only visible on removed frames — is dropped entirely.
+///
+/// This is what keeps the non-destructive NLE overlays aligned when the project also carries
+/// Smart Auto-Cut spans: the keyframed FCPXML/Premiere XML are applied on the *cut* timeline,
+/// so unmapped keyframes would blur the wrong frames (or leak the PII the cuts do not remove).
+/// With no enabled cuts the tracks are returned unchanged.
+pub fn remap_redaction_tracks_for_cuts(
+    tracks: &[RedactionTrack],
+    cuts: &[CutSpan],
+    fps: f32,
+    duration_ms: u64,
+) -> Vec<RedactionTrack> {
+    let mut merged = normalize_enabled_cuts(cuts);
+    if merged.is_empty() {
+        return tracks.to_vec();
+    }
+    if duration_ms > 0 {
+        merged = merged
+            .iter()
+            .map(|&(start, end)| (start.min(duration_ms), end.min(duration_ms)))
+            .filter(|&(start, end)| end > start)
+            .collect();
+        if merged.is_empty() {
+            return tracks.to_vec();
+        }
+    }
+
+    let mut out = Vec::with_capacity(tracks.len());
+    for track in tracks {
+        // A track whose every keyframe falls inside removed spans is only ever visible on
+        // frames the cut deletes — it does not exist on the post-cut timeline, so it is
+        // dropped rather than pinned to a boundary it no longer belongs to.
+        let all_inside_cuts = !track.keyframes.is_empty() && track.keyframes.iter().all(|kf| {
+            let kf_ms = frame_to_ms(kf.frame_index, fps);
+            merged.iter().any(|&(s, e)| kf_ms >= s && kf_ms < e)
+        });
+        if all_inside_cuts {
+            continue;
+        }
+        let mut mapped: Vec<RedactionKeyframe> = Vec::with_capacity(track.keyframes.len());
+        for kf in &track.keyframes {
+            let kf_ms = frame_to_ms(kf.frame_index, fps);
+            let target_ms = if let Some(&(cut_start, cut_end)) =
+                merged.iter().find(|&&(s, e)| kf_ms >= s && kf_ms < e)
+            {
+                // Inside a removed span: project to the nearer surviving boundary, expressed
+                // in post-cut time (the removed time before that boundary subtracted).
+                match cut_start.checked_sub(1) {
+                    Some(left_ms) => {
+                        let left_post = left_ms - removed_ms_before(left_ms, &merged);
+                        let right_post = cut_end - removed_ms_before(cut_end, &merged);
+                        if kf_ms - left_ms <= cut_end - kf_ms {
+                            left_post
+                        } else {
+                            right_post
+                        }
+                    }
+                    // The cut reaches t=0: no surviving left boundary exists, project right.
+                    None => cut_end - removed_ms_before(cut_end, &merged),
+                }
+            } else {
+                kf_ms.saturating_sub(removed_ms_before(kf_ms, &merged))
+            };
+            mapped.push(RedactionKeyframe {
+                frame_index: ms_to_frames_f(target_ms, fps),
+                bbox: kf.bbox,
+                confidence: kf.confidence,
+            });
+        }
+        // Two keyframes projected onto the same surviving frame (or two detections that were
+        // one frame apart collapsing at a boundary) keep the higher-confidence box.
+        mapped.sort_by(|a, b| {
+            a.frame_index
+                .cmp(&b.frame_index)
+                .then(b.confidence.total_cmp(&a.confidence))
+        });
+        mapped.dedup_by_key(|kf| kf.frame_index);
+        if mapped.is_empty() {
+            continue;
+        }
+        out.push(RedactionTrack {
+            keyframes: mapped,
+            ..track.clone()
+        });
+    }
+    out
 }
 
 fn media_display_name(media: &MediaRef) -> String {
@@ -963,16 +1100,35 @@ pub fn export_markdown_transcript(transcript: &Transcript) -> String {
 /// Only active tracks (`enabled && !whitelisted && !keyframes.is_empty()`) are exported, with
 /// `cfg.spatial_padding_ratio` applied via `NormalizedBox::expand` and `cfg.temporal_padding_frames`
 /// applied at track start and end.
+/// Exports non-destructive redaction overlays for Final Cut Pro. When `cuts` carries enabled
+/// Smart Auto-Cut spans, every track's keyframes are remapped onto the post-cut timeline first
+/// (see [`remap_redaction_tracks_for_cuts`]), so the overlay aligns with the jump-cut video the
+/// same project exports instead of drifting onto unrelated frames.
 pub fn export_redaction_fcpxml(
     tracks: &[RedactionTrack],
     media: &MediaRef,
     cfg: &ShieldConfig,
+    cuts: &[CutSpan],
 ) -> String {
     let (width, height, fps_f, fps_int) = media_dims_and_fps(media);
     let frame_duration = fcpxml_frame_duration(fps_f, fps_int);
-    let max_frame_opt = (media.duration_ms > 0).then(|| ms_to_frames_f(media.duration_ms, fps_f));
+    let merged_cuts = normalize_enabled_cuts(cuts);
+    let removed_ms: u64 = if media.duration_ms > 0 {
+        merged_cuts
+            .iter()
+            .map(|&(start, end)| {
+                end.min(media.duration_ms).saturating_sub(start.min(media.duration_ms))
+            })
+            .sum()
+    } else {
+        0
+    };
+    let effective_duration_ms = media.duration_ms.saturating_sub(removed_ms);
+    let max_frame_opt = (media.duration_ms > 0)
+        .then(|| ms_to_frames_f(effective_duration_ms, fps_f));
 
-    let active_tracks: Vec<(&RedactionTrack, Vec<RedactionKeyframe>)> = tracks
+    let remapped = remap_redaction_tracks_for_cuts(tracks, cuts, fps_f, media.duration_ms);
+    let active_tracks: Vec<(&RedactionTrack, Vec<RedactionKeyframe>)> = remapped
         .iter()
         .filter(|t| t.enabled && !t.whitelisted && !t.keyframes.is_empty())
         .map(|t| (t, padded_track_keyframes(t, cfg, max_frame_opt)))
@@ -984,7 +1140,7 @@ pub fn export_redaction_fcpxml(
         .map(|kf| frame_to_ms(kf.frame_index.saturating_add(1), fps_f))
         .max()
         .unwrap_or(0);
-    let total_ms = media.duration_ms.max(max_track_ms).max(1);
+    let total_ms = effective_duration_ms.max(max_track_ms).max(1);
 
     let (effect_name, effect_uid, effect_amount) = match cfg.blur_style {
         BlurStyle::Gaussian => (
@@ -1134,17 +1290,33 @@ pub fn export_redaction_fcpxml(
 
 /// Exports non-destructive privacy redaction overlays as Premiere Pro / DaVinci Resolve
 /// XMEML v5 (`<xmeml version="5">`) with keyframed `x`, `y`, `w`, `h` `<effect>` parameters
-/// in frame units per active track.
+/// in frame units per active track. Enabled `cuts` remap every keyframe onto the post-cut
+/// timeline first (see [`remap_redaction_tracks_for_cuts`]).
 pub fn export_redaction_premiere_xml(
     tracks: &[RedactionTrack],
     media: &MediaRef,
     cfg: &ShieldConfig,
+    cuts: &[CutSpan],
 ) -> String {
     let (width, height, fps_f, timebase) = media_dims_and_fps(media);
     let ntsc_flag = if is_ntsc_fps(fps_f) { "TRUE" } else { "FALSE" };
-    let max_frame_opt = (media.duration_ms > 0).then(|| ms_to_frames_f(media.duration_ms, fps_f));
+    let merged_cuts = normalize_enabled_cuts(cuts);
+    let removed_ms: u64 = if media.duration_ms > 0 {
+        merged_cuts
+            .iter()
+            .map(|&(start, end)| {
+                end.min(media.duration_ms).saturating_sub(start.min(media.duration_ms))
+            })
+            .sum()
+    } else {
+        0
+    };
+    let effective_duration_ms = media.duration_ms.saturating_sub(removed_ms);
+    let max_frame_opt = (media.duration_ms > 0)
+        .then(|| ms_to_frames_f(effective_duration_ms, fps_f));
 
-    let active_tracks: Vec<(&RedactionTrack, Vec<RedactionKeyframe>)> = tracks
+    let remapped = remap_redaction_tracks_for_cuts(tracks, cuts, fps_f, media.duration_ms);
+    let active_tracks: Vec<(&RedactionTrack, Vec<RedactionKeyframe>)> = remapped
         .iter()
         .filter(|t| t.enabled && !t.whitelisted && !t.keyframes.is_empty())
         .map(|t| (t, padded_track_keyframes(t, cfg, max_frame_opt)))
@@ -1156,7 +1328,7 @@ pub fn export_redaction_premiere_xml(
         .map(|kf| kf.frame_index.saturating_add(1))
         .max()
         .unwrap_or(0);
-    let total_frames = ms_to_frames_f(media.duration_ms, fps_f)
+    let total_frames = ms_to_frames_f(effective_duration_ms, fps_f)
         .max(max_track_frames)
         .max(1);
 
@@ -1542,7 +1714,7 @@ pub fn export_pii_censor_report_with_cuts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinycut_core_domain::TranscriptSegment;
+    use tinycut_core_domain::{CutReason, TranscriptSegment};
     use uuid::Uuid;
 
     fn sample_transcript() -> Transcript {
@@ -2444,6 +2616,195 @@ mod tests {
         assert_eq!(outs[2], 151);
     }
 
+    fn cut(start_ms: u64, end_ms: u64) -> CutSpan {
+        CutSpan {
+            start_ms,
+            end_ms,
+            reason: CutReason::Manual,
+            enabled: true,
+        }
+    }
+
+    fn kf(frame_index: u64, confidence: f32) -> RedactionKeyframe {
+        RedactionKeyframe {
+            frame_index,
+            bbox: NormalizedBox {
+                x: 0.2,
+                y: 0.3,
+                w: 0.2,
+                h: 0.1,
+            },
+            confidence,
+        }
+    }
+
+    #[test]
+    fn remap_redaction_tracks_shifts_projects_and_drops_across_cuts() {
+        // 30 fps: frames 30/60/90 are 1000/2000/3000 ms; the cut removes 1500..2500 ms.
+        let tracks = vec![
+            RedactionTrack {
+                track_id: 1,
+                kind: RedactionKind::Face,
+                enabled: true,
+                whitelisted: false,
+                keyframes: vec![kf(30, 0.9), kf(60, 0.8), kf(90, 0.7)],
+            },
+            // Entirely inside the removed span -> the track disappears from the cut timeline.
+            RedactionTrack {
+                track_id: 2,
+                kind: RedactionKind::QrCode,
+                enabled: true,
+                whitelisted: false,
+                keyframes: vec![kf(66, 0.9), kf(72, 0.9)], // 2200 ms and 2400 ms
+            },
+            // Spans the cut: the inside keyframe projects to the nearer surviving boundary.
+            RedactionTrack {
+                track_id: 3,
+                kind: RedactionKind::LicensePlate,
+                enabled: true,
+                whitelisted: false,
+                keyframes: vec![kf(33, 0.7), kf(45, 0.9)], // 1100 ms outside, 1500 ms inside
+            },
+        ];
+
+        let remapped =
+            remap_redaction_tracks_for_cuts(&tracks, &[cut(1500, 2500)], 30.0, 10_000);
+
+        assert_eq!(remapped.len(), 2, "the fully-cut track must be dropped");
+
+        let face = &remapped[0];
+        let frames: Vec<u64> = face.keyframes.iter().map(|k| k.frame_index).collect();
+        // 1000 ms survives unshifted (frame 30); 2000 ms sits inside [1500,2500) and projects
+        // to the nearer boundary 2500 ms (500 ms away vs 501 ms to the left boundary) ->
+        // post-cut 1500 ms (frame 45); 3000 ms shifts by the 1000 ms cut before it -> frame 60.
+        assert_eq!(frames, vec![30, 45, 60]);
+
+        let plate = &remapped[1];
+        let plate_frames: Vec<u64> = plate.keyframes.iter().map(|k| k.frame_index).collect();
+        // 1100 ms is before the cut (frame 33); 1500 ms projects to the nearer left boundary
+        // 1499 ms -> frame 45.
+        assert_eq!(plate_frames, vec![33, 45]);
+    }
+
+    #[test]
+    fn head_cut_projects_keyframes_without_a_left_boundary() {
+        // A cut reaching t=0 has no surviving left boundary: an inside keyframe projects right.
+        let tracks = vec![RedactionTrack {
+            track_id: 1,
+            kind: RedactionKind::ScreenPii,
+            enabled: true,
+            whitelisted: false,
+            keyframes: vec![kf(15, 0.9), kf(33, 0.8)], // 500 ms inside [0,1000), 1100 ms outside
+        }];
+        let remapped = remap_redaction_tracks_for_cuts(&tracks, &[cut(0, 1000)], 30.0, 10_000);
+        assert_eq!(remapped.len(), 1);
+        let frames: Vec<u64> = remapped[0].keyframes.iter().map(|k| k.frame_index).collect();
+        // 500 ms projects to 1000 ms post-cut -> frame 0 (the new timeline start);
+        // 1100 ms shifts by the removed second -> 100 ms -> frame 3.
+        assert_eq!(frames, vec![0, 3]);
+    }
+
+    #[test]
+    fn remap_redaction_tracks_without_cuts_is_identity() {
+        let tracks = vec![RedactionTrack {
+            track_id: 1,
+            kind: RedactionKind::LicensePlate,
+            enabled: true,
+            whitelisted: false,
+            keyframes: vec![kf(30, 0.9), kf(60, 0.8)],
+        }];
+        let disabled = CutSpan {
+            enabled: false,
+            ..cut(1000, 2000)
+        };
+        for cuts in [vec![], vec![disabled], vec![cut(2000, 2000)]] {
+            let remapped = remap_redaction_tracks_for_cuts(&tracks, &cuts, 30.0, 10_000);
+            assert_eq!(remapped.len(), 1);
+            assert_eq!(
+                remapped[0]
+                    .keyframes
+                    .iter()
+                    .map(|k| k.frame_index)
+                    .collect::<Vec<_>>(),
+                vec![30, 60]
+            );
+        }
+    }
+
+    #[test]
+    fn remap_dedupes_keyframes_colliding_on_one_frame_keeps_higher_confidence() {
+        let tracks = vec![RedactionTrack {
+            track_id: 1,
+            kind: RedactionKind::Face,
+            enabled: true,
+            whitelisted: false,
+            // 1500 ms and 1533 ms both sit inside the cut [1500, 2500) and project to the
+            // nearer left boundary 1499 ms -> the same frame 45; frame 33 keeps the track.
+            keyframes: vec![kf(33, 0.8), kf(45, 0.6), kf(46, 0.95)],
+        }];
+        let remapped = remap_redaction_tracks_for_cuts(&tracks, &[cut(1500, 2500)], 30.0, 10_000);
+        assert_eq!(remapped.len(), 1);
+        assert_eq!(
+            remapped[0].keyframes.iter().map(|k| k.frame_index).collect::<Vec<_>>(),
+            vec![33, 45],
+            "colliding projections collapse to one keyframe"
+        );
+        assert_eq!(remapped[0].keyframes[1].confidence, 0.95);
+    }
+
+    #[test]
+    fn redaction_xml_exports_are_cut_aware() {
+        let media = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/tmp/vlog.mp4".into(),
+            duration_ms: 10_000,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+        let cfg = ShieldConfig {
+            blur_style: BlurStyle::Gaussian,
+            spatial_padding_ratio: 0.0,
+            temporal_padding_frames: 0,
+            ..ShieldConfig::default()
+        };
+        let tracks = vec![RedactionTrack {
+            track_id: 1,
+            kind: RedactionKind::Face,
+            enabled: true,
+            whitelisted: false,
+            // Frames 30..=90 = 1000..3000 ms; the cut removes 1500..2500 ms.
+            keyframes: vec![kf(30, 0.9), kf(60, 0.8), kf(90, 0.7)],
+        }];
+        let cuts = [cut(1500, 2500)];
+
+        // Without cuts the FCPXML carries the raw 1000/2000/3000 ms keyframe times.
+        let plain = export_redaction_fcpxml(&tracks, &media, &cfg, &[]);
+        assert!(plain.contains("<keyframe time=\"1000/1000s\""));
+        assert!(plain.contains("<keyframe time=\"3000/1000s\""));
+
+        // With the cut, the post-cut keyframe times shift (1000 stays, 2000 -> 1500,
+        // 3000 -> 2000) and the sequence shrinks by the removed second (10 s -> 9 s).
+        let cut_xml = export_redaction_fcpxml(&tracks, &media, &cfg, &cuts);
+        assert!(cut_xml.contains("<keyframe time=\"1000/1000s\""));
+        assert!(cut_xml.contains("<keyframe time=\"1500/1000s\""));
+        assert!(cut_xml.contains("<keyframe time=\"2000/1000s\""));
+        assert!(!cut_xml.contains("<keyframe time=\"3000/1000s\""));
+        assert!(cut_xml.contains("duration=\"9000/1000s\""));
+
+        // Premiere/Resolve XMEML shifts the <when> frame indices the same way.
+        let plain_x = export_redaction_premiere_xml(&tracks, &media, &cfg, &[]);
+        let cut_x = export_redaction_premiere_xml(&tracks, &media, &cfg, &cuts);
+        assert!(plain_x.contains("<keyframe><when>30</when>"));
+        assert!(plain_x.contains("<keyframe><when>90</when>"));
+        // Post-cut frames: 30 stays, 60 -> 45, 90 -> 60.
+        assert!(cut_x.contains("<keyframe><when>30</when>"));
+        assert!(cut_x.contains("<keyframe><when>45</when>"));
+        assert!(cut_x.contains("<keyframe><when>60</when>"));
+        assert!(!cut_x.contains("<keyframe><when>90</when>"));
+        assert!(cut_x.contains("<duration>270</duration>"));
+    }
+
     fn sample_tracks() -> Vec<RedactionTrack> {
         vec![
             RedactionTrack {
@@ -2536,7 +2897,7 @@ mod tests {
             ..ShieldConfig::default()
         };
 
-        let xml = export_redaction_fcpxml(&sample_tracks(), &media, &cfg);
+        let xml = export_redaction_fcpxml(&sample_tracks(), &media, &cfg, &[]);
         assert!(xml.contains("<fcpxml version=\"1.10\">"));
         assert!(xml.contains("vlog &amp; street.mp4"));
         assert!(xml.contains("Shield Track 1 (LicensePlate)"));
@@ -2565,7 +2926,7 @@ mod tests {
             blur_style: BlurStyle::SolidMask,
             ..cfg
         };
-        let mask_xml = export_redaction_fcpxml(&sample_tracks(), &media, &mask_cfg);
+        let mask_xml = export_redaction_fcpxml(&sample_tracks(), &media, &mask_cfg, &[]);
         assert!(mask_xml.contains("name=\"Shape Mask\""));
     }
 
@@ -2586,7 +2947,7 @@ mod tests {
             ..ShieldConfig::default()
         };
 
-        let xml = export_redaction_premiere_xml(&sample_tracks(), &media, &cfg);
+        let xml = export_redaction_premiere_xml(&sample_tracks(), &media, &cfg, &[]);
         assert!(xml.contains("<xmeml version=\"5\">"));
         assert!(xml.contains("<effect>"));
         assert!(xml.contains("<name>Mosaic</name>"));
