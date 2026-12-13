@@ -100,6 +100,22 @@ pub const ERROR_SERVICE_UNAVAILABLE: &str =
 pub const ERROR_REQUEST_BODY_TOO_LARGE: &str =
     r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 33554432 byte limit","details":{"limit_bytes":33554432}}}"#;
 
+/// A `validation_failed` refusal naming the one correction row and field that broke a batch.
+///
+/// The refusal behind [`crate::MAX_TELEMETRY_TEXT_CHARS`], and the shape a queue drain reads to
+/// work out **which** row to hold back: `details.index` is the offset into `corrections`, and
+/// `details.field` names the offending text field, so a client told its batch was refused can
+/// quarantine exactly that row and let the rest of the group drain instead of resubmitting the same
+/// poisoned batch forever. `details.limit` carries the bound itself.
+///
+/// The `4000` below is [`crate::MAX_TELEMETRY_TEXT_CHARS`] written out, because a `const` cannot
+/// interpolate; `the_published_text_bound_matches_its_golden_body` fails the moment the two drift.
+/// The `field` / `index` / `limit` key names are published for the same reason
+/// [`TELEMETRY_DETAIL_BATCH_TOO_LARGE`] is: a client that has to string-match a server's `details`
+/// keys to recover from a refusal is guessing at the contract either way.
+pub const ERROR_FIELD_TOO_LONG: &str =
+    r#"{"error":{"code":"validation_failed","message":"user_final exceeds 4000 characters","details":{"field":"user_final","index":0,"limit":4000}}}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +138,7 @@ mod tests {
             ERROR_BATCH_TOO_LARGE,
             ERROR_SERVICE_UNAVAILABLE,
             ERROR_REQUEST_BODY_TOO_LARGE,
+            ERROR_FIELD_TOO_LONG,
         ] {
             let value: serde_json::Value = serde_json::from_str(body)
                 .unwrap_or_else(|error| panic!("golden body is not valid JSON ({error}): {body}"));
@@ -184,6 +201,7 @@ mod tests {
             ERROR_BATCH_TOO_LARGE,
             ERROR_SERVICE_UNAVAILABLE,
             ERROR_REQUEST_BODY_TOO_LARGE,
+            ERROR_FIELD_TOO_LONG,
         ] {
             let decoded: ApiErrorEnvelope = serde_json::from_str(golden).expect("decodes");
             assert_eq!(
@@ -249,5 +267,60 @@ mod tests {
             "the refusal message must quote the published ceiling: {}",
             envelope.error.message
         );
+    }
+
+    /// The cross-repo drift guard for the per-field text bound, and the check that makes its
+    /// refusal actionable rather than merely informative.
+    ///
+    /// [`ERROR_FIELD_TOO_LONG`] is the refusal a poisoned queue actually meets, so two things are
+    /// pinned: the bound it quotes is [`crate::MAX_TELEMETRY_TEXT_CHARS`] exactly — the literal
+    /// `4000` in the constant cannot drift from the constant on its own — and the `details` carry
+    /// the row `index` and `field` a caller needs to quarantine that one row and let the rest of
+    /// the group drain.
+    #[test]
+    fn the_published_text_bound_matches_its_golden_body() {
+        let envelope: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_FIELD_TOO_LONG).expect("decodes");
+        assert_eq!(envelope.error.code, crate::ERROR_CODE_VALIDATION_FAILED);
+        // Not retryable: the same row resubmitted gets the same refusal, so the only move is to
+        // hold it back, never to hammer the endpoint with it again.
+        assert!(!envelope.error.is_retryable());
+        assert_eq!(
+            envelope
+                .error
+                .detail("limit")
+                .and_then(serde_json::Value::as_u64),
+            Some(crate::MAX_TELEMETRY_TEXT_CHARS as u64),
+            "the golden body's `limit` must be MAX_TELEMETRY_TEXT_CHARS exactly"
+        );
+        // The two keys a queue drain reads to find and quarantine the offending row.
+        assert_eq!(
+            envelope.error.detail("field").and_then(serde_json::Value::as_str),
+            Some("user_final")
+        );
+        assert_eq!(
+            envelope
+                .error
+                .detail("index")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
+        assert!(
+            envelope
+                .error
+                .message
+                .contains(&crate::MAX_TELEMETRY_TEXT_CHARS.to_string()),
+            "the refusal message must quote the published bound: {}",
+            envelope.error.message
+        );
+
+        // And the bound it publishes is the one `telemetry_text_within_bound` enforces: a field of
+        // exactly the bound fits, and the golden refusal is for one character past it.
+        assert!(crate::telemetry_text_within_bound(&"x".repeat(
+            crate::MAX_TELEMETRY_TEXT_CHARS
+        )));
+        assert!(!crate::telemetry_text_within_bound(&"x".repeat(
+            crate::MAX_TELEMETRY_TEXT_CHARS + 1
+        )));
     }
 }

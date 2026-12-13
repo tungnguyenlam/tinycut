@@ -22,7 +22,9 @@ use serde::Serialize;
 use tinycut_core_domain::{
     EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, MAX_REQUEST_BODY_BYTES,
     TelemetryErasureResponse, TelemetryIngestReceipt, TextDiffTelemetryBatch,
-    VisionHardNegativeRequest, VisionHardNegativeUploadResponse, validate_model_manifest,
+    VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
+    label_correction_unsendable_rows, telemetry_text_within_bound,
+    telemetry_timestamp_within_bound, text_diff_unsendable_rows, validate_model_manifest,
 };
 use tinycut_core_domain::{LabelCorrectionFeedback, Project};
 #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
@@ -38,6 +40,10 @@ pub const API_BASE_URL_ENV: &str = "TINYCUT_API_BASE_URL";
 // `VisionHardNegativeRequest` itself, so this crate, the control-plane validator, and the GPU worker
 // all source it from `tinycut_core_domain::MAX_HARD_NEGATIVE_CROP_PX` and cannot drift apart.
 pub use tinycut_core_domain::MAX_HARD_NEGATIVE_CROP_PX;
+// Re-exported alongside it: the per-row telemetry bounds are part of the same published contract,
+// and a caller sizing an offline queue against `QuarantineReason` needs the numbers the reasons
+// come from without taking its own dependency on `tinycut-core-domain`.
+pub use tinycut_core_domain::{CLOCK_SKEW_TOLERANCE_SECS, MAX_TELEMETRY_TEXT_CHARS};
 
 /// On-device PII scrubber run BEFORE any opt-in text diff leaves the device.
 /// Redacts emails, URLs, credential-bearing connection strings (`scheme://user:pass@host`),
@@ -1130,6 +1136,148 @@ pub fn split_label_correction_batch(
             corrections: batch.corrections[offset..offset + len].to_vec(),
         },
     )
+}
+
+/// A telemetry batch cut down to the rows a compatible backend will accept, plus the rows it held
+/// back and why.
+///
+/// [`split_text_diff_batch`] and [`split_label_correction_batch`] size a batch against the two
+/// *batch-level* bounds. These two bounds say nothing about how wide a single row may be, and a
+/// row that is too wide is refused **whole**: one over-long transcript line therefore costs the
+/// entire batch, and a queue drain that resubmits it loses the same batch on every sync cycle for
+/// the life of the install. [`QuarantinedBatch`] is the cut that fixes that — the healthy rows go,
+/// the unsendable ones stay put and are named.
+///
+/// Held-back rows are **not** deleted: they are quarantined, not discarded. A caller draining an
+/// offline queue keeps them queued (they may become sendable — a corrected clock, a shorter
+/// re-export) and reports them rather than dropping user telemetry silently.
+#[cfg(feature = "telemetry")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuarantinedBatch<T> {
+    /// The batch with every unsendable row removed. Its `corrections` may be **empty**, which the
+    /// submit methods treat as "nothing to send" rather than as a request to make.
+    pub sendable: T,
+    /// Offsets into the *original* batch's `corrections` that were held back, in order.
+    ///
+    /// Empty means the whole batch is sendable and the caller can skip the cut entirely.
+    pub held_back: Vec<usize>,
+    /// What held the rows back, for a caller that has to tell the user.
+    ///
+    /// Distinguishes the two published bounds so the report can say "your clock is wrong" instead
+    /// of "a field is too long" when every row failed for the same device-level reason.
+    pub reasons: Vec<QuarantineReason>,
+}
+
+/// Why a telemetry row was held back by [`quarantine_text_diff_batch`] or
+/// [`quarantine_label_correction_batch`].
+#[cfg(feature = "telemetry")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuarantineReason {
+    /// A free-text field exceeded [`MAX_TELEMETRY_TEXT_CHARS`].
+    TextTooLong,
+    /// `created_at_unix` fell outside [`CLOCK_SKEW_TOLERANCE_SECS`] of the caller's clock — a
+    /// device-clock problem, not a data problem, and unfixable by retrying.
+    ImplausibleTimestamp,
+}
+
+#[cfg(feature = "telemetry")]
+impl<T> QuarantinedBatch<T> {
+    /// `true` when nothing was held back and `sendable` is the batch the caller started with.
+    pub fn nothing_held_back(&self) -> bool {
+        self.held_back.is_empty()
+    }
+}
+
+/// Cuts a text-diff batch down to the rows `POST /v1/telemetry/text-diffs` will accept, holding
+/// back every row a **published** bound would refuse.
+///
+/// The batch-level bounds are [`split_text_diff_batch`]'s job; this is the per-row one. A single
+/// correction whose `raw_asr`, `llm_draft` or `user_final` exceeds [`MAX_TELEMETRY_TEXT_CHARS`]
+/// characters gets the whole batch refused with a non-retryable
+/// [`ERROR_CODE_VALIDATION_FAILED`], so sending it costs every healthy row in the group with it —
+/// and because a queue drain resubmits what it could not send, one wide transcript line holds its
+/// group hostage permanently.
+///
+/// Pair the two: quarantine first, then split what is left, so a drain neither poisons its group
+/// nor overshoots the wire bounds.
+#[cfg(feature = "telemetry")]
+pub fn quarantine_text_diff_batch(
+    batch: &TextDiffTelemetryBatch,
+) -> QuarantinedBatch<TextDiffTelemetryBatch> {
+    let held_back = text_diff_unsendable_rows(batch);
+    let reasons = if held_back.is_empty() {
+        Vec::new()
+    } else {
+        vec![QuarantineReason::TextTooLong]
+    };
+    QuarantinedBatch {
+        sendable: TextDiffTelemetryBatch {
+            corrections: batch
+                .corrections
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !held_back.contains(index))
+                .map(|(_, correction)| correction.clone())
+                .collect(),
+            ..batch.clone()
+        },
+        held_back,
+        reasons,
+    }
+}
+
+/// [`quarantine_text_diff_batch`] for `POST /v1/telemetry/label-corrections`.
+///
+/// Also checks [`CLOCK_SKEW_TOLERANCE_SECS`], which is the bound that condemns a whole queue at
+/// once: a device whose clock is off fails every row, so a drain that quarantines first holds the
+/// batch back and can report the real problem instead of submitting rows the server refuses
+/// forever. `now_unix` is the caller's current Unix time in seconds, passed in rather than read
+/// from a clock so the cut stays deterministic and testable.
+#[cfg(feature = "telemetry")]
+pub fn quarantine_label_correction_batch(
+    batch: &LabelCorrectionTelemetryBatch,
+    now_unix: u64,
+) -> QuarantinedBatch<LabelCorrectionTelemetryBatch> {
+    let held_back = label_correction_unsendable_rows(batch, now_unix);
+    let reasons = if held_back.is_empty() {
+        Vec::new()
+    } else {
+        let mut reasons = Vec::new();
+        if batch.corrections.iter().enumerate().any(|(index, correction)| {
+            held_back.contains(&index)
+                && !telemetry_timestamp_within_bound(correction.created_at_unix, now_unix)
+        }) {
+            reasons.push(QuarantineReason::ImplausibleTimestamp);
+        }
+        if batch.corrections.iter().enumerate().any(|(index, correction)| {
+            held_back.contains(&index)
+                && (correction
+                    .machine_text
+                    .as_deref()
+                    .is_some_and(|text| !telemetry_text_within_bound(text))
+                    || correction
+                        .user_text
+                        .as_deref()
+                        .is_some_and(|text| !telemetry_text_within_bound(text)))
+        }) {
+            reasons.push(QuarantineReason::TextTooLong);
+        }
+        reasons
+    };
+    QuarantinedBatch {
+        sendable: LabelCorrectionTelemetryBatch {
+            corrections: batch
+                .corrections
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !held_back.contains(index))
+                .map(|(_, correction)| correction.clone())
+                .collect(),
+            ..batch.clone()
+        },
+        held_back,
+        reasons,
+    }
 }
 
 /// Reads the [`TelemetryIngestReceipt`] of a successful telemetry POST.
@@ -5697,6 +5845,203 @@ mod tests {
                 "every piece must fit the published body ceiling"
             );
         }
+    }
+
+    /// Builds a text-diff batch whose `index`-th `user_final` is one character over the bound.
+    #[cfg(feature = "telemetry")]
+    fn text_diffs_with_wide_rows(wide: &[usize]) -> TextDiffTelemetryBatch {
+        let batch = text_diff_batch(6);
+        TextDiffTelemetryBatch {
+            corrections: batch
+                .corrections
+                .iter()
+                .enumerate()
+                .map(|(index, diff)| EditDiff {
+                    user_final: if wide.contains(&index) {
+                        "x".repeat(MAX_TELEMETRY_TEXT_CHARS + 1)
+                    } else {
+                        diff.user_final.clone()
+                    },
+                    ..diff.clone()
+                })
+                .collect(),
+            ..batch
+        }
+    }
+
+    /// A single over-wide row must not be able to hold a flush group hostage.
+    ///
+    /// The refusal for an over-long text field is `validation_failed` and **non-retryable**: the
+    /// server refuses the whole batch, not the one row. A drain that ships it as-is therefore
+    /// fails identically on every sync cycle for the life of the install, and — because a batch is
+    /// all-or-nothing — the up-to-499 healthy rows queued alongside it never leave the device.
+    /// Quarantining the offender first is what lets the rest drain while the offender stays queued
+    /// and named instead of being silently dropped.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn one_over_wide_text_diff_row_no_longer_blocks_its_group() {
+        let batch = text_diffs_with_wide_rows(&[2]);
+        let quarantined = quarantine_text_diff_batch(&batch);
+
+        assert!(!quarantined.nothing_held_back());
+        assert_eq!(quarantined.held_back, vec![2]);
+        assert_eq!(
+            quarantined.reasons,
+            vec![QuarantineReason::TextTooLong],
+            "the report must name the bound that actually fired"
+        );
+        assert_eq!(
+            quarantined.sendable.corrections.len(),
+            batch.corrections.len() - 1
+        );
+        // Attribution and order survive the cut, so the server stores what it is sent unchanged.
+        assert_eq!(
+            quarantined.sendable.anonymous_client_id, batch.anonymous_client_id
+        );
+        assert_eq!(quarantined.sendable.locale, batch.locale);
+        assert_eq!(quarantined.sendable.content_domain, batch.content_domain);
+        let survivors: Vec<String> = quarantined
+            .sendable
+            .corrections
+            .iter()
+            .map(|diff| diff.user_final.clone())
+            .collect();
+        assert_eq!(
+            survivors,
+            batch
+                .corrections
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != 2)
+                .map(|(_, diff)| diff.user_final.clone())
+                .collect::<Vec<_>>()
+        );
+        // And the sendable remainder is now clean, so it composes with the batch-level split:
+        // quarantine first, then split, and every piece is inside every published bound.
+        for chunk in split_text_diff_batch(&quarantined.sendable) {
+            assert!(chunk.corrections.len() <= MAX_CORRECTIONS_PER_BATCH);
+            assert!(tinycut_core_domain::text_diff_unsendable_rows(&chunk).is_empty());
+        }
+    }
+
+    /// A clean batch is left untouched, quarantine is not a second row limiter in disguise.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn quarantining_a_clean_batch_changes_nothing() {
+        let batch = text_diff_batch(3);
+        let quarantined = quarantine_text_diff_batch(&batch);
+        assert!(quarantined.nothing_held_back());
+        assert!(quarantined.held_back.is_empty());
+        assert!(quarantined.reasons.is_empty());
+        assert_eq!(quarantined.sendable, batch);
+    }
+
+    /// Every free-text field of a row is checked, not just the one a user edits.
+    ///
+    /// `llm_draft` is optional and `raw_asr` is machine-written, so neither looks like something a
+    /// client could get wrong — but a compatible backend bounds all three, and a long ASR line
+    /// pasted back in is a real way to produce one.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn every_text_diff_field_is_bounded() {
+        let wide = "x".repeat(MAX_TELEMETRY_TEXT_CHARS + 1);
+        let base = text_diff_batch(1);
+        let at = |diff: EditDiff| TextDiffTelemetryBatch {
+            corrections: vec![diff.clone()],
+            ..base.clone()
+        };
+
+        let mut diff = diff_at(0);
+        diff.raw_asr = wide.clone();
+        assert_eq!(quarantine_text_diff_batch(&at(diff)).held_back, vec![0]);
+
+        diff = diff_at(0);
+        diff.llm_draft = Some(wide.clone());
+        assert_eq!(quarantine_text_diff_batch(&at(diff)).held_back, vec![0]);
+
+        diff = diff_at(0);
+        diff.user_final = wide;
+        assert_eq!(quarantine_text_diff_batch(&at(diff)).held_back, vec![0]);
+
+        // Exactly at the bound fits, and a byte-counting check would wrongly refuse this.
+        diff = diff_at(0);
+        diff.user_final = "ế".repeat(MAX_TELEMETRY_TEXT_CHARS);
+        assert!(quarantine_text_diff_batch(&at(diff)).nothing_held_back());
+    }
+
+    /// A wrong device clock condemns a label-correction queue whole, which is the reason the
+    /// bound is published rather than left for the server to discover.
+    ///
+    /// Every row fails the same check, so nothing about the data is wrong and no amount of
+    /// retrying helps: the fix is the system clock. Quarantining first means the flush can say so
+    /// instead of resubmitting rows that will never be accepted.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn a_wrong_device_clock_holds_back_the_whole_label_queue_with_a_reason() {
+        let now = 1_765_411_200;
+        let skewed = now - CLOCK_SKEW_TOLERANCE_SECS - 1;
+        let mut batch = label_batch(4);
+        for correction in &mut batch.corrections {
+            correction.created_at_unix = skewed;
+        }
+
+        let quarantined = quarantine_label_correction_batch(&batch, now);
+        assert_eq!(quarantined.held_back.len(), batch.corrections.len());
+        assert_eq!(
+            quarantined.sendable.corrections.len(),
+            0,
+            "an empty remainder is what tells the caller to send nothing at all"
+        );
+        assert!(
+            quarantined
+                .reasons
+                .contains(&QuarantineReason::ImplausibleTimestamp),
+            "a device clock is a different fix from a long field, and must be reported as one"
+        );
+
+        // Inside the window, the very same rows are sendable — the bound is about the stamp, not
+        // about the correction.
+        for correction in &mut batch.corrections {
+            correction.created_at_unix = now - CLOCK_SKEW_TOLERANCE_SECS;
+        }
+        let quarantined = quarantine_label_correction_batch(&batch, now);
+        assert!(quarantined.nothing_held_back());
+        assert_eq!(quarantined.sendable.corrections.len(), 4);
+    }
+
+    /// A label correction is held back for an over-long text field too, and the two reasons are
+    /// told apart rather than collapsed into one.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn a_label_correction_is_quarantined_for_its_text_fields() {
+        let now = 1_765_411_200;
+        let wide = "x".repeat(MAX_TELEMETRY_TEXT_CHARS + 1);
+        // Stamped inside the skew window first, so a row is only ever held back for its text and
+        // the reason list cannot be confounded by the fixture's own stale timestamps.
+        let mut base = label_batch(3);
+        for correction in &mut base.corrections {
+            correction.created_at_unix = now;
+        }
+
+        let mut poisoned = base.clone();
+        poisoned.corrections[1].user_text = Some(wide.clone());
+        let quarantined = quarantine_label_correction_batch(&poisoned, now);
+        assert_eq!(quarantined.held_back, vec![1]);
+        assert_eq!(quarantined.reasons, vec![QuarantineReason::TextTooLong]);
+
+        let mut poisoned = base;
+        poisoned.corrections[2].machine_text = Some(wide);
+        poisoned.corrections[2].created_at_unix = 0;
+        let quarantined = quarantine_label_correction_batch(&poisoned, now);
+        assert_eq!(quarantined.held_back, vec![2]);
+        assert_eq!(
+            quarantined.reasons,
+            vec![
+                QuarantineReason::ImplausibleTimestamp,
+                QuarantineReason::TextTooLong
+            ],
+            "both causes are reported when a batch carries both"
+        );
     }
 
     #[cfg(feature = "telemetry")]

@@ -128,6 +128,133 @@ pub const MAX_CORRECTIONS_PER_BATCH: usize = 500;
 /// reasons, and an unknown one is simply ignored.
 pub const TELEMETRY_DETAIL_BATCH_TOO_LARGE: &str = "batch_too_large";
 
+/// Largest accepted characters in one free-text telemetry field.
+///
+/// The **per-row** counterpart to the two batch-level bounds, and the last of the three that were
+/// missing from this contract. [`MAX_CORRECTIONS_PER_BATCH`] bounds how many rows a batch carries
+/// and [`MAX_REQUEST_BODY_BYTES`] bounds how many bytes it serializes to; neither says anything
+/// about how wide a single row may be. A compatible backend bounds each free-text field too —
+/// every [`EditDiff`] text field (`raw_asr`, `llm_draft`, `user_final`) and every
+/// [`LabelCorrectionFeedback`] text field (`machine_text`, `user_text`) — and, like the batch
+/// bounds, it refuses **the whole batch** rather than trimming one row and accepting the rest.
+///
+/// That makes this bound the nastiest of the three to guess, because the consequence is not one
+/// failed request but a **permanently poisoned queue**. A client that lets one over-wide row into
+/// an offline queue asks for the same refusal every sync cycle for the life of the install, and —
+/// because a batch is all-or-nothing — that one unsendable row holds up to
+/// [`MAX_CORRECTIONS_PER_BATCH`] *healthy* rows in its flush group hostage behind it, forever.
+/// The row is not corrupt and the server is not broken; the client simply never asked.
+///
+/// Counted in **characters**, not bytes: a 4,000-character line of Vietnamese diacritics or emoji
+/// is legal, while the same line measured in UTF-8 bytes is not. `tinycut_core_domain::
+/// telemetry_text_within_bound` is the check to size against, and `text_diff_unsendable_rows` /
+/// `label_correction_unsendable_rows` apply it to a whole batch.
+pub const MAX_TELEMETRY_TEXT_CHARS: usize = 4_000;
+
+/// Clock drift a compatible backend tolerates on a [`LabelCorrectionFeedback::created_at_unix`],
+/// in seconds (5 minutes).
+///
+/// A correction stamped more than this far in the past, or further in the future than this, is
+/// refused with [`ERROR_CODE_VALIDATION_FAILED`] — and, as with every validation refusal here,
+/// **the whole batch** goes with it. The rule exists because a timestamp is what places a
+/// correction on the training timeline: a row stamped a decade ago or next year would silently
+/// corrupt every recency-weighted merge a model trainer performs, and a client whose clock is off
+/// cannot be trusted to stamp the rest correctly either.
+///
+/// It is published for the same reason [`MAX_TELEMETRY_TEXT_CHARS`] is, and it bites harder: the
+/// bound is not a property of the data but of the *device*, so it fails identically for every row
+/// in the queue and no amount of retrying helps. A machine whose clock is wrong by an hour does
+/// not lose one correction — it loses its whole label-correction queue, non-retriably, with no
+/// way to tell from the refusal that the fix is a corrected clock rather than a smaller batch.
+/// `tinycut_core_domain::telemetry_timestamp_within_bound` is the check to run before sending.
+pub const CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
+
+/// `true` when `text` fits inside [`MAX_TELEMETRY_TEXT_CHARS`], counted in characters.
+///
+/// A text of exactly [`MAX_TELEMETRY_TEXT_CHARS`] characters fits; one character over does not.
+/// Counted in characters rather than bytes so a multi-byte script is measured the way a backend
+/// measures it.
+pub fn telemetry_text_within_bound(text: &str) -> bool {
+    text.chars().count() <= MAX_TELEMETRY_TEXT_CHARS
+}
+
+/// `true` when `created_at_unix` sits inside the [`CLOCK_SKEW_TOLERANCE_SECS`] window around
+/// `now_unix`.
+///
+/// The caller supplies `now_unix` rather than this crate reading the clock, so the check stays
+/// deterministic and testable (and `core-domain` stays free of a time source). A stamp of exactly
+/// `now_unix ± CLOCK_SKEW_TOLERANCE_SECS` is inside the window; one second further out is not, and
+/// a stamp of `0` — the "never stamped" default of a freshly built row — never is.
+pub fn telemetry_timestamp_within_bound(created_at_unix: u64, now_unix: u64) -> bool {
+    created_at_unix != 0
+        && created_at_unix >= now_unix.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS)
+        && created_at_unix <= now_unix.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
+}
+
+/// Indices of the corrections of a `POST /v1/telemetry/text-diffs` batch that a compatible backend
+/// would refuse on a **published** bound.
+///
+/// Empty is the answer that matters: it means the batch is sendable as far as this contract can
+/// tell, so a queue drain may hand it to the server. A non-empty list names the rows to hold back
+/// first — see `tinycut_sync_client::quarantine_text_diff_batch` — because the refusal is
+/// whole-batch and non-retryable, and letting one of them through costs the *entire* batch, not
+/// just that row.
+///
+/// Only the bounds published here are checked ([`MAX_TELEMETRY_TEXT_CHARS`]). A backend may refuse
+/// a batch for reasons no client can pre-check — a semantic rule about a correction's shape, or a
+/// policy that changed server-side — and those still arrive as an
+/// [`ERROR_CODE_VALIDATION_FAILED`] envelope to be read through [`ApiErrorBody::detail`].
+pub fn text_diff_unsendable_rows(batch: &TextDiffTelemetryBatch) -> Vec<usize> {
+    batch
+        .corrections
+        .iter()
+        .enumerate()
+        .filter(|(_, diff)| {
+            !telemetry_text_within_bound(&diff.raw_asr)
+                || diff
+                    .llm_draft
+                    .as_deref()
+                    .is_some_and(|draft| !telemetry_text_within_bound(draft))
+                || !telemetry_text_within_bound(&diff.user_final)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Indices of the corrections of a `POST /v1/telemetry/label-corrections` batch that a compatible
+/// backend would refuse on a **published** bound.
+///
+/// The label-correction counterpart of [`text_diff_unsendable_rows`], and the one check of the two
+/// that can condemn a whole queue at once: a device whose clock is outside
+/// [`CLOCK_SKEW_TOLERANCE_SECS`] of `now_unix` fails it for *every* row, so a drain that ran this
+/// first holds the batch back and reports "your clock is wrong" instead of submitting rows the
+/// server will refuse forever.
+///
+/// `now_unix` is the caller's current Unix time in seconds; it is a parameter rather than a clock
+/// read so the check stays deterministic and `core-domain` stays free of a time source.
+pub fn label_correction_unsendable_rows(
+    batch: &LabelCorrectionTelemetryBatch,
+    now_unix: u64,
+) -> Vec<usize> {
+    batch
+        .corrections
+        .iter()
+        .enumerate()
+        .filter(|(_, correction)| {
+            !telemetry_timestamp_within_bound(correction.created_at_unix, now_unix)
+                || correction
+                    .machine_text
+                    .as_deref()
+                    .is_some_and(|text| !telemetry_text_within_bound(text))
+                || correction
+                    .user_text
+                    .as_deref()
+                    .is_some_and(|text| !telemetry_text_within_bound(text))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Largest request body any `/v1` JSON endpoint accepts, in bytes (32 MiB).
 ///
 /// This is the one bound the failure envelope quotes back to the caller and the contract did not
@@ -873,7 +1000,7 @@ impl ApiErrorEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DeviceTier, RedactionKind};
+    use crate::{CorrectionKind, DeviceTier, FeatureArea, RedactionKind};
     use serde_json::json;
 
     /// The exact bodies `tinycut-cloud`'s control plane renders, transcribed as golden fixtures.
@@ -2115,5 +2242,225 @@ mod tests {
         assert_eq!(value["generated_at_unix"], 1_765_411_200);
         assert_eq!(value["models"].as_array().map(|rows| rows.len()), Some(2));
         assert_eq!(value["models"][0]["version"], "whisper-large-v3-q5_1");
+    }
+
+    // ---------------------------------------------------------------------------
+    // The published per-row telemetry bounds: the last of the three that a client had to guess.
+    // ---------------------------------------------------------------------------
+
+    fn text_diff(raw_asr: &str, llm_draft: Option<&str>, user_final: &str) -> EditDiff {
+        EditDiff {
+            raw_asr: raw_asr.to_string(),
+            llm_draft: llm_draft.map(str::to_string),
+            user_final: user_final.to_string(),
+            edit_type: crate::EditType::WordFix,
+            audio_clip_ref: None,
+        }
+    }
+
+    fn text_diff_batch(corrections: Vec<EditDiff>) -> TextDiffTelemetryBatch {
+        TextDiffTelemetryBatch {
+            anonymous_client_id: "anon-1".to_string(),
+            app_version: "1.0.0".to_string(),
+            asr_model_version: "whisper-base".to_string(),
+            llm_model_version: None,
+            locale: "en-US".to_string(),
+            content_domain: None,
+            corrections,
+        }
+    }
+
+    fn label_correction(user_text: Option<&str>, created_at_unix: u64) -> LabelCorrectionFeedback {
+        LabelCorrectionFeedback {
+            id: Uuid::nil(),
+            feature: FeatureArea::Subtitles,
+            correction: CorrectionKind::TextFix,
+            machine_label: None,
+            user_label: None,
+            machine_text: None,
+            user_text: user_text.map(str::to_string),
+            machine_bbox: None,
+            user_bbox: None,
+            machine_start_ms: None,
+            machine_end_ms: None,
+            user_start_ms: None,
+            user_end_ms: None,
+            model_version: None,
+            machine_confidence: None,
+            locale: "en-US".to_string(),
+            content_domain: None,
+            created_at_unix,
+        }
+    }
+
+    fn label_correction_batch(corrections: Vec<LabelCorrectionFeedback>) -> LabelCorrectionTelemetryBatch {
+        LabelCorrectionTelemetryBatch {
+            anonymous_client_id: "anon-1".to_string(),
+            app_version: "1.0.0".to_string(),
+            locale: "en-US".to_string(),
+            content_domain: None,
+            corrections,
+        }
+    }
+
+    /// The bound is inclusive and counted in **characters**, not bytes.
+    ///
+    /// Both halves matter and they pull in opposite directions, which is why the check is published
+    /// rather than left to each side: a byte-counting client refuses legal Vietnamese or emoji
+    /// text, and a character-counting one that is off by one gets its whole batch refused.
+    #[test]
+    fn the_text_bound_is_inclusive_and_counted_in_characters() {
+        assert!(telemetry_text_within_bound(""));
+        assert!(telemetry_text_within_bound(&"x".repeat(MAX_TELEMETRY_TEXT_CHARS)));
+        assert!(!telemetry_text_within_bound(&"x".repeat(
+            MAX_TELEMETRY_TEXT_CHARS + 1
+        )));
+
+        // 4,000 two-byte characters are 8,000 UTF-8 bytes and still legal; a byte-counting check
+        // would refuse them, and a client that did would silently drop real transcripts.
+        let multibyte = "ế".repeat(MAX_TELEMETRY_TEXT_CHARS);
+        assert!(multibyte.len() > MAX_TELEMETRY_TEXT_CHARS * 2);
+        assert!(
+            telemetry_text_within_bound(&multibyte),
+            "the bound counts characters, not UTF-8 bytes"
+        );
+        assert!(!telemetry_text_within_bound(&format!("{multibyte}x")));
+    }
+
+    /// The clock-skew window is closed at both ends, and an unstamped row never passes.
+    #[test]
+    fn the_clock_skew_window_is_inclusive_at_both_ends() {
+        let now = 1_765_411_200;
+        assert!(telemetry_timestamp_within_bound(now, now));
+        assert!(telemetry_timestamp_within_bound(
+            now - CLOCK_SKEW_TOLERANCE_SECS,
+            now
+        ));
+        assert!(telemetry_timestamp_within_bound(
+            now + CLOCK_SKEW_TOLERANCE_SECS,
+            now
+        ));
+        assert!(!telemetry_timestamp_within_bound(
+            now - CLOCK_SKEW_TOLERANCE_SECS - 1,
+            now
+        ));
+        assert!(!telemetry_timestamp_within_bound(
+            now + CLOCK_SKEW_TOLERANCE_SECS + 1,
+            now
+        ));
+        // A freshly built row that was never stamped reads `0`; it is "implausibly old" to a
+        // backend, and saying so here is what stops it poisoning a whole queue.
+        assert!(!telemetry_timestamp_within_bound(0, now));
+        // A saturated floor (a `now` near the epoch) must not wrap into accepting ancient stamps.
+        assert!(!telemetry_timestamp_within_bound(
+            u64::MAX,
+            u64::MAX.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS * 2)
+        ));
+    }
+
+    /// A clean batch has nothing to hold back — the answer that lets a drain send it as-is.
+    #[test]
+    fn a_batch_inside_every_published_bound_has_no_unsendable_rows() {
+        let diffs = text_diff_batch(vec![
+            text_diff("hello there", None, "Hello there."),
+            text_diff("general kenobi", Some("General Kenobi."), "General Kenobi!"),
+        ]);
+        assert!(text_diff_unsendable_rows(&diffs).is_empty());
+
+        let now = 1_765_411_200;
+        let labels = label_correction_batch(vec![
+            label_correction(Some("Hello there."), now),
+            label_correction(Some("General Kenobi!"), now - CLOCK_SKEW_TOLERANCE_SECS),
+        ]);
+        assert!(label_correction_unsendable_rows(&labels, now).is_empty());
+    }
+
+    /// Every free-text field of a text diff is checked, and the offender is named by index.
+    #[test]
+    fn an_over_long_text_diff_field_is_named_by_index() {
+        let wide = "x".repeat(MAX_TELEMETRY_TEXT_CHARS + 1);
+
+        // `raw_asr` alone.
+        let batch = text_diff_batch(vec![
+            text_diff("fine", None, "Fine."),
+            text_diff(&wide, None, "Fine."),
+            text_diff("fine", None, "Fine."),
+        ]);
+        assert_eq!(text_diff_unsendable_rows(&batch), vec![1]);
+
+        // `llm_draft` alone — an optional field is still a field a backend bounds.
+        let batch = text_diff_batch(vec![text_diff("fine", Some(&wide), "Fine.")]);
+        assert_eq!(text_diff_unsendable_rows(&batch), vec![0]);
+
+        // `user_final` alone — the one a user retypes into an over-long cue.
+        let batch = text_diff_batch(vec![text_diff("fine", None, &wide)]);
+        assert_eq!(text_diff_unsendable_rows(&batch), vec![0]);
+
+        // Several offenders keep their order, so a drain can hold back exactly those rows.
+        let batch = text_diff_batch(vec![
+            text_diff(&wide, None, "Fine."),
+            text_diff("fine", None, "Fine."),
+            text_diff("fine", None, &wide),
+        ]);
+        assert_eq!(text_diff_unsendable_rows(&batch), vec![0, 2]);
+    }
+
+    /// A label correction is held back for an over-long text **or** a stamp outside the skew
+    /// window, and the clock case condemns every row at once.
+    #[test]
+    fn a_label_correction_is_held_back_for_text_or_a_bad_stamp() {
+        let now = 1_765_411_200;
+        let wide = "x".repeat(MAX_TELEMETRY_TEXT_CHARS + 1);
+
+        let batch = label_correction_batch(vec![
+            label_correction(Some(&wide), now),
+            label_correction(Some("Fine."), now),
+        ]);
+        assert_eq!(label_correction_unsendable_rows(&batch, now), vec![0]);
+
+        // `machine_text` is bounded too: a correction quoting the machine side of a long line.
+        let mut correction = label_correction(Some("Fine."), now);
+        correction.machine_text = Some(wide.clone());
+        let batch = label_correction_batch(vec![correction]);
+        assert_eq!(label_correction_unsendable_rows(&batch, now), vec![0]);
+
+        // The clock case: one device with a wrong clock condemns the whole queue, which is exactly
+        // why the bound is published — retrying cannot help, and the rows must not block each other.
+        let stale = now - CLOCK_SKEW_TOLERANCE_SECS - 1;
+        let batch = label_correction_batch(vec![
+            label_correction(Some("Fine."), stale),
+            label_correction(Some("Fine."), now),
+            label_correction(Some("Fine."), 0),
+        ]);
+        assert_eq!(
+            label_correction_unsendable_rows(&batch, now),
+            vec![0, 2],
+            "a stale stamp and an unstamped row are both held back"
+        );
+
+        // A future stamp past the tolerance is held back just the same.
+        let batch = label_correction_batch(vec![label_correction(
+            Some("Fine."),
+            now + CLOCK_SKEW_TOLERANCE_SECS + 1,
+        )]);
+        assert_eq!(label_correction_unsendable_rows(&batch, now), vec![0]);
+    }
+
+    /// The published bound is the one the golden refusal quotes, checked against the server's own
+    /// wording rather than a copy of it — see `golden::ERROR_FIELD_TOO_LONG`.
+    #[test]
+    fn the_published_bound_and_the_golden_refusal_agree() {
+        let envelope: ApiErrorEnvelope =
+            serde_json::from_str(crate::golden::ERROR_FIELD_TOO_LONG).expect("decodes");
+        let limit = envelope
+            .error
+            .detail("limit")
+            .and_then(serde_json::Value::as_u64)
+            .expect("limit is published");
+        assert_eq!(limit as usize, MAX_TELEMETRY_TEXT_CHARS);
+
+        // And a batch carrying a row that wide is exactly the batch that refusal describes.
+        let batch = text_diff_batch(vec![text_diff("fine", None, &"x".repeat(limit as usize + 1))]);
+        assert_eq!(text_diff_unsendable_rows(&batch), vec![0]);
     }
 }

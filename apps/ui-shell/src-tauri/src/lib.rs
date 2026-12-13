@@ -28,7 +28,11 @@ use tinycut_media_engine::{
     purge_preview_proxy_cache,
 };
 use tinycut_model_hub::ModelManager;
-use tinycut_sync_client::{ApiEndpointConfig, TelemetryClient, scrub_label_correction, scrub_pii};
+use tinycut_sync_client::{
+    CLOCK_SKEW_TOLERANCE_SECS, MAX_TELEMETRY_TEXT_CHARS, QuarantineReason, ApiEndpointConfig,
+    TelemetryClient, quarantine_label_correction_batch, quarantine_text_diff_batch,
+    scrub_label_correction, scrub_pii,
+};
 use tinycut_vision_shield::{
     LocalVisionEngine, apply_zero_leak_padding, interpolate_boxes_for_frame,
 };
@@ -60,6 +64,16 @@ fn anonymous_client_id(store: &SqliteStore) -> Result<String, String> {
     Ok(generated)
 }
 
+/// The current Unix time in seconds, falling back to `0` on a clock set before 1970: a clock read
+/// must never turn a flush into a `panic`, and a stamp of `0` is already reported as implausible
+/// by the quarantine rather than crashing the queue drain.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Formats a queue-group label for a flush failure message: the queue kind plus
 /// the group's locale and content domain (`text diffs [en-US / vlog]`).
 fn flush_group_label(kind: &str, locale: &str, content_domain: Option<&str>) -> String {
@@ -67,6 +81,49 @@ fn flush_group_label(kind: &str, locale: &str, content_domain: Option<&str>) -> 
         Some(domain) => format!("{kind} [{locale} / {domain}]"),
         None => format!("{kind} [{locale} / any domain]"),
     }
+}
+
+/// Reports a group's quarantined rows in `last_flush_failures`' existing vocabulary.
+///
+/// A quarantine is a *local* refusal, so nothing server-side ever names these rows: the batch
+/// never leaves, and the server never gets to say which field was too long. Reporting here is
+/// what makes the situation diagnosable instead of silent — the queue id is named so a stuck row
+/// can be found, and the cause is stated in terms the user can act on. A group where *every* row
+/// failed the timestamp bound is a device clock problem rather than a telemetry problem, and
+/// saying so is the difference between a user correcting their clock and a user watching the same
+/// flush fail on every attempt forever.
+fn held_back_failure<T>(
+    held_back: &[usize],
+    rows: &[(i64, T)],
+    label: &str,
+    clock_condemned_all: bool,
+) -> String {
+    let cause = if clock_condemned_all {
+        format!(
+            "every queued row is stamped more than {CLOCK_SKEW_TOLERANCE_SECS}s away from this device's clock — correct the system clock, then sync again"
+        )
+    } else {
+        format!("row(s) exceed the published {MAX_TELEMETRY_TEXT_CHARS}-character text bound")
+    };
+    let ids: Vec<String> = held_back
+        .iter()
+        .filter_map(|index| rows.get(*index).map(|(id, _)| id.to_string()))
+        .collect();
+    format!(
+        "{label}: kept {} queued row(s), not sent — {cause} (queue ids: {})",
+        held_back.len(),
+        ids.join(", ")
+    )
+}
+
+/// The queue row ids of the corrections a batch actually carries, i.e. every queued row a
+/// quarantine did **not** hold back — exactly the set a successful upload may delete.
+fn sendable_row_ids<T>(held_back: &[usize], rows: &[(i64, T)]) -> Vec<i64> {
+    rows.iter()
+        .enumerate()
+        .filter(|(index, _)| !held_back.contains(index))
+        .map(|(_, (id, _))| *id)
+        .collect()
 }
 
 /// Flushes the offline opt-in telemetry queues to a compatible `/v1` server:
@@ -81,6 +138,12 @@ fn flush_group_label(kind: &str, locale: &str, content_domain: Option<&str>) -> 
 /// and their rows stay queued for the next attempt; the command only returns
 /// `Err` when the flush could not start at all (opt-in off, no endpoint, or a
 /// local store error).
+///
+/// Within a group, rows a **published** per-row bound would refuse are quarantined before the
+/// batch is built ([`quarantine_text_diff_batch`] / [`quarantine_label_correction_batch`]), so one
+/// over-wide row or one wrong device clock costs its own rows rather than the whole group — and
+/// never costs it on every subsequent sync either, which is what an all-or-nothing refusal that
+/// the client keeps resubmitting amounts to.
 async fn flush_telemetry_queue_impl(
     store: &SqliteStore,
     endpoint: Option<ApiEndpointConfig>,
@@ -135,16 +198,31 @@ async fn flush_telemetry_queue_impl(
                 })
                 .collect(),
         };
-        match client.submit_text_diff_batch(&batch).await {
+        let quarantined = quarantine_text_diff_batch(&batch);
+        let group_label = flush_group_label("text diffs", &locale, content_domain.as_deref());
+        if !quarantined.nothing_held_back() {
+            failures.push(held_back_failure(
+                &quarantined.held_back,
+                &rows,
+                &group_label,
+                quarantined
+                    .reasons
+                    .contains(&QuarantineReason::ImplausibleTimestamp),
+            ));
+        }
+        // Every row of this group is unsendable: no request, and no ids to delete.
+        if quarantined.sendable.corrections.is_empty() {
+            continue;
+        }
+        match client.submit_text_diff_batch(&quarantined.sendable).await {
             Ok(()) => {
-                let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+                let ids = sendable_row_ids(&quarantined.held_back, &rows);
                 store
                     .delete_telemetry_ids(&ids)
                     .map_err(|e| e.to_string())?;
             }
             Err(e) => {
-                let label = flush_group_label("text diffs", &locale, content_domain.as_deref());
-                failures.push(format!("{label}: {e}"));
+                failures.push(format!("{group_label}: {e}"));
             }
         }
     }
@@ -162,6 +240,9 @@ async fn flush_telemetry_queue_impl(
             None => label_groups.push((key, vec![(id, feedback)])),
         }
     }
+    // One reading of the clock for the whole flush, so every group is quarantined against the
+    // same instant and the reported "your clock is off" verdict cannot differ between groups.
+    let now = now_unix();
     for ((locale, content_domain), rows) in label_groups {
         let batch = LabelCorrectionTelemetryBatch {
             anonymous_client_id: client_id.clone(),
@@ -170,17 +251,30 @@ async fn flush_telemetry_queue_impl(
             content_domain: content_domain.clone(),
             corrections: rows.iter().map(|(_, fb)| scrub_label_correction(fb)).collect(),
         };
-        match client.submit_label_correction_batch(&batch).await {
+        let quarantined = quarantine_label_correction_batch(&batch, now);
+        let group_label =
+            flush_group_label("label corrections", &locale, content_domain.as_deref());
+        if !quarantined.nothing_held_back() {
+            failures.push(held_back_failure(
+                &quarantined.held_back,
+                &rows,
+                &group_label,
+                quarantined.reasons.contains(&QuarantineReason::ImplausibleTimestamp)
+                    && quarantined.held_back.len() == rows.len(),
+            ));
+        }
+        if quarantined.sendable.corrections.is_empty() {
+            continue;
+        }
+        match client.submit_label_correction_batch(&quarantined.sendable).await {
             Ok(()) => {
-                let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+                let ids = sendable_row_ids(&quarantined.held_back, &rows);
                 store
                     .delete_label_correction_ids(&ids)
                     .map_err(|e| e.to_string())?;
             }
             Err(e) => {
-                let label =
-                    flush_group_label("label corrections", &locale, content_domain.as_deref());
-                failures.push(format!("{label}: {e}"));
+                failures.push(format!("{group_label}: {e}"));
             }
         }
     }
@@ -1919,7 +2013,11 @@ mod tests {
             machine_confidence: None,
             locale: locale.into(),
             content_domain: content_domain.map(|d| d.into()),
-            created_at_unix: 1_700_000_000,
+            // Stamped now, the way a real queue is: a compatible backend refuses a correction
+            // stamped more than CLOCK_SKEW_TOLERANCE_SECS from its own clock, so a fixture frozen
+            // at some past epoch describes rows no server would ever take — and the flush
+            // correctly quarantines them instead of shipping them.
+            created_at_unix: now_unix(),
         }
     }
 
@@ -2140,6 +2238,115 @@ mod tests {
             .find(|(_, body)| body.contains("raw gb"))
             .expect("healthy en-GB group must still be uploaded");
         assert!(gb_post.1.contains(&anonymous_client_id(&store).unwrap()));
+    }
+
+    /// A single over-wide queued row must not be able to stall a flush group forever.
+    ///
+    /// This is the same shape of wedge the per-group isolation above fixes, reached from inside a
+    /// group instead of between groups. A compatible backend length-bounds each free-text field and
+    /// refuses the **whole batch** when one is over — `validation_failed`, non-retryable, identical
+    /// on every attempt — so an over-long row queued by an earlier build costs the whole group on
+    /// every sync cycle for the life of the install. Quarantining the offender before the request
+    /// means the healthy rows drain, the offender stays queued and is *named*, and nothing is
+    /// silently discarded.
+    #[tokio::test]
+    async fn flush_quarantines_an_over_wide_row_and_still_drains_its_group() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_telemetry_opt_in(true).unwrap();
+        let wide = "x".repeat(tinycut_sync_client::MAX_TELEMETRY_TEXT_CHARS + 1);
+        store
+            .enqueue_text_diff(&make_text_diff("raw us", "final us"), "en-US", Some("vlog"))
+            .unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw us", &wide), "en-US", Some("vlog"))
+            .unwrap();
+
+        // Exactly one request: the healthy row, without the over-wide one. Spawning the server
+        // for one connection (not two) is what makes the assertion below a hang-proof proof
+        // that a *second* request can never be made — the helper would block on it forever.
+        let (addr, server) = spawn_telemetry_server(&["202 Accepted"], 1).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
+
+        // The healthy row left; the unsendable one is still queued rather than deleted.
+        assert_eq!(
+            store.pending_telemetry_count().unwrap(),
+            1,
+            "the quarantined row must stay queued, never be dropped"
+        );
+        assert_eq!(status.last_flush_failures.len(), 1);
+        let report = &status.last_flush_failures[0];
+        assert!(
+            report.starts_with("text diffs [en-US / vlog]"),
+            "unexpected failure: {report}"
+        );
+        assert!(
+            report.contains(&tinycut_sync_client::MAX_TELEMETRY_TEXT_CHARS.to_string()),
+            "the report must name the published bound it enforced: {report}"
+        );
+        assert!(report.contains("queue ids:"), "the stuck row must be findable: {report}");
+
+        // The server saw one request carrying only the sendable row, so a batch it would have
+        // refused whole never went out.
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].1.contains("final us"));
+        assert!(
+            !requests[0].1.contains(&"x".repeat(64)),
+            "the over-wide text must not have been sent"
+        );
+    }
+
+    /// A device whose clock is off by more than the tolerance is reported as a clock problem.
+    ///
+    /// The stamp is the one bound that is a property of the *device* rather than of the data, so it
+    /// condemns every row of the queue at once and no retry helps. A flush that shipped them would
+    /// fail identically forever and report an opaque `validation_failed`; quarantining first turns
+    /// it into advice the user can act on, and the rows stay queued so a corrected clock drains
+    /// them on the next flush.
+    #[tokio::test]
+    async fn flush_reports_a_wrong_device_clock_instead_of_a_validation_refusal() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_telemetry_opt_in(true).unwrap();
+        let mut stale = make_label_feedback("en-US", Some("vlog"));
+        stale.created_at_unix =
+            now_unix().saturating_sub(tinycut_sync_client::CLOCK_SKEW_TOLERANCE_SECS + 3_600);
+        store.enqueue_label_correction(&stale).unwrap();
+
+        // A port that is bound and immediately released, so nothing is listening. "Nothing was
+        // sent" is then proved by the report itself rather than by a server whose handle would
+        // have to be awaited forever to observe a connection that never comes: a flush that
+        // reached for the network would fail on the transport and report that instead.
+        let addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
+
+        assert_eq!(
+            store.pending_label_correction_count().unwrap(),
+            1,
+            "a clock problem must not delete the user's corrections"
+        );
+        assert_eq!(
+            status.last_flush_failures.len(),
+            1,
+            "exactly one failure — the quarantine — with no submission attempt behind it"
+        );
+        let report = &status.last_flush_failures[0];
+        assert!(
+            report.contains("system clock"),
+            "a clock problem must be reported as one, got: {report}"
+        );
+        assert!(
+            report.contains(&tinycut_sync_client::CLOCK_SKEW_TOLERANCE_SECS.to_string()),
+            "the report must name the published tolerance: {report}"
+        );
+        assert!(
+            !report.contains(&addr.to_string()),
+            "no request may name the endpoint, because none may be made: {report}"
+        );
     }
 
     /// Seeds both opt-in queues plus a persisted anonymous client id.
