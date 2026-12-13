@@ -1,0 +1,199 @@
+//! Canonical golden wire bodies for the `/v1` contract — the single source of truth that both the
+//! open client and `tinycut-cloud` test against.
+//!
+//! Every constant here is the exact byte string a compatible backend exchanges for one response
+//! shape, transcribed from a passing assertion in `tinycut-cloud/control-plane/tests/`. They live
+//! in the published contract crate — not in either repo's private test module — so there is exactly
+//! one copy:
+//!
+//! * the client's own tests decode and re-encode these bodies (see the test module below), proving
+//!   each golden body is precisely what the matching DTO produces and consumes;
+//! * `tinycut-cloud`'s wire-parity suite asserts the live server output equals these same
+//!   constants, so a server that starts rendering a different shape fails its own suite;
+//! * a self-hosted backend implementer can point their conformance tests at the published bytes
+//!   instead of guessing the shape from the DTO definitions alone.
+//!
+//! Before this module existed, those bytes were re-typed once per repo, and the only thing keeping
+//! the copies identical was a human transcribing carefully plus a byte-for-byte assertion that only
+//! existed where someone remembered to write one. Publishing them here turns "both sides must agree
+//! on these bytes" from a convention into a compile-time-and-test-time guarantee: change a shape in
+//! [`crate::protocol`], and the re-encode test below fails here *and* the cloud's parity assertion
+//! fails against the stale constant, instead of two silently-diverging literals agreeing with
+//! each other while drifting from the contract.
+//!
+//! # Scope
+//!
+//! Only **static** bodies live here — responses whose bytes do not vary between two well-formed
+//! answers, so a backend can be checked against them byte-for-byte. Payloads that legitimately
+//! differ per response because they carry a fresh identifier or URL — the Cloud Boost create
+//! response (`job_id`, `upload_url`, `stream_path`), the job-status snapshot, the job-result
+//! envelope, and the SSE progress frame — are instead pinned by *typed* round-trip tests in
+//! [`crate::protocol`], which assert the key set and the decode-into-the-published-DTO rather than
+//! one frozen example. Freezing one of those as a literal would only ever test against a `job_id`
+//! no real server would emit.
+
+/// `GET /v1/version` — the body every compatible backend answers the version probe with.
+///
+/// Decodes into [`crate::ServerVersionInfo`]; the same value rides in the
+/// `x-tinycut-protocol-version` response header.
+pub const VERSION_PROBE: &str = r#"{"protocol_version":"v1"}"#;
+
+/// `POST /v1/telemetry/text-diffs` and `POST /v1/telemetry/label-corrections` — the `202 Accepted`
+/// body both correction endpoints answer with.
+///
+/// Decodes into [`crate::TelemetryIngestReceipt`]. `accepted` reports how many rows the server
+/// stored, which may be fewer than the batch carried; a backend that stored nothing but still
+/// answers success sends `{"accepted":0}`.
+pub const TELEMETRY_INGEST_RECEIPT: &str = r#"{"accepted":2}"#;
+
+/// `DELETE /v1/telemetry/me` — the `200 OK` receipt for an erasure that removed something.
+///
+/// Decodes into [`crate::TelemetryErasureResponse`]. `objects_purged` counts ephemeral media
+/// deleted with the rows; it is present here because the published DTO always serializes it.
+pub const TELEMETRY_ERASURE_RECEIPT: &str = r#"{"erased":true,"records_deleted":2,"objects_purged":0}"#;
+
+/// `DELETE /v1/telemetry/me` — the `200 OK` receipt for an idempotent repeat that removed nothing.
+///
+/// A second erasure for the same identity succeeds with this shape rather than `404`, so a client
+/// retrying an erasure it never saw confirmed cannot wedge. Decodes into
+/// [`crate::TelemetryErasureResponse`].
+pub const TELEMETRY_ERASURE_RECEIPT_NOTHING: &str =
+    r#"{"erased":false,"records_deleted":0,"objects_purged":0}"#;
+
+/// A `validation_failed` refusal that carries no structured `details`.
+///
+/// The failure envelope omits `details` entirely when the server has none to offer (never an
+/// explicit `null`), which is what this body pins. Decodes into [`crate::ApiErrorEnvelope`]; the
+/// code is [`crate::ERROR_CODE_VALIDATION_FAILED`], which is **not** retryable.
+pub const ERROR_VALIDATION_NO_DETAILS: &str =
+    r#"{"error":{"code":"validation_failed","message":"locale must be non-empty"}}"#;
+
+/// A `validation_failed` refusal for an over-limit telemetry batch — the cross-repo drift guard.
+///
+/// The most load-bearing error body in the contract: a batch over `MAX_CORRECTIONS_PER_BATCH` is
+/// refused whole with `details.reason = "batch_too_large"` and the offending `count` beside the
+/// `limit`, and both repos assert this exact body byte-for-byte. Decodes into
+/// [`crate::ApiErrorEnvelope`]; the code is [`crate::ERROR_CODE_VALIDATION_FAILED`].
+pub const ERROR_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed","message":"batch holds 501 corrections, limit is 500","details":{"count":501,"limit":500,"reason":"batch_too_large"}}}"#;
+
+/// A `service_unavailable` refusal — the one retryable code in the contract.
+///
+/// An [`crate::ApiErrorEnvelope`] whose code is [`crate::ERROR_CODE_SERVICE_UNAVAILABLE`], the only
+/// code [`crate::ApiErrorBody::is_retryable`] reports as `true`: the server recorded nothing, so
+/// repeating the byte-identical request may succeed. Carries no `details`.
+pub const ERROR_SERVICE_UNAVAILABLE: &str =
+    r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ApiErrorEnvelope, ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_VALIDATION_FAILED,
+        PROTOCOL_VERSION, TELEMETRY_DETAIL_BATCH_TOO_LARGE, ServerVersionInfo,
+        TelemetryErasureResponse, TelemetryIngestReceipt,
+    };
+
+    /// Every published golden body must be parseable JSON, so a typo in a constant fails here
+    /// before it can masquerade as a contract a backend is expected to reproduce.
+    #[test]
+    fn every_golden_body_is_valid_json() {
+        for body in [
+            VERSION_PROBE,
+            TELEMETRY_INGEST_RECEIPT,
+            TELEMETRY_ERASURE_RECEIPT,
+            TELEMETRY_ERASURE_RECEIPT_NOTHING,
+            ERROR_VALIDATION_NO_DETAILS,
+            ERROR_BATCH_TOO_LARGE,
+            ERROR_SERVICE_UNAVAILABLE,
+        ] {
+            let value: serde_json::Value = serde_json::from_str(body)
+                .unwrap_or_else(|error| panic!("golden body is not valid JSON ({error}): {body}"));
+            assert!(value.is_object(), "a golden body must be a JSON object: {body}");
+        }
+    }
+
+    /// The strongest guarantee this module can make: each golden body is not merely *readable* by
+    /// its DTO but is *exactly* what the DTO writes. Decoding then re-encoding must reproduce the
+    /// constant byte-for-byte, so adding a field, renaming one, or flipping a `skip_serializing_if`
+    /// in [`crate::protocol`] breaks this test on the client at the same moment it breaks the
+    /// cloud's byte-for-byte assertion against the same constant — instead of two copies of a stale
+    /// literal quietly agreeing with each other.
+    #[test]
+    fn version_probe_is_exactly_what_the_dto_writes() {
+        let decoded: ServerVersionInfo = serde_json::from_str(VERSION_PROBE).expect("decodes");
+        assert_eq!(decoded.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(
+            serde_json::to_string(&decoded).expect("encodes"),
+            VERSION_PROBE,
+            "the published version probe must equal ServerVersionInfo's canonical encoding"
+        );
+    }
+
+    #[test]
+    fn telemetry_ingest_receipt_is_exactly_what_the_dto_writes() {
+        let decoded: TelemetryIngestReceipt =
+            serde_json::from_str(TELEMETRY_INGEST_RECEIPT).expect("decodes");
+        assert_eq!(decoded.accepted, 2);
+        assert_eq!(
+            serde_json::to_string(&decoded).expect("encodes"),
+            TELEMETRY_INGEST_RECEIPT
+        );
+    }
+
+    #[test]
+    fn telemetry_erasure_receipts_are_exactly_what_the_dto_writes() {
+        for golden in [TELEMETRY_ERASURE_RECEIPT, TELEMETRY_ERASURE_RECEIPT_NOTHING] {
+            let decoded: TelemetryErasureResponse = serde_json::from_str(golden).expect("decodes");
+            assert_eq!(
+                serde_json::to_string(&decoded).expect("encodes"),
+                golden,
+                "the published erasure receipt must equal TelemetryErasureResponse's canonical encoding"
+            );
+        }
+
+        // The populated receipt really did remove rows; the idempotent repeat really did not.
+        let removed: TelemetryErasureResponse =
+            serde_json::from_str(TELEMETRY_ERASURE_RECEIPT).expect("decodes");
+        assert!(removed.erased && removed.records_deleted > 0);
+        let repeated: TelemetryErasureResponse =
+            serde_json::from_str(TELEMETRY_ERASURE_RECEIPT_NOTHING).expect("decodes");
+        assert!(!repeated.erased && repeated.records_deleted == 0 && repeated.objects_purged == 0);
+    }
+
+    #[test]
+    fn error_envelopes_are_exactly_what_the_dto_writes() {
+        for golden in [
+            ERROR_VALIDATION_NO_DETAILS,
+            ERROR_BATCH_TOO_LARGE,
+            ERROR_SERVICE_UNAVAILABLE,
+        ] {
+            let decoded: ApiErrorEnvelope = serde_json::from_str(golden).expect("decodes");
+            assert_eq!(
+                serde_json::to_string(&decoded).expect("encodes"),
+                golden,
+                "the published error envelope must equal ApiErrorEnvelope's canonical encoding"
+            );
+        }
+
+        // The no-details refusal really omits `details` (never an explicit null), and the codes
+        // branch on the published constants, not on literals this module could restate wrong.
+        let validation: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_VALIDATION_NO_DETAILS).expect("decodes");
+        assert_eq!(validation.error.code, ERROR_CODE_VALIDATION_FAILED);
+        assert!(validation.error.details.is_none());
+        assert!(!validation.error.is_retryable());
+
+        let batch: ApiErrorEnvelope = serde_json::from_str(ERROR_BATCH_TOO_LARGE).expect("decodes");
+        assert_eq!(batch.error.code, ERROR_CODE_VALIDATION_FAILED);
+        assert_eq!(
+            batch.error.detail("reason").and_then(serde_json::Value::as_str),
+            Some(TELEMETRY_DETAIL_BATCH_TOO_LARGE)
+        );
+        assert!(!batch.error.is_retryable());
+
+        let unavailable: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_SERVICE_UNAVAILABLE).expect("decodes");
+        assert_eq!(unavailable.error.code, ERROR_CODE_SERVICE_UNAVAILABLE);
+        assert!(unavailable.error.is_retryable());
+    }
+}

@@ -6,6 +6,7 @@ use thiserror::Error;
 // `uuid` dependency. Additive: existing `use uuid::Uuid` callers are unaffected.
 pub use uuid::Uuid;
 
+pub mod golden;
 pub mod protocol;
 pub use protocol::{
     ANONYMOUS_CLIENT_ID_HEADER, ApiErrorBody, ApiErrorEnvelope, CloudBoostJobResult,

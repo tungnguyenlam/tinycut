@@ -784,12 +784,11 @@ mod tests {
     /// `GOLDEN_NO_DETAILS` is the server's real `validation.rs` wording for an empty `locale`,
     /// emitted without `details`; the control plane also renders it with
     /// `details: {"field": "locale"}`, which is what `GOLDEN_WITH_FIELD` covers.
-    const GOLDEN_NO_DETAILS: &str =
-        r#"{"error":{"code":"validation_failed","message":"locale must be non-empty"}}"#;
+    const GOLDEN_NO_DETAILS: &str = crate::golden::ERROR_VALIDATION_NO_DETAILS;
     const GOLDEN_WITH_FIELD: &str = r#"{"error":{"code":"validation_failed","message":"locale must be non-empty","details":{"field":"locale"}}}"#;
     const GOLDEN_WITH_DETAILS: &str = r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 26214400 byte limit","details":{"limit_bytes":26214400}}}"#;
     const GOLDEN_JOB_NOT_FOUND: &str = r#"{"error":{"code":"job_not_found","message":"unknown or expired Cloud Boost job","details":{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"}}}"#;
-    const GOLDEN_UNAVAILABLE: &str = r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
+    const GOLDEN_UNAVAILABLE: &str = crate::golden::ERROR_SERVICE_UNAVAILABLE;
 
     /// Every documented code must survive the wire unchanged, so a client build that predates a
     /// code still recognises the older ones.
@@ -846,7 +845,7 @@ mod tests {
     fn golden_version_probe_round_trips_through_json() {
         // The exact body the control plane renders for `GET /v1/version`, transcribed as a golden
         // fixture: both sides must agree the probe carries the protocol version under this key.
-        let golden = r#"{"protocol_version":"v1"}"#;
+        let golden = crate::golden::VERSION_PROBE;
         let info: ServerVersionInfo =
             serde_json::from_str(golden).expect("golden probe must decode");
         assert_eq!(info.protocol_version, PROTOCOL_VERSION);
@@ -1106,7 +1105,7 @@ mod tests {
     /// The `202 Accepted` body `tinycut-cloud`'s telemetry handlers render, transcribed as golden
     /// fixtures. `GOLDEN_INGEST_PARTIAL` is the interesting one: a backend that stored less than it
     /// was sent, which is exactly the case a caller must not read as "all queued".
-    const GOLDEN_INGEST_ALL: &str = r#"{"accepted":2}"#;
+    const GOLDEN_INGEST_ALL: &str = crate::golden::TELEMETRY_INGEST_RECEIPT;
     const GOLDEN_INGEST_PARTIAL: &str = r#"{"accepted":1}"#;
     /// A backend that answers a bare `202` with no body shape at all.
     const GOLDEN_INGEST_EMPTY_OBJECT: &str = r#"{}"#;
@@ -1115,7 +1114,7 @@ mod tests {
     /// which serializes its keys sorted — so comparing these bytes literally also holds. The `limit`
     /// inside `details` must equal [`MAX_CORRECTIONS_PER_BATCH`], which the test below asserts, so
     /// widening the server's bound without republishing it fails this suite.
-    const GOLDEN_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed","message":"batch holds 501 corrections, limit is 500","details":{"count":501,"limit":500,"reason":"batch_too_large"}}}"#;
+    const GOLDEN_BATCH_TOO_LARGE: &str = crate::golden::ERROR_BATCH_TOO_LARGE;
 
     #[test]
     fn the_published_batch_bound_is_pinned() {
@@ -1260,11 +1259,10 @@ mod tests {
     /// (`v1_wire_parity.rs` erases two text-diff rows; `hard_firewall.rs` erases one staged hard
     /// negative and purges its object), so re-shaping the server receipt without updating both
     /// sides fails one of the two suites.
-    const GOLDEN_ERASURE_ROWS: &str = r#"{"erased":true,"records_deleted":2,"objects_purged":0}"#;
+    const GOLDEN_ERASURE_ROWS: &str = crate::golden::TELEMETRY_ERASURE_RECEIPT;
     const GOLDEN_ERASURE_WITH_OBJECTS: &str =
         r#"{"erased":true,"records_deleted":1,"objects_purged":1}"#;
-    const GOLDEN_ERASURE_NOTHING: &str =
-        r#"{"erased":false,"records_deleted":0,"objects_purged":0}"#;
+    const GOLDEN_ERASURE_NOTHING: &str = crate::golden::TELEMETRY_ERASURE_RECEIPT_NOTHING;
     /// A backend implementing only the two fields `BASELINE.md` documented before this DTO was
     /// published: no `objects_purged` key at all.
     const GOLDEN_ERASURE_TWO_FIELD: &str = r#"{"erased":true,"records_deleted":2}"#;
