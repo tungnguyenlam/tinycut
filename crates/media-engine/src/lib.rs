@@ -250,7 +250,7 @@ fn build_audio_redaction_filter_for(
 
 fn probe_audio_codec(ffprobe_bin: &str, path: &Path) -> Option<String> {
     let path_str = path.to_str()?;
-    let out = Command::new(ffprobe_bin)
+    let out = detached_stdin(Command::new(ffprobe_bin))
         .args([
             "-v",
             "error",
@@ -1189,6 +1189,27 @@ fn resolve_toolchain_bin(env_value: Option<String>, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Prepares a one-shot `ffmpeg` invocation: `-nostdin` (as the first argument) keeps ffmpeg
+/// itself from ever reaching for the terminal, and an explicit `/dev/null` stdin guarantees the
+/// child cannot inherit the app's console — or a launcher's still-open pipe — where an
+/// interactive prompt (a missing `-y`, a keypress confirmation) would block the export or let
+/// ffmpeg swallow the user's keystrokes. Every batch `ffmpeg` call in TinyCut is a pure
+/// transformation with no user to answer, so all of them go through here. The raw-video frame
+/// writer keeps its piped stdin — that pipe *is* its frame feed — and never uses this helper.
+fn ffmpeg_one_shot(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.arg("-nostdin").stdin(Stdio::null());
+    cmd
+}
+
+/// Detaches stdin from a one-shot tool call that cannot take `-nostdin` — `ffprobe` rejects it
+/// as an unknown option, and the shared `-version` diagnostic runs either binary — so the child
+/// still never inherits the caller's console.
+fn detached_stdin(mut cmd: Command) -> Command {
+    cmd.stdin(Stdio::null());
+    cmd
+}
+
 /// Maps a process-spawn failure to an actionable [`DomainError`]: a missing binary names the
 /// environment override that can point TinyCut at it, so a machine without FFmpeg on PATH
 /// reads as install-or-configure instructions instead of a bare `os error 2`.
@@ -1235,7 +1256,10 @@ fn find_toolchain_on_path(bin: &str) -> bool {
 }
 
 fn probe_toolchain_version(bin: &str) -> Option<String> {
-    let output = Command::new(bin).arg("-version").output().ok()?;
+    let output = detached_stdin(Command::new(bin))
+        .arg("-version")
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1366,7 +1390,7 @@ impl FfmpegMediaExtractor {
     }
 
     fn run_ffmpeg_bytes(&self, args: &[&str]) -> DomainResult<Vec<u8>> {
-        let output = Command::new(&self.ffmpeg_bin)
+        let output = ffmpeg_one_shot(&self.ffmpeg_bin)
             .args(args)
             .output()
             .map_err(|e| toolchain_spawn_error(&self.ffmpeg_bin, FFMPEG_BIN_ENV, &e))?;
@@ -1416,7 +1440,7 @@ impl FfmpegMediaExtractor {
         };
         let vf = format!("fps={effective_sample_fps:.6},scale={target_w}:{target_h}");
 
-        let mut child = Command::new(&self.ffmpeg_bin)
+        let mut child = ffmpeg_one_shot(&self.ffmpeg_bin)
             .args([
                 "-v",
                 "error",
@@ -1430,7 +1454,6 @@ impl FfmpegMediaExtractor {
                 "rgba",
                 "pipe:1",
             ])
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -1478,9 +1501,8 @@ impl FfmpegMediaExtractor {
             "pipe:1".into(),
         ]);
 
-        let mut child = Command::new(&self.ffmpeg_bin)
+        let mut child = ffmpeg_one_shot(&self.ffmpeg_bin)
             .args(&args)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -1576,7 +1598,7 @@ impl FfmpegMediaExtractor {
             .to_str()
             .ok_or_else(|| DomainError::Media("non-UTF-8 preview proxy temp path".into()))?;
 
-        let output = Command::new(&self.ffmpeg_bin)
+        let output = ffmpeg_one_shot(&self.ffmpeg_bin)
             .args([
                 "-y",
                 "-v",
@@ -1924,7 +1946,7 @@ impl FfmpegMediaExtractor {
         }
         args.extend(["-movflags".into(), "+faststart".into(), output_str.into()]);
 
-        let output = Command::new(&self.ffmpeg_bin)
+        let output = ffmpeg_one_shot(&self.ffmpeg_bin)
             .args(&args)
             .output()
             .map_err(|e| toolchain_spawn_error(&self.ffmpeg_bin, FFMPEG_BIN_ENV, &e))?;
@@ -2013,7 +2035,7 @@ impl MediaExtractor for FfmpegMediaExtractor {
         let path_str = path
             .to_str()
             .ok_or_else(|| DomainError::Media("non-UTF-8 media path".into()))?;
-        let output = Command::new(&self.ffprobe_bin)
+        let output = detached_stdin(Command::new(&self.ffprobe_bin))
             .args([
                 "-v",
                 "error",
@@ -3604,8 +3626,14 @@ mod tests {
         // Unset falls back to the bare PATH name.
         assert_eq!(resolve_toolchain_bin(None, "ffmpeg"), "ffmpeg");
         // An empty or blank override never turns every call into a spawn of "".
-        assert_eq!(resolve_toolchain_bin(Some(String::new()), "ffprobe"), "ffprobe");
-        assert_eq!(resolve_toolchain_bin(Some("   ".into()), "ffprobe"), "ffprobe");
+        assert_eq!(
+            resolve_toolchain_bin(Some(String::new()), "ffprobe"),
+            "ffprobe"
+        );
+        assert_eq!(
+            resolve_toolchain_bin(Some("   ".into()), "ffprobe"),
+            "ffprobe"
+        );
         // A real value wins and is trimmed of surrounding whitespace.
         assert_eq!(
             resolve_toolchain_bin(Some("  /opt/homebrew/bin/ffmpeg ".into()), "ffmpeg"),
@@ -3659,6 +3687,80 @@ mod tests {
         );
     }
 
+    /// One-shot tool calls must never inherit the app's stdin: a batch `ffmpeg` spawned from a
+    /// terminal could block on an interactive prompt or swallow the user's keystrokes. A fake
+    /// tool script records the arguments it received and whether its stdin is already at EOF.
+    #[cfg(unix)]
+    #[test]
+    fn one_shot_media_calls_are_non_interactive() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("tinycut_oneshot_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let log = tmp.join("calls.log");
+        let script = tmp.join("faketool");
+        let log_path = log.to_string_lossy().replace('\'', "");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env bash\n\
+                 LOG='{log_path}'\n\
+                 printf 'ARGS:%s\\n' \"$*\" >> \"$LOG\"\n\
+                 if read -r -t 1 -u 0 _line 2>/dev/null; then\n\
+                     echo 'STDIN:open' >> \"$LOG\"\n\
+                 elif [ $? -gt 128 ]; then\n\
+                     echo 'STDIN:blocked' >> \"$LOG\"\n\
+                 else\n\
+                     echo 'STDIN:closed' >> \"$LOG\"\n\
+                 fi\n\
+                 echo fake-tool-ok\n"
+            ),
+        )
+        .expect("write fake tool script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake tool executable");
+
+        let bin = script.to_string_lossy().into_owned();
+        let extractor = FfmpegMediaExtractor::new(bin.clone(), bin.clone());
+
+        // A batch call and the shared version diagnostic both go through the fake tool.
+        let out = extractor
+            .run_ffmpeg_bytes(&["-f", "lavfi", "-i", "anullsrc"])
+            .expect("fake tool should succeed");
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "fake-tool-ok");
+        let version = probe_toolchain_version(&bin).expect("version probe");
+        assert_eq!(version, "fake-tool-ok");
+
+        let log_text = std::fs::read_to_string(&log).expect("call log");
+        let arg_lines: Vec<&str> = log_text
+            .lines()
+            .filter(|line| line.starts_with("ARGS:"))
+            .collect();
+        assert_eq!(arg_lines.len(), 2, "unexpected call log: {log_text}");
+        // ffmpeg is told up front never to read stdin; the shared -version diagnostic must not
+        // pass the ffmpeg-only flag because it also runs against ffprobe.
+        assert!(
+            arg_lines[0].starts_with("ARGS:-nostdin "),
+            "ffmpeg calls must lead with -nostdin: {log_text}"
+        );
+        assert!(
+            !arg_lines[1].contains("-nostdin"),
+            "the version probe must stay ffprobe-compatible: {log_text}"
+        );
+        // Neither call may inherit a stdin that can block or deliver keystrokes.
+        assert_eq!(
+            log_text.matches("STDIN:closed").count(),
+            2,
+            "one-shot calls must see /dev/null stdin: {log_text}"
+        );
+        assert!(
+            !log_text.contains("STDIN:blocked"),
+            "a one-shot call must never inherit a stdin that can block: {log_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn toolchain_status_reports_missing_and_present_bins() {
         let extractor = FfmpegMediaExtractor::new(
@@ -3675,7 +3777,10 @@ mod tests {
         let exe = std::env::current_exe().expect("test binary path");
         let exe_extractor = FfmpegMediaExtractor::new(exe.to_string_lossy().as_ref(), "ffmpeg");
         let status = exe_extractor.toolchain_status();
-        assert!(status.ffmpeg.resolved, "the running test binary must resolve");
+        assert!(
+            status.ffmpeg.resolved,
+            "the running test binary must resolve"
+        );
         #[cfg(unix)]
         assert!(
             find_toolchain_on_path("sh"),
