@@ -113,15 +113,35 @@ pub const ERROR_REQUEST_BODY_TOO_LARGE: &str =
 /// The `field` / `index` / `limit` key names are published for the same reason
 /// [`TELEMETRY_DETAIL_BATCH_TOO_LARGE`] is: a client that has to string-match a server's `details`
 /// keys to recover from a refusal is guessing at the contract either way.
-pub const ERROR_FIELD_TOO_LONG: &str =
-    r#"{"error":{"code":"validation_failed","message":"user_final exceeds 4000 characters","details":{"field":"user_final","index":0,"limit":4000}}}"#;
+pub const ERROR_FIELD_TOO_LONG: &str = r#"{"error":{"code":"validation_failed","message":"user_final exceeds 4000 characters","details":{"field":"user_final","index":0,"limit":4000}}}"#;
+
+/// A `validation_failed` refusal for a [`crate::ShieldConfig`] whose temporal padding is over the
+/// published ceiling.
+///
+/// The body a compatible backend answers a `POST /v1/jobs/cloud-boost` with when its
+/// `shield_config.temporal_padding_frames` exceeds [`crate::MAX_TEMPORAL_PADDING_FRAMES`]. It is
+/// the wire form of [`crate::ShieldConfigViolation::TemporalPaddingFrames`]: the `message` is the
+/// violation's own [`crate::ShieldConfigViolation::description`], and `details` carries the dotted
+/// `field` path plus the offending `value` beside the `limit` it broke.
+///
+/// The `30` below is [`crate::MAX_TEMPORAL_PADDING_FRAMES`] written out, because a `const` cannot
+/// interpolate; `the_published_shield_padding_ceiling_matches_its_golden_body` fails the moment the
+/// two drift.
+///
+/// The refusal is **not retryable** and is deliberately whole-request rather than clamped: the
+/// config the client sent is not the config a backend would run, so quietly substituting the
+/// ceiling would answer a request nobody made. A `detect_privacy` job that turns every detector
+/// off is refused with the same code and `details.reason =
+/// [`crate::SHIELD_DETAIL_NO_DETECTOR`]` instead.
+pub const ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING: &str = r#"{"error":{"code":"validation_failed","message":"temporal_padding_frames exceeds the published frame ceiling","details":{"field":"shield_config.temporal_padding_frames","limit":30,"value":31}}}"#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         ApiErrorEnvelope, ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_VALIDATION_FAILED,
-        PROTOCOL_VERSION, TELEMETRY_DETAIL_BATCH_TOO_LARGE, ServerVersionInfo,
+        PROTOCOL_VERSION, SHIELD_DETAIL_NO_DETECTOR, SHIELD_FIELD_SPATIAL_PADDING_RATIO,
+        SHIELD_FIELD_TEMPORAL_PADDING_FRAMES, ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE,
         TelemetryErasureResponse, TelemetryIngestReceipt,
     };
 
@@ -139,6 +159,7 @@ mod tests {
             ERROR_SERVICE_UNAVAILABLE,
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
+            ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
         ] {
             let value: serde_json::Value = serde_json::from_str(body)
                 .unwrap_or_else(|error| panic!("golden body is not valid JSON ({error}): {body}"));
@@ -202,6 +223,7 @@ mod tests {
             ERROR_SERVICE_UNAVAILABLE,
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
+            ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
         ] {
             let decoded: ApiErrorEnvelope = serde_json::from_str(golden).expect("decodes");
             assert_eq!(
@@ -316,11 +338,93 @@ mod tests {
 
         // And the bound it publishes is the one `telemetry_text_within_bound` enforces: a field of
         // exactly the bound fits, and the golden refusal is for one character past it.
-        assert!(crate::telemetry_text_within_bound(&"x".repeat(
-            crate::MAX_TELEMETRY_TEXT_CHARS
-        )));
-        assert!(!crate::telemetry_text_within_bound(&"x".repeat(
-            crate::MAX_TELEMETRY_TEXT_CHARS + 1
-        )));
+        assert!(crate::telemetry_text_within_bound(
+            &"x".repeat(crate::MAX_TELEMETRY_TEXT_CHARS)
+        ));
+        assert!(!crate::telemetry_text_within_bound(
+            &"x".repeat(crate::MAX_TELEMETRY_TEXT_CHARS + 1)
+        ));
+    }
+
+    /// The cross-repo drift guard for the `shield_config` padding ceiling — the last Cloud Boost
+    /// input the contract carried with no published bound.
+    ///
+    /// Three things are pinned together, because each alone is drift-able: the literal `30` in the
+    /// golden body is [`crate::MAX_TEMPORAL_PADDING_FRAMES`] exactly; the refusal names its field
+    /// under the published [`crate::SHIELD_FIELD_TEMPORAL_PADDING_FRAMES`] path rather than a
+    /// re-typed one; and the config the golden refuses is precisely the one
+    /// [`crate::shield_config_violation`] reports. A backend that moved its ceiling, or a client
+    /// that renamed the field, fails here and fails in `tinycut-cloud`'s parity suite at the same
+    /// moment.
+    #[test]
+    fn the_published_shield_padding_ceiling_matches_its_golden_body() {
+        use crate::{ShieldConfig, ShieldConfigViolation};
+
+        let envelope: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING).expect("decodes");
+        assert_eq!(envelope.error.code, crate::ERROR_CODE_VALIDATION_FAILED);
+        // Not retryable: the same config resubmitted gets the same refusal, so the only move is to
+        // fix the config, never to hammer the endpoint with it again.
+        assert!(!envelope.error.is_retryable());
+        assert_eq!(
+            envelope
+                .error
+                .detail("field")
+                .and_then(serde_json::Value::as_str),
+            Some(SHIELD_FIELD_TEMPORAL_PADDING_FRAMES),
+            "the refusal must name the field under the published wire path"
+        );
+        assert_eq!(
+            envelope
+                .error
+                .detail("limit")
+                .and_then(serde_json::Value::as_u64),
+            Some(crate::MAX_TEMPORAL_PADDING_FRAMES as u64),
+            "the golden body's `limit` must be MAX_TEMPORAL_PADDING_FRAMES exactly"
+        );
+        // The message is the violation's own description, so a client reading a refusal and a
+        // client refusing locally say the same thing about the same bound.
+        assert_eq!(
+            envelope.error.message,
+            ShieldConfigViolation::TemporalPaddingFrames.description()
+        );
+
+        // The refused config is the one the published rule refuses, and it is refused for exactly
+        // this violation rather than for its (legal) spatial padding.
+        let over = ShieldConfig {
+            temporal_padding_frames: crate::MAX_TEMPORAL_PADDING_FRAMES + 1,
+            ..ShieldConfig::default()
+        };
+        assert_eq!(
+            crate::shield_config_violation(&over),
+            Some(ShieldConfigViolation::TemporalPaddingFrames)
+        );
+        assert!(!crate::shield_config_within_bound(&over));
+        // One frame under the ceiling is legal: the bound is a ceiling, never a floor.
+        let at_ceiling = ShieldConfig {
+            temporal_padding_frames: crate::MAX_TEMPORAL_PADDING_FRAMES,
+            ..ShieldConfig::default()
+        };
+        assert!(crate::shield_config_within_bound(&at_ceiling));
+        // And a config at the Studio's own zero padding is legal too — the contract publishes a
+        // ceiling precisely so a deliberate zero is never refused.
+        let tight = ShieldConfig {
+            spatial_padding_ratio: 0.0,
+            temporal_padding_frames: 0,
+            ..ShieldConfig::default()
+        };
+        assert!(crate::shield_config_within_bound(&tight));
+
+        // The spatial path is published under the same dotted convention, so a backend refusing it
+        // and a client reporting it cannot drift apart on the name alone.
+        assert_eq!(
+            ShieldConfigViolation::SpatialPaddingRatio.field(),
+            SHIELD_FIELD_SPATIAL_PADDING_RATIO
+        );
+        assert_eq!(
+            ShieldConfigViolation::NoDetectorEnabled.field(),
+            crate::SHIELD_FIELD_DETECTORS
+        );
+        assert_eq!(SHIELD_DETAIL_NO_DETECTOR, "no_detector_enabled");
     }
 }

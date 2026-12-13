@@ -442,6 +442,138 @@ pub const MAX_GLOSSARY_TERMS: usize = 64;
 /// above it the request is refused with `validation_failed`.
 pub const MAX_GLOSSARY_TERM_CHARS: usize = 64;
 
+/// Widest [`ShieldConfig::spatial_padding_ratio`] a compatible backend accepts.
+///
+/// The padding ratio expands a detection box outward as a fraction of its own size, so `1.0` is
+/// already "the redaction is as wide as the thing it hides" — beyond that a box covers its own
+/// neighbourhood and the export is a blackout rather than a redaction. This is a **ceiling, not a
+/// floor**: zero is a legal, deliberate choice (a creator who wants tight boxes gets tight boxes),
+/// and the Studio's own stepper spans `0.00`–`0.30`.
+///
+/// The bound exists because [`CreateCloudBoostJobRequest::shield_config`] is the only field on this
+/// contract through which a client can ask a backend to change how *less* carefully it protects a
+/// frame, and it was the one Cloud Boost input the contract carried with no published bound at all.
+/// The value is not merely typed: a `tinycut-project` import re-reads it from an untrusted file,
+/// and a hand-edited `1e30` survives every clamp the Studio applies except the ones published
+/// here.
+pub const MAX_SPATIAL_PADDING_RATIO: f32 = 1.0;
+/// Most [`ShieldConfig::temporal_padding_frames`] a compatible backend accepts (one second at
+/// 30 fps).
+///
+/// The same reasoning as [`MAX_SPATIAL_PADDING_RATIO`], for the frame-count axis: a track extended
+/// by millions of frames is not a padded redaction, it is the whole timeline redacted, and the
+/// number arrives from the same untrusted places.
+///
+/// Again a ceiling, not a floor — the Studio's stepper spans `0`–`15`.
+pub const MAX_TEMPORAL_PADDING_FRAMES: u32 = 30;
+
+/// Wire name of [`ShieldConfig::spatial_padding_ratio`] in a refusal's `details.field`.
+///
+/// The dotted path is published so a backend's `details` and a client's error text name the same
+/// thing: `details.field` is how a caller recovers from a refusal without string-matching prose,
+/// and a config the client sent as one nested object is reported as one path, not two ambiguous
+/// bare names.
+pub const SHIELD_FIELD_SPATIAL_PADDING_RATIO: &str = "shield_config.spatial_padding_ratio";
+/// Wire name of [`ShieldConfig::temporal_padding_frames`] in a refusal's `details.field`.
+pub const SHIELD_FIELD_TEMPORAL_PADDING_FRAMES: &str = "shield_config.temporal_padding_frames";
+/// Wire name of the detector switches in a refusal's `details.field`.
+pub const SHIELD_FIELD_DETECTORS: &str = "shield_config.detectors";
+/// `details.reason` of a [`ShieldConfig`] that switches every detector off.
+///
+/// A `detect_privacy` job that asks a backend to detect nothing is work the service cannot honour:
+/// the GPU burns a lease, the client uploads a proxy, and the answer is an empty track list that is
+/// indistinguishable from "nothing was found". Refused rather than run, and named by a reason a
+/// client can branch on rather than by prose it has to match.
+pub const SHIELD_DETAIL_NO_DETECTOR: &str = "no_detector_enabled";
+
+/// Which published [`ShieldConfig`] bound a config breaks.
+///
+/// The variants exist so both sides can report the *same* problem the same way: the client's
+/// pre-flight refuses before it encodes a smart proxy, the server's validator refuses the request,
+/// and a caller reading either learns which knob to turn rather than that "the config was bad".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShieldConfigViolation {
+    /// [`ShieldConfig::spatial_padding_ratio`] is not finite, is negative, or is above
+    /// [`MAX_SPATIAL_PADDING_RATIO`].
+    SpatialPaddingRatio,
+    /// [`ShieldConfig::temporal_padding_frames`] is above [`MAX_TEMPORAL_PADDING_FRAMES`].
+    TemporalPaddingFrames,
+    /// Every detector switch is off, so a [`CloudBoostTaskKind::DetectPrivacy`] job has nothing to
+    /// run. Only ever reported for that task — a `shield_config` riding an unrelated task is
+    /// ignored by both sides, and is nobody's business here.
+    NoDetectorEnabled,
+}
+
+impl ShieldConfigViolation {
+    /// The dotted wire path this violation belongs to, for a refusal's `details.field`.
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::SpatialPaddingRatio => SHIELD_FIELD_SPATIAL_PADDING_RATIO,
+            Self::TemporalPaddingFrames => SHIELD_FIELD_TEMPORAL_PADDING_FRAMES,
+            Self::NoDetectorEnabled => SHIELD_FIELD_DETECTORS,
+        }
+    }
+
+    /// A short human-readable statement naming the bound, for a refusal `message`.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::SpatialPaddingRatio => {
+                "spatial_padding_ratio must be finite and within 0.0 to the published ceiling"
+            }
+            Self::TemporalPaddingFrames => {
+                "temporal_padding_frames exceeds the published frame ceiling"
+            }
+            Self::NoDetectorEnabled => {
+                "a detect_privacy job with every detector switched off has nothing to detect"
+            }
+        }
+    }
+}
+
+/// The one rule every compatible backend applies to a [`CreateCloudBoostJobRequest::shield_config`].
+///
+/// `None` is the answer that matters: the config is inside every published bound, so a backend may
+/// honour it as sent. A `Some` names the first bound it breaks, so both sides refuse for the same
+/// reason and report it under the same `details.field`.
+///
+/// Deliberately **ceiling-only**. The zero-leak margins are a floor the product guarantees at its
+/// defaults, not one a caller must meet: a creator who sets `0.0` padding is asking for tighter
+/// boxes, not weaker privacy, and refusing that would take away a deliberate choice. What is not
+/// negotiable is a value no redactor could have meant — non-finite, negative, or wide enough to
+/// erase the frame around its subject — because that value reaches the wire from places a user
+/// never typed it (an imported project file, a hand-edited store row).
+///
+/// The detector switches are *not* judged here. Whether an all-off config is meaningful depends on
+/// the task, which this function does not see; ask [`shield_config_detects_nothing`] alongside it.
+pub fn shield_config_violation(cfg: &ShieldConfig) -> Option<ShieldConfigViolation> {
+    let ratio = cfg.spatial_padding_ratio;
+    if !ratio.is_finite() || ratio < 0.0 || ratio > MAX_SPATIAL_PADDING_RATIO {
+        return Some(ShieldConfigViolation::SpatialPaddingRatio);
+    }
+    if cfg.temporal_padding_frames > MAX_TEMPORAL_PADDING_FRAMES {
+        return Some(ShieldConfigViolation::TemporalPaddingFrames);
+    }
+    None
+}
+
+/// `true` when [`shield_config_violation`] finds nothing to refuse.
+///
+/// The convenience a pre-flight reads: `shield_config_within_bound(&cfg)` rather than matching on
+/// an `Option` it has no use for.
+pub fn shield_config_within_bound(cfg: &ShieldConfig) -> bool {
+    shield_config_violation(cfg).is_none()
+}
+
+/// `true` when every detector switch in `cfg` is off.
+///
+/// Pair it with [`shield_config_violation`] and the task: a [`CloudBoostTaskKind::DetectPrivacy`]
+/// job whose config asks for no detection at all is refused with
+/// [`SHIELD_DETAIL_NO_DETECTOR`] instead of being dispatched to burn a GPU lease and return an
+/// empty track list a client cannot tell from "nothing was found".
+pub fn shield_config_detects_nothing(cfg: &ShieldConfig) -> bool {
+    !cfg.detect_plates && !cfg.detect_faces && !cfg.detect_screen_pii && !cfg.detect_qr
+}
+
 /// Request payload for `POST /v1/jobs/cloud-boost`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -1907,6 +2039,121 @@ mod tests {
         assert_eq!(MAX_MEDIA_DURATION_MS, 6 * 60 * 60 * 1000);
         assert_eq!(MAX_GLOSSARY_TERMS, 64);
         assert_eq!(MAX_GLOSSARY_TERM_CHARS, 64);
+        assert_eq!(MAX_SPATIAL_PADDING_RATIO, 1.0);
+        assert_eq!(MAX_TEMPORAL_PADDING_FRAMES, 30);
+    }
+
+    /// The `shield_config` envelope: ceiling-only, and never a floor.
+    ///
+    /// Both halves matter. The ceiling is what the contract existed to publish — a
+    /// `spatial_padding_ratio` of `1e30` reaches the wire from an imported project file, not from a
+    /// deliberate keystroke, and no backend can have meant it. The absence of a floor is equally a
+    /// decision: `0.0` is what the Studio's own stepper allows, and refusing it would take away a
+    /// creator's choice to run tight boxes rather than protect them more.
+    #[test]
+    fn the_shield_padding_ceiling_is_a_ceiling_and_never_a_floor() {
+        use crate::{ShieldConfig, ShieldConfigViolation};
+
+        let tight = ShieldConfig {
+            spatial_padding_ratio: 0.0,
+            temporal_padding_frames: 0,
+            ..ShieldConfig::default()
+        };
+        assert!(
+            shield_config_within_bound(&tight),
+            "zero padding is a deliberate creator choice, not a violation"
+        );
+        // The Studio's own steppers span 0.00-0.30 and 0-15, so every value the settings UI can
+        // produce is inside the published envelope. A bound the official client cannot generate is
+        // a bound that only ever refuses compliant clients.
+        let studio_widest = ShieldConfig {
+            spatial_padding_ratio: 0.3,
+            temporal_padding_frames: 15,
+            ..ShieldConfig::default()
+        };
+        assert!(shield_config_within_bound(&studio_widest));
+
+        let wide_ratio = ShieldConfig {
+            spatial_padding_ratio: MAX_SPATIAL_PADDING_RATIO,
+            ..ShieldConfig::default()
+        };
+        assert!(
+            shield_config_within_bound(&wide_ratio),
+            "exactly the ceiling is inclusive, like every other bound here"
+        );
+        assert_eq!(
+            shield_config_violation(&ShieldConfig {
+                spatial_padding_ratio: MAX_SPATIAL_PADDING_RATIO * 2.0,
+                ..ShieldConfig::default()
+            }),
+            Some(ShieldConfigViolation::SpatialPaddingRatio)
+        );
+
+        // A hand-edited project file can carry these, and `f32` decodes them happily.
+        for absurd in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.05] {
+            assert_eq!(
+                shield_config_violation(&ShieldConfig {
+                    spatial_padding_ratio: absurd,
+                    ..ShieldConfig::default()
+                }),
+                Some(ShieldConfigViolation::SpatialPaddingRatio),
+                "{absurd} must not reach a backend as a padding ratio"
+            );
+        }
+
+        assert_eq!(
+            shield_config_violation(&ShieldConfig {
+                temporal_padding_frames: MAX_TEMPORAL_PADDING_FRAMES + 1,
+                ..ShieldConfig::default()
+            }),
+            Some(ShieldConfigViolation::TemporalPaddingFrames)
+        );
+    }
+
+    /// A config that asks for no detection at all is the one `shield_config` value that turns a
+    /// `detect_privacy` job into a no-op, and it is reported by a published reason rather than by
+    /// prose a client has to match.
+    ///
+    /// The detector switches are judged by their own predicate rather than inside
+    /// [`shield_config_violation`]: whether an all-off config is meaningful depends on the task,
+    /// which the padding rule has no business reading. A `transcribe` job carrying the same config
+    /// is nobody's business and stays legal.
+    #[test]
+    fn an_all_detectors_off_config_is_recognized_separately_from_the_padding_bounds() {
+        use crate::ShieldConfig;
+
+        let nothing_on = ShieldConfig {
+            detect_plates: false,
+            detect_faces: false,
+            detect_screen_pii: false,
+            detect_qr: false,
+            ..ShieldConfig::default()
+        };
+        assert!(shield_config_detects_nothing(&nothing_on));
+        // Its padding is still perfectly legal, which is exactly why the two checks are separate.
+        assert!(shield_config_within_bound(&nothing_on));
+
+        for detector in [
+            "detect_plates",
+            "detect_faces",
+            "detect_screen_pii",
+            "detect_qr",
+        ] {
+            let mut cfg = nothing_on.clone();
+            match detector {
+                "detect_plates" => cfg.detect_plates = true,
+                "detect_faces" => cfg.detect_faces = true,
+                "detect_screen_pii" => cfg.detect_screen_pii = true,
+                _ => cfg.detect_qr = true,
+            }
+            assert!(
+                !shield_config_detects_nothing(&cfg),
+                "{detector} alone is a detector the job can honour"
+            );
+        }
+
+        // The default config detects three things and is the shape every Cloud Boost job ships.
+        assert!(!shield_config_detects_nothing(&ShieldConfig::default()));
     }
 
     /// A catalog as a backend serves it before any promotion, transcribed as a golden fixture:
@@ -2293,7 +2540,9 @@ mod tests {
         }
     }
 
-    fn label_correction_batch(corrections: Vec<LabelCorrectionFeedback>) -> LabelCorrectionTelemetryBatch {
+    fn label_correction_batch(
+        corrections: Vec<LabelCorrectionFeedback>,
+    ) -> LabelCorrectionTelemetryBatch {
         LabelCorrectionTelemetryBatch {
             anonymous_client_id: "anon-1".to_string(),
             app_version: "1.0.0".to_string(),
@@ -2460,7 +2709,11 @@ mod tests {
         assert_eq!(limit as usize, MAX_TELEMETRY_TEXT_CHARS);
 
         // And a batch carrying a row that wide is exactly the batch that refusal describes.
-        let batch = text_diff_batch(vec![text_diff("fine", None, &"x".repeat(limit as usize + 1))]);
+        let batch = text_diff_batch(vec![text_diff(
+            "fine",
+            None,
+            &"x".repeat(limit as usize + 1),
+        )]);
         assert_eq!(text_diff_unsendable_rows(&batch), vec![0]);
     }
 }

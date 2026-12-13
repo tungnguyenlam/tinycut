@@ -9,22 +9,25 @@ pub use uuid::Uuid;
 pub mod golden;
 pub mod protocol;
 pub use protocol::{
-    ANONYMOUS_CLIENT_ID_HEADER, ApiErrorBody, ApiErrorEnvelope, CloudBoostJobResult,
-    CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind, CreateCloudBoostJobRequest,
-    CreateCloudBoostJobResponse, ERROR_CODE_ANONYMOUS_ID_MISMATCH, ERROR_CODE_CONFLICT,
-    ERROR_CODE_INTERNAL, ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MALFORMED_JSON,
+    ANONYMOUS_CLIENT_ID_HEADER, ApiErrorBody, ApiErrorEnvelope, CLOCK_SKEW_TOLERANCE_SECS,
+    CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind,
+    CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, ERROR_CODE_ANONYMOUS_ID_MISMATCH,
+    ERROR_CODE_CONFLICT, ERROR_CODE_INTERNAL, ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MALFORMED_JSON,
     ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID, ERROR_CODE_NOT_FOUND, ERROR_CODE_PAYLOAD_TOO_LARGE,
     ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_UNAUTHORIZED, ERROR_CODE_UNSUPPORTED_MEDIA_TYPE,
     ERROR_CODE_VALIDATION_FAILED, JobProgressEvent, LabelCorrectionTelemetryBatch,
-    CLOCK_SKEW_TOLERANCE_SECS, MAX_CORRECTIONS_PER_BATCH, MAX_GLOSSARY_TERM_CHARS,
-    MAX_GLOSSARY_TERMS, MAX_HARD_NEGATIVE_CROP_PX, MAX_MEDIA_DURATION_MS, MAX_PROXY_BYTES,
-    MAX_REQUEST_BODY_BYTES, MAX_TELEMETRY_TEXT_CHARS, ModelManifestResponse, ModelReleaseTask,
-    ModelReleaseTier, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ServerVersionInfo,
-    TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse, TelemetryIngestReceipt,
-    TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
-    cloud_boost_result_path, is_safe_model_download_url, label_correction_unsendable_rows,
-    merge_model_releases, telemetry_text_within_bound, telemetry_timestamp_within_bound,
-    text_diff_unsendable_rows, validate_model_manifest,
+    MAX_CORRECTIONS_PER_BATCH, MAX_GLOSSARY_TERM_CHARS, MAX_GLOSSARY_TERMS,
+    MAX_HARD_NEGATIVE_CROP_PX, MAX_MEDIA_DURATION_MS, MAX_PROXY_BYTES, MAX_REQUEST_BODY_BYTES,
+    MAX_SPATIAL_PADDING_RATIO, MAX_TELEMETRY_TEXT_CHARS, MAX_TEMPORAL_PADDING_FRAMES,
+    ModelManifestResponse, ModelReleaseTask, ModelReleaseTier, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_HEADER, SHIELD_DETAIL_NO_DETECTOR, SHIELD_FIELD_DETECTORS,
+    SHIELD_FIELD_SPATIAL_PADDING_RATIO, SHIELD_FIELD_TEMPORAL_PADDING_FRAMES, ServerVersionInfo,
+    ShieldConfigViolation, TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse,
+    TelemetryIngestReceipt, TextDiffTelemetryBatch, VisionHardNegativeRequest,
+    VisionHardNegativeUploadResponse, cloud_boost_result_path, is_safe_model_download_url,
+    label_correction_unsendable_rows, merge_model_releases, shield_config_detects_nothing,
+    shield_config_violation, shield_config_within_bound, telemetry_text_within_bound,
+    telemetry_timestamp_within_bound, text_diff_unsendable_rows, validate_model_manifest,
 };
 
 #[derive(Debug, Error)]

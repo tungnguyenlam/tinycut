@@ -188,6 +188,23 @@ bare status. These details are worth pinning because they surprise:
   `validation_failed` is certain — and the official control plane enforces exactly these numbers
   by re-exporting them, with `tinycut-cloud`'s parity tests failing if either side restates a
   private literal instead.
+- **The privacy config has a published envelope.** `CreateCloudBoostJobRequest.shield_config` was
+  the last Cloud Boost input the contract carried with no bound at all, and the only one through
+  which a client can ask a backend to protect a frame *less* carefully. It now has
+  `MAX_SPATIAL_PADDING_RATIO` (1.0) and `MAX_TEMPORAL_PADDING_FRAMES` (30), applied by the
+  published predicate `shield_config_violation`, plus a named `no_detector_enabled` refusal for a
+  `detect_privacy` job with every detector switched off.
+
+  Both bounds are **ceilings, never floors**: `0.0` padding is a deliberate creator choice (the
+  Studio's steppers reach it) and stays legal, while a value no redactor could have meant — a
+  non-finite, negative, or frame-erasing margin — is refused. That value is reachable in practice,
+  not theoretical: `shield_config` is stored in the project and re-read from an untrusted
+  `tinycut-project` file on import, where a hand-edited `1e30` decodes as `f32` without complaint.
+  The client refuses it at the same pre-encode gate as the other Cloud Boost bounds, so the
+  refusal arrives before the minutes-long proxy build rather than as a `validation_failed`. The
+  refusal names the field as `shield_config.spatial_padding_ratio` / `shield_config.temporal_padding_frames`
+  in `details.field`, and `ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING` is the golden body a
+  compatible backend answers it with.
 - **A queue flush isolates groups.** The Studio flushes queued rows as one batch per
   (locale, content-domain) group, and each group is attempted independently: a group the server
   rejects keeps its rows queued and is named in `TelemetryStatus::last_flush_failures` (surfaced

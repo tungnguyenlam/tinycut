@@ -8,16 +8,18 @@ use std::time::Duration;
 use tinycut_core_domain::{ANONYMOUS_CLIENT_ID_HEADER, DomainError, DomainResult};
 // Ungated: `ServerRejection` decodes the shared envelope in every build, including an
 // air-gapped `--no-default-features` one.
+#[cfg(feature = "telemetry")]
+use serde::Serialize;
 use tinycut_core_domain::ApiErrorEnvelope;
 #[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
     CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind,
     CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent,
-    MAX_GLOSSARY_TERM_CHARS, MAX_GLOSSARY_TERMS, MAX_MEDIA_DURATION_MS, MAX_PROXY_BYTES, MediaRef,
-    ModelManifestResponse, RedactionTrack, ShieldConfig, Transcript, Uuid, cloud_boost_result_path,
+    MAX_GLOSSARY_TERM_CHARS, MAX_GLOSSARY_TERMS, MAX_MEDIA_DURATION_MS, MAX_PROXY_BYTES,
+    MAX_SPATIAL_PADDING_RATIO, MAX_TEMPORAL_PADDING_FRAMES, MediaRef, ModelManifestResponse,
+    RedactionTrack, ShieldConfig, ShieldConfigViolation, Transcript, Uuid, cloud_boost_result_path,
+    shield_config_detects_nothing, shield_config_violation,
 };
-#[cfg(feature = "telemetry")]
-use serde::Serialize;
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
     EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, MAX_REQUEST_BODY_BYTES,
@@ -1663,6 +1665,54 @@ fn check_proxy_size_bound(proxy_size_bytes: u64) -> DomainResult<()> {
     Ok(())
 }
 
+/// Refuses a [`ShieldConfig`] that breaks a published `shield_config` bound before the smart
+/// proxy is encoded — the same pre-encode gate as the duration, glossary and proxy-size checks,
+/// and for the same reason: the refusal is certain, and a proxy build is minutes of work whose
+/// only payoff is learning something the contract already stated.
+///
+/// The bound is **ceiling-only, by design**. Zero padding is legal and the Studio's own steppers
+/// reach it, so this never refuses a creator who chose tight boxes; what it refuses is a value no
+/// redactor could have meant. Those values do reach the wire, because `shield_config` is stored in
+/// the project and re-read from an untrusted `tinycut-project` file on import: a hand-edited
+/// `"spatial_padding_ratio": 1e30` decodes as `f32` without complaint, survives every clamp the
+/// settings path applies, and would otherwise be dispatched to a GPU to be honoured.
+///
+/// The all-detectors-off case is refused only for [`CloudBoostTaskKind::DetectPrivacy`]: there it
+/// is a job whose answer is guaranteed empty and indistinguishable from "nothing was found", which
+/// costs an upload and a lease to learn. The same config riding another task is ignored by the
+/// backend and stays legal here.
+#[cfg(feature = "cloud-boost")]
+fn check_shield_config_bound(cfg: &ShieldConfig, task: CloudBoostTaskKind) -> DomainResult<()> {
+    if let Some(violation) = shield_config_violation(cfg) {
+        let bound = match violation {
+            ShieldConfigViolation::SpatialPaddingRatio => {
+                format!(
+                    "a finite ratio within 0.0 and {MAX_SPATIAL_PADDING_RATIO} (got {})",
+                    cfg.spatial_padding_ratio
+                )
+            }
+            ShieldConfigViolation::TemporalPaddingFrames => format!(
+                "at most {MAX_TEMPORAL_PADDING_FRAMES} frames (got {})",
+                cfg.temporal_padding_frames
+            ),
+            // Unreachable: the detector switches are judged by `shield_config_detects_nothing`,
+            // which is task-dependent and checked just below. Kept exhaustive rather than
+            // `unreachable!`, so a variant added to the contract cannot turn into a panic here.
+            ShieldConfigViolation::NoDetectorEnabled => violation.field().to_string(),
+        };
+        return Err(DomainError::Inference(format!(
+            "redaction config {} is outside the Cloud Boost bound: {bound}",
+            violation.field()
+        )));
+    }
+    if task == CloudBoostTaskKind::DetectPrivacy && shield_config_detects_nothing(cfg) {
+        return Err(DomainError::Inference(
+            "privacy detection has every detector switched off; turn on at least one of plates, faces, screen PII or QR codes".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Outcome of one `/v1/jobs/{id}/stream` connection attempt.
 ///
 /// A [`Transient`](SseAttempt::Transient) failure means the *connection* broke, not the job:
@@ -2027,8 +2077,10 @@ impl CloudBoostBackend {
     where
         F: FnMut(JobProgressEvent),
     {
-        // The same pre-encode gate as transcription (the vision request carries no glossary).
+        // The same pre-encode gate as transcription (the vision request carries no glossary),
+        // plus the one bound only this task can break.
         check_media_duration_bound(media.duration_ms)?;
+        check_shield_config_bound(cfg, CloudBoostTaskKind::DetectPrivacy)?;
         let proxy_bytes = FfmpegMediaExtractor::default()
             .build_vision_proxy(media, &VideoProxySpec::default())?;
         let req = CreateCloudBoostJobRequest {
@@ -2065,6 +2117,9 @@ impl CloudBoostBackend {
         check_media_duration_bound(req.media_duration_ms)?;
         check_glossary_bound(&req.glossary_terms)?;
         check_proxy_size_bound(req.proxy_size_bytes)?;
+        if let Some(cfg) = &req.shield_config {
+            check_shield_config_bound(cfg, req.task)?;
+        }
 
         let create_url = self.endpoint.endpoint("/v1/jobs/cloud-boost");
         let req_body = serde_json::to_vec(req).map_err(|e| {
@@ -6227,5 +6282,120 @@ mod tests {
             "the stable code must be quoted: {shown}"
         );
         server.await.unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "cloud-boost"))]
+mod shield_preflight_tests {
+    //! The published `shield_config` bounds as the client enforces them, before a byte is sent.
+    //!
+    //! These are the client half of a two-sided contract. The server publishes the same numbers by
+    //! re-exporting them, and `tinycut-cloud`'s parity suite fails if either side restates them as a
+    //! private literal — so what is pinned here is that the client *reads the published bound* and
+    //! refuses early, rather than merely that some refusal exists.
+
+    use super::*;
+    use tinycut_core_domain::ShieldConfig;
+
+    fn cfg_with(ratio: f32, frames: u32) -> ShieldConfig {
+        ShieldConfig {
+            spatial_padding_ratio: ratio,
+            temporal_padding_frames: frames,
+            ..ShieldConfig::default()
+        }
+    }
+
+    /// The default config is the shape every `detect_privacy` job ships, and it must pass: a bound
+    /// that refuses the client's own default is a bound nobody should ship.
+    #[test]
+    fn the_default_shield_config_passes_the_preflight() {
+        assert!(
+            check_shield_config_bound(&ShieldConfig::default(), CloudBoostTaskKind::DetectPrivacy)
+                .is_ok()
+        );
+        // The Studio's widest legal setting, too — every value its steppers can produce is inside
+        // the published envelope, so the UI can never generate a job this client refuses.
+        let widest = cfg_with(0.3, 15);
+        assert!(check_shield_config_bound(&widest, CloudBoostTaskKind::DetectPrivacy).is_ok());
+    }
+
+    /// Zero is legal. This is the property most easily "fixed" by mistake: the margins are a floor
+    /// the *product* guarantees at its defaults, not one a caller must meet, and refusing `0.0`
+    /// would take away a creator's deliberate choice to run tight boxes.
+    #[test]
+    fn zero_padding_is_never_refused() {
+        let tight = cfg_with(0.0, 0);
+        assert!(check_shield_config_bound(&tight, CloudBoostTaskKind::DetectPrivacy).is_ok());
+    }
+
+    /// An absurd ratio reaches the wire from an imported `tinycut-project` file, not from a
+    /// keystroke, and the pre-flight is the last stop before it is dispatched.
+    #[test]
+    fn an_absurd_padding_ratio_is_refused_before_the_proxy_encode() {
+        for absurd in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1.0,
+            MAX_SPATIAL_PADDING_RATIO * 2.0,
+            1e30,
+        ] {
+            let err =
+                check_shield_config_bound(&cfg_with(absurd, 3), CloudBoostTaskKind::DetectPrivacy)
+                    .unwrap_err();
+            let shown = err.to_string();
+            assert!(
+                shown.contains("shield_config.spatial_padding_ratio"),
+                "the refusal must name the published field path: {shown}"
+            );
+            // And it must carry the bound it broke, so the user knows what to set rather than
+            // having to go and read the contract.
+            assert!(shown.contains("spatial_padding_ratio"), "{shown}");
+        }
+    }
+
+    /// Same, for the frame-count axis, and the message quotes the published ceiling.
+    #[test]
+    fn an_absurd_temporal_padding_is_refused_and_quotes_the_ceiling() {
+        let err = check_shield_config_bound(
+            &cfg_with(0.1, MAX_TEMPORAL_PADDING_FRAMES + 1),
+            CloudBoostTaskKind::DetectPrivacy,
+        )
+        .unwrap_err();
+        let shown = err.to_string();
+        assert!(
+            shown.contains("shield_config.temporal_padding_frames"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&MAX_TEMPORAL_PADDING_FRAMES.to_string()),
+            "the refusal must quote the published ceiling: {shown}"
+        );
+    }
+
+    /// An all-detectors-off config is refused for `detect_privacy` and legal everywhere else.
+    ///
+    /// The asymmetry is the point: on `detect_privacy` the job's answer is guaranteed empty and
+    /// indistinguishable from "nothing was found", so it is refused before an upload and a lease
+    /// are spent. The same config on a task that never reads it is nobody's business.
+    #[test]
+    fn an_all_detectors_off_config_is_refused_only_for_detect_privacy() {
+        let nothing_on = ShieldConfig {
+            detect_plates: false,
+            detect_faces: false,
+            detect_screen_pii: false,
+            detect_qr: false,
+            ..ShieldConfig::default()
+        };
+        let err =
+            check_shield_config_bound(&nothing_on, CloudBoostTaskKind::DetectPrivacy).unwrap_err();
+        assert!(
+            err.to_string().contains("every detector switched off"),
+            "{err}"
+        );
+        assert!(
+            check_shield_config_bound(&nothing_on, CloudBoostTaskKind::Transcribe).is_ok(),
+            "a task that never reads shield_config is not this pre-flight's business"
+        );
     }
 }
