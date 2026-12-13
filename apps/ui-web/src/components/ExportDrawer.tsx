@@ -298,8 +298,12 @@ export const ExportDrawer: Component = () => {
       return;
     }
     try {
+      // Cut-aware: the jump-cut exports trim audio after the censor pass, so the report
+      // receives the media + cut spans and drops/clips windows the cuts remove.
       const report = await commands.exportPiiCensorReportCmd(
-        state.getAudioRedactionRanges()
+        state.getAudioRedactionRanges(),
+        state.project().media,
+        state.cutSpans()
       );
       const picked = await commands.pickSavePath(
         `${fileTitle()}_pii_censor_report.md`,
@@ -977,7 +981,7 @@ export const ExportDrawer: Component = () => {
                 <button
                   class="tc-btn tc-btn--sm"
                   disabled={state.busyJob() !== null}
-                  title="Export a Markdown audit of the exact beep/mute windows the exporter will apply, including Zero-Leak padding — timings only, never transcript text"
+                  title="Export a Markdown audit of the exact beep/mute windows the exporter will apply, including Zero-Leak padding and Smart Auto-Cut trimming — timings only, never transcript text"
                   onClick={() => void onExportCensorReport()}
                 >
                   <IconExport />

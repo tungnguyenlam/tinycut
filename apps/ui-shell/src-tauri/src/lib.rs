@@ -16,7 +16,7 @@ use tinycut_core_domain::{
 use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
     export_markdown_transcript, export_plain_text,
-    export_pii_censor_report, export_premiere_xml,
+    export_pii_censor_report_with_cuts, export_premiere_xml,
     export_redaction_fcpxml, export_redaction_premiere_xml, export_csv, export_json, export_srt,
     export_webvtt,
     render_alpha_mask_frame_rgba,
@@ -919,12 +919,30 @@ fn export_redaction_xml(
 
 /// Renders the Markdown Spoken PII censor report: the exact beep/mute windows
 /// the exporter will apply (Zero-Leak padded and coalesced), timings only.
+///
+/// Jump-cut exports trim the audio to the enabled cuts *after* the censor pass, so the report
+/// is cut-aware: when the caller's cut spans remove audio, windows swallowed by a cut are
+/// dropped and windows straddling a cut boundary are clipped to the surviving ranges, exactly
+/// as [`export_smart_cut_video`] / [`export_smart_cut_audio`] apply them.
 #[tauri::command]
 #[specta::specta]
 fn export_pii_censor_report_cmd(
     audio_redactions: Vec<AudioRedactRange>,
+    media: MediaRef,
+    cut_spans: Vec<CutSpan>,
 ) -> Result<String, String> {
-    Ok(export_pii_censor_report(&audio_redactions))
+    let has_enabled_cuts = cut_spans
+        .iter()
+        .any(|c| c.enabled && c.end_ms > c.start_ms);
+    let keep_ranges = if has_enabled_cuts {
+        compute_keep_ranges(media.duration_ms, &cut_spans)
+    } else {
+        Vec::new()
+    };
+    Ok(export_pii_censor_report_with_cuts(
+        &audio_redactions,
+        &keep_ranges,
+    ))
 }
 
 #[tauri::command]

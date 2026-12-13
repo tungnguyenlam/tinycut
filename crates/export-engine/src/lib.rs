@@ -1408,7 +1408,42 @@ pub fn export_cut_fcpxml(keep_ranges_ms: &[(u64, u64)], media: &MediaRef) -> Str
 /// Deliberately, the report contains **only timings and modes, never transcript
 /// text**: the PII being censored must not be re-printed into a shareable file.
 pub fn export_pii_censor_report(ranges: &[AudioRedactRange]) -> String {
+    export_pii_censor_report_with_cuts(ranges, &[])
+}
+
+/// [`export_pii_censor_report`] made Smart Auto-Cut aware.
+///
+/// A jump-cut export trims the audio to `keep_ranges_ms` *after* the censor pass, so a cue that
+/// sits inside a cut range never reaches the exported file and a cue straddling a cut boundary
+/// keeps only the part that survives. `keep_ranges_ms` is the caller's keep plan (already
+/// computed from the enabled cuts); it is normalized here (sorted, empty ranges dropped,
+/// overlapping or touching ranges merged), and an empty or fully-invalid list means "no cuts
+/// applied" — the report then matches [`export_pii_censor_report`] byte for byte.
+///
+/// The window list, the totals, and a cut-adjustment note all describe the windows the export
+/// really contains: windows swallowed by cuts are dropped (and counted), windows clipped by a
+/// cut boundary are split into their surviving pieces, and "Total censored audio" sums the
+/// surviving pieces only.
+pub fn export_pii_censor_report_with_cuts(
+    ranges: &[AudioRedactRange],
+    keep_ranges_ms: &[(u64, u64)],
+) -> String {
     let windows = pad_audio_redaction_ranges(ranges, AUDIO_REDACT_ZERO_LEAK_PAD_MS);
+
+    // Normalize the keep plan: drop empty ranges, sort, merge overlapping/touching ranges.
+    let mut keeps: Vec<(u64, u64)> = keep_ranges_ms
+        .iter()
+        .copied()
+        .filter(|&(s, e)| e > s)
+        .collect();
+    keeps.sort_unstable();
+    let mut merged_keeps: Vec<(u64, u64)> = Vec::with_capacity(keeps.len());
+    for (s, e) in keeps {
+        match merged_keeps.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged_keeps.push((s, e)),
+        }
+    }
 
     let mut out = String::from(
         "# Spoken PII Censor Report\n\n\\
@@ -1422,32 +1457,76 @@ pub fn export_pii_censor_report(ranges: &[AudioRedactRange]) -> String {
         return out;
     }
 
-    let beep_count = windows
+    // Clip each padded window to the surviving (kept) ranges, in source-timeline coordinates.
+    let mut pieces: Vec<(u64, u64, AudioRedactMode)> = Vec::new();
+    let mut dropped_windows = 0_usize;
+    let mut clipped_windows = 0_usize;
+    for w in &windows {
+        if merged_keeps.is_empty() {
+            pieces.push((w.start_ms, w.end_ms, w.mode));
+            continue;
+        }
+        let mut kept_ms = 0_u64;
+        for &(ks, ke) in &merged_keeps {
+            let lo = w.start_ms.max(ks);
+            let hi = w.end_ms.min(ke);
+            if hi > lo {
+                kept_ms += hi - lo;
+                pieces.push((lo, hi, w.mode));
+            }
+        }
+        if kept_ms == 0 {
+            dropped_windows += 1;
+        } else if kept_ms < w.end_ms - w.start_ms {
+            clipped_windows += 1;
+        }
+    }
+
+    let beep_count = pieces
         .iter()
-        .filter(|w| w.mode == AudioRedactMode::Beep)
+        .filter(|(_, _, m)| *m == AudioRedactMode::Beep)
         .count();
-    let mute_count = windows.len() - beep_count;
-    let total_ms: u64 = windows.iter().map(|w| w.end_ms - w.start_ms).sum();
+    let mute_count = pieces.len() - beep_count;
+    let total_ms: u64 = pieces.iter().map(|(s, e, _)| e - s).sum();
 
     out.push_str(&format!(
         "- Censor windows: {n} ({beep_count} beep, {mute_count} mute)\n\\
          - Total censored audio: {secs:.3} s\n\n",
-        n = windows.len(),
+        n = pieces.len(),
         secs = total_ms as f64 / 1000.0
     ));
+
+    if !merged_keeps.is_empty() && (dropped_windows > 0 || clipped_windows > 0) {
+        out.push_str(&format!(
+            "Smart Auto-Cut is applied to this export: {dropped} window(s) fell entirely \
+             inside cut ranges and are not in the exported media, {clipped} window(s) were \
+             clipped at a cut boundary, and {removed:.3} s of armed audio was removed with the \
+             cuts.\n\n",
+            dropped = dropped_windows,
+            clipped = clipped_windows,
+            removed = windows
+                .iter()
+                .map(|w| w.end_ms - w.start_ms)
+                .sum::<u64>()
+                .saturating_sub(total_ms)
+                as f64
+                / 1000.0
+        ));
+    }
+
     out.push_str("| # | Start | End | Duration | Mode |\n");
     out.push_str("|---|-------|-----|----------|------|\n");
-    for (idx, w) in windows.iter().enumerate() {
-        let mode = match w.mode {
+    for (idx, (start, end, mode)) in pieces.iter().enumerate() {
+        let mode = match mode {
             AudioRedactMode::Beep => "beep",
             AudioRedactMode::Mute => "mute",
         };
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} |\n",
             idx + 1,
-            format_vtt_timestamp(w.start_ms),
-            format_vtt_timestamp(w.end_ms),
-            format_vtt_timestamp(w.end_ms - w.start_ms),
+            format_vtt_timestamp(*start),
+            format_vtt_timestamp(*end),
+            format_vtt_timestamp(end - start),
             mode
         ));
     }
@@ -2733,5 +2812,74 @@ mod tests {
         ]);
         assert!(report.contains("- Censor windows: 1 (1 beep, 0 mute)"));
         assert!(report.contains("| 1 | 00:00:00.000 | 00:00:02.150 | 00:00:02.150 | beep |"));
+    }
+
+    #[test]
+    fn censor_report_without_keep_ranges_matches_the_plain_report() {
+        let ranges = [
+            redact_range(1_000, 1_500, AudioRedactMode::Mute),
+            redact_range(5_000, 5_400, AudioRedactMode::Beep),
+        ];
+        // Empty, degenerate, and inverted keep plans all mean "no cuts applied".
+        for keeps in [
+            vec![],
+            vec![(500, 500)],
+            vec![(900, 800)],
+            vec![(200, 100), (300, 250)],
+        ] {
+            assert_eq!(
+                export_pii_censor_report_with_cuts(&ranges, &keeps),
+                export_pii_censor_report(&ranges),
+                "keep plan {keeps:?} must not change the report"
+            );
+        }
+    }
+
+    #[test]
+    fn censor_report_drops_windows_swallowed_by_cuts_and_clips_partial_ones() {
+        // Padded windows: 850..2150 (mute) and 4850..5550 (beep). A cut removes 3000..6000,
+        // so the beep window disappears entirely and the mute window survives untouched.
+        let report = export_pii_censor_report_with_cuts(
+            &[
+                redact_range(1_000, 2_000, AudioRedactMode::Mute),
+                redact_range(5_000, 5_400, AudioRedactMode::Beep),
+            ],
+            &[(0, 3_000), (6_000, 10_000)],
+        );
+        assert!(report.contains("- Censor windows: 1 (0 beep, 1 mute)"));
+        assert!(report.contains("| 1 | 00:00:00.850 | 00:00:02.150 | 00:00:01.300 | mute |"));
+        assert!(report.contains("- Total censored audio: 1.300 s"));
+        let note = "Smart Auto-Cut is applied to this export: 1 window(s) fell entirely \
+                    inside cut ranges and are not in the exported media";
+        assert!(report.contains(note));
+        // Removed audio = padded armed total (2.000 s) - surviving (1.300 s) = 0.700 s.
+        assert!(report.contains("0.700 s of armed audio was removed with the cuts"));
+    }
+
+    #[test]
+    fn censor_report_clips_a_window_straddling_a_cut_and_keeps_the_surviving_mode() {
+        // Padded window 850..2150; a cut 1400..1800 splits it into 850..1400 and 1800..2150.
+        let report = export_pii_censor_report_with_cuts(
+            &[redact_range(1_000, 2_000, AudioRedactMode::Beep)],
+            &[(0, 1_400), (1_800, 10_000)],
+        );
+        assert!(report.contains("- Censor windows: 2 (2 beep, 0 mute)"));
+        assert!(report.contains("| 1 | 00:00:00.850 | 00:00:01.400 | 00:00:00.550 | beep |"));
+        assert!(report.contains("| 2 | 00:00:01.800 | 00:00:02.150 | 00:00:00.350 | beep |"));
+        assert!(report.contains("- Total censored audio: 0.900 s"));
+        assert!(report.contains("1 window(s) were clipped at a cut boundary"));
+        // No window was dropped entirely, so the report must not claim one was.
+        assert!(report.contains("0 window(s) fell entirely inside cut ranges"));
+    }
+
+    #[test]
+    fn censor_report_with_cuts_still_never_prints_transcript_text() {
+        let report = export_pii_censor_report_with_cuts(
+            &[redact_range(1_000, 2_000, AudioRedactMode::Mute)],
+            &[(0, 1_200)],
+        );
+        assert!(!report.contains("raw_asr"));
+        // The cue is only 200 ms of its padded 1300 ms window kept.
+        assert!(report.contains("| 1 | 00:00:00.850 | 00:00:01.200 | 00:00:00.350 | mute |"));
     }
 }
