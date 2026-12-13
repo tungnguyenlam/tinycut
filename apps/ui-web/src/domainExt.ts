@@ -5997,6 +5997,53 @@ export function resolveAutosaveNotice(
 }
 
 // ============================================================================
+// Workspace load guard — an unreadable stored workspace is never silently
+// replaced by an empty one
+// ============================================================================
+
+/**
+ * Whether an automatic (silent) workspace write must be blocked while a
+ * project's saved workspace failed to load. A manual save (`silent = false`)
+ * is the user's explicit intent to replace the stored row, so it always
+ * passes; only the debounced autosave, the failed-save retry, and the
+ * project-switch flush are held back until then.
+ */
+export function guardBlocksAutomaticWrite(
+  guardActive: boolean,
+  silent: boolean
+): boolean {
+  return guardActive && silent;
+}
+
+/**
+ * Toast shown when a project's stored workspace could not be read on open:
+ * the Studio opens an empty workspace, but says so and promises the stored
+ * copy stays untouched until a manual save replaces it on purpose.
+ */
+export function workspaceLoadGuardNotice(title: string): AutosaveNotice {
+  return {
+    tone: "warning",
+    message:
+      `Couldn't read the saved edits for “${title}” — opening an empty workspace. ` +
+      `The stored copy is untouched, and autosave stays paused until you save by hand (${SAVE_SHORTCUT})`,
+  };
+}
+
+/**
+ * One-time toast for the first automatic write the guard blocks, so the
+ * paused autosave is never mysterious: edits stay in memory, nothing is
+ * written, and the escape hatch is named.
+ */
+export function guardWritePausedNotice(title: string): AutosaveNotice {
+  return {
+    tone: "warning",
+    message:
+      `Autosave is paused for “${title}” to protect the unreadable stored workspace — ` +
+      `your edits stay in memory; save by hand (${SAVE_SHORTCUT}) to replace it on purpose`,
+  };
+}
+
+// ============================================================================
 // Default Lightweight Models Catalog (browser demo fallback; live Tauri uses listModels)
 // ============================================================================
 

@@ -410,6 +410,14 @@ impl SqliteStore {
     }
 
     /// Loads the persisted Studio workspace state for a project, if one exists.
+    ///
+    /// A row that exists but cannot be decoded is reported as an error and the
+    /// stored bytes are left exactly as they are: the Studio opens a fresh
+    /// workspace behind a *load guard* (no automatic write may overwrite the
+    /// row until a manual save replaces it on purpose), so a corrupt row or a
+    /// transient store failure never destroys edits that are still recoverable
+    /// from disk. `Ok(None)` therefore means "no workspace stored yet", never
+    /// "the stored workspace was unreadable".
     pub fn load_workspace_state(
         &self,
         project_id: Uuid,
@@ -1347,6 +1355,111 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, project_b.id);
         assert!(store.load_workspace_state(project_b.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn corrupt_workspace_row_is_reported_and_left_intact() {
+        // The Studio's workspace load guard distinguishes "no workspace yet"
+        // (`Ok(None)`) from "the stored workspace could not be read" (`Err`)
+        // and depends on the corrupt row surviving untouched on disk, so a
+        // transient failure or a manual recovery can still read it later.
+        use tinycut_core_domain::{ShieldConfig, Transcript};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinycut_store_corrupt_ws_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("corrupt.sqlite");
+
+        let make_project = |title: &str, path: &str| Project {
+            id: Uuid::new_v4(),
+            title: title.into(),
+            media: MediaRef {
+                id: Uuid::new_v4(),
+                path: path.into(),
+                duration_ms: 10_000,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+            },
+            is_nda_private: false,
+            inference_mode: InferenceMode::Local,
+            locale: "en-US".into(),
+            content_domain: None,
+        };
+        let project_a = make_project("Guarded", "/videos/a.mp4");
+        let project_b = make_project("Healthy", "/videos/b.mp4");
+        let empty_ws = |project_id: Uuid| ProjectWorkspaceState {
+            project_id,
+            transcript: Transcript {
+                locale: "en-US".into(),
+                asr_model_version: "whisper-base".into(),
+                llm_model_version: None,
+                segments: Vec::new(),
+            },
+            tracks: Vec::new(),
+            shield_config: ShieldConfig::default(),
+            beeped_segment_ids: Vec::new(),
+            cut_spans: Vec::new(),
+            spoken_pii_overrides: Vec::new(),
+            manual_track_ids: Vec::new(),
+        };
+
+        {
+            let store = SqliteStore::open(&db_path).unwrap();
+            store.save_project(&project_a).unwrap();
+            store.save_project(&project_b).unwrap();
+            store.save_workspace_state(&empty_ws(project_a.id)).unwrap();
+            store.save_workspace_state(&empty_ws(project_b.id)).unwrap();
+        }
+
+        // Bit-rot the stored row out from under the store, as a failed write
+        // or an external edit would.
+        let corrupt = String::from("{\"transcript\": <truncated mid-JSON");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE project_workspaces SET state_json = ?1 WHERE project_id = ?2",
+                params![corrupt, project_a.id.to_string()],
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(&db_path).unwrap();
+        // The corrupt row reads back as an error, never as a silent "missing".
+        let err = store.load_workspace_state(project_a.id).unwrap_err();
+        assert!(
+            format!("{err}").contains("deserialize"),
+            "expected a deserialize failure, got: {err}"
+        );
+        // A healthy sibling project is unaffected.
+        assert!(store.load_workspace_state(project_b.id).unwrap().is_some());
+        // The corrupt bytes survive on disk for a later recovery, and the
+        // project row itself stays usable (duplicate still works, row-only).
+        let raw: Option<String> = {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.query_row(
+                "SELECT state_json FROM project_workspaces WHERE project_id = ?1",
+                params![project_a.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(raw.as_deref(), Some(corrupt.as_str()));
+        let duplicated = store.duplicate_project(project_a.id).unwrap();
+        assert!(duplicated.is_some());
+        assert!(store
+            .load_workspace_state(duplicated.unwrap().id)
+            .unwrap()
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -60,6 +60,9 @@ import {
   resolveSpokenPii,
   resolveAutosaveNotice,
   resolveSaveSettle,
+  guardBlocksAutomaticWrite,
+  guardWritePausedNotice,
+  workspaceLoadGuardNotice,
   tidyCutSpans,
   totalEnabledCutMs,
   resolveTelemetryErasureNotice,
@@ -337,6 +340,14 @@ export function createStudioState() {
   const [saveRetryInMs, setSaveRetryInMs] = createSignal<number | null>(null);
   const [saveError, setSaveError] = createSignal<string | null>(null);
   const [lastSavedAt, setLastSavedAt] = createSignal<number | null>(null);
+  // --- Workspace load guard -------------------------------------------------
+  // When a project's stored workspace fails to load on open (corrupt row,
+  // transient store error), the Studio opens an empty workspace but keeps the
+  // stored copy safe: automatic writes (debounced autosave, failed-save
+  // retries, the project-switch flush) refuse to overwrite that row until a
+  // manual save replaces it on purpose. Holds the guarded project's title.
+  const [workspaceGuard, setWorkspaceGuard] = createSignal<string | null>(null);
+  let guardPausedNotified = false;
   let saveRetryTimer: number | null = null;
   let autosaveTimer: number | null = null;
 
@@ -2412,6 +2423,17 @@ export function createStudioState() {
       resetSaveState();
       return true;
     }
+    // The load guard: while a project's stored workspace could not be read,
+    // no automatic write may replace it. A manual save is the user's explicit
+    // intent to overwrite and always passes (clearing the guard on success).
+    if (guardBlocksAutomaticWrite(workspaceGuard() !== null, silent)) {
+      if (!guardPausedNotified) {
+        guardPausedNotified = true;
+        const notice = guardWritePausedNotice(project().title);
+        notify(notice.tone, notice.message);
+      }
+      return false;
+    }
     const proj = project();
     const overrideList: SpokenPiiOverride[] = Object.entries(
       spokenPiiOverrides()
@@ -2442,6 +2464,10 @@ export function createStudioState() {
       setSaveFailures(0);
       setSaveError(null);
       setSaveRetryInMs(null);
+      // A successful manual save replaces the stored row on purpose, so the
+      // load guard retires with it; automatic saves can never reach here
+      // while the guard is armed.
+      if (!silent) setWorkspaceGuard(null);
       if (settle.clearDirty) {
         setDirtyRaw(false);
         setLastSavedAt(Date.now());
@@ -2513,6 +2539,10 @@ export function createStudioState() {
     // them into another project would loop an unrelated passage.
     setLoopPointAMs(null);
     setLoopPointBMs(null);
+    // Every open starts unguarded; the load below arms the guard only when
+    // this project's stored workspace cannot be read.
+    setWorkspaceGuard(null);
+    guardPausedNotified = false;
 
     if (isDemo) {
       setPreviewProxyPath(null);
@@ -2523,33 +2553,46 @@ export function createStudioState() {
     hydrateMediaAssets(proj.media);
 
     if (isTauriRuntime()) {
+      let saved: ProjectWorkspaceState | null = null;
+      let loadFailed = false;
       try {
-        const saved = await commands.loadWorkspaceState(proj.id);
-        if (saved && project().id === proj.id) {
-          setTranscript(saved.transcript);
-          setTracks(saved.tracks);
-          setShieldCfg(saved.shield_config);
-          setBeepedSegments(new Set(saved.beeped_segment_ids ?? []));
-          setCutSpans(saved.cut_spans ?? []);
-          const restoredOverrides: Record<string, string | null> = {};
-          for (const ov of saved.spoken_pii_overrides ?? []) {
-            restoredOverrides[ov.segment_id] = ov.pii_kind;
-          }
-          setSpokenPiiOverrides(restoredOverrides);
-          setManualTrackIds(new Set(saved.manual_track_ids ?? []));
-          setSelectedCutIndex(null);
-          const verdicts: Record<number, TrackVerdict> = {};
-          for (const t of saved.tracks) {
-            if (t.whitelisted) verdicts[t.track_id] = "whitelisted";
-          }
-          setTrackVerdicts(verdicts);
-          setSelectedSegmentId(saved.transcript.segments[0]?.id ?? null);
-          setSelectedTrackId(saved.tracks[0]?.track_id ?? null);
-          resetSaveState();
-          return true;
-        }
+        saved = await commands.loadWorkspaceState(proj.id);
       } catch {
-        // Fresh workspace if none persisted yet
+        // The stored workspace could not be read — a corrupt row or a store
+        // hiccup, never a silent "no workspace yet". Open fresh, but guard the
+        // stored row: automatic writes (autosave, save retries, the
+        // project-switch flush) refuse to overwrite it until a manual save
+        // replaces it on purpose, so one transient read failure can no longer
+        // destroy the edits sitting in the database.
+        loadFailed = true;
+      }
+      if (!loadFailed && saved && project().id === proj.id) {
+        setTranscript(saved.transcript);
+        setTracks(saved.tracks);
+        setShieldCfg(saved.shield_config);
+        setBeepedSegments(new Set(saved.beeped_segment_ids ?? []));
+        setCutSpans(saved.cut_spans ?? []);
+        const restoredOverrides: Record<string, string | null> = {};
+        for (const ov of saved.spoken_pii_overrides ?? []) {
+          restoredOverrides[ov.segment_id] = ov.pii_kind;
+        }
+        setSpokenPiiOverrides(restoredOverrides);
+        setManualTrackIds(new Set(saved.manual_track_ids ?? []));
+        setSelectedCutIndex(null);
+        const verdicts: Record<number, TrackVerdict> = {};
+        for (const t of saved.tracks) {
+          if (t.whitelisted) verdicts[t.track_id] = "whitelisted";
+        }
+        setTrackVerdicts(verdicts);
+        setSelectedSegmentId(saved.transcript.segments[0]?.id ?? null);
+        setSelectedTrackId(saved.tracks[0]?.track_id ?? null);
+        resetSaveState();
+        return true;
+      }
+      if (loadFailed) {
+        setWorkspaceGuard(proj.title);
+        const notice = workspaceLoadGuardNotice(proj.title);
+        notify(notice.tone, notice.message);
       }
     }
 
