@@ -304,6 +304,16 @@ pub struct FrameVideoWriter {
     stdin: Option<BufWriter<ChildStdin>>,
     stderr_thread: Option<std::thread::JoinHandle<String>>,
     expected_frame_bytes: usize,
+    output_path: PathBuf,
+    /// `(len, mtime)` of a file already at `output_path` when the encoder spawned,
+    /// so cleanup can tell "this run created or modified the file" from "the encoder
+    /// failed before touching it and an older file is still intact".
+    pre_existing_output: Option<(u64, SystemTime)>,
+    /// Cleared only when `finish()` fully succeeds. While set, dropping the writer
+    /// removes the half-written output file: `-y` means the encoder already owns the
+    /// chosen path, so a failed or abandoned export must never leave a truncated,
+    /// unplayable clip behind under the name the user picked for a good one.
+    discard_output_on_drop: bool,
 }
 
 impl FrameVideoWriter {
@@ -339,7 +349,11 @@ impl FrameVideoWriter {
         args: &[String],
         width: u32,
         height: u32,
+        output_path: &Path,
     ) -> DomainResult<Self> {
+        let pre_existing_output = std::fs::metadata(output_path)
+            .ok()
+            .and_then(|md| Some((md.len(), md.modified().ok()?)));
         let mut child = Command::new(ffmpeg_bin)
             .args(args)
             .stdin(Stdio::piped())
@@ -368,6 +382,9 @@ impl FrameVideoWriter {
             stdin: Some(BufWriter::new(stdin)),
             stderr_thread,
             expected_frame_bytes: (width as usize) * (height as usize) * 4,
+            output_path: output_path.to_path_buf(),
+            pre_existing_output,
+            discard_output_on_drop: true,
         })
     }
 
@@ -582,7 +599,7 @@ impl FrameVideoWriter {
             output_str.into(),
         ]);
 
-        Self::spawn_pipe_writer(ffmpeg_bin, &args, width, height)
+        Self::spawn_pipe_writer(ffmpeg_bin, &args, width, height, output_path)
     }
 
     /// Opens a transparent alpha-channel video writer accepting raw RGBA frames over stdin.
@@ -638,7 +655,7 @@ impl FrameVideoWriter {
         }
 
         args.push(output_str.into());
-        Self::spawn_pipe_writer(ffmpeg_bin, &args, width, height)
+        Self::spawn_pipe_writer(ffmpeg_bin, &args, width, height, output_path)
     }
 
     /// Writes a single raw RGBA frame (`width * height * 4` bytes) to the encoder pipe.
@@ -702,6 +719,8 @@ impl FrameVideoWriter {
                 "failed flushing ffmpeg stdin pipe: {e}"
             )));
         }
+        // The only path that leaves a file on disk: a fully finalized export.
+        self.discard_output_on_drop = false;
         Ok(())
     }
 }
@@ -715,6 +734,23 @@ impl Drop for FrameVideoWriter {
         }
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
+        }
+        if self.discard_output_on_drop {
+            // Failed frame write, failed/non-finalized finish, or an abandoned
+            // writer (export cancelled or errored upstream): never leave the
+            // truncated output behind under the user's chosen filename. But an
+            // encoder that died before opening the output (a missing codec, a
+            // bad argument) leaves any pre-existing file bit-for-bit intact —
+            // that one is not ours to delete.
+            let untouched = match self.pre_existing_output {
+                Some((len, mtime)) => std::fs::metadata(&self.output_path)
+                    .map(|md| md.len() == len && md.modified().ok() == Some(mtime))
+                    .unwrap_or(false),
+                None => false,
+            };
+            if !untouched {
+                let _ = std::fs::remove_file(&self.output_path);
+            }
         }
     }
 }
@@ -3646,5 +3682,149 @@ mod tests {
             "a bare PATH name must resolve when present"
         );
         assert!(!find_toolchain_on_path("tinycut-definitely-not-a-binary"));
+    }
+
+    /// Writes an executable POSIX shell script standing in for the ffmpeg binary,
+    /// so writer failure paths can be tested deterministically without a real encode.
+    #[cfg(unix)]
+    fn write_fake_ffmpeg(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("fake-ffmpeg.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake ffmpeg");
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path)
+            .expect("stat fake ffmpeg")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod fake ffmpeg");
+        path
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_finish_removes_partial_output() {
+        let dir = std::env::temp_dir().join(format!("tinycut_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let out = dir.join("out.mp4");
+        // Emulates an encoder that opens the output, writes part of the clip, then fails.
+        let fake = write_fake_ffmpeg(
+            &dir,
+            &format!(
+                "out='{}'\nprintf 'partial' > \"$out\"\ncat > /dev/null\nexit 3\n",
+                out.display()
+            ),
+        );
+        let mut writer =
+            FrameVideoWriter::new(fake.to_str().unwrap(), 16, 16, 30.0, None, &out).unwrap();
+        writer
+            .write_frame_rgba(&vec![0u8; 16 * 16 * 4])
+            .expect("fake encoder reads stdin happily");
+        let err = writer
+            .finish()
+            .expect_err("encoder exit 3 must fail the export");
+        assert!(format!("{err}").contains("exited with"));
+        assert!(
+            !out.exists(),
+            "a failed export must not leave a truncated file at the chosen path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn abandoned_writer_removes_partial_output() {
+        let dir = std::env::temp_dir().join(format!("tinycut_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let out = dir.join("out.mp4");
+        // Emulates an encoder holding the output open while the app abandons the export.
+        let fake = write_fake_ffmpeg(
+            &dir,
+            &format!(
+                "out='{}'\nprintf 'partial' > \"$out\"\ncat > /dev/null\nexit 0\n",
+                out.display()
+            ),
+        );
+        let mut writer =
+            FrameVideoWriter::new(fake.to_str().unwrap(), 16, 16, 30.0, None, &out).unwrap();
+        writer
+            .write_frame_rgba(&vec![0u8; 16 * 16 * 4])
+            .expect("fake encoder reads stdin happily");
+        drop(writer); // never finalized: cancelled or errored upstream
+        assert!(
+            !out.exists(),
+            "an abandoned export must not leave a partial file at the chosen path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_encoder_before_opening_output_keeps_preexisting_file() {
+        let dir = std::env::temp_dir().join(format!("tinycut_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let out = dir.join("out.mp4");
+        std::fs::write(&out, b"previous good export").expect("seed pre-existing file");
+        // Emulates an encoder that rejects its arguments before opening the output.
+        let fake = write_fake_ffmpeg(&dir, "cat > /dev/null\nexit 4\n");
+        let writer =
+            FrameVideoWriter::new(fake.to_str().unwrap(), 16, 16, 30.0, None, &out).unwrap();
+        let err = writer
+            .finish()
+            .expect_err("encoder exit 4 must fail the export");
+        assert!(format!("{err}").contains("exited with"));
+        assert_eq!(
+            std::fs::read(&out).expect("pre-existing file untouched"),
+            b"previous good export",
+            "an encoder that never touched the output must not delete an older file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn successful_finish_keeps_output() {
+        let dir = std::env::temp_dir().join(format!("tinycut_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let out = dir.join("out.mp4");
+        // Emulates a successful encoder that finalizes the file as it exits.
+        let fake = write_fake_ffmpeg(
+            &dir,
+            &format!(
+                "cat > /dev/null\nprintf 'finalized' > '{}'\nexit 0\n",
+                out.display()
+            ),
+        );
+        let mut writer =
+            FrameVideoWriter::new(fake.to_str().unwrap(), 16, 16, 30.0, None, &out).unwrap();
+        writer
+            .write_frame_rgba(&vec![0u8; 16 * 16 * 4])
+            .expect("fake encoder reads stdin happily");
+        writer.finish().expect("exit 0 must finalize the export");
+        assert_eq!(
+            std::fs::read(&out).expect("finalized output"),
+            b"finalized",
+            "a successful export must keep its output"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abandoned_real_export_leaves_no_partial_file() {
+        let dir = std::env::temp_dir().join(format!("tinycut_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let out = dir.join("partial.mp4");
+        let mut writer = FrameVideoWriter::new("ffmpeg", 64, 64, 30.0, None, &out)
+            .expect("real ffmpeg must be installed to run media-engine tests");
+        // Feed a few frames so the real muxer opens and starts writing, then abandon.
+        for _ in 0..8 {
+            writer
+                .write_frame_rgba(&vec![128u8; 64 * 64 * 4])
+                .expect("encoder accepts frames");
+        }
+        drop(writer);
+        assert!(
+            !out.exists(),
+            "an abandoned real export must not leave a partial file behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
