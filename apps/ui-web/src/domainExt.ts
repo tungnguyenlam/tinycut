@@ -6,8 +6,10 @@ import type {
   Project,
   MediaRef,
   NormalizedBox,
+  ProjectWorkspaceState,
   RedactionTrack,
   ShieldConfig,
+  SpokenPiiOverride,
   SubtitleStyle,
   TelemetryErasureReceipt,
   Transcript,
@@ -6911,4 +6913,289 @@ export function resolvePreviewCacheClearNotice(
     tone: "success",
     message: `Freed ${formatCacheBytes(freed)} from the preview cache (${removed.join(" and ")} removed). Proxies rebuild automatically the next time each clip is opened.`,
   };
+}
+
+// ============================================================================
+// Portable project transfer (export / import)
+// ============================================================================
+
+/** Marker every TinyCut project transfer file carries in its `format` field. */
+export const PROJECT_TRANSFER_FORMAT = "tinycut-project";
+
+/** Transfer-file schema version written by this build. */
+export const PROJECT_TRANSFER_VERSION = 1;
+
+/**
+ * Largest project transfer file accepted on import. A project file holds a
+ * transcript, tracks, and cuts — text only, never media bytes — so 32 MiB is
+ * far beyond any real workspace; the cap only keeps a misdirected video or a
+ * corrupted file from being parsed whole.
+ */
+export const PROJECT_TRANSFER_MAX_BYTES = 32 * 1024 * 1024;
+
+/** Shield settings an imported workspace falls back to when its own are unusable. */
+const IMPORT_DEFAULT_SHIELD_CONFIG: ShieldConfig = {
+  detect_plates: true,
+  detect_faces: true,
+  detect_screen_pii: true,
+  detect_qr: true,
+  blur_style: "gaussian",
+  spatial_padding_ratio: 0.1,
+  temporal_padding_frames: 3,
+};
+
+export interface ProjectImportPlan {
+  /** True when the file parsed into a usable project row. */
+  ok: boolean;
+  /** Fatal reason the file could not be imported (wrong format, newer version…); null when importable. */
+  error: string | null;
+  /** The project to insert: fresh id, normalized title, sanitized media row. Null when `!ok`. */
+  project: Project | null;
+  /** Workspace remapped onto the fresh project id; null when the file carried none (or an unusable one). */
+  workspace: ProjectWorkspaceState | null;
+  /** Non-fatal notes for the toast: malformed sections dropped, defaults filled in. */
+  notes: string[];
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function finiteNumber(raw: unknown, fallback: number): number {
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : fallback;
+}
+
+function nonEmptyString(raw: unknown): string | null {
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+/** Derives a safe `<slug>.tinycut-project.json` filename from a project title. */
+export function projectTransferFilename(title: string): string {
+  const slug = normalizeProjectTitle(title, "project")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60)
+    .replace(/-+$/g, "");
+  return `${slug.length > 0 ? slug : "project"}.tinycut-project.json`;
+}
+
+/**
+ * Serializes a project and its saved workspace into the portable
+ * `tinycut-project` JSON file. The workspace is optional: exporting a project
+ * with no saved edits still produces a valid file that re-imports as a bare
+ * project row.
+ */
+export function buildProjectTransfer(
+  project: Project,
+  workspace: ProjectWorkspaceState | null
+): string {
+  return `${JSON.stringify(
+    {
+      format: PROJECT_TRANSFER_FORMAT,
+      version: PROJECT_TRANSFER_VERSION,
+      exported_at: new Date().toISOString(),
+      project,
+      workspace: workspace ?? null,
+    },
+    null,
+    2
+  )}\n`;
+}
+
+/** Rebuilds a transcript from untrusted JSON, dropping malformed segments with a note. */
+function sanitizeTranscript(raw: unknown, notes: string[]): Transcript {
+  const obj = isPlainObject(raw) ? raw : {};
+  const rawSegments = Array.isArray(obj.segments) ? obj.segments : [];
+  const segments = rawSegments.filter(
+    (s): s is TranscriptSegment => isPlainObject(s)
+  );
+  const dropped = rawSegments.length - segments.length;
+  if (dropped > 0) {
+    notes.push(
+      `Dropped ${dropped} malformed transcript segment${dropped === 1 ? "" : "s"}.`
+    );
+  }
+  return {
+    locale: nonEmptyString(obj.locale) ?? "en-US",
+    asr_model_version: typeof obj.asr_model_version === "string" ? obj.asr_model_version : "",
+    llm_model_version: nonEmptyString(obj.llm_model_version),
+    segments,
+  };
+}
+
+/** Keeps only plausible redaction tracks from untrusted JSON. */
+function sanitizeTracks(raw: unknown): RedactionTrack[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (t): t is RedactionTrack =>
+      isPlainObject(t) &&
+      typeof t.track_id === "number" &&
+      Number.isFinite(t.track_id) &&
+      Array.isArray(t.keyframes)
+  );
+}
+
+/** Rebuilds shield settings from untrusted JSON, falling back to the app defaults. */
+function sanitizeShieldConfig(raw: unknown): ShieldConfig {
+  if (!isPlainObject(raw)) return { ...IMPORT_DEFAULT_SHIELD_CONFIG };
+  const blur = raw.blur_style;
+  return {
+    detect_plates: raw.detect_plates !== false,
+    detect_faces: raw.detect_faces !== false,
+    detect_screen_pii: raw.detect_screen_pii !== false,
+    detect_qr: raw.detect_qr !== false,
+    blur_style:
+      blur === "pixelate" || blur === "solid_mask" ? blur : "gaussian",
+    spatial_padding_ratio: Math.max(
+      0,
+      finiteNumber(raw.spatial_padding_ratio, IMPORT_DEFAULT_SHIELD_CONFIG.spatial_padding_ratio)
+    ),
+    temporal_padding_frames: Math.max(
+      0,
+      Math.round(
+        finiteNumber(raw.temporal_padding_frames, IMPORT_DEFAULT_SHIELD_CONFIG.temporal_padding_frames)
+      )
+    ),
+  };
+}
+
+/**
+ * Validates and plans a `tinycut-project` import file.
+ *
+ * The file is never trusted: the project lands under a **fresh id** (importing
+ * the same file twice yields two independent projects, and an imported file can
+ * never collide with a local row), the title is normalized like a rename, and
+ * every numeric or list field is sanitized — malformed transcript segments are
+ * dropped with a note rather than failing the file. A future `version` or a
+ * foreign `format` is a fatal, clearly-worded refusal.
+ */
+export function planProjectTransferImport(
+  raw: string,
+  newId: string
+): ProjectImportPlan {
+  const fail = (error: string): ProjectImportPlan => ({
+    ok: false,
+    error,
+    project: null,
+    workspace: null,
+    notes: [],
+  });
+  const notes: string[] = [];
+  const text = (raw ?? "").trim();
+  if (!text) {
+    return fail("The project file is empty.");
+  }
+  if (new TextEncoder().encode(raw).length > PROJECT_TRANSFER_MAX_BYTES) {
+    return fail(
+      `The project file is larger than the ${Math.round(PROJECT_TRANSFER_MAX_BYTES / (1024 * 1024))} MiB import limit — it is not a TinyCut project file.`
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return fail("The project file is not valid JSON.");
+  }
+  if (!isPlainObject(parsed)) {
+    return fail("The project file does not contain a TinyCut project.");
+  }
+  const file = parsed;
+  if (file.format !== PROJECT_TRANSFER_FORMAT) {
+    const found = nonEmptyString(file.format);
+    return fail(
+      found
+        ? `"${found}" is not a TinyCut project file (expected format "${PROJECT_TRANSFER_FORMAT}").`
+        : "The project file does not say it is a TinyCut project (missing format)."
+    );
+  }
+  const version = file.version;
+  if (typeof version !== "number" || !Number.isFinite(version)) {
+    return fail("The project file has no usable version number.");
+  }
+  if (version > PROJECT_TRANSFER_VERSION) {
+    return fail(
+      `The project file was written by a newer TinyCut (schema v${Math.trunc(version)}); this build reads up to v${PROJECT_TRANSFER_VERSION}. Update TinyCut to import it.`
+    );
+  }
+  const projRaw = file.project;
+  if (!isPlainObject(projRaw)) {
+    return fail("The project file has no project row.");
+  }
+  const mediaRaw = projRaw.media;
+  if (!isPlainObject(mediaRaw)) {
+    return fail("The project file's project row has no media entry.");
+  }
+  const mediaPath = nonEmptyString(mediaRaw.path);
+  if (!mediaPath) {
+    return fail("The imported project's media entry has no file path.");
+  }
+  const project: Project = {
+    id: newId,
+    title: normalizeProjectTitle(
+      typeof projRaw.title === "string" ? projRaw.title : "",
+      "Imported project"
+    ),
+    media: {
+      id: nonEmptyString(mediaRaw.id) ?? newId,
+      path: mediaPath,
+      duration_ms: Math.max(0, Math.round(finiteNumber(mediaRaw.duration_ms, 0))),
+      width: Math.max(0, Math.round(finiteNumber(mediaRaw.width, 0))),
+      height: Math.max(0, Math.round(finiteNumber(mediaRaw.height, 0))),
+      fps: (() => {
+        const fps = finiteNumber(mediaRaw.fps, 30);
+        return fps > 0 ? fps : 30;
+      })(),
+    },
+    is_nda_private: projRaw.is_nda_private === true,
+    inference_mode: projRaw.inference_mode === "cloud_boost" ? "cloud_boost" : "local",
+    locale: nonEmptyString(projRaw.locale) ?? "en-US",
+    content_domain: nonEmptyString(projRaw.content_domain),
+  };
+  let workspace: ProjectWorkspaceState | null = null;
+  if (file.workspace !== undefined && file.workspace !== null) {
+    if (!isPlainObject(file.workspace)) {
+      notes.push(
+        "Ignored a malformed workspace section — the project imported without its saved edits."
+      );
+    } else {
+      const w = file.workspace;
+      const shieldConfig = sanitizeShieldConfig(w.shield_config);
+      if (!isPlainObject(w.shield_config)) {
+        notes.push("Imported the default shield settings in place of the file's unusable ones.");
+      }
+      workspace = {
+        project_id: newId,
+        transcript: sanitizeTranscript(w.transcript, notes),
+        tracks: sanitizeTracks(w.tracks),
+        shield_config: shieldConfig,
+        beeped_segment_ids: Array.isArray(w.beeped_segment_ids)
+          ? w.beeped_segment_ids.filter(
+              (s): s is string => typeof s === "string" && s.length > 0
+            )
+          : [],
+        cut_spans: Array.isArray(w.cut_spans)
+          ? (w.cut_spans.filter(isPlainObject) as CutSpan[])
+          : [],
+        spoken_pii_overrides: Array.isArray(w.spoken_pii_overrides)
+          ? (w.spoken_pii_overrides.filter(
+              (o): o is SpokenPiiOverride =>
+                isPlainObject(o) &&
+                typeof o.segment_id === "string" &&
+                (o.pii_kind === null || typeof o.pii_kind === "string")
+            ) as SpokenPiiOverride[])
+          : [],
+        manual_track_ids: Array.isArray(w.manual_track_ids)
+          ? w.manual_track_ids.filter(
+              (n): n is number => typeof n === "number" && Number.isFinite(n)
+            )
+          : [],
+      };
+    }
+  } else {
+    notes.push(
+      "The file carried no saved workspace, so the project opens without a transcript or edits."
+    );
+  }
+  return { ok: true, error: null, project, workspace, notes };
 }

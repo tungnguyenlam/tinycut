@@ -1,15 +1,19 @@
 import { For, Show, createEffect, createSignal, type Component } from "solid-js";
 import type { ModelType, Project, ProjectWorkspaceState } from "../bindings";
-import { commands, isTauriRuntime } from "../bridge";
+import { commands, downloadTextWeb, isTauriRuntime } from "../bridge";
 import {
+  PROJECT_TRANSFER_MAX_BYTES,
+  buildProjectTransfer,
   copyTitleFor,
   formatSegTime,
   insertDuplicateIntoRecent,
+  planProjectTransferImport,
+  projectTransferFilename,
   restoreProjectIntoRecent,
 } from "../domainExt";
 import { DEMO_MEDIA_PATH, newUuid, useStudio } from "../state";
 import { LOCALE_OPTIONS } from "../settings";
-import { IconClose, IconDuplicate, IconLock, IconUpload } from "./Icons";
+import { IconClose, IconDuplicate, IconExport, IconLock, IconUpload } from "./Icons";
 
 function formatModelSize(bytes: number): string {
   if (bytes >= 1_000_000) {
@@ -28,6 +32,7 @@ export const MediaInspector: Component = () => {
     state.project().is_nda_private || state.settings().defaultNdaPrivate
   );
   const [showFeedbackAudit, setShowFeedbackAudit] = createSignal(false);
+  let importProjectInput: HTMLInputElement | undefined;
 
   createEffect(() => {
     setPathInput(state.project().media.path);
@@ -230,6 +235,122 @@ export const MediaInspector: Component = () => {
     } catch (err) {
       state.notify("error", `Duplicate failed: ${String(err)}`);
     }
+  }
+
+  /**
+   * Reads a project's saved workspace for the transfer file: from the store on
+   * the desktop, or from the live signals when the browser preview exports the
+   * project currently open (the web fallback has no per-project store rows).
+   */
+  async function workspaceForExport(
+    proj: Project
+  ): Promise<ProjectWorkspaceState | null> {
+    if (isTauriRuntime()) {
+      try {
+        return await commands.loadWorkspaceState(proj.id);
+      } catch {
+        return null;
+      }
+    }
+    if (proj.id !== state.project().id) return null;
+    const overrides: ProjectWorkspaceState["spoken_pii_overrides"] = Object.entries(
+      state.spokenPiiOverrides()
+    ).map(([segment_id, pii_kind]) => ({ segment_id, pii_kind }));
+    return {
+      project_id: proj.id,
+      transcript: state.transcript(),
+      tracks: state.tracks(),
+      shield_config: state.shieldCfg(),
+      beeped_segment_ids: Array.from(state.beepedSegments()),
+      cut_spans: state.cutSpans(),
+      spoken_pii_overrides: overrides,
+      manual_track_ids: Array.from(state.manualTrackIds()),
+    };
+  }
+
+  /**
+   * Exports a project as a portable `tinycut-project` JSON file: the library
+   * row plus its saved workspace (transcript, cuts, shield tracks, beeps) in
+   * one file, media bytes never included. Importing the file on any machine
+   * restores the project under a fresh id.
+   */
+  async function onExportRecentProject(
+    proj: Project,
+    e: MouseEvent
+  ): Promise<void> {
+    e.stopPropagation();
+    try {
+      const workspace = await workspaceForExport(proj);
+      const payload = buildProjectTransfer(proj, workspace);
+      const filename = projectTransferFilename(proj.title);
+      if (isTauriRuntime()) {
+        const picked = await commands.pickSavePath(filename, "json");
+        if (!picked) return;
+        const saved = await commands.saveTextFile(picked, payload);
+        state.notify(
+          "success",
+          `Exported ${proj.title}${workspace ? " with its workspace" : ""} → ${saved}`
+        );
+      } else {
+        downloadTextWeb(filename, payload);
+        state.notify(
+          "success",
+          `Exported ${proj.title}${workspace ? " with its workspace" : " (project only)"}`
+        );
+      }
+    } catch (err) {
+      state.notify("error", `Export failed: ${String(err)}`);
+    }
+  }
+
+  /**
+   * Imports a `tinycut-project` file as a new project: fresh id (never collides
+   * with a local row, and the same file imports twice), normalized title, and
+   * every field sanitized by the transfer planner. Desktop persists the row and
+   * workspace; the browser preview keeps the list entry.
+   */
+  async function onImportProjectFile(file: File): Promise<void> {
+    if (file.size > PROJECT_TRANSFER_MAX_BYTES) {
+      state.notify(
+        "error",
+        `That file is larger than the ${Math.round(PROJECT_TRANSFER_MAX_BYTES / (1024 * 1024))} MiB project import limit.`
+      );
+      return;
+    }
+    let raw: string;
+    try {
+      raw = await file.text();
+    } catch (e) {
+      state.notify("error", `Could not read the project file: ${String(e)}`);
+      return;
+    }
+    const plan = planProjectTransferImport(raw, newUuid());
+    if (!plan.ok || !plan.project) {
+      state.notify("error", `Project import failed: ${plan.error ?? "unknown error"}`);
+      return;
+    }
+    const proj = plan.project;
+    let workspaceStored = true;
+    if (isTauriRuntime()) {
+      try {
+        await commands.saveProject(proj);
+        if (plan.workspace) {
+          try {
+            await commands.saveWorkspaceState(plan.workspace);
+          } catch {
+            workspaceStored = false;
+          }
+        }
+      } catch (err) {
+        state.notify("error", `Project import failed: ${String(err)}`);
+        return;
+      }
+    }
+    state.setRecentProjects((rec) => [proj, ...rec.filter((p) => p.id !== proj.id)]);
+    let msg = `Imported ${proj.title}`;
+    if (!workspaceStored) msg += " without its saved workspace";
+    if (plan.notes.length > 0) msg += ` — ${plan.notes.join(" ")}`;
+    state.notify("success", msg);
   }
 
   async function onDownloadAll(): Promise<void> {
@@ -610,9 +731,30 @@ export const MediaInspector: Component = () => {
 
           <div class="tc-group__title">
             <span>Recent Projects</span>
-            <span class="tc-group__sub tc-mono">
-              {state.recentProjects().length}
-            </span>
+            <div class="tc-flex-row tc-gap-1">
+              <span class="tc-group__sub tc-mono">
+                {state.recentProjects().length}
+              </span>
+              <button
+                class="tc-btn tc-btn--ghost tc-btn--sm"
+                title="Import a project from a tinycut-project JSON file"
+                onClick={() => importProjectInput?.click()}
+              >
+                Import…
+              </button>
+              <input
+                ref={importProjectInput}
+                type="file"
+                accept=".json,application/json"
+                style="display:none"
+                aria-label="Import a project from a tinycut-project JSON file"
+                onChange={(e) => {
+                  const file = e.currentTarget.files?.[0];
+                  e.currentTarget.value = "";
+                  if (file) void onImportProjectFile(file);
+                }}
+              />
+            </div>
           </div>
         </div>
 
@@ -644,6 +786,14 @@ export const MediaInspector: Component = () => {
                           <IconLock />
                         </span>
                       </Show>
+                      <button
+                        class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
+                        title={`Export ${proj.title} to a portable project file`}
+                        aria-label={`Export ${proj.title} to a portable project file`}
+                        onClick={(e) => void onExportRecentProject(proj, e)}
+                      >
+                        <IconExport />
+                      </button>
                       <Show when={!isDemoProj()}>
                         <button
                           class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
