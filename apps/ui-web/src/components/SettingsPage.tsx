@@ -982,6 +982,14 @@ export const SettingsPage: Component = () => {
                     }}
                   />
 
+                  <SwitchRow
+                    title="Karaoke word highlight in subtitle preview"
+                    desc="Highlight the word being spoken in the burn-in subtitle overlay using ASR word timings; lines without word timings stay plain text"
+                    checked={state.settings().karaokeHighlightWords}
+                    keywords="karaoke word highlight spoken caption timing"
+                    onToggle={(v) => state.updateSettings({ karaokeHighlightWords: v })}
+                  />
+
                   <Show
                     when={matchesQuery(
                       "Stage top HUD chips",

@@ -324,6 +324,13 @@ export interface StudioSettings {
   defaultShowMasks: boolean;
   defaultShowZeroLeakMargin: boolean;
   defaultShowSubtitlesOverlay: boolean;
+  /**
+   * Karaoke-style word highlighting in the subtitle burn-in preview overlay:
+   * the word being spoken at the playhead is highlighted using the ASR word
+   * timings. Lines without usable word timings (imported SRT/VTT/ASS, manual
+   * retypes) render as plain text.
+   */
+  karaokeHighlightWords: boolean;
 
   // Privacy & Security Firewall
   defaultNdaPrivate: boolean;
@@ -489,6 +496,7 @@ export function createDefaultStudioSettings(): StudioSettings {
     defaultShowMasks: true,
     defaultShowZeroLeakMargin: true,
     defaultShowSubtitlesOverlay: true,
+    karaokeHighlightWords: true,
 
     // Privacy & Security Firewall
     defaultNdaPrivate: false,
@@ -817,6 +825,10 @@ export function normalizeStudioSettings(raw: unknown): StudioSettings {
     defaultShowSubtitlesOverlay: asBool(
       obj.defaultShowSubtitlesOverlay,
       d.defaultShowSubtitlesOverlay
+    ),
+    karaokeHighlightWords: asBool(
+      obj.karaokeHighlightWords,
+      d.karaokeHighlightWords
     ),
 
     defaultNdaPrivate: asBool(obj.defaultNdaPrivate, d.defaultNdaPrivate),

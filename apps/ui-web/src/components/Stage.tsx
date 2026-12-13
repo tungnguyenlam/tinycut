@@ -15,6 +15,7 @@ import type {
 } from "../bindings";
 import { convertFileSrc } from "../bridge";
 import {
+  buildKaraokeLine,
   computeVideoContentRect,
   describeABLoopRegion,
   formatABLoopSpan,
@@ -262,6 +263,15 @@ export const Stage: Component = () => {
     const seg = activeSeg();
     return seg ? state.beepedSegments().has(seg.id) : false;
   };
+
+  // Karaoke word highlighting for the burn-in subtitle preview: pairs the line's
+  // words with their ASR timings so the word at the playhead stays lit. Falls
+  // back to plain text for lines without usable word timings (imports, retypes).
+  const karaokeLine = createMemo(() => {
+    const seg = activeSeg();
+    if (!seg || !state.settings().karaokeHighlightWords) return null;
+    return buildKaraokeLine(seg, state.currentMs());
+  });
 
   // Bidirectional sync: StudioState -> HTML <video>
   createEffect(() => {
@@ -1399,7 +1409,30 @@ export const Stage: Component = () => {
                   <Show when={isActiveBeeped()}>
                     <span class="tc-sub-overlay__beep">[BEEP]</span>
                   </Show>
-                  {seg().text}
+                  <Show
+                    when={karaokeLine()}
+                    fallback={<span>{seg().text}</span>}
+                  >
+                    {(line) => (
+                      <For each={line().chunks}>
+                        {(chunk) =>
+                          chunk.isWord ? (
+                            <span
+                              class={
+                                chunk.wordIndex === line().activeWordIndex
+                                  ? "tc-sub-overlay__word tc-sub-overlay__word--active"
+                                  : "tc-sub-overlay__word"
+                              }
+                            >
+                              {chunk.text}
+                            </span>
+                          ) : (
+                            chunk.text
+                          )
+                        }
+                      </For>
+                    )}
+                  </Show>
                 </div>
               </div>
             )}

@@ -19,6 +19,7 @@ import type {
   SpokenPiiOverride,
   Transcript,
   WhitelistedFaceInfo,
+  WordTiming,
 } from "./bindings";
 import {
   DEMO_ASR_MODEL_VERSION,
@@ -226,6 +227,23 @@ export function sampleGlossary(): GlossaryEntry[] {
   return DEMO_GLOSSARY_SEEDS.map((e) => ({ ...e }));
 }
 
+/**
+ * Synthesizes demo word timings by spreading a line's tokens evenly across its
+ * span, so the demo transcript exercises the karaoke word highlight in the
+ * subtitle burn-in preview. Real projects carry ASR word timings instead.
+ */
+function demoWordTimings(text: string, startMs: number, endMs: number): WordTiming[] {
+  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return [];
+  const per = Math.max(0, endMs - startMs) / tokens.length;
+  return tokens.map((tok, i) => ({
+    word: tok,
+    start_ms: Math.round(startMs + i * per),
+    end_ms: Math.round(startMs + (i + 1) * per),
+    confidence: 0.95,
+  }));
+}
+
 export function sampleTranscript(): Transcript {
   return {
     locale: "en-US",
@@ -239,7 +257,7 @@ export function sampleTranscript(): Transcript {
       llm_draft: s.llm_draft,
       text: s.text,
       speaker: s.speaker,
-      words: [],
+      words: demoWordTimings(s.text, s.start_ms, s.end_ms),
     })),
   };
 }

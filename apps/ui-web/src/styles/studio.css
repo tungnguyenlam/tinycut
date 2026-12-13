@@ -1349,6 +1349,18 @@ textarea:focus-visible {
   margin-right: 6px;
 }
 
+/* Karaoke word highlight: the word being spoken at the playhead lights up. */
+.tc-sub-overlay__word--active {
+  color: #000000;
+  background: #FFD60A;
+  border-radius: 3px;
+  padding: 0 3px;
+  margin: 0 -1px;
+  text-shadow: none;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
 /* Floating Liquid Glass Transport Capsule (Centered in 64px Apron — Zero Video Overlap) */
 .tc-transport {
   position: absolute;

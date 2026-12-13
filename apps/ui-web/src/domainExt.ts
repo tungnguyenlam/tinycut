@@ -82,6 +82,78 @@ function orderedNleCues(transcript: Transcript, fps: number): NleCue[] {
   return cues;
 }
 
+/**
+ * One renderable chunk of a transcript line for karaoke-style word highlighting:
+ * either a word paired with its ASR word timing, or a whitespace gap preserved
+ * verbatim from the line text (so line breaks and punctuation spacing survive).
+ */
+export interface KaraokeChunk {
+  /** Raw text of the chunk exactly as it appears in the line. */
+  text: string;
+  /** True for word chunks; gap chunks carry `wordIndex: null`. */
+  isWord: boolean;
+  /** Index into `TranscriptSegment.words` for word chunks. */
+  wordIndex: number | null;
+}
+
+export interface KaraokeLine {
+  /** Ordered chunks covering the whole line text (words + preserved gaps). */
+  chunks: KaraokeChunk[];
+  /**
+   * Index of the word being spoken at the playhead, or null when the playhead
+   * has not reached the first timed word yet.
+   */
+  activeWordIndex: number | null;
+}
+
+/**
+ * Builds karaoke-style render chunks for a transcript line at time `ms`, so the
+ * subtitle burn-in preview can highlight the word being spoken. Pairs the line's
+ * whitespace-separated tokens with the segment's word timings one-to-one and
+ * preserves every gap verbatim (punctuation stays attached to its word, line
+ * breaks are kept as gap chunks).
+ *
+ * Returns `null` — the caller must fall back to plain text — when there is no
+ * usable word timing: no `words`, or a token count that disagrees with the word
+ * count (e.g. after an LLM rewrap or a manual retype the timings no longer map
+ * onto the text word-for-word). Never throws; `ms` outside the line simply
+ * resolves to no active word or the last word.
+ */
+export function buildKaraokeLine(
+  seg: Pick<TranscriptSegment, "text" | "words">,
+  ms: number
+): KaraokeLine | null {
+  const words = seg.words;
+  if (!words || words.length === 0) return null;
+  const parts = seg.text.split(/(\s+)/);
+  const wordParts = parts.filter((p) => p.trim().length > 0);
+  if (wordParts.length !== words.length) return null;
+
+  const chunks: KaraokeChunk[] = [];
+  let wordIndex = 0;
+  for (const part of parts) {
+    if (part.length === 0) continue;
+    if (part.trim().length > 0) {
+      chunks.push({ text: part, isWord: true, wordIndex });
+      wordIndex += 1;
+    } else {
+      const last = chunks[chunks.length - 1];
+      if (last && !last.isWord) {
+        last.text += part; // merge adjacent gaps
+      } else {
+        chunks.push({ text: part, isWord: false, wordIndex: null });
+      }
+    }
+  }
+
+  let activeWordIndex: number | null = null;
+  for (let i = 0; i < words.length; i++) {
+    if (words[i].start_ms <= ms) activeWordIndex = i;
+    else break;
+  }
+  return { chunks, activeWordIndex };
+}
+
 /** Formats milliseconds for subtitle rows (`MM:SS.mmm`, or `HH:MM:SS.mmm` if >= 1 hour). */
 export function formatSegTime(ms: number): string {
   const safe = Math.max(0, Math.floor(ms));
