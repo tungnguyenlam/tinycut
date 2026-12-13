@@ -59,6 +59,8 @@ import {
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
   resolveSpokenPii,
+  detectSpokenPiiSpans,
+  narrowBeepWindowToPiiWords,
   resolveAutosaveNotice,
   resolveSaveSettle,
   guardBlocksAutomaticWrite,
@@ -2384,17 +2386,32 @@ export function createStudioState() {
     return wasOpen;
   }
 
+  /**
+   * Builds the FFmpeg censor windows for every armed line. A line whose PII
+   * occupies only part of the cue ("so anyway, my number is 0912 345 678,
+   * give me a call") is narrowed to the spoken/printed span of the matched
+   * words via the ASR word timings, so beeping or muting a number no longer
+   * silences the whole sentence around it; lines without usable word timings,
+   * or whose matches cannot be mapped back onto words, keep the whole-cue
+   * window. The ±150 ms zero-leak padding still grows every window at the
+   * export choke point either way.
+   */
   function getAudioRedactionRanges(): AudioRedactRange[] {
     const armed = beepedSegments();
     const redactMode = audioRedactMode();
     if (armed.size === 0) return [];
+    const piiOptions = spokenPiiOptionsFromSettings(settings());
     return transcript()
       .segments.filter((s) => armed.has(s.id) && s.end_ms > s.start_ms)
-      .map((s) => ({
-        start_ms: s.start_ms,
-        end_ms: s.end_ms,
-        mode: redactMode,
-      }))
+      .map((s) => {
+        const narrowed = narrowBeepWindowToPiiWords(
+          s,
+          detectSpokenPiiSpans(s.text, piiOptions)
+        );
+        const start = narrowed ? narrowed.start_ms : s.start_ms;
+        const end = narrowed ? narrowed.end_ms : s.end_ms;
+        return { start_ms: start, end_ms: end, mode: redactMode };
+      })
       .sort((a, b) => a.start_ms - b.start_ms);
   }
 

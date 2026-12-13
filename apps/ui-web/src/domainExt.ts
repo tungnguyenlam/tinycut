@@ -3376,6 +3376,297 @@ export const SPOKEN_PII_CATEGORIES: string[] = [
   "Sensitive",
 ];
 
+// ============================================================================
+// Spoken-PII Spans & Word-Level Beep Window Narrowing
+// ============================================================================
+
+/**
+ * One span of a transcript line's text that matches spoken PII: the
+ * character range `[charStart, charEnd)` plus the same kind label
+ * [`detectSpokenPii`] would give it. Spans let an export beep or mute only
+ * the words the sensitive number or address actually occupies instead of the
+ * whole cue.
+ */
+export interface SpokenPiiSpan {
+  /** Kind label, one of `SPOKEN_PII_CATEGORIES`. */
+  kind: string;
+  /** Inclusive character offset into the segment text. */
+  charStart: number;
+  /** Exclusive character offset into the segment text. */
+  charEnd: number;
+}
+
+/**
+ * Collects every PII match in `text` as a character span, honouring the same
+ * per-category disable options and detection priority as `detectSpokenPii`
+ * (API keys and secret leaks first, then written email, then written numeric
+ * spans, then spoken digit dictation). Spoken word-by-word emails are not
+ * spanned — a cue whose only match is one falls back to a whole-cue window,
+ * which is the safe side of this narrowing.
+ *
+ * Returns spans in detection-priority order (numeric spans in text order
+ * within their category). An empty array means "nothing spannable found",
+ * which callers must read as *widen to the whole cue*, never as "no PII" —
+ * `detectSpokenPii` stays the label authority.
+ */
+export function detectSpokenPiiSpans(
+  text: string,
+  options?: SpokenPiiDetectOptions
+): SpokenPiiSpan[] {
+  if (options?.enabled === false) {
+    return [];
+  }
+  const spans: SpokenPiiSpan[] = [];
+
+  if (options?.apiKey !== false) {
+    // Key-prefix tokens (`sk-…`, `ghp_…`, …): span the whole token.
+    for (const m of text.matchAll(/\b(?:sk-|pk_live_|ghp_|gho_|AIza|AKIA|xoxb-)\S*/gi)) {
+      spans.push({
+        kind: "API Key",
+        charStart: m.index,
+        charEnd: m.index + m[0].length,
+      });
+    }
+    spans.push(...detectSecretLeakSpans(text));
+  }
+
+  if (
+    options?.email !== false &&
+    /\S+@\S+\.\S+/.test(text)
+  ) {
+    for (const m of text.matchAll(/\S+@\S+\.\S+/g)) {
+      spans.push({
+        kind: "Email",
+        charStart: m.index,
+        charEnd: m.index + m[0].length,
+      });
+    }
+  }
+
+  if (
+    options?.phone !== false ||
+    options?.card !== false ||
+    options?.idNumber !== false
+  ) {
+    // Written numeric spans, same shape and per-kind gating as detectSpokenPii.
+    for (const m of text.matchAll(/\+?\d[\d\s.\-()]{7,}\d/g)) {
+      const span = m[0];
+      const digitsOnly = span.replace(/\D/g, "");
+      if (digitsOnly.length < 9) {
+        continue;
+      }
+      const international = span.trimStart().startsWith("+");
+      const kind = classifyNumericSpan(digitsOnly, international);
+      if (kind === "card") {
+        if (options?.card !== false) {
+          spans.push({ kind: "Card #", charStart: m.index, charEnd: m.index + span.length });
+        }
+        continue;
+      }
+      if (kind === "phone") {
+        if (options?.phone !== false) {
+          spans.push({ kind: "Phone #", charStart: m.index, charEnd: m.index + span.length });
+        }
+        continue;
+      }
+      if (options?.idNumber !== false) {
+        spans.push({ kind: "ID / Number", charStart: m.index, charEnd: m.index + span.length });
+      }
+    }
+
+    // Spoken digit dictation ("zero nine one two …"): the run's tokens map
+    // one-to-one onto /[a-z0-9]+/ matches in the original text, because the
+    // detector's `_+` → space normalisation only replaces separator
+    // characters that are not alphanumeric anyway.
+    const runTokens = [...text.matchAll(/[a-z0-9]+/gi)];
+    const runWords = runTokens.map((m) => m[0]);
+    let best: { start: number; end: number; digits: string; international: boolean } | null = null;
+    let i = 0;
+    while (i < runTokens.length) {
+      const run = scanSpokenDigitRun(runWords, i);
+      if (run !== null) {
+        if (best === null || run.digits.length > best.digits.length) {
+          best = { start: i, end: run.end, digits: run.digits, international: run.international };
+        }
+        i = run.end;
+      } else {
+        i += 1;
+      }
+    }
+    if (best !== null) {
+      const first = runTokens[best.start];
+      const last = runTokens[best.end - 1];
+      const label = labelSpokenNumber(best.digits, best.international, options);
+      if (label !== null && first !== undefined && last !== undefined) {
+        spans.push({
+          kind: label,
+          charStart: first.index,
+          charEnd: last.index + last[0].length,
+        });
+      }
+    }
+  }
+
+  return spans;
+}
+
+/**
+ * Span-collecting twin of `detectSecretLeak`: every credential-shaped token
+ * in `text` with its character range — JWTs (`API Key`), PEM private-key
+ * blocks, plaintext credential assignments, and connection strings with
+ * `user:pass@` userinfo (`Sensitive`). Same detection rules, positions kept.
+ */
+function detectSecretLeakSpans(text: string): SpokenPiiSpan[] {
+  const spans: SpokenPiiSpan[] = [];
+  // Plain {start, text} pairs: `RegExpMatchArray.index` is optional by type
+  // but always set for `matchAll`, so normalise it once here.
+  const tokens = [...text.matchAll(/\S+/g)].map((m) => ({
+    start: m.index ?? 0,
+    text: m[0],
+  }));
+
+  for (const token of tokens) {
+    if (isJwtToken(trimTokenDelimiters(token.text))) {
+      spans.push({
+        kind: "API Key",
+        charStart: token.start,
+        charEnd: token.start + token.text.length,
+      });
+    }
+  }
+  if (spans.length > 0) {
+    return spans;
+  }
+
+  // PEM private-key block: span from the `-----BEGIN` marker to its closing
+  // `-----` (or the text end for a clipped paste), mirroring the shape scan.
+  const lower = lowerAscii(text);
+  const beginRel = lower.indexOf(ARMOR_BEGIN);
+  if (beginRel >= 0) {
+    const labelAt = beginRel + ARMOR_BEGIN.length;
+    const closeRel = lower.indexOf(ARMOR_MARK, labelAt);
+    const label = closeRel < 0 ? lower.slice(labelAt) : lower.slice(labelAt, closeRel);
+    if (label.includes("private")) {
+      const end = closeRel < 0 ? text.length : closeRel + ARMOR_MARK.length;
+      spans.push({ kind: "Sensitive", charStart: beginRel, charEnd: end });
+      return spans;
+    }
+  }
+
+  const plainTokens = tokens.map((t) => t.text);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i] as { start: number; text: string };
+    const trimmed = trimTokenDelimiters(token.text);
+    if (trimmed.includes("://") && hasUrlUserinfoPassword(lowerAscii(trimmed))) {
+      spans.push({
+        kind: "Sensitive",
+        charStart: token.start,
+        charEnd: token.start + token.text.length,
+      });
+      continue;
+    }
+    const bare = lowerAscii(trimmed);
+    if (CREDENTIAL_KEYS.includes(bare) && hasPlaintextCredential(plainTokens, i)) {
+      // Span the key through the secret value, which may be its own token.
+      const raw = token.text.replace(/\s+$/, "");
+      const carriesSeparator = raw.endsWith(":") || raw.endsWith("=");
+      let valueAt = i + 1;
+      if (!carriesSeparator && plainTokens[valueAt] === "=") valueAt += 1;
+      const valueToken = tokens[valueAt];
+      const end =
+        valueToken !== undefined
+          ? valueToken.start + valueToken.text.length
+          : token.start + token.text.length;
+      spans.push({ kind: "Sensitive", charStart: token.start, charEnd: end });
+      continue;
+    }
+    // Single-token `password=hunter2` / `api_key=abc123…` pairs.
+    const eqIdx = !lowerAscii(trimmed).startsWith("http") ? trimmed.indexOf("=") : -1;
+    if (eqIdx > 0) {
+      const lhsKey = lowerAscii(trimTokenDelimiters(trimmed.slice(0, eqIdx)));
+      if (
+        CREDENTIAL_KEYS.includes(lhsKey) &&
+        isPlaintextSecretValue(trimmed.slice(eqIdx + 1))
+      ) {
+        spans.push({
+          kind: "Sensitive",
+          charStart: token.start,
+          charEnd: token.start + token.text.length,
+        });
+      }
+    }
+  }
+  return spans;
+}
+
+/** A narrowed beep/mute window in cue-relative milliseconds. */
+export interface NarrowedBeepWindow {
+  start_ms: number;
+  end_ms: number;
+}
+
+/**
+ * Narrows an armed cue's censor window to the words its PII actually occupies,
+ * using the segment's ASR word timings: the union of the timings of every word
+ * a [`detectSpokenPiiSpans`] span touches, clamped to the cue bounds.
+ *
+ * Returns `null` — the caller must fall back to the whole cue — when there is
+ * nothing to narrow to or no trustworthy timing map: no spans, no word
+ * timings, a token count that disagrees with the word count (an LLM rewrap or
+ * manual retype), non-finite timings, or a window that collapses to zero
+ * length. The `±150 ms` zero-leak padding still grows whatever window comes
+ * back at the FFmpeg choke point, so a narrowed window never leaks a leading
+ * or trailing phoneme either.
+ */
+export function narrowBeepWindowToPiiWords(
+  seg: Pick<TranscriptSegment, "start_ms" | "end_ms" | "text" | "words">,
+  spans: readonly SpokenPiiSpan[]
+): NarrowedBeepWindow | null {
+  if (spans.length === 0) return null;
+  const words = seg.words;
+  if (!words || words.length === 0) return null;
+
+  // Whitespace-delimited tokens paired one-to-one with the word timings —
+  // the same gate `buildKaraokeLine` applies before trusting the mapping.
+  // `matchAll` always sets `index`; normalise the optional type once here.
+  const tokens = [...seg.text.matchAll(/\S+/g)].map((m) => ({
+    start: m.index ?? 0,
+    text: m[0],
+  }));
+  if (tokens.length !== words.length) return null;
+
+  let startMs: number | null = null;
+  let endMs: number | null = null;
+  for (const span of spans) {
+    const charStart = Math.max(0, span.charStart);
+    const charEnd = Math.min(seg.text.length, span.charEnd);
+    if (charEnd <= charStart) continue;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i] as { start: number; text: string };
+      const tokStart = token.start;
+      const tokEnd = token.start + token.text.length;
+      if (tokStart >= charEnd || tokEnd <= charStart) continue;
+      const w = words[i];
+      if (
+        !w ||
+        !Number.isFinite(w.start_ms) ||
+        !Number.isFinite(w.end_ms) ||
+        w.end_ms <= w.start_ms
+      ) {
+        continue;
+      }
+      if (startMs === null || w.start_ms < startMs) startMs = w.start_ms;
+      if (endMs === null || w.end_ms > endMs) endMs = w.end_ms;
+    }
+  }
+  if (startMs === null || endMs === null) return null;
+
+  const clampedStart = Math.max(seg.start_ms, Math.min(startMs, seg.end_ms));
+  const clampedEnd = Math.min(seg.end_ms, Math.max(endMs, clampedStart));
+  if (clampedEnd <= clampedStart) return null;
+  return { start_ms: clampedStart, end_ms: clampedEnd };
+}
+
 export type SpokenPiiSource =
   | "machine"
   | "manual_added"
