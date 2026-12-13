@@ -1407,6 +1407,9 @@ export const SubtitlesInspector: Component = () => {
                             const parts = splitTranscriptSegment(cur, newUuid());
                             if (!parts) return;
                             state.pushUndo("Split subtitle line");
+                            // A beep arm or manual PII override on the line
+                            // transfers to the new right half.
+                            state.carryPiiMarksOnSegmentSplit(cur.id, parts.right.id);
                             const targetIdx = idx();
                             state.setTranscript((tr) => {
                               const nextList = [...tr.segments];

@@ -32,6 +32,7 @@ import {
 import {
   defaultLightweightModels,
   capitalizeTranscriptSegments,
+  carryPiiMarksOnSplit,
   collectUnarmedSpokenPii,
   collectArmedSpokenPii,
   collectUnblurredShieldTracks,
@@ -1884,6 +1885,36 @@ export function createStudioState() {
   }
 
   /**
+   * Carries a split line's PII marks to the fresh right-half id: an armed
+   * beep/mute and any manual Spoken PII override (reclassification or false
+   * positive dismissal) transfer to the new half too, so splitting a beeped
+   * line can never silently un-redact the half the sensitive word landed on.
+   * Call it *after* `pushUndo` at each split site so Ctrl/⌘+Z still takes the
+   * whole split — marks included — back in one step.
+   */
+  function carryPiiMarksOnSegmentSplit(
+    originalId: string,
+    newId: string
+  ): { beepArmCopied: boolean; overrideCopied: boolean } {
+    const result = carryPiiMarksOnSplit(
+      originalId,
+      newId,
+      Array.from(beepedSegments()),
+      spokenPiiOverrides()
+    );
+    if (result.beepArmCopied) {
+      setBeepedSegments(new Set(result.beepedIds));
+    }
+    if (result.overrideCopied) {
+      setSpokenPiiOverrides(result.overrides);
+    }
+    return {
+      beepArmCopied: result.beepArmCopied,
+      overrideCopied: result.overrideCopied,
+    };
+  }
+
+  /**
    * B-key entry point: toggles the censorship marker on the currently selected
    * subtitle line, nudging the user to pick a line first.
    */
@@ -2852,6 +2883,7 @@ export function createStudioState() {
     setBeepedSegments,
     spokenPiiOverrides,
     setSpokenPiiOverrides,
+    carryPiiMarksOnSegmentSplit,
     audioRedactMode,
     setAudioRedactMode,
     getAudioRedactionRanges,

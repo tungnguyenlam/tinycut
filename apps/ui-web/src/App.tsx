@@ -561,6 +561,9 @@ const StudioWorkspace: Component = () => {
           return;
         }
         state.pushUndo(atPlayhead ? "Split subtitle at playhead" : "Split subtitle line");
+        // A beep arm or manual PII override on the line transfers to the new
+        // right half, so splitting a redacted line never un-redacts half of it.
+        state.carryPiiMarksOnSegmentSplit(cur.id, parts.right.id);
         state.setTranscript((tr) => {
           const nextList = [...tr.segments];
           const at = nextList.findIndex((s) => s.id === cur.id);

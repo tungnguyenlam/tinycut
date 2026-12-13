@@ -3345,6 +3345,53 @@ export function toggleSpokenPiiMarker(
 }
 
 /**
+ * Carries a split line's PII marks over to its new right half: the half that
+ * receives the fresh id inherits the beep/mute arm when the original line was
+ * armed, plus any manual Spoken PII override (a reclassification *or* a false
+ * positive dismissal) the original carried. Splitting an armed line must never
+ * quietly disarm the half the sensitive word landed on — the zero-leak bias is
+ * to keep both halves redacted and let the user disarm the half that plainly
+ * holds no PII. Pure: the inputs are never mutated, and when there is nothing
+ * to carry the same `overrides` object is returned so callers can skip the
+ * state write entirely.
+ */
+export function carryPiiMarksOnSplit(
+  originalId: string,
+  newId: string,
+  beepedIds: readonly string[],
+  overrides: Readonly<Record<string, string | null>>
+): {
+  beepedIds: string[];
+  overrides: Record<string, string | null>;
+  beepArmCopied: boolean;
+  overrideCopied: boolean;
+} {
+  const nextBeep = new Set(beepedIds);
+  const beepArmCopied = nextBeep.has(originalId) && !nextBeep.has(newId);
+  if (beepArmCopied) {
+    nextBeep.add(newId);
+  }
+  const originalHasOverride = Object.prototype.hasOwnProperty.call(
+    overrides,
+    originalId
+  );
+  const overrideCopied =
+    originalHasOverride && !Object.prototype.hasOwnProperty.call(overrides, newId);
+  const nextOverrides: Record<string, string | null> = overrideCopied
+    ? { ...overrides }
+    : overrides;
+  if (overrideCopied) {
+    nextOverrides[newId] = overrides[originalId] ?? null;
+  }
+  return {
+    beepedIds: Array.from(nextBeep),
+    overrides: nextOverrides,
+    beepArmCopied,
+    overrideCopied,
+  };
+}
+
+/**
  * Lists the subtitle lines that still speak PII aloud: every segment carrying a
  * Spoken PII label (machine detected or manually flagged) whose audio redaction
  * is not armed yet, in transcript order. Detection surfaces sensitive lines long
