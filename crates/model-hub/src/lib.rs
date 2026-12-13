@@ -111,6 +111,84 @@ pub const STALE_PART_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 /// so a quiet file is never someone else's in-flight download.
 const ADOPTABLE_PART_QUIET: Duration = Duration::from_secs(30);
 
+/// Extra free space a download must find beyond the catalogued file size before it starts:
+/// covers the `.part` + final-file overlap window, temp scratch, and keeps the filesystem
+/// from filling to the last block mid-download (which fails writes opaquely).
+const DISK_SPACE_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Widens a `statvfs` counter to `u64`; field widths differ per platform (`f_bavail` is
+/// `u32` on macOS, `u64` on Linux), so the conversion stays generic instead of casting.
+fn widen_statvfs<T: Into<u64>>(value: T) -> u64 {
+    value.into()
+}
+
+/// Bytes of free space available to the current user on the volume holding `path`, or `None`
+/// when the platform or filesystem cannot answer (the download pre-flight treats that as
+/// "unknown" and lets the download itself decide).
+#[must_use]
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) };
+        if rc != 0 {
+            return None;
+        }
+        // `f_frsize` is the fundamental block size; `f_bavail` counts blocks available
+        // to unprivileged users, which is what the download can actually use.
+        let block = widen_statvfs(stats.f_frsize.max(stats.f_bsize));
+        Some(block.saturating_mul(widen_statvfs(stats.f_bavail)))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free_bytes_available = 0u64;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_mut_ptr(),
+                &mut free_bytes_available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free_bytes_available)
+    }
+}
+
+/// Free space a catalogued download must have before it starts: the file size plus
+/// [`DISK_SPACE_HEADROOM_BYTES`]. A spec with an unknown size (`0`) requires only the headroom.
+#[must_use]
+pub fn required_download_bytes(size_bytes: u64) -> u64 {
+    size_bytes.saturating_add(DISK_SPACE_HEADROOM_BYTES)
+}
+
+/// Renders a byte count for user-facing messages (`512.0 MB`, `3.2 GB`); keeps disk-space
+/// errors actionable without printing raw 10-digit numbers.
+fn format_bytes_human(bytes: u64) -> String {
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    let n = bytes as f64;
+    if n >= GB {
+        format!("{:.1} GB", n / GB)
+    } else if n >= MB {
+        format!("{:.1} MB", n / MB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Why a single download attempt failed.
 enum DownloadFailure {
     /// Transport error, an over-capacity answer (HTTP 429/5xx), or a body cut mid-stream:
@@ -784,6 +862,25 @@ impl ModelManager {
                     self.models_dir.display()
                 ))
             })?;
+
+        // Refuse up front when the models volume cannot hold the download: a 4K-class
+        // weight file started onto a nearly full disk dies mid-stream as an opaque write
+        // error (or fills the volume for everything else). The check is best-effort —
+        // an unreadable volume just lets the download itself decide.
+        if let (Some(available), size_bytes) =
+            (available_disk_bytes(&self.models_dir), spec.size_bytes)
+            && available < required_download_bytes(size_bytes)
+        {
+            return Err(DomainError::Storage(format!(
+                "not enough disk space to download model {}: needs about {} ({} file + {} headroom) but only {} is free in {}; free up space or point TINYCUT_MODELS_DIR at a roomier volume",
+                spec.id,
+                format_bytes_human(required_download_bytes(size_bytes)),
+                format_bytes_human(size_bytes),
+                format_bytes_human(DISK_SPACE_HEADROOM_BYTES),
+                format_bytes_human(available),
+                self.models_dir.display()
+            )));
+        }
 
         // Reclaim partial files orphaned by a crashed or killed run before allocating a
         // fresh one; best-effort, and never blocks the download on housekeeping.
@@ -2065,6 +2162,111 @@ mod tests {
             .unwrap();
         assert_eq!(sweep_missing, PartialDownloadSweep::default());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn available_disk_bytes_reports_the_models_volume() {
+        let dir = temp_dir("disk_space");
+        let available = available_disk_bytes(&dir);
+        if cfg!(unix) {
+            // A temp dir on a mounted volume always answers; anything else is a bug.
+            let available = available.expect("statvfs should answer for an existing dir");
+            assert!(available > 0);
+        }
+        // An unreadable path answers `None` (best-effort skip), never an error or 0.
+        assert_eq!(
+            available_disk_bytes(Path::new("/definitely/not/a/real/tinycut/path")),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn required_download_bytes_adds_headroom_and_saturates() {
+        assert_eq!(required_download_bytes(0), DISK_SPACE_HEADROOM_BYTES);
+        assert_eq!(
+            required_download_bytes(1_000_000),
+            1_000_000 + DISK_SPACE_HEADROOM_BYTES
+        );
+        // A catalogued size near u64::MAX must not wrap into a tiny requirement.
+        assert_eq!(required_download_bytes(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn format_bytes_human_reads_like_an_error_message_should() {
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(1_500_000), "1.5 MB");
+        assert_eq!(format_bytes_human(3_200_000_000), "3.2 GB");
+    }
+
+    /// A manifest pinning one loopback artifact with the given catalogued size, so the
+    /// download pre-flight sees a controlled `size_bytes` without touching the real catalog.
+    fn sized_manifest(size_bytes: u64) -> tinycut_core_domain::ModelManifest {
+        use tinycut_core_domain::{DeviceTier, ModelArtifact};
+        tinycut_core_domain::ModelManifest {
+            generated_at_unix: 1_700_000_000,
+            models: vec![ModelArtifact {
+                model_type: ModelType::FaceDetector,
+                tier: DeviceTier::Mobile,
+                version: "yunet-test".into(),
+                download_url: "http://127.0.0.1:9/never-reached.onnx".into(),
+                sha256: String::new(),
+                size_bytes,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn download_refuses_up_front_when_the_volume_cannot_hold_the_file() {
+        let dir = temp_dir("disk_space_refuse");
+        let mgr = ModelManager::with_dir(&dir);
+        // A size no real volume can hold; the refusal must happen before any request.
+        let manifest = sized_manifest(u64::MAX / 2);
+
+        let err = mgr
+            .ensure_model_from_manifest_with_progress(ModelType::FaceDetector, &manifest, |_, _| {})
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("not enough disk space"),
+            "expected an actionable disk-space refusal, got: {message}"
+        );
+        assert!(
+            message.contains("TINYCUT_MODELS_DIR"),
+            "the refusal must name the override env var: {message}"
+        );
+        // Nothing was written: no .part file, no final file.
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "a refused download must not leave files behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_precheck_passes_when_the_volume_has_room() {
+        let dir = temp_dir("disk_space_room");
+        let mgr = ModelManager::with_dir(&dir);
+        // A catalogued size any real workspace volume clears; the download then fails on
+        // the unreachable loopback port, which proves the pre-flight let it through.
+        let manifest = sized_manifest(4096);
+
+        if available_disk_bytes(&dir).is_none() {
+            // Platform cannot answer; the check is a no-op and there is nothing to assert.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = mgr
+            .ensure_model_from_manifest_with_progress(ModelType::FaceDetector, &manifest, |_, _| {})
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            !message.contains("not enough disk space"),
+            "a roomy volume must never trip the pre-flight: {message}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
