@@ -3,8 +3,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    EditDiff, LabelCorrectionFeedback, ModelArtifact, ModelManifest, ModelType, RedactionTrack,
-    ShieldConfig, Transcript,
+    DomainResult, EditDiff, LabelCorrectionFeedback, ModelArtifact, ModelManifest, ModelType,
+    RedactionTrack, ShieldConfig, Transcript,
 };
 
 /// Version tag for TinyCut's open client-server HTTP/JSON wire contract.
@@ -642,6 +642,85 @@ pub fn merge_model_releases(base: &ModelManifest, releases: &[ModelArtifact]) ->
         generated_at_unix: base.generated_at_unix,
         models,
     }
+}
+
+/// The one published safety rule for a model download URL, shared by **every** path that fetches
+/// or applies a model catalog or OTA manifest (`/v1/models/manifest`, the locally cached
+/// `manifest.json`, and the pinned built-in catalog), so no fetch path can be the one that skips
+/// the check.
+///
+/// The rule, stated structurally (no URL-crate dependency, so `tinycut-core-domain` stays
+/// WASM-clean):
+///
+/// - `https://` to any non-empty host is allowed — the CDN and model-host cases.
+/// - `http://` is allowed **only** to a loopback host (`127.0.0.1`, `localhost`, `[::1]`, any
+///   port), for a model server on the developer's own machine.
+/// - Any other scheme (`file:`, `ftp:`, `data:`, …) is refused.
+/// - Userinfo (`user:pass@host`) is refused on **every** scheme: it hides the real host the
+///   weights come from and smuggles credentials into a download URL.
+/// - Whitespace or control characters anywhere in the URL are refused, so a URL can never carry
+///   a smuggled separator or terminal escape into a log or a shell.
+pub fn is_safe_model_download_url(raw: &str) -> bool {
+    let url = raw.trim();
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    // The authority runs to the first path/query/fragment delimiter.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    // Host = the authority minus an optional `:port`; an IPv6 literal keeps its brackets.
+    let host = match authority.find(']') {
+        Some(end) => &authority[..=end],
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _port)| host),
+    };
+    if host.is_empty() {
+        return false;
+    }
+    match scheme.as_str() {
+        "https" => true,
+        "http" => matches!(
+            host.to_ascii_lowercase().as_str(),
+            "127.0.0.1" | "localhost" | "[::1]"
+        ),
+        _ => false,
+    }
+}
+
+/// The one published validation rule for a [`ModelManifest`] — pinned catalog or OTA update —
+/// applied before any of its artifact URLs is fetched or its digests trusted.
+///
+/// Every fetch path (the `/v1/models/manifest` client, the cached `manifest.json`, and the OTA
+/// merge) runs a manifest through this rule, so an artifact can never reach the downloader with
+/// a non-HTTPS/non-loopback URL ([`is_safe_model_download_url`]) or a malformed `sha256` field:
+/// a digest that is neither empty nor exactly 64 ASCII hex characters could never match a real
+/// file, and accepting it would silently switch digest verification off for that model.
+/// An empty `sha256` stays legal — it means "unpinned", reported as such by the integrity
+/// sweep — while every other malformed digest is refused with the whole manifest.
+pub fn validate_model_manifest(manifest: &ModelManifest) -> DomainResult<()> {
+    for artifact in &manifest.models {
+        if !is_safe_model_download_url(&artifact.download_url) {
+            return Err(crate::DomainError::Storage(format!(
+                "manifest artifact {:?} has unsafe download_url: {}",
+                artifact.model_type, artifact.download_url
+            )));
+        }
+        let sha = artifact.sha256.trim();
+        if !sha.is_empty() && (sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit())) {
+            return Err(crate::DomainError::Storage(format!(
+                "manifest artifact {:?} has invalid sha256 digest length/format",
+                artifact.model_type
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Header naming the caller's locally-persisted anonymous client id on requests that carry no
@@ -1678,6 +1757,74 @@ mod tests {
 
     fn golden_release() -> ModelArtifact {
         serde_json::from_str(GOLDEN_PROMOTED_RELEASE).expect("golden release must decode")
+    }
+
+    #[test]
+    fn manifest_download_urls_allow_https_and_loopback_http_only() {
+        // HTTPS to any host: the CDN and model-host cases.
+        assert!(is_safe_model_download_url("https://cdn.tinycut.test/asr/model.bin"));
+        assert!(is_safe_model_download_url(
+            "https://huggingface.co/org/repo/resolve/abc/weights.gguf?download=1"
+        ));
+        assert!(is_safe_model_download_url("HTTPS://Example.COM/model.bin"));
+        // HTTP only to a loopback host, any port — the local dev model server.
+        assert!(is_safe_model_download_url("http://127.0.0.1:8080/model.bin"));
+        assert!(is_safe_model_download_url("http://localhost/model.bin"));
+        assert!(is_safe_model_download_url("http://[::1]:9000/model.bin"));
+        assert!(is_safe_model_download_url("  http://LOCALHOST/model.bin  "));
+
+        // HTTP to anything else is refused, including look-alike hosts.
+        assert!(!is_safe_model_download_url("http://127.0.0.1.evil.test/model.bin"));
+        assert!(!is_safe_model_download_url("http://evil.test/model.bin"));
+        // Any other scheme is refused.
+        assert!(!is_safe_model_download_url("file:///etc/passwd"));
+        assert!(!is_safe_model_download_url("ftp://cdn.tinycut.test/model.bin"));
+        assert!(!is_safe_model_download_url("data:application/octet-stream,xx"));
+        assert!(!is_safe_model_download_url("cdn.tinycut.test/model.bin"));
+        assert!(!is_safe_model_download_url(""));
+        // Userinfo hides the real host and smuggles credentials: refused on every scheme.
+        assert!(!is_safe_model_download_url("http://user:pass@localhost/model.bin"));
+        assert!(!is_safe_model_download_url("https://user@cdn.tinycut.test/model.bin"));
+        // Whitespace or control characters anywhere are refused.
+        assert!(!is_safe_model_download_url("https://cdn.tinycut.test/mod el.bin"));
+        assert!(!is_safe_model_download_url("https://cdn.tinycut.test/mod\u{7}el.bin"));
+    }
+
+    #[test]
+    fn manifest_validation_refuses_unsafe_urls_and_malformed_digests() {
+        // The golden catalog validates as served.
+        validate_model_manifest(&golden_catalog()).expect("golden catalog must validate");
+
+        let with_url = |url: &str| ModelManifest {
+            generated_at_unix: 1_765_411_200,
+            models: vec![ModelArtifact {
+                model_type: ModelType::Asr,
+                tier: DeviceTier::Mobile,
+                version: "1.0.0".into(),
+                download_url: url.into(),
+                sha256: "a".repeat(64),
+                size_bytes: 1,
+            }],
+        };
+        assert!(validate_model_manifest(&with_url("http://evil.test/m.bin")).is_err());
+        assert!(validate_model_manifest(&with_url("file:///m.bin")).is_err());
+        assert!(
+            validate_model_manifest(&with_url("http://127.0.0.1:8080/m.bin")).is_ok(),
+            "loopback HTTP stays legal for local dev"
+        );
+
+        // A malformed digest can never match a real file; refusing the whole manifest is the
+        // only way digest verification cannot be silently switched off for one model.
+        let mut bad_sha = with_url("https://cdn.tinycut.test/m.bin");
+        bad_sha.models[0].sha256 = "DEADBEEF".into(); // not 64 chars
+        assert!(validate_model_manifest(&bad_sha).is_err());
+        let mut bad_sha = with_url("https://cdn.tinycut.test/m.bin");
+        bad_sha.models[0].sha256 = "z".repeat(64); // 64 chars, not hex
+        assert!(validate_model_manifest(&bad_sha).is_err());
+        // An empty digest means "unpinned" and stays legal.
+        let mut unpinned = with_url("https://cdn.tinycut.test/m.bin");
+        unpinned.models[0].sha256 = String::new();
+        assert!(validate_model_manifest(&unpinned).is_ok());
     }
 
     #[test]

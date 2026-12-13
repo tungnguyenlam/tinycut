@@ -7,7 +7,8 @@ use std::time::Duration;
 use tinycut_core_domain::{
     DefaultModelSpec, DomainError, DomainResult, ModelInstallStatus, ModelIntegrityReport,
     ModelIntegrityState, ModelManifest, ModelType, default_lightweight_models,
-    default_model_manifest, default_model_spec,
+    default_model_manifest, default_model_spec, is_safe_model_download_url,
+    validate_model_manifest,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -27,22 +28,11 @@ fn content_range_start(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     start.parse().ok()
 }
 
-fn is_safe_parsed_url(url: &reqwest::Url) -> bool {
-    match url.scheme() {
-        "https" => url.host_str().is_some(),
-        "http" => {
-            url.username().is_empty()
-                && url.password().is_none()
-                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        }
-        _ => false,
-    }
-}
-
 fn is_safe_download_url(raw: &str) -> bool {
-    reqwest::Url::parse(raw.trim())
-        .map(|u| is_safe_parsed_url(&u))
-        .unwrap_or(false)
+    // The single published rule lives in `tinycut-core-domain` so every fetch path — this
+    // downloader, the OTA manifest client, and the redirect policy below — enforces the same
+    // safety boundary instead of one deployment's private opinion of it.
+    is_safe_model_download_url(raw)
 }
 
 /// Reads a manifest response body, capped at [`MAX_MANIFEST_BYTES`]: a `Content-Length` over the
@@ -320,7 +310,7 @@ impl ModelManager {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
             }
-            if !is_safe_parsed_url(attempt.url()) {
+            if !is_safe_download_url(attempt.url().as_str()) {
                 return attempt.error("unsafe redirect target (non-HTTPS/non-loopback)");
             }
             attempt.follow()
@@ -499,23 +489,12 @@ impl ModelManager {
     /// Validates an OTA manifest's artifact URLs and SHA-256 digests before applying it.
     /// Allows `https://` URLs and loopback `http://127.0.0.1` / `http://localhost` / `http://[::1]`
     /// (with no embedded userinfo) for local dev.
+    ///
+    /// Delegates to the published [`tinycut_core_domain::validate_model_manifest`] rule — the
+    /// same one the `/v1/models/manifest` client enforces — so a manifest can never pass one
+    /// fetch path's validation and fail (or, worse, pass both by drifting apart) the other.
     pub fn validate_manifest(manifest: &ModelManifest) -> DomainResult<()> {
-        for artifact in &manifest.models {
-            if !is_safe_download_url(&artifact.download_url) {
-                return Err(DomainError::Storage(format!(
-                    "manifest artifact {:?} has unsafe download_url: {}",
-                    artifact.model_type, artifact.download_url
-                )));
-            }
-            let sha = artifact.sha256.trim();
-            if !sha.is_empty() && (sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit())) {
-                return Err(DomainError::Storage(format!(
-                    "manifest artifact {:?} has invalid sha256 digest length/format",
-                    artifact.model_type
-                )));
-            }
-        }
-        Ok(())
+        validate_model_manifest(manifest)
     }
 
     /// Polls a remote `/v1/models/manifest` endpoint, validates it, and persists a local cache copy.

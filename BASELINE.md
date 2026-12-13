@@ -244,6 +244,14 @@ bare status. These details are worth pinning because they surprise:
   value it replaces (a blank `sha256` must not switch digest verification off, and a `size_bytes` of `0`
   means "unknown", not "empty"), the device tier always comes from the catalog, and `cloud`-tier
   releases are never served to a client at all.
+- **Every manifest door runs the one published artifact-safety rule.** `validate_model_manifest`
+  (`tinycut-core-domain`) refuses a catalog or OTA manifest carrying an artifact whose
+  `download_url` is not `https://` or loopback-only `http://` (`is_safe_model_download_url` — no
+  userinfo, no smuggled whitespace), or whose `sha256` is neither empty ("unpinned") nor exactly
+  64 hex characters. The rule is applied by **every** fetch path — the model-hub downloader (its
+  redirect policy included), the locally cached `manifest.json` merge, and `CloudBoostBackend`'s
+  `GET /v1/models/manifest` — so no path can be the one that lets a manifest through the others
+  would have refused.
 - **The protocol version is negotiable, not assumed.** `GET /v1/version` answers a
   `ServerVersionInfo` — `{ "protocol_version": "v1" }` — and the same value rides in the
   `x-tinycut-protocol-version` response header (`PROTOCOL_VERSION_HEADER`). A client that has never

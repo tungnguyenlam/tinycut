@@ -20,7 +20,7 @@ use tinycut_core_domain::{
 use tinycut_core_domain::{
     EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, TelemetryErasureResponse,
     TelemetryIngestReceipt, TextDiffTelemetryBatch, VisionHardNegativeRequest,
-    VisionHardNegativeUploadResponse,
+    VisionHardNegativeUploadResponse, validate_model_manifest,
 };
 use tinycut_core_domain::{LabelCorrectionFeedback, Project};
 #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
@@ -1530,8 +1530,15 @@ impl CloudBoostBackend {
             return Err(rejection_error("manifest endpoint", &url, resp).await);
         }
         let bytes = read_json_body_capped(resp, MAX_MANIFEST_BYTES, "manifest").await?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| DomainError::Inference(format!("invalid model manifest JSON: {e}")))
+        let manifest: ModelManifestResponse = serde_json::from_slice(&bytes)
+            .map_err(|e| DomainError::Inference(format!("invalid model manifest JSON: {e}")))?;
+        // The published artifact-safety rule (HTTPS or loopback HTTP, well-formed digests) runs
+        // here too, not only in the model-hub fetch path, so no manifest a backend serves can
+        // hand a downloader a URL this client would otherwise refuse — the two paths enforce
+        // one rule, from one source of truth.
+        validate_model_manifest(&manifest)
+            .map_err(|e| DomainError::Inference(format!("model manifest rejected: {e}")))?;
+        Ok(manifest)
     }
 
     /// Fetches the point-in-time status of a Cloud Boost job via `GET /v1/jobs/{job_id}`.
@@ -2794,6 +2801,73 @@ mod tests {
             "expected an over-cap manifest refusal, got: {err}"
         );
         manifest_server.await.unwrap();
+    }
+
+    /// The OTA manifest fetch enforces the same artifact-safety rule as the model-hub
+    /// downloader — one published rule from `tinycut-core-domain`, applied at every door — so a
+    /// backend (or a spoofed proxy) cannot hand this client a manifest pointing at a
+    /// non-HTTPS/non-loopback URL, or carrying a malformed digest, and have any of it reach the
+    /// downloader.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn fetch_model_manifest_refuses_unsafe_artifacts_the_downloader_would_reject() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        // Serves one canned manifest body once, returning the backend that reads it and the
+        // server task to await.
+        let serve_manifest = |body: String| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut sock).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+            (CloudBoostBackend::new(format!("http://{addr}"), None), server)
+        };
+
+        // 1. A non-loopback HTTP download URL is refused at the door, quoting the rule.
+        let (backend, server) = serve_manifest(
+            r#"{"generated_at_unix":1,"models":[{"model_type":"asr","tier":"mobile","version":"1.0.0","download_url":"http://evil.test/m.bin","sha256":"","size_bytes":1}]}"#
+                .to_string(),
+        )
+        .await;
+        let err = backend.fetch_model_manifest().await.unwrap_err();
+        assert!(
+            err.to_string().contains("unsafe download_url"),
+            "expected the artifact-safety refusal, got: {err}"
+        );
+        server.await.unwrap();
+
+        // 2. A malformed digest is refused just as loudly: it could never match a real file,
+        //    and accepting it would silently switch digest verification off for that model.
+        let (backend, server) = serve_manifest(
+            r#"{"generated_at_unix":1,"models":[{"model_type":"asr","tier":"mobile","version":"1.0.0","download_url":"https://cdn.tinycut.test/m.bin","sha256":"DEADBEEF","size_bytes":1}]}"#
+                .to_string(),
+        )
+        .await;
+        let err = backend.fetch_model_manifest().await.unwrap_err();
+        assert!(
+            err.to_string().contains("invalid sha256"),
+            "expected the digest-format refusal, got: {err}"
+        );
+        server.await.unwrap();
+
+        // 3. A well-formed manifest — HTTPS artifact, 64-hex digest — still passes, so the new
+        //    gate refuses only what the downloader itself would have refused.
+        let (backend, server) = serve_manifest(
+            r#"{"generated_at_unix":1,"models":[{"model_type":"asr","tier":"mobile","version":"1.0.0","download_url":"https://cdn.tinycut.test/m.bin","sha256":"ab71830b10d8c793e21e716ff2e1dcd0fb47af0f7b16305b3b17197fe15e55bc","size_bytes":1}]}"#
+                .to_string(),
+        )
+        .await;
+        let manifest = backend.fetch_model_manifest().await.unwrap();
+        assert_eq!(manifest.models.len(), 1);
+        server.await.unwrap();
     }
 
     /// Serves one canned HTTP response for `GET /v1/jobs/{job_id}/result`, substituting every

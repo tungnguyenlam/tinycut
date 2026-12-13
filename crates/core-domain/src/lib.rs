@@ -21,7 +21,8 @@ pub use protocol::{
     ModelReleaseTask, ModelReleaseTier, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
     ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse,
     TelemetryIngestReceipt, TextDiffTelemetryBatch, VisionHardNegativeRequest,
-    VisionHardNegativeUploadResponse, cloud_boost_result_path, merge_model_releases,
+    VisionHardNegativeUploadResponse, cloud_boost_result_path, is_safe_model_download_url,
+    merge_model_releases, validate_model_manifest,
 };
 
 #[derive(Debug, Error)]
