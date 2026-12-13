@@ -149,7 +149,8 @@ export const ExportDrawer: Component = () => {
       previewTranscript(),
       state.project().media,
       state.exportFormat(),
-      subtitleStyleDto()
+      subtitleStyleDto(),
+      state.exportMaxChars()
     )
   );
 

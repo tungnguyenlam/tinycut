@@ -408,6 +408,258 @@ fn ordered_frame_cues(transcript: &Transcript, fps: f32) -> Vec<(u64, u64, Strin
     cues
 }
 
+/// Recommended maximum length of one subtitle line, in characters, for the
+/// readability pass every caption-format export runs (SRT, WebVTT, ASS).
+/// 42 characters is the long-standing broadcast caption convention: it keeps a
+/// line readable at any reasonable zoom level and inside legacy caption rails.
+pub const RECOMMENDED_MAX_CUE_LINE_CHARS: usize = 42;
+
+/// Recommended maximum number of physical lines per subtitle cue for the
+/// readability pass. A cue taller than this is split into consecutive cues at
+/// word boundaries instead of towering over the picture.
+pub const RECOMMENDED_MAX_CUE_LINES: usize = 2;
+
+/// One caption cue as emitted by the readability pass: `lines.len()` is always
+/// within the per-cue line cap once the source cue needed splitting, and
+/// `source_idx` is the index of the transcript segment the cue was cut from.
+struct ReadableCue {
+    start_ms: u64,
+    end_ms: u64,
+    lines: Vec<String>,
+    source_idx: usize,
+}
+
+/// Normalizes a segment's caption text into its non-empty trimmed physical
+/// lines (CRLF/CR folded to LF first) — the same shape [`export_srt`] prints.
+fn normalized_cue_lines(text: &str) -> Vec<String> {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// One wrapped line plus the half-open token range `[token_start, token_end)`
+/// of the source words it was packed from.
+type WrappedLine = (String, usize, usize);
+
+/// Greedily word-wraps `tokens` into lines of at most `max_chars` characters
+/// (counted in Unicode scalar values, like every other length check here). A
+/// single word longer than the cap keeps its own line — captions never split
+/// mid-word. Returns each line with its token index range for timing lookup.
+fn greedy_wrap_lines(tokens: &[&str], max_chars: usize) -> Vec<WrappedLine> {
+    let mut lines: Vec<WrappedLine> = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+    let mut current_start = 0usize;
+    for (idx, token) in tokens.iter().enumerate() {
+        let tlen = token.chars().count();
+        if current.is_empty() {
+            current.push_str(token);
+            current_len = tlen;
+            current_start = idx;
+        } else if current_len + 1 + tlen <= max_chars {
+            current.push(' ');
+            current.push_str(token);
+            current_len += 1 + tlen;
+        } else {
+            lines.push((std::mem::take(&mut current), current_start, idx));
+            current.push_str(token);
+            current_len = tlen;
+            current_start = idx;
+        }
+    }
+    if !current.is_empty() {
+        let n = tokens.len();
+        lines.push((current, current_start, n));
+    }
+    lines
+}
+
+/// The per-part token ranges of a wrap: the first token of a part's first
+/// line through the last token of its last line.
+fn part_token_ranges(lines: &[WrappedLine], parts: &[Vec<usize>]) -> Vec<(usize, usize)> {
+    parts
+        .iter()
+        .map(|group| {
+            let first = lines[group[0]].1;
+            let last = group
+                .iter()
+                .map(|&i| lines[i].2)
+                .max()
+                .unwrap_or(first);
+            (first, last)
+        })
+        .collect()
+}
+
+/// Maps each part's token range onto ASR word timings, or `None` when the
+/// timings cannot be trusted to line up one-to-one with the cue's words (an
+/// LLM-rewritten line, a missing word list, or a single mismatched token).
+/// Each part's span is clamped inside the source cue and held strictly past
+/// its start, and spans never run backwards.
+fn part_spans_from_words(
+    words: &[WordTiming],
+    tokens: &[&str],
+    ranges: &[(usize, usize)],
+    seg_start: u64,
+    seg_end: u64,
+) -> Option<Vec<(u64, u64)>> {
+    if words.len() != tokens.len() {
+        return None;
+    }
+    let mut spans = Vec::with_capacity(ranges.len());
+    let mut prev_end = seg_start;
+    for &(a, b) in ranges {
+        if b <= a || b > tokens.len() {
+            return None;
+        }
+        for i in a..b {
+            if words[i].word.trim() != tokens[i] {
+                return None;
+            }
+        }
+        let start = words[a].start_ms.clamp(seg_start, seg_end).max(prev_end);
+        let end = words[b - 1]
+            .end_ms
+            .clamp(seg_start, seg_end)
+            .max(start + 1);
+        spans.push((start, end));
+        prev_end = end;
+    }
+    Some(spans)
+}
+
+/// Splits a cue's character weight proportionally across `n` parts: strictly
+/// increasing millisecond boundaries from 0 to `duration` (the caller adds the
+/// cue start). Callers must guarantee `duration >= n` so every part can hold
+/// at least 1 ms without overlapping its neighbour.
+fn proportional_boundaries(parts: &[Vec<String>], duration_ms: u64) -> Vec<u64> {
+    let weight = |p: &Vec<String>| -> u128 {
+        p.iter().map(|l| l.chars().count() as u128).sum()
+    };
+    let total: u128 = parts.iter().map(weight).sum();
+    let duration = duration_ms as u128;
+    let n = parts.len();
+    let mut bounds = vec![0u128; n + 1];
+    let mut cum: u128 = 0;
+    for (i, part) in parts.iter().enumerate() {
+        cum += weight(part);
+        bounds[i + 1] = cum.saturating_mul(duration) / total.max(1);
+    }
+    bounds[n] = duration;
+    for i in 1..=n {
+        bounds[i] = bounds[i].max(bounds[i - 1] + 1);
+    }
+    for i in (0..n).rev() {
+        bounds[i] = bounds[i].min(bounds[i + 1] - 1);
+    }
+    bounds
+        .into_iter()
+        .map(|b| b as u64)
+        .collect()
+}
+
+/// The readability pass behind every caption-format export: cues that already
+/// fit (`<= max_lines_per_cue` non-empty lines) pass through **byte-for-byte
+/// unchanged** — manual line breaks are never reflowed — while a taller cue is
+/// re-wrapped at word boundaries and split into consecutive cues of at most
+/// `max_lines_per_cue` lines.
+///
+/// Split parts get honest timings: when the segment's ASR word timings map
+/// one-to-one onto its words, each part spans exactly the words it prints;
+/// otherwise the cue's duration is divided proportionally to each part's
+/// character weight. A cue too short to give every part at least 1 ms is left
+/// whole rather than fabricating overlapping captions.
+fn split_cues_for_readability(
+    transcript: &Transcript,
+    max_chars_per_line: usize,
+    max_lines_per_cue: usize,
+) -> Vec<ReadableCue> {
+    let max_chars = max_chars_per_line.max(1);
+    let max_lines = max_lines_per_cue.max(1);
+    let mut cues: Vec<ReadableCue> = Vec::new();
+    for (seg_idx, seg) in transcript.segments.iter().enumerate() {
+        let lines = normalized_cue_lines(&seg.text);
+        if lines.is_empty() {
+            continue;
+        }
+        let duration = seg.end_ms.saturating_sub(seg.start_ms);
+        let joined = lines.join(" ");
+        let tokens: Vec<&str> = joined.split_whitespace().collect();
+        if tokens.is_empty() {
+            cues.push(ReadableCue {
+                start_ms: seg.start_ms,
+                end_ms: seg.end_ms,
+                lines,
+                source_idx: seg_idx,
+            });
+            continue;
+        }
+        let wrapped = greedy_wrap_lines(&tokens, max_chars);
+        if wrapped.len() <= max_lines {
+            // The cue fits the readability cap as it stands (its own line
+            // breaks and manual wraps included): emit it byte-for-byte
+            // unchanged so hand-broken captions are never reflowed.
+            cues.push(ReadableCue {
+                start_ms: seg.start_ms,
+                end_ms: seg.end_ms,
+                lines,
+                source_idx: seg_idx,
+            });
+            continue;
+        }
+        // Pack the wrapped lines into chunks of at most `max_lines` lines.
+        let mut part_line_indices: Vec<Vec<usize>> = Vec::new();
+        for (line_idx, _line) in wrapped.iter().enumerate() {
+            match part_line_indices.last_mut() {
+                Some(group) if group.len() < max_lines => group.push(line_idx),
+                _ => part_line_indices.push(vec![line_idx]),
+            }
+        }
+        if part_line_indices.len() < 2 || duration < part_line_indices.len() as u64 {
+            // Cannot split into >= 2 parts, or the cue is too short to hand
+            // every part at least 1 ms — keep the whole cue untouched.
+            cues.push(ReadableCue {
+                start_ms: seg.start_ms,
+                end_ms: seg.end_ms,
+                lines,
+                source_idx: seg_idx,
+            });
+            continue;
+        }
+        let part_lines: Vec<Vec<String>> = part_line_indices
+            .iter()
+            .map(|group| group.iter().map(|&i| wrapped[i].0.clone()).collect())
+            .collect();
+        let spans = part_spans_from_words(
+            &seg.words,
+            &tokens,
+            &part_token_ranges(&wrapped, &part_line_indices),
+            seg.start_ms,
+            seg.end_ms,
+        )
+        .unwrap_or_else(|| {
+            let bounds = proportional_boundaries(&part_lines, duration);
+            bounds
+                .windows(2)
+                .map(|w| (seg.start_ms + w[0], seg.start_ms + w[1]))
+                .collect()
+        });
+        cues.extend(part_lines.into_iter().zip(spans).map(|(ls, (s, e))| ReadableCue {
+            start_ms: s,
+            end_ms: e,
+            lines: ls,
+            source_idx: seg_idx,
+        }));
+    }
+    // `sort_by_key` is stable, so equal start times keep their original order.
+    cues.sort_by_key(|c| (c.start_ms, c.end_ms));
+    cues
+}
+
 fn escape_xml(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -419,38 +671,31 @@ fn escape_xml(input: &str) -> String {
 
 /// Exports a `Transcript` to standard SubRip (`.srt`) format.
 ///
-/// Cues are emitted in chronological order (stable by start time) and are
-/// renumbered sequentially, since SRT consumers expect ascending, gap-free
-/// numbering. Cues whose end does not pass their start get their end bumped
-/// by 1 ms, avoiding the degenerate zero-length cues that many players and
-/// validators (VLC, ffmpeg, YouTube) silently drop or reject.
+/// Cues go through the readability pass ([`split_cues_for_readability`]): a cue
+/// taller than [`RECOMMENDED_MAX_CUE_LINES`] lines is split into consecutive
+/// word-boundary cues timed by the segment's ASR word timings when they map
+/// one-to-one, and proportionally otherwise. Cues are then emitted in
+/// chronological order (stable by start time) and are renumbered sequentially,
+/// since SRT consumers expect ascending, gap-free numbering. Cues whose end
+/// does not pass their start get their end bumped by 1 ms, avoiding the
+/// degenerate zero-length cues that many players and validators (VLC, ffmpeg,
+/// YouTube) silently drop or reject.
 pub fn export_srt(transcript: &Transcript) -> String {
-    let mut cues: Vec<(u64, u64, Vec<String>)> = Vec::new();
-    for seg in &transcript.segments {
-        let normalized = seg.text.replace("\r\n", "\n").replace('\r', "\n");
-        let lines: Vec<String> = normalized
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
-        if lines.is_empty() {
-            continue;
-        }
-        cues.push((seg.start_ms, seg.end_ms, lines));
-    }
-    // `sort_by_key` is stable, so equal start times keep their original order.
-    cues.sort_by_key(|(start, end, _)| (*start, *end));
+    let cues = split_cues_for_readability(
+        transcript,
+        RECOMMENDED_MAX_CUE_LINE_CHARS,
+        RECOMMENDED_MAX_CUE_LINES,
+    );
 
     let mut out = String::new();
-    for (cue_idx, (start_ms, end_ms, lines)) in cues.iter().enumerate() {
-        let end_ms = (*end_ms).max(start_ms.saturating_add(1));
+    for (cue_idx, cue) in cues.iter().enumerate() {
+        let end_ms = cue.end_ms.max(cue.start_ms.saturating_add(1));
         out.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
             cue_idx + 1,
-            format_srt_timestamp(*start_ms),
+            format_srt_timestamp(cue.start_ms),
             format_srt_timestamp(end_ms),
-            lines.join("\n")
+            cue.lines.join("\n")
         ));
     }
     out
@@ -508,44 +753,38 @@ fn safe_vtt_voice(speaker: Option<&str>) -> Option<String> {
 /// track. A cue whose segment carries a [`safe_vtt_voice`]-clean `speaker`
 /// gets a `<v Name>` voice span prepended to its first line, so HTML5 players
 /// and caption tools can attribute the line to a speaker; unsafe speaker
-/// strings are dropped rather than embedded.
+/// strings are dropped rather than embedded. Cues first go through the
+/// readability pass ([`split_cues_for_readability`]), so a split long utterance
+/// becomes consecutive captions — each carrying the speaker span — instead of
+/// one tower of lines.
 pub fn export_webvtt(transcript: &Transcript) -> String {
-    let mut cues: Vec<(u64, u64, Vec<String>, Option<String>)> = Vec::new();
-    for seg in &transcript.segments {
-        let normalized = seg.text.replace("\r\n", "\n").replace('\r', "\n");
-        let lines: Vec<String> = normalized
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
-        if lines.is_empty() {
-            continue;
-        }
-        cues.push((
-            seg.start_ms,
-            seg.end_ms,
-            lines,
-            safe_vtt_voice(seg.speaker.as_deref()),
-        ));
-    }
-    // `sort_by_key` is stable, so equal start times keep their original order.
-    cues.sort_by_key(|(start, end, _, _)| (*start, *end));
+    let cues = split_cues_for_readability(
+        transcript,
+        RECOMMENDED_MAX_CUE_LINE_CHARS,
+        RECOMMENDED_MAX_CUE_LINES,
+    );
+    let voices: Vec<Option<String>> = transcript
+        .segments
+        .iter()
+        .map(|seg| safe_vtt_voice(seg.speaker.as_deref()))
+        .collect();
 
     let mut out = if is_safe_vtt_language(&transcript.locale) {
         format!("WEBVTT\nlanguage:{}\n\n", transcript.locale)
     } else {
         String::from("WEBVTT\n\n")
     };
-    for (start_ms, end_ms, lines, voice) in cues.iter() {
-        let end_ms = (*end_ms).max(start_ms.saturating_add(1));
-        let mut text_lines = lines.clone();
-        if let Some(name) = voice {
+    // Voice spans survive the readability pass through each cue's source
+    // segment index, so every part of a split utterance keeps the speaker.
+    for cue in cues.iter() {
+        let end_ms = cue.end_ms.max(cue.start_ms.saturating_add(1));
+        let mut text_lines = cue.lines.clone();
+        if let Some(name) = &voices[cue.source_idx] {
             text_lines[0] = format!("<v {name}>{}", text_lines[0]);
         }
         out.push_str(&format!(
             "{} --> {}\n{}\n\n",
-            format_vtt_timestamp(*start_ms),
+            format_vtt_timestamp(cue.start_ms),
             format_vtt_timestamp(end_ms),
             text_lines.join("\n")
         ));
@@ -741,9 +980,11 @@ pub fn export_ass(transcript: &Transcript) -> String {
 /// (clamped sizes, fallback colors) instead of failing the export.
 ///
 /// Like [`export_srt`], dialogue events are emitted in chronological order
-/// (stable by start time). ASS timestamps have 1/100-second resolution, so a
-/// cue whose end truncates to (or before) its start centisecond gets its end
-/// bumped by 1 centisecond; players otherwise drop zero-length events.
+/// (stable by start time) after the readability pass
+/// ([`split_cues_for_readability`]) has split oversized cues into consecutive
+/// events. ASS timestamps have 1/100-second resolution, so a cue whose end
+/// truncates to (or before) its start centisecond gets its end bumped by 1
+/// centisecond; players otherwise drop zero-length events.
 pub fn export_ass_with_style(transcript: &Transcript, style: &SubtitleStyle) -> String {
     let style = style.sanitized();
     let primary = hex_color_to_ass(&style.primary_color);
@@ -772,29 +1013,31 @@ pub fn export_ass_with_style(transcript: &Transcript, style: &SubtitleStyle) -> 
         margin_v = style.margin_v,
     ));
 
-    let mut cues: Vec<(u64, u64, String, String)> = Vec::new();
-    for seg in &transcript.segments {
-        let normalized = seg.text.trim().replace("\r\n", "\n").replace('\r', "\n");
-        if normalized.is_empty() {
-            continue;
-        }
+    let cues = split_cues_for_readability(
+        transcript,
+        RECOMMENDED_MAX_CUE_LINE_CHARS,
+        RECOMMENDED_MAX_CUE_LINES,
+    );
+    let mut events: Vec<(u64, u64, String, String)> = Vec::new();
+    for cue in &cues {
         // Escape ASS override braces `{`/`}` so literal braces in tech subtitles are preserved.
-        let text = normalized
+        let text = cue
+            .lines
+            .join("\n")
             .replace('{', "\\{")
             .replace('}', "\\}")
             .replace('\n', "\\N");
-        let speaker: String = seg
+        let speaker: String = transcript.segments[cue.source_idx]
             .speaker
             .as_deref()
             .unwrap_or("")
             .replace([',', '\r', '\n'], " ")
             .trim()
             .to_string();
-        cues.push((seg.start_ms, seg.end_ms, speaker, text));
+        events.push((cue.start_ms, cue.end_ms, speaker, text));
     }
-    // `sort_by_key` is stable, so equal start times keep their original order.
-    cues.sort_by_key(|(start, end, _, _)| (*start, *end));
-    for (start_ms, end_ms, speaker, text) in &cues {
+    // `split_cues_for_readability` already sorts chronologically (stably).
+    for (start_ms, end_ms, speaker, text) in &events {
         let start_cs = start_ms / 10;
         // Keep the end strictly past the start in centisecond resolution.
         let end_cs = (*end_ms / 10).max(start_cs + 1);
@@ -1927,6 +2170,204 @@ mod tests {
         assert!(vtt.contains("00:00:05.000 --> 00:00:05.001\nZero-length cue\n"));
         // Empty cue is skipped entirely.
         assert_eq!(vtt.matches("-->").count(), 3);
+    }
+
+    fn cue_seg(text: &str, start_ms: u64, end_ms: u64, speaker: Option<&str>, words: Vec<WordTiming>) -> TranscriptSegment {
+        TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms,
+            end_ms,
+            raw_asr: String::new(),
+            llm_draft: None,
+            text: text.into(),
+            speaker: speaker.map(str::to_string),
+            words,
+        }
+    }
+
+    #[test]
+    fn readability_pass_leaves_fitting_cues_byte_for_byte_unchanged() {
+        // A hand-broken two-line cue (manual break, one over-long unbreakable
+        // word) passes through untouched: the pass only ever splits taller
+        // cues, it never reflows what already fits.
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "t".into(),
+            llm_model_version: None,
+            segments: vec![
+                cue_seg("First line here\nSecond line", 0, 1_000, None, vec![]),
+                cue_seg("https://example.com/a/very/long/unbroken/url/path/segment", 1_000, 2_000, None, vec![]),
+            ],
+        };
+        let srt = export_srt(&tr);
+        assert!(srt.contains("00:00:00,000 --> 00:00:01,000\nFirst line here\nSecond line\n\n"));
+        assert!(srt.contains(
+            "00:00:01,000 --> 00:00:02,000\nhttps://example.com/a/very/long/unbroken/url/path/segment\n\n"
+        ));
+    }
+
+    #[test]
+    fn long_single_line_cue_splits_into_consecutive_readably_sized_cues() {
+        // One 150-ish character ASR line becomes several cues of at most two
+        // lines of 42 characters, chronological and gap-free.
+        let text = "the quick brown fox jumps over the lazy dog while the creator keeps talking for a very long time indeed";
+        assert!(text.len() > 100);
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "t".into(),
+            llm_model_version: None,
+            segments: vec![cue_seg(text, 1_000, 9_000, None, vec![])],
+        };
+        let srt = export_srt(&tr);
+        let parts: Vec<&str> = srt.split("\n\n").filter(|b| !b.is_empty()).collect();
+        assert!(parts.len() >= 2, "expected the cue to split, got {parts:?}");
+        let mut prev_end_ms: Option<u64> = None;
+        for (i, part) in parts.iter().enumerate() {
+            let mut lines = part.lines();
+            assert_eq!(lines.next().unwrap(), format!("{}", i + 1));
+            let times = lines.next().unwrap();
+            let (start_s, end_s) = times.split_once(" --> ").unwrap();
+            let body: Vec<&str> = lines.collect();
+            assert!(body.len() <= 2, "cue {} has {} lines", i + 1, body.len());
+            for line in &body {
+                assert!(line.chars().count() <= RECOMMENDED_MAX_CUE_LINE_CHARS, "line too long: {line}");
+            }
+            // Contiguous, strictly forward coverage: each part starts where
+            // the previous ended and never runs past the source cue's end.
+            let start_ms = srt_test_ms(start_s);
+            let end_ms = srt_test_ms(end_s);
+            assert!(end_ms > start_ms);
+            if let Some(prev) = prev_end_ms {
+                assert_eq!(start_ms, prev);
+            } else {
+                assert_eq!(start_ms, 1_000);
+            }
+            assert!(end_ms <= 9_000);
+            prev_end_ms = Some(end_ms);
+        }
+        assert_eq!(prev_end_ms, Some(9_000));
+    }
+
+    fn srt_test_ms(tc: &str) -> u64 {
+        // "HH:MM:SS,mmm"
+        let (hms, ms) = tc.split_once(',').unwrap();
+        let mut it = hms.split(':');
+        let h: u64 = it.next().unwrap().parse().unwrap();
+        let m: u64 = it.next().unwrap().parse().unwrap();
+        let s: u64 = it.next().unwrap().parse().unwrap();
+        let milli: u64 = ms.parse().unwrap();
+        h * 3_600_000 + m * 60_000 + s * 1_000 + milli
+    }
+
+    #[test]
+    fn word_timings_give_each_split_part_its_exact_span() {
+        // 12 words, each 400 ms apart: the split parts must span exactly the
+        // words they print, not a proportional guess.
+        let words_text = [
+            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota",
+            "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma",
+        ];
+        let text = words_text.join(" ");
+        let words: Vec<WordTiming> = words_text
+            .iter()
+            .enumerate()
+            .map(|(i, w)| WordTiming {
+                word: (*w).into(),
+                start_ms: 2_000 + (i as u64) * 400,
+                end_ms: 2_000 + (i as u64) * 400 + 350,
+                confidence: 0.9,
+            })
+            .collect();
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "t".into(),
+            llm_model_version: None,
+            segments: vec![cue_seg(&text, 2_000, 9_150, None, words)],
+        };
+        let cues = split_cues_for_readability(&tr, 42, 2);
+        assert!(cues.len() >= 2);
+        // Parts never overlap and always advance: each part starts at (or
+        // after) where the previous word's printed span ended.
+        for w in cues.windows(2) {
+            assert!(w[1].start_ms >= w[0].end_ms);
+            assert!(w[1].start_ms > w[0].start_ms);
+        }
+        assert_eq!(cues.first().unwrap().start_ms, 2_000);
+        assert_eq!(cues.last().unwrap().end_ms, 9_150);
+        // The words of every part print in order with no loss or duplication.
+        let printed: Vec<&str> = cues
+            .iter()
+            .flat_map(|c| c.lines.iter())
+            .flat_map(|l| l.split_whitespace())
+            .collect();
+        assert_eq!(printed, words_text.to_vec());
+    }
+
+    #[test]
+    fn mismatched_word_timings_fall_back_to_proportional_timing() {
+        // An LLM-rewritten line whose words no longer match the ASR timings
+        // splits on proportional character weight instead of wrong spans.
+        let text = "we restructured the whole sentence so nothing matches the original word list at all anymore here";
+        let words: Vec<WordTiming> = ["completely", "different", "words"]
+            .iter()
+            .enumerate()
+            .map(|(i, w)| WordTiming {
+                word: (*w).into(),
+                start_ms: 1_000 + (i as u64) * 100,
+                end_ms: 1_000 + (i as u64) * 100 + 50,
+                confidence: 0.9,
+            })
+            .collect();
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "t".into(),
+            llm_model_version: None,
+            segments: vec![cue_seg(text, 1_000, 11_000, None, words)],
+        };
+        let cues = split_cues_for_readability(&tr, 42, 2);
+        assert!(cues.len() >= 2);
+        assert_eq!(cues.first().unwrap().start_ms, 1_000);
+        assert_eq!(cues.last().unwrap().end_ms, 11_000);
+        for w in cues.windows(2) {
+            assert!(w[1].start_ms > w[0].start_ms, "parts must advance monotonically");
+            assert!(w[1].end_ms > w[1].start_ms);
+        }
+    }
+
+    #[test]
+    fn cue_too_short_to_give_every_part_a_millisecond_stays_whole() {
+        // Four lines packed into a 2 ms cue: splitting would fabricate
+        // overlapping captions, so the cue passes through untouched.
+        let text = "one two three four five six seven eight nine ten eleven twelve thirteen";
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "t".into(),
+            llm_model_version: None,
+            segments: vec![cue_seg(text, 5_000, 5_002, None, vec![])],
+        };
+        let cues = split_cues_for_readability(&tr, 42, 2);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start_ms, 5_000);
+        assert_eq!(cues[0].end_ms, 5_002);
+        assert_eq!(cues[0].lines.join(" "), text);
+    }
+
+    #[test]
+    fn split_parts_keep_speaker_attribution_in_vtt_and_ass() {
+        let text = "this is a long spoken sentence that will definitely need to split into more than two caption lines when exported";
+        let words: Vec<WordTiming> = vec![];
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "t".into(),
+            llm_model_version: None,
+            segments: vec![cue_seg(text, 0, 12_000, Some("Host"), words)],
+        };
+        let vtt = export_webvtt(&tr);
+        let spans = vtt.matches("<v Host>").count();
+        assert!(spans >= 2, "every split part carries the voice span, got {spans}");
+        let ass = export_ass(&tr);
+        let dialogues = ass.matches(",Default,Host,0,0,0,,").count();
+        assert!(dialogues >= 2, "every split part keeps the speaker name, got {dialogues}");
     }
 
     #[test]
@@ -3158,7 +3599,9 @@ mod tests {
         assert!(srt.starts_with("1\n00:00:01,000 --> 00:00:02,500\nline1\nline2 {tag}\n\n"));
 
         let ass = export_ass(&tr);
-        assert!(ass.contains("Default,Host  Co-host X,0,0,0,,line1\\N\\Nline2 \\{tag\\}\n"));
+        // The readability pass drops blank internal lines like the SRT export
+        // does, so the dialogue holds one \N between the two caption lines.
+        assert!(ass.contains("Default,Host  Co-host X,0,0,0,,line1\\Nline2 \\{tag\\}\n"));
 
         let edl = export_edl(&tr, 29.97);
         // A whitespace-collapsed speaker label prefixes the clip name, like

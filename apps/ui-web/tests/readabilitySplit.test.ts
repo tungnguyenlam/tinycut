@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  RECOMMENDED_MAX_CUE_LINES,
+  RECOMMENDED_MAX_LINE_CHARS,
+  renderExportLocal,
+  splitCuesForReadability,
+} from "../src/domainExt.ts";
+import type { MediaRef, Transcript, TranscriptSegment, WordTiming } from "../src/bindings.ts";
+
+function seg(
+  text: string,
+  start_ms: number,
+  end_ms: number,
+  speaker: string | null = null,
+  words: WordTiming[] = []
+): TranscriptSegment {
+  return {
+    id: `seg-${start_ms}-${end_ms}`,
+    start_ms,
+    end_ms,
+    raw_asr: "",
+    llm_draft: null,
+    text,
+    speaker,
+    words,
+  };
+}
+
+function tr(segments: TranscriptSegment[], locale = "en-US"): Transcript {
+  return {
+    locale,
+    asr_model_version: "t",
+    llm_model_version: null,
+    segments,
+  };
+}
+
+const media: MediaRef = {
+  id: "m",
+  path: "/tmp/demo.mp4",
+  duration_ms: 30_000,
+  width: 1920,
+  height: 1080,
+  fps: 30,
+};
+
+const cp = (s: string): number => [...s].length;
+
+test("the readability pass leaves fitting cues byte-for-byte unchanged", () => {
+  const transcript = tr([
+    seg("First line here\nSecond line", 0, 1_000),
+    seg("https://example.com/a/very/long/unbroken/url/path/segment", 1_000, 2_000),
+  ]);
+  const cues = splitCuesForReadability(transcript);
+  assert.equal(cues.length, 2);
+  // Manual breaks and an unbreakable over-long word are never reflowed.
+  assert.deepEqual(cues[0].lines, ["First line here", "Second line"]);
+  assert.deepEqual(cues[1].lines, [
+    "https://example.com/a/very/long/unbroken/url/path/segment",
+  ]);
+  const srt = renderExportLocal(transcript, media, "srt");
+  assert.ok(srt.includes("00:00:00,000 --> 00:00:01,000\nFirst line here\nSecond line\n\n"));
+});
+
+test("a long single-line utterance splits into consecutive readable cues", () => {
+  const text =
+    "the quick brown fox jumps over the lazy dog while the creator keeps talking for a very long time indeed";
+  assert.ok(cp(text) > 100);
+  const transcript = tr([seg(text, 1_000, 9_000)]);
+  const srt = renderExportLocal(transcript, media, "srt");
+  const blocks = srt.split("\n\n").filter((b) => b.length > 0);
+  assert.ok(blocks.length >= 2, "expected the cue to split");
+  let prevEnd: number | null = null;
+  blocks.forEach((block, i) => {
+    const [index, times, ...body] = block.split("\n");
+    assert.equal(index, String(i + 1));
+    const [start, end] = times.split(" --> ");
+    assert.ok(body.length <= 2, `cue ${i + 1} has ${body.length} lines`);
+    for (const line of body) {
+      assert.ok(cp(line) <= RECOMMENDED_MAX_LINE_CHARS, `line too long: ${line}`);
+    }
+    const startMs = srtMs(start);
+    const endMs = srtMs(end);
+    assert.ok(endMs > startMs);
+    if (prevEnd === null) assert.equal(startMs, 1_000);
+    else assert.equal(startMs, prevEnd);
+    assert.ok(endMs <= 9_000);
+    prevEnd = endMs;
+  });
+  assert.equal(prevEnd, 9_000);
+});
+
+function srtMs(tc: string): number {
+  const [hms, ms] = tc.split(",");
+  const [h, m, s] = hms.split(":").map(Number);
+  return h * 3_600_000 + m * 60_000 + s * 1_000 + Number(ms);
+}
+
+test("ASR word timings give each split part its exact span", () => {
+  const wordsText = [
+    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota",
+    "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma",
+  ];
+  const words: WordTiming[] = wordsText.map((word, i) => ({
+    word,
+    start_ms: 2_000 + i * 400,
+    end_ms: 2_000 + i * 400 + 350,
+    confidence: 0.9,
+  }));
+  const transcript = tr([seg(wordsText.join(" "), 2_000, 9_150, null, words)]);
+  const cues = splitCuesForReadability(transcript);
+  assert.ok(cues.length >= 2);
+  for (let i = 1; i < cues.length; i += 1) {
+    assert.ok(cues[i].start_ms >= cues[i - 1].end_ms, "parts never overlap");
+    assert.ok(cues[i].start_ms > cues[i - 1].start_ms, "parts advance");
+  }
+  assert.equal(cues[0].start_ms, 2_000);
+  assert.equal(cues[cues.length - 1].end_ms, 9_150);
+  // The words of every part print in order with no loss or duplication.
+  const printed = cues
+    .flatMap((c) => c.lines)
+    .flatMap((l) => l.split(/\s+/));
+  assert.deepEqual(printed, wordsText);
+});
+
+test("mismatched word timings fall back to proportional timing", () => {
+  const text =
+    "we restructured the whole sentence so nothing matches the original word list at all anymore here";
+  const words: WordTiming[] = ["completely", "different", "words"].map((word, i) => ({
+    word,
+    start_ms: 1_000 + i * 100,
+    end_ms: 1_000 + i * 100 + 50,
+    confidence: 0.9,
+  }));
+  const transcript = tr([seg(text, 1_000, 11_000, null, words)]);
+  const cues = splitCuesForReadability(transcript);
+  assert.ok(cues.length >= 2);
+  assert.equal(cues[0].start_ms, 1_000);
+  assert.equal(cues[cues.length - 1].end_ms, 11_000);
+  for (let i = 1; i < cues.length; i += 1) {
+    assert.ok(cues[i].start_ms > cues[i - 1].start_ms);
+    assert.ok(cues[i].end_ms > cues[i].start_ms);
+  }
+});
+
+test("a cue too short to give every part a millisecond stays whole", () => {
+  const text = "one two three four five six seven eight nine ten eleven twelve thirteen";
+  const transcript = tr([seg(text, 5_000, 5_002)]);
+  const cues = splitCuesForReadability(transcript);
+  assert.equal(cues.length, 1);
+  assert.equal(cues[0].start_ms, 5_000);
+  assert.equal(cues[0].end_ms, 5_002);
+  assert.equal(cues[0].lines.join(" "), text);
+});
+
+test("split parts keep speaker attribution in VTT and ASS", () => {
+  const text =
+    "this is a long spoken sentence that will definitely need to split into more than two caption lines when exported";
+  const transcript = tr([seg(text, 0, 12_000, "Host")]);
+  const vtt = renderExportLocal(transcript, media, "vtt");
+  const spans = vtt.split("<v Host>").length - 1;
+  assert.ok(spans >= 2, `every split part carries the voice span, got ${spans}`);
+  const ass = renderExportLocal(transcript, media, "ass");
+  const dialogues = ass.split(",Default,Host,0,0,0,,").length - 1;
+  assert.ok(dialogues >= 2, `every split part keeps the speaker name, got ${dialogues}`);
+});
+
+test("the readability pass honors a custom per-line character cap", () => {
+  const text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+  const wide = splitCuesForReadability(tr([seg(text, 0, 8_000)]), 200);
+  const narrow = splitCuesForReadability(tr([seg(text, 0, 8_000)]), 20);
+  assert.equal(wide.length, 1);
+  assert.ok(narrow.length >= 2);
+  for (const cue of narrow) {
+    assert.ok(cue.lines.length <= RECOMMENDED_MAX_CUE_LINES);
+    for (const line of cue.lines) {
+      assert.ok(cp(line) <= 20, `line too long: ${line}`);
+    }
+  }
+});

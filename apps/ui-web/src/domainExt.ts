@@ -2398,6 +2398,175 @@ export function resolveLongSubtitleLines(
 }
 
 // ============================================================================
+// Readability Splitting: long cues become consecutive readable captions
+// ============================================================================
+
+/**
+ * Recommended maximum number of physical lines per subtitle cue for the
+ * readability pass behind every caption-format export. Mirrors Rust
+ * `RECOMMENDED_MAX_CUE_LINES` in `tinycut-export-engine`.
+ */
+export const RECOMMENDED_MAX_CUE_LINES = 2;
+
+/** One caption cue as emitted by the readability pass. */
+export interface ReadableCue {
+  start_ms: number;
+  end_ms: number;
+  /** Never more than `maxLinesPerCue` lines once the source cue split. */
+  lines: string[];
+  /** Index of the transcript segment the cue was cut from. */
+  sourceIdx: number;
+}
+
+const cpLen = (s: string): number => [...s].length;
+
+/** Greedy word-wrap of one cue's tokens; mirrors Rust `greedy_wrap_lines`. */
+function wrapTokensWithRanges(
+  tokens: string[],
+  maxChars: number
+): Array<{ text: string; tokenStart: number; tokenEnd: number }> {
+  const lines: Array<{ text: string; tokenStart: number; tokenEnd: number }> = [];
+  let current: string[] = [];
+  let currentLen = 0;
+  let currentStart = 0;
+  tokens.forEach((token, idx) => {
+    const tlen = cpLen(token);
+    if (current.length === 0) {
+      current = [token];
+      currentLen = tlen;
+      currentStart = idx;
+    } else if (currentLen + 1 + tlen <= maxChars) {
+      current.push(token);
+      currentLen += 1 + tlen;
+    } else {
+      lines.push({ text: current.join(" "), tokenStart: currentStart, tokenEnd: idx });
+      current = [token];
+      currentLen = tlen;
+      currentStart = idx;
+    }
+  });
+  if (current.length > 0) {
+    lines.push({ text: current.join(" "), tokenStart: currentStart, tokenEnd: tokens.length });
+  }
+  return lines;
+}
+
+/** Strictly increasing 0..duration boundaries split by character weight. */
+function proportionalBoundaries(weights: number[], durationMs: number): number[] {
+  const total = weights.reduce((a, b) => a + b, 0) || 1;
+  const n = weights.length;
+  const bounds = new Array<number>(n + 1).fill(0);
+  let cum = 0;
+  for (let i = 0; i < n; i += 1) {
+    cum += weights[i];
+    bounds[i + 1] = Math.floor((cum * durationMs) / total);
+  }
+  bounds[n] = durationMs;
+  for (let i = 1; i <= n; i += 1) bounds[i] = Math.max(bounds[i], bounds[i - 1] + 1);
+  for (let i = n - 1; i >= 0; i -= 1) bounds[i] = Math.min(bounds[i], bounds[i + 1] - 1);
+  return bounds;
+}
+
+/**
+ * The readability pass behind every caption-format export (SRT, WebVTT, ASS),
+ * mirroring Rust `split_cues_for_readability` in `tinycut-export-engine`:
+ * cues that already fit the cap pass through **unchanged** — manual line
+ * breaks are never reflowed — while a taller cue is re-wrapped at word
+ * boundaries and split into consecutive cues of at most `maxLinesPerCue`
+ * lines. Split parts get honest timings: the segment's ASR word timings when
+ * they map one-to-one onto its words, proportional character-weight division
+ * otherwise. A cue too short to give every part at least 1 ms stays whole.
+ */
+export function splitCuesForReadability(
+  transcript: Transcript,
+  maxCharsPerLine: number = RECOMMENDED_MAX_LINE_CHARS,
+  maxLinesPerCue: number = RECOMMENDED_MAX_CUE_LINES
+): ReadableCue[] {
+  const maxChars = Math.max(1, Math.floor(maxCharsPerLine) || RECOMMENDED_MAX_LINE_CHARS);
+  const maxLines = Math.max(1, Math.floor(maxLinesPerCue) || RECOMMENDED_MAX_CUE_LINES);
+  const cues: ReadableCue[] = [];
+  transcript.segments.forEach((seg, sourceIdx) => {
+    const lines = seg.text
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (lines.length === 0) return;
+    const startMs = Math.max(0, Math.floor(seg.start_ms));
+    const endMs = Math.max(0, Math.floor(seg.end_ms));
+    const tokens = lines.join(" ").split(/\s+/).filter((t) => t.length > 0);
+    if (tokens.length === 0) {
+      cues.push({ start_ms: startMs, end_ms: endMs, lines, sourceIdx });
+      return;
+    }
+    const wrapped = wrapTokensWithRanges(tokens, maxChars);
+    if (wrapped.length <= maxLines) {
+      // Fits the cap as it stands: never reflow a hand-broken caption.
+      cues.push({ start_ms: startMs, end_ms: endMs, lines, sourceIdx });
+      return;
+    }
+    const duration = endMs > startMs ? endMs - startMs : 0;
+    // Pack wrapped lines into chunks of at most `maxLines` lines.
+    const groups: number[][] = [];
+    wrapped.forEach((_, lineIdx) => {
+      const last = groups[groups.length - 1];
+      if (last && last.length < maxLines) last.push(lineIdx);
+      else groups.push([lineIdx]);
+    });
+    if (groups.length < 2 || duration < groups.length) {
+      // Too few parts, or too short to hand every part 1 ms — keep it whole.
+      cues.push({ start_ms: startMs, end_ms: endMs, lines, sourceIdx });
+      return;
+    }
+    // Timing: ASR word timings when they map one-to-one, else proportional.
+    const words = seg.words ?? [];
+    let spans: Array<[number, number]> | null = null;
+    if (words.length === tokens.length) {
+      const candidate: Array<[number, number]> = [];
+      let ok = true;
+      let prevEnd = startMs;
+      for (const group of groups) {
+        const a = wrapped[group[0]].tokenStart;
+        const b = wrapped[group[group.length - 1]].tokenEnd;
+        for (let i = a; i < b; i += 1) {
+          if ((words[i]?.word ?? "").trim() !== tokens[i]) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) break;
+        const s = Math.min(Math.max(words[a].start_ms, startMs), endMs);
+        const start = Math.max(Math.min(s, endMs), prevEnd);
+        const end = Math.max(Math.min(Math.max(words[b - 1].end_ms, startMs), endMs), start + 1);
+        candidate.push([start, end]);
+        prevEnd = end;
+      }
+      if (ok) spans = candidate;
+    }
+    if (spans === null) {
+      const weights = groups.map((group) =>
+        group.reduce((acc, i) => acc + cpLen(wrapped[i].text), 0)
+      );
+      const bounds = proportionalBoundaries(weights, duration);
+      spans = groups.map((_, i) => [startMs + bounds[i], startMs + bounds[i + 1]]);
+    }
+    groups.forEach((group, i) => {
+      cues.push({
+        start_ms: spans![i][0],
+        end_ms: spans![i][1],
+        lines: group.map((li) => wrapped[li].text),
+        sourceIdx,
+      });
+    });
+  });
+  // Stable chronological sort, like every other caption export.
+  return cues
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => a.c.start_ms - b.c.start_ms || a.c.end_ms - b.c.end_ms || a.i - b.i)
+    .map(({ c }) => c);
+}
+
+// ============================================================================
 // Subtitle Search: Match Ranges + Next/Prev Match Navigation
 // ============================================================================
 
@@ -4883,8 +5052,17 @@ export function renderExportLocal(
   transcript: Transcript,
   media: MediaRef,
   format: string,
-  style?: SubtitleStyle | null
+  style?: SubtitleStyle | null,
+  maxCharsPerLine: number = RECOMMENDED_MAX_LINE_CHARS
 ): string {
+  // The caption formats share one readability pass: oversized cues become
+  // consecutive word-boundary captions (parity with Rust
+  // `split_cues_for_readability`), so the preview always shows the file that
+  // gets written on Save/Copy.
+  const isCaptionFormat = format === "ass" || format === "vtt" || format === "srt";
+  const readableCues = isCaptionFormat
+    ? splitCuesForReadability(transcript, maxCharsPerLine)
+    : [];
   switch (format) {
     case "ass": {
       const s = style ?? {
@@ -4909,31 +5087,23 @@ export function renderExportLocal(
         `Style: Default,${font},${size},${hexToAssColor(s.primary_color)},${hexToAssColor(s.outline_color)},&H64000000,${s.bold ? -1 : 0},2,${Math.max(0, Math.min(1080, Math.round(s.margin_v)))}\n\n` +
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
       // Parity with Rust `export_ass_with_style`: dialogue events are emitted
-      // in chronological order (stable by start time), empty cues skipped, and
-      // the end is kept strictly past the start in ASS's 1/100-second
-      // resolution so players never see a zero-length event.
-      const cues = transcript.segments
-        .map((seg) => ({
-          start_ms: seg.start_ms,
-          end_ms: seg.end_ms,
-          speaker: (seg.speaker ?? "").replace(/[\r\n,]/g, " ").trim(),
-          text: seg.text
-            .trim()
-            .replace(/\r\n/g, "\n")
-            .replace(/\r/g, "\n"),
-        }))
-        .filter((c) => c.text.length > 0)
-        .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
-      for (const c of cues) {
+      // in chronological order (stable by start time) after the readability
+      // pass, empty cues skipped, and the end is kept strictly past the start
+      // in ASS's 1/100-second resolution so players never see a zero-length
+      // event.
+      for (const c of readableCues) {
+        const seg = transcript.segments[c.sourceIdx];
         // Escape ASS override braces and sanitize the speaker name so literal
         // braces, commas, and newlines can't corrupt the Dialogue fields.
-        const text = c.text
+        const text = c.lines
+          .join("\n")
           .replace(/\{/g, "\\{")
           .replace(/\}/g, "\\}")
           .replace(/\n/g, "\\N");
+        const speaker = (seg?.speaker ?? "").replace(/[\r\n,]/g, " ").trim();
         const startCs = Math.floor(Math.max(0, c.start_ms) / 10);
         const endCs = Math.max(Math.floor(Math.max(0, c.end_ms) / 10), startCs + 1);
-        out += `Dialogue: 0,${formatAssTsFromCs(startCs)},${formatAssTsFromCs(endCs)},Default,${c.speaker},0,0,0,,${text}\n`;
+        out += `Dialogue: 0,${formatAssTsFromCs(startCs)},${formatAssTsFromCs(endCs)},Default,${speaker},0,0,0,,${text}\n`;
       }
       return out;
     }
@@ -5094,22 +5264,8 @@ export function renderExportLocal(
       // BCP-47 locale, then cues with `HH:MM:SS.mmm` timestamps; a cue whose
       // segment carries a safe speaker gets a `<v Name>` voice span on its
       // first line; chronological order, empty cues skipped, zero-length ends
-      // bumped by 1 ms.
-      const cues = transcript.segments
-        .map((seg) => ({
-          start_ms: seg.start_ms,
-          end_ms: seg.end_ms,
-          speaker: (seg.speaker ?? "").trim(),
-          text: seg.text
-            .replace(/\r\n?/g, "\n")
-            .split("\n")
-            .map((l) => l.trim())
-            .filter((l) => l.length > 0),
-        }))
-        .filter((c) => c.text.length > 0)
-        .sort(
-          (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
-        );
+      // bumped by 1 ms. Cues come from the readability pass, so a split long
+      // utterance becomes consecutive captions — each carrying the voice span.
       const fmtVttTs = (ms: number): string => {
         const safe = Math.max(0, Math.floor(ms));
         const h = Math.floor(safe / 3_600_000);
@@ -5139,10 +5295,10 @@ export function renderExportLocal(
         !/[<>\n\r\t\u0000-\u001f\u007f]/.test(name)
           ? name
           : null;
-      for (const c of cues) {
+      for (const c of readableCues) {
         const end = c.end_ms > c.start_ms ? c.end_ms : c.start_ms + 1;
-        const lines = [...c.text];
-        const voice = safeVoice(c.speaker);
+        const lines = [...c.lines];
+        const voice = safeVoice((transcript.segments[c.sourceIdx]?.speaker ?? "").trim());
         if (voice) {
           lines[0] = `<v ${voice}>${lines[0]}`;
         }
@@ -5256,27 +5412,13 @@ export function renderExportLocal(
     }
     default: {
       // SRT preview (parity with Rust `export_srt`): skip empty cues, emit in
-      // chronological order, renumber sequentially, and bump zero-length
-      // cue ends by 1 ms so players and validators keep them.
-      const cues = transcript.segments
-        .map((seg) => ({
-          start_ms: seg.start_ms,
-          end_ms: seg.end_ms,
-          text: seg.text
-            .replace(/\r\n?/g, "\n")
-            .split("\n")
-            .map((l) => l.trim())
-            .filter((l) => l.length > 0)
-            .join("\n"),
-        }))
-        .filter((c) => c.text.length > 0)
-        .sort(
-          (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms
-        );
+      // chronological order after the readability pass, renumber sequentially,
+      // and bump zero-length cue ends by 1 ms so players and validators keep
+      // them.
       let out = "";
-      cues.forEach((c, i) => {
+      readableCues.forEach((c, i) => {
         const end = c.end_ms > c.start_ms ? c.end_ms : c.start_ms + 1;
-        out += `${i + 1}\n${formatSrtTs(c.start_ms)} --> ${formatSrtTs(end)}\n${c.text}\n\n`;
+        out += `${i + 1}\n${formatSrtTs(c.start_ms)} --> ${formatSrtTs(end)}\n${c.lines.join("\n")}\n\n`;
       });
       return out;
     }
