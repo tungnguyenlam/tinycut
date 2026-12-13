@@ -1362,71 +1362,142 @@ fn normalize_tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Detects consecutive repeated takes and truncated false starts in a [`Transcript`].
+/// Largest gap between two segments that can still be one abandoned take plus its retake.
+const MAX_TAKE_GAP_MS: u64 = 4_000;
+/// Prefix-match ratio above which an earlier segment counts as a truncated false start of
+/// the following one ("Hôm nay mình," → "Hôm nay mình review …").
+const FALSE_START_PREFIX_RATIO: f32 = 0.70;
+
+/// Longest a cue may be to count as a mid-take interruption (a filler, a cough blip, an
+/// abandoned word) rather than real content: 900 ms covers "uh." blips without swallowing
+/// a short sentence that happens to sit between two takes.
+const INTERRUPT_MAX_MS: u64 = 900;
+/// Most normalized words an interruption cue may carry. Real retakes are sentences; anything
+/// up to two short words between them is an interjection, not a second take.
+const INTERRUPT_MAX_TOKENS: usize = 2;
+
+fn speakers_conflict(a: Option<&String>, b: Option<&String>) -> bool {
+    match (a, b) {
+        (Some(s1), Some(s2)) => !s1.trim().is_empty() && !s2.trim().is_empty() && s1.trim() != s2.trim(),
+        _ => false,
+    }
+}
+
+/// True when `seg` is short and light enough (≤ 900 ms, ≤ 2 words) to be an interruption
+/// *between* two takes — a filler cue, a cough blip — never real content that would break
+/// a pairing across it.
+fn is_short_interruption(seg: &TranscriptSegment) -> bool {
+    let duration_ms = seg.end_ms.saturating_sub(seg.start_ms);
+    duration_ms <= INTERRUPT_MAX_MS && normalize_tokens(&seg.text).len() <= INTERRUPT_MAX_TOKENS
+}
+
+/// Similarity verdict for one candidate take pair: `Some(())` when the earlier segment is a
+/// repeated take or truncated false start of the later one.
+fn repeated_take_verdict(
+    prev: &TranscriptSegment,
+    next: &TranscriptSegment,
+    threshold: f32,
+) -> Option<()> {
+    // Never treat two lines from different speakers as a repeated self-take.
+    if speakers_conflict(prev.speaker.as_ref(), next.speaker.as_ref()) {
+        return None;
+    }
+    let gap_ms = next.start_ms.saturating_sub(prev.end_ms);
+    if gap_ms > MAX_TAKE_GAP_MS {
+        return None;
+    }
+
+    let prev_tokens = normalize_tokens(&prev.text);
+    let next_tokens = normalize_tokens(&next.text);
+    if prev_tokens.is_empty() || next_tokens.is_empty() {
+        return None;
+    }
+
+    let prev_set: HashSet<&str> = prev_tokens.iter().map(String::as_str).collect();
+    let next_set: HashSet<&str> = next_tokens.iter().map(String::as_str).collect();
+    let intersection = prev_set.intersection(&next_set).count();
+    let union = prev_set.union(&next_set).count();
+    let jaccard = intersection as f32 / union.max(1) as f32;
+
+    let prefix_matches = prev_tokens
+        .iter()
+        .zip(next_tokens.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let is_false_start = prev_tokens.len() >= 2
+        && (prefix_matches as f32 / prev_tokens.len() as f32) >= FALSE_START_PREFIX_RATIO;
+
+    (jaccard >= threshold || is_false_start).then_some(())
+}
+
+/// Detects repeated takes and truncated false starts in a [`Transcript`].
 ///
-/// Two consecutive segments separated by at most 4000 ms trigger a [`CutReason::RepeatedTake`]
-/// cut on the earlier segment when either:
+/// Two segments separated by at most 4000 ms trigger a [`CutReason::RepeatedTake`] cut on the
+/// earlier segment when either:
 /// - Their normalized token Jaccard similarity is `>= similarity_threshold`, or
 /// - The earlier segment has at least 2 words and at least 70% of its words match the start
 ///   of the following segment.
+///
+/// A take does not have to sit directly next to its retake: when the adjacent pair fails and
+/// the cue between them is a short interruption (≤ 900 ms and ≤ 2 words — a filler, a cough
+/// blip, an abandoned word), the detector hops over it and pairs the take across, as long as
+/// the whole span still fits the 4000 ms window and no speaker conflict appears. The flagged
+/// cut is always the *earlier* (abandoned) take; the interruption cue and the retake are
+/// never cut, and each segment joins at most one flagged pair.
 pub fn detect_repeated_takes(transcript: &Transcript, similarity_threshold: f32) -> Vec<CutSpan> {
-    const MAX_TAKE_GAP_MS: u64 = 4_000;
-    const FALSE_START_PREFIX_RATIO: f32 = 0.70;
-
     let threshold = if similarity_threshold.is_finite() {
         similarity_threshold.clamp(0.0, 1.0)
     } else {
         0.65
     };
 
+    let segments = &transcript.segments;
     let mut cuts = Vec::new();
-    for pair in transcript.segments.windows(2) {
-        let prev = &pair[0];
-        let next = &pair[1];
+    let mut i = 0usize;
+    while i + 1 < segments.len() {
+        let prev = &segments[i];
         if prev.end_ms <= prev.start_ms {
+            i += 1;
             continue;
         }
-        // Never treat consecutive lines from two different speakers as a repeated self-take.
-        if let (Some(s1), Some(s2)) = (&prev.speaker, &next.speaker)
-            && !s1.trim().is_empty()
-            && !s2.trim().is_empty()
-            && s1.trim() != s2.trim()
-        {
-            continue;
-        }
-        let gap_ms = next.start_ms.saturating_sub(prev.end_ms);
-        if gap_ms > MAX_TAKE_GAP_MS {
-            continue;
-        }
-
-        let prev_tokens = normalize_tokens(&prev.text);
-        let next_tokens = normalize_tokens(&next.text);
-        if prev_tokens.is_empty() || next_tokens.is_empty() {
-            continue;
-        }
-
-        let prev_set: HashSet<&str> = prev_tokens.iter().map(String::as_str).collect();
-        let next_set: HashSet<&str> = next_tokens.iter().map(String::as_str).collect();
-        let intersection = prev_set.intersection(&next_set).count();
-        let union = prev_set.union(&next_set).count();
-        let jaccard = intersection as f32 / union.max(1) as f32;
-
-        let prefix_matches = prev_tokens
-            .iter()
-            .zip(next_tokens.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let is_false_start = prev_tokens.len() >= 2
-            && (prefix_matches as f32 / prev_tokens.len() as f32) >= FALSE_START_PREFIX_RATIO;
-
-        if jaccard >= threshold || is_false_start {
+        let adjacent = &segments[i + 1];
+        if repeated_take_verdict(prev, adjacent, threshold).is_some() {
             cuts.push(CutSpan {
                 start_ms: prev.start_ms,
                 end_ms: prev.end_ms,
                 reason: CutReason::RepeatedTake,
                 enabled: true,
             });
+            // The retake stays as the `prev` of the next candidate pair, exactly like the
+            // historical adjacent-window scan.
+            i += 1;
+            continue;
         }
+
+        // Retake across a short interruption: pair `prev` with the cue after it when the
+        // middle cue is filler-blip-sized and speaker-compatible with both sides.
+        if i + 2 < segments.len() {
+            let interrupt = &segments[i + 1];
+            let retake = &segments[i + 2];
+            if is_short_interruption(interrupt)
+                && !speakers_conflict(prev.speaker.as_ref(), interrupt.speaker.as_ref())
+                && !speakers_conflict(interrupt.speaker.as_ref(), retake.speaker.as_ref())
+                && repeated_take_verdict(prev, retake, threshold).is_some()
+            {
+                cuts.push(CutSpan {
+                    start_ms: prev.start_ms,
+                    end_ms: prev.end_ms,
+                    reason: CutReason::RepeatedTake,
+                    enabled: true,
+                });
+                // Skip the interruption *and* the retake: the interruption is not a take,
+                // and the retake leads the next candidate pair.
+                i += 2;
+                continue;
+            }
+        }
+
+        i += 1;
     }
 
     cuts
@@ -2393,6 +2464,123 @@ mod tests {
             ],
         };
         assert!(detect_repeated_takes(&t, 0.65).is_empty());
+    }
+
+    fn seg(start_ms: u64, end_ms: u64, text: &str, speaker: Option<&str>) -> TranscriptSegment {
+        TranscriptSegment {
+            id: Uuid::new_v4(),
+            start_ms,
+            end_ms,
+            raw_asr: text.into(),
+            llm_draft: None,
+            text: text.into(),
+            speaker: speaker.map(str::to_owned),
+            words: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn detects_repeated_take_across_short_filler_interruption() {
+        // Classic retake flow: abandoned take, a 400 ms "Uh." blip, then the clean retake.
+        let t = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![
+                seg(
+                    0,
+                    2_500,
+                    "So today we are going to review the new MacBook Air camera.",
+                    None,
+                ),
+                seg(2_600, 3_000, "Uh.", None),
+                seg(
+                    3_200,
+                    6_000,
+                    "So today we are going to review the new MacBook Air camera.",
+                    None,
+                ),
+            ],
+        };
+        let cuts = detect_repeated_takes(&t, 0.65);
+        assert_eq!(
+            cuts,
+            vec![CutSpan {
+                start_ms: 0,
+                end_ms: 2_500,
+                reason: CutReason::RepeatedTake,
+                enabled: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn no_take_hop_over_long_or_wordy_interruption() {
+        let take_a =
+            |start_ms: u64| seg(start_ms, start_ms + 2_500, "So today we are going to review the new MacBook Air camera.", None);
+        let mk = |interrupt: TranscriptSegment, retake: TranscriptSegment| Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![take_a(0), interrupt, retake],
+        };
+        // Too long to be an interruption (1 400 ms > 900 ms) even though it is short-worded.
+        let long_blip = mk(
+            seg(2_600, 4_000, "Okay so", None),
+            seg(4_200, 6_700, "So today we are going to review the new MacBook Air camera.", None),
+        );
+        assert!(detect_repeated_takes(&long_blip, 0.65).is_empty());
+        // Short enough in time, but real content (4 words > 2): never hopped over.
+        let wordy = mk(
+            seg(2_600, 2_900, "okay so let us begin", None),
+            seg(3_100, 5_600, "So today we are going to review the new MacBook Air camera.", None),
+        );
+        assert!(detect_repeated_takes(&wordy, 0.65).is_empty());
+    }
+
+    #[test]
+    fn no_take_hop_across_a_different_speakers_interruption() {
+        let t = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![
+                seg(
+                    0,
+                    2_500,
+                    "So today we are going to review the new MacBook Air camera.",
+                    Some("Host"),
+                ),
+                seg(2_600, 2_900, "Right?", Some("Guest")),
+                seg(
+                    3_100,
+                    6_000,
+                    "So today we are going to review the new MacBook Air camera.",
+                    Some("Host"),
+                ),
+            ],
+        };
+        // The Guest interjection breaks the hop, and no adjacent pair matches either.
+        assert!(detect_repeated_takes(&t, 0.65).is_empty());
+    }
+
+    #[test]
+    fn take_hop_never_double_flags_a_chained_retake() {
+        // take, "uh" blip, retake, then a second retake of the same sentence: exactly the
+        // abandoned takes get cut, the interruptions and kept retakes never do.
+        let t = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![
+                seg(0, 2_000, "Welcome back to the channel everyone.", None),
+                seg(2_100, 2_400, "Um.", None),
+                seg(2_600, 5_000, "Welcome back to the channel everyone.", None),
+            ],
+        };
+        let cuts = detect_repeated_takes(&t, 0.65);
+        assert_eq!(cuts.len(), 1);
+        assert_eq!((cuts[0].start_ms, cuts[0].end_ms), (0, 2_000));
     }
 
     fn tok(text: &[u8], start_ms: u64, end_ms: u64) -> AsrToken {
