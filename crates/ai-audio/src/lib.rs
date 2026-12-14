@@ -17,6 +17,33 @@ pub struct SilenceSpan {
     pub end_ms: u64,
 }
 
+/// Audio kept around every silence-derived jump cut (ms per side).
+///
+/// VAD boundaries wobble by tens of milliseconds, so cutting exactly at the detected
+/// silence edges would clip the tail or lead-in of the neighbouring word; keeping this
+/// much surrounding audio makes the jump cut sound natural instead of clipped.
+pub const SILENCE_CUT_GUARD_MS: u64 = 120;
+
+/// Shortest cut a silence span may produce after the guard trim (ms). A silence too
+/// short to still leave a cut this long is left intact rather than cut into a sliver
+/// too small to be worth the risk of touching a word.
+pub const SILENCE_CUT_MIN_MS: u64 = 100;
+
+/// Maps one detected silence span to a guard-railed [`CutSpan`]: both detected edges
+/// shrink by [`SILENCE_CUT_GUARD_MS`] so neighbouring words keep their tail/lead-in
+/// audio, and the span yields `None` when the trimmed silence is shorter than
+/// [`SILENCE_CUT_MIN_MS`] — such silences are never cut.
+pub fn guarded_silence_cut(span: &SilenceSpan) -> Option<CutSpan> {
+    let start_ms = span.start_ms.saturating_add(SILENCE_CUT_GUARD_MS);
+    let end_ms = span.end_ms.saturating_sub(SILENCE_CUT_GUARD_MS);
+    (end_ms.saturating_sub(start_ms) >= SILENCE_CUT_MIN_MS).then_some(CutSpan {
+        start_ms,
+        end_ms,
+        reason: CutReason::Silence,
+        enabled: true,
+    })
+}
+
 /// Builds the ASR `initial_prompt` / hotword hint from the creator's local Personal Glossary.
 pub fn build_glossary_prompt(glossary: &[String]) -> String {
     if glossary.is_empty() {
@@ -722,6 +749,11 @@ impl LocalAudioEngine {
 
     /// Detects silence spans directly from a `MediaRef` and maps them to enabled [`CutSpan`]s.
     ///
+    /// Every silence span becomes a *guarded* cut via [`guarded_silence_cut`]: the detected
+    /// edges shrink by [`SILENCE_CUT_GUARD_MS`] on each side so a jumpy VAD boundary never
+    /// clips the tail or lead-in of the neighbouring word, and a silence too short to survive
+    /// that trim is left intact instead of cut into a clip too small to be worth the risk.
+    ///
     /// When `media.path` exists on disk, extracts 16 kHz mono PCM via `FfmpegMediaExtractor`
     /// and runs [`Self::detect_silences`]. For virtual/demo `MediaRef`s not backed by a file
     /// on disk, returns deterministic synthetic silence spans within `media.duration_ms` when
@@ -735,15 +767,7 @@ impl LocalAudioEngine {
         if Path::new(&media.path).exists() {
             let pcm = FfmpegMediaExtractor::default().extract_pcm_16k(media)?;
             let silences = self.detect_silences(&pcm, threshold_ms);
-            return Ok(silences
-                .into_iter()
-                .map(|s| CutSpan {
-                    start_ms: s.start_ms,
-                    end_ms: s.end_ms,
-                    reason: CutReason::Silence,
-                    enabled: true,
-                })
-                .collect());
+            return Ok(silences.iter().filter_map(guarded_silence_cut).collect());
         }
 
         if media.duration_ms <= 2_000 {
@@ -755,24 +779,25 @@ impl LocalAudioEngine {
 
         let s1_start = (media.duration_ms * 30) / 100;
         let s1_end = s1_start.saturating_add(span_len);
-        if s1_end < media.duration_ms {
-            synthetic.push(CutSpan {
+        if s1_end < media.duration_ms
+            && let Some(cut) = guarded_silence_cut(&SilenceSpan {
                 start_ms: s1_start,
                 end_ms: s1_end,
-                reason: CutReason::Silence,
-                enabled: true,
-            });
+            })
+        {
+            synthetic.push(cut);
         }
 
         let s2_start = (media.duration_ms * 65) / 100;
         let s2_end = s2_start.saturating_add(span_len);
-        if s2_start > s1_end && s2_end < media.duration_ms {
-            synthetic.push(CutSpan {
+        if s2_start > s1_end
+            && s2_end < media.duration_ms
+            && let Some(cut) = guarded_silence_cut(&SilenceSpan {
                 start_ms: s2_start,
                 end_ms: s2_end,
-                reason: CutReason::Silence,
-                enabled: true,
-            });
+            })
+        {
+            synthetic.push(cut);
         }
 
         Ok(synthetic)
@@ -2227,10 +2252,54 @@ mod tests {
         for cut in &cuts {
             assert_eq!(cut.reason, CutReason::Silence);
             assert!(cut.enabled);
-            assert!(cut.end_ms > cut.start_ms);
+            // The synthetic 450 ms spans survive the guard trim as 450 - 2*GUARD ms cuts.
+            assert_eq!(cut.end_ms - cut.start_ms, 450 - 2 * SILENCE_CUT_GUARD_MS);
+            assert!(cut.end_ms - cut.start_ms >= SILENCE_CUT_MIN_MS);
             assert!(cut.end_ms < long_media.duration_ms);
-            assert!(cut.end_ms - cut.start_ms >= 400);
         }
+    }
+
+    #[test]
+    fn guarded_silence_cut_trims_both_edges_and_drops_too_short_spans() {
+        // A wide silence keeps its interior with the guard rail held on each side.
+        let cut = guarded_silence_cut(&SilenceSpan {
+            start_ms: 1_000,
+            end_ms: 2_000,
+        })
+        .expect("a 1 s silence should still yield a cut");
+        assert_eq!(cut.start_ms, 1_000 + SILENCE_CUT_GUARD_MS);
+        assert_eq!(cut.end_ms, 2_000 - SILENCE_CUT_GUARD_MS);
+        assert!(cut.enabled);
+        assert_eq!(cut.reason, CutReason::Silence);
+
+        // Silence shorter than guard*2 + min is never cut: the trim would either
+        // produce a sliver or eat into the surrounding words.
+        for span in [
+            SilenceSpan {
+                start_ms: 1_000,
+                end_ms: 1_300,
+            }, // 300 ms < 340 ms
+            SilenceSpan {
+                start_ms: 50,
+                end_ms: 150,
+            }, // saturating trim collapses it
+            SilenceSpan {
+                start_ms: 0,
+                end_ms: 0,
+            },
+        ] {
+            assert!(guarded_silence_cut(&span).is_none());
+        }
+
+        // Exactly the minimum surviving cut is kept.
+        let exactly_min = guarded_silence_cut(&SilenceSpan {
+            start_ms: 0,
+            end_ms: 2 * SILENCE_CUT_GUARD_MS + SILENCE_CUT_MIN_MS,
+        });
+        assert_eq!(
+            exactly_min.map(|c| c.end_ms - c.start_ms),
+            Some(SILENCE_CUT_MIN_MS)
+        );
     }
 
     #[test]
