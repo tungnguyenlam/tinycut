@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 #[cfg(any(feature = "whisper", feature = "vad-onnx"))]
 use tinycut_core_domain::DomainError;
 use tinycut_core_domain::{
-    CutReason, CutSpan, DomainResult, EditDiff, EditType, GlossaryEntry, MediaRef, ModelType,
-    Transcript, TranscriptSegment, WordTiming,
+    CutReason, CutSpan, DomainResult, EditDiff, EditType, GlossaryApplyHit, GlossaryEntry,
+    MediaRef, ModelType, Transcript, TranscriptSegment, WordTiming,
 };
 use tinycut_media_engine::{FfmpegMediaExtractor, MediaExtractor};
 use tinycut_model_hub::ModelManager;
@@ -198,19 +198,9 @@ pub fn apply_glossary_and_cleanup(
     // Apply longer multi-word spoken variants before shorter substrings in a SINGLE span-locked
     // pass so e.g. `"mác búc e"` -> `"MacBook Air"` wins over `"mác búc"` -> `"MacBook"`, and
     // later entries can never rewrite words inside earlier substituted `preferred_term`s.
-    let mut ordered_entries: Vec<&GlossaryEntry> = entries
-        .iter()
-        .filter(|e| !e.spoken_variant.trim().is_empty())
-        .collect();
-    ordered_entries.sort_by(|a, b| {
-        b.spoken_variant
-            .trim()
-            .chars()
-            .count()
-            .cmp(&a.spoken_variant.trim().chars().count())
-    });
+    let ordered_entries = ordered_glossary_entries(entries);
 
-    let (mut result, starts_with_glossary_term) =
+    let (mut result, starts_with_glossary_term, _) =
         apply_glossary_single_pass(trimmed, &ordered_entries);
 
     if strip_fillers {
@@ -248,17 +238,110 @@ pub fn apply_glossary_and_cleanup(
     }
 }
 
+/// Orders glossary entries the way [`apply_glossary_and_cleanup`] applies them:
+/// entries with a non-empty spoken variant only, longest variant first, so the
+/// single-pass substitution always lets a longer term win over a shorter
+/// substring of itself. Shared by the applier and [`glossary_apply_report`] so
+/// the two can never disagree about which entry matches where.
+fn ordered_glossary_entries(entries: &[GlossaryEntry]) -> Vec<&GlossaryEntry> {
+    let mut ordered: Vec<&GlossaryEntry> = entries
+        .iter()
+        .filter(|e| !e.spoken_variant.trim().is_empty())
+        .collect();
+    ordered.sort_by(|a, b| {
+        b.spoken_variant
+            .trim()
+            .chars()
+            .count()
+            .cmp(&a.spoken_variant.trim().chars().count())
+    });
+    ordered
+}
+
+/// Reports which Personal Glossary terms [`apply_glossary_and_cleanup`] would
+/// rewrite in `text`, and how many times each one matched. The counts come from
+/// the same span-locked single pass the applier runs, so the report can never
+/// claim a term the cleanup would not actually change (or miss one it would).
+/// Terms are ordered by match count (most rewritten first), then by spoken
+/// variant for determinism.
+pub fn glossary_apply_report(text: &str, entries: &[GlossaryEntry]) -> Vec<GlossaryApplyHit> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let ordered = ordered_glossary_entries(entries);
+    if ordered.is_empty() {
+        return Vec::new();
+    }
+    let (_, _, counts) = apply_glossary_single_pass(trimmed, &ordered);
+    let mut hits: Vec<GlossaryApplyHit> = Vec::new();
+    for (entry, count) in ordered.iter().zip(&counts) {
+        if *count == 0 {
+            continue;
+        }
+        let spoken = entry.spoken_variant.trim().to_string();
+        match hits.iter_mut().find(|h| {
+            h.spoken_variant == spoken && h.preferred_term == entry.preferred_term
+        }) {
+            Some(existing) => existing.hits += count,
+            None => hits.push(GlossaryApplyHit {
+                spoken_variant: spoken,
+                preferred_term: entry.preferred_term.clone(),
+                hits: *count,
+            }),
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.hits
+            .cmp(&a.hits)
+            .then_with(|| a.spoken_variant.cmp(&b.spoken_variant))
+    });
+    hits
+}
+
+/// Aggregates [`glossary_apply_report`] across every non-empty segment of a
+/// transcript into one row per glossary term, so a UI toast can say which terms
+/// a whole-document cleanup actually applied. Same ordering as the per-text
+/// report: most rewritten first, then spoken variant.
+pub fn glossary_apply_report_for_transcript(
+    transcript: &Transcript,
+    entries: &[GlossaryEntry],
+) -> Vec<GlossaryApplyHit> {
+    let mut merged: Vec<GlossaryApplyHit> = Vec::new();
+    for seg in &transcript.segments {
+        if seg.text.trim().is_empty() {
+            continue;
+        }
+        for hit in glossary_apply_report(&seg.text, entries) {
+            match merged.iter_mut().find(|h| {
+                h.spoken_variant == hit.spoken_variant && h.preferred_term == hit.preferred_term
+            }) {
+                Some(existing) => existing.hits += hit.hits,
+                None => merged.push(hit),
+            }
+        }
+    }
+    merged.sort_by(|a, b| {
+        b.hits
+            .cmp(&a.hits)
+            .then_with(|| a.spoken_variant.cmp(&b.spoken_variant))
+    });
+    merged
+}
+
 fn apply_glossary_single_pass(
     haystack: &str,
     ordered_entries: &[&GlossaryEntry],
-) -> (String, bool) {
+) -> (String, bool, Vec<usize>) {
+    let mut counts = vec![0_usize; ordered_entries.len()];
     if ordered_entries.is_empty() {
-        return (haystack.to_string(), false);
+        return (haystack.to_string(), false, counts);
     }
 
-    let prepared: Vec<(Vec<char>, &str, bool, bool)> = ordered_entries
+    let prepared: Vec<(usize, Vec<char>, &str, bool, bool)> = ordered_entries
         .iter()
-        .filter_map(|e| {
+        .enumerate()
+        .filter_map(|(entry_idx, e)| {
             let needle = e.spoken_variant.trim();
             let needle_lower: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
             if needle_lower.is_empty() {
@@ -267,6 +350,7 @@ fn apply_glossary_single_pass(
             let check_leading = needle.chars().next().is_some_and(is_word_char);
             let check_trailing = needle.chars().last().is_some_and(is_word_char);
             Some((
+                entry_idx,
                 needle_lower,
                 e.preferred_term.as_str(),
                 check_leading,
@@ -276,7 +360,7 @@ fn apply_glossary_single_pass(
         .collect();
 
     if prepared.is_empty() {
-        return (haystack.to_string(), false);
+        return (haystack.to_string(), false, counts);
     }
 
     let mut folded: Vec<(char, usize, usize)> = Vec::with_capacity(haystack.len());
@@ -293,8 +377,8 @@ fn apply_glossary_single_pass(
     let mut starts_with_glossary = false;
 
     while idx < folded.len() {
-        let mut matched: Option<(usize, usize, usize, &str)> = None;
-        for (needle_lower, replacement, check_leading, check_trailing) in &prepared {
+        let mut matched: Option<(usize, usize, usize, usize, &str)> = None;
+        for (entry_idx, needle_lower, replacement, check_leading, check_trailing) in &prepared {
             let nlen = needle_lower.len();
             if idx + nlen > folded.len() {
                 continue;
@@ -319,12 +403,13 @@ fn apply_glossary_single_pass(
                     .is_none_or(|c| !is_word_char(c));
 
             if starts_at_char_boundary && ends_at_char_boundary && leading_ok && trailing_ok {
-                matched = Some((nlen, match_start, match_end, *replacement));
+                matched = Some((*entry_idx, nlen, match_start, match_end, *replacement));
                 break;
             }
         }
 
-        if let Some((nlen, match_start, match_end, replacement)) = matched {
+        if let Some((entry_idx, nlen, match_start, match_end, replacement)) = matched {
+            counts[entry_idx] += 1;
             if match_start == 0 {
                 starts_with_glossary = true;
             }
@@ -338,10 +423,10 @@ fn apply_glossary_single_pass(
     }
 
     if last_byte == 0 {
-        return (haystack.to_string(), false);
+        return (haystack.to_string(), false, counts);
     }
     out.push_str(&haystack[last_byte..]);
-    (out, starts_with_glossary)
+    (out, starts_with_glossary, counts)
 }
 
 /// Unicode-safe case-insensitive replacement that preserves original byte spans even when
@@ -1894,6 +1979,115 @@ mod tests {
         // must not break case-insensitive matching elsewhere in the same string.
         let unicode_cleaned = apply_glossary_and_cleanup("İstanbul dùng CƠ SƠ", &entries, false);
         assert_eq!(unicode_cleaned, "İstanbul dùng Cursor");
+    }
+
+    fn glossary_entry(spoken: &str, preferred: &str) -> GlossaryEntry {
+        GlossaryEntry {
+            spoken_variant: spoken.into(),
+            preferred_term: preferred.into(),
+            hit_count: 0,
+        }
+    }
+
+    fn transcript_with(texts: &[&str]) -> Transcript {
+        Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "whisper-test".into(),
+            llm_model_version: None,
+            segments: texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| TranscriptSegment {
+                    id: Uuid::new_v4(),
+                    start_ms: (i as u64) * 2_000,
+                    end_ms: (i as u64 + 1) * 2_000,
+                    raw_asr: (*text).into(),
+                    llm_draft: None,
+                    text: (*text).into(),
+                    speaker: None,
+                    words: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn glossary_report_counts_what_the_applier_actually_rewrites() {
+        let entries = vec![
+            glossary_entry("curser", "Cursor"),
+            glossary_entry("clawed code", "Claude Code"),
+        ];
+
+        // Repeated matches of one term aggregate into a single row with the count.
+        let report = glossary_apply_report("curser and CURSER again", &entries);
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].spoken_variant, "curser");
+        assert_eq!(report[0].preferred_term, "Cursor");
+        assert_eq!(report[0].hits, 2);
+
+        // No match anywhere is an empty report, never a zero-count row.
+        assert!(glossary_apply_report("nothing to fix here", &entries).is_empty());
+        assert!(glossary_apply_report("   ", &entries).is_empty());
+        assert!(glossary_apply_report("curser", &[]).is_empty());
+    }
+
+    #[test]
+    fn glossary_report_never_claims_a_term_the_longest_match_wins_over() {
+        let entries = vec![
+            glossary_entry("mác búc", "MacBook"),
+            glossary_entry("mác búc e", "MacBook Air"),
+        ];
+
+        // "mác búc e" is rewritten as MacBook Air by the span-locked single pass,
+        // so only the longer term may appear in the report.
+        let report = glossary_apply_report("trên mác búc e với mác búc", &entries);
+        assert_eq!(report.len(), 2);
+        assert_eq!(report[0].preferred_term, "MacBook");
+        assert_eq!(report[0].hits, 1);
+        assert_eq!(report[1].preferred_term, "MacBook Air");
+        assert_eq!(report[1].hits, 1);
+
+        // The bare shorter term alone still matches its own entry.
+        let bare = glossary_apply_report("một cái mác búc", &entries);
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].preferred_term, "MacBook");
+    }
+
+    #[test]
+    fn glossary_report_over_transcript_aggregates_and_orders_by_hits() {
+        let entries = vec![
+            glossary_entry("curser", "Cursor"),
+            glossary_entry("clawed code", "Claude Code"),
+        ];
+        let transcript = transcript_with(&[
+            "I open the curser first",
+            "then I ask clawed code",
+            "and the curser answers",
+            "   ",
+        ]);
+
+        let report = glossary_apply_report_for_transcript(&transcript, &entries);
+        assert_eq!(report.len(), 2);
+        // Most-rewritten first: curser (2) before clawed code (1).
+        assert_eq!(report[0].preferred_term, "Cursor");
+        assert_eq!(report[0].hits, 2);
+        assert_eq!(report[1].preferred_term, "Claude Code");
+        assert_eq!(report[1].hits, 1);
+
+        // The report must agree with the applier on every term it claims.
+        for hit in &report {
+            let applied: usize = transcript
+                .segments
+                .iter()
+                .map(|s| {
+                    usize::from(
+                        apply_glossary_and_cleanup(&s.text, &entries, false)
+                            .contains(&hit.preferred_term),
+                    )
+                })
+                .sum();
+            assert!(applied >= 1, "{} claimed but never applied", hit.preferred_term);
+        }
     }
 
     #[test]

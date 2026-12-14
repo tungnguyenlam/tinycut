@@ -210,6 +210,18 @@ pub struct GlossaryEntry {
     pub hit_count: u32,
 }
 
+/// One Personal Glossary term a subtitle cleanup pass actually rewrote, and how
+/// many times it matched. Produced by the glossary apply report so the UI can
+/// tell the creator *which* of their terms the pass changed instead of claiming
+/// a silent "Glossary applied".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct GlossaryApplyHit {
+    pub spoken_variant: String,
+    pub preferred_term: String,
+    pub hits: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]

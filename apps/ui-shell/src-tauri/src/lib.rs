@@ -4,14 +4,15 @@ use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tinycut_ai_audio::{
-    LocalAudioEngine, compute_keep_ranges, detect_repeated_takes, remap_transcript_for_cuts,
+    LocalAudioEngine, compute_keep_ranges, detect_repeated_takes, glossary_apply_report_for_transcript,
+    remap_transcript_for_cuts,
 };
 use tinycut_core_domain::{
-    AudioRedactRange, CutSpan, EditDiff, GlossaryEntry, InferenceMode, JobProgressUpdate,
-    LabelCorrectionFeedback, LabelCorrectionTelemetryBatch, MediaRef, ModelIntegrityReport,
-    ModelInstallStatus, ModelType, Project, ProjectWorkspaceState, RedactionTrack,
-    ServerErasureOutcome, ShieldConfig, SubtitleStyle, TelemetryErasureReceipt, TelemetryStatus,
-    TextDiffTelemetryBatch, Transcript, WhitelistedFaceInfo, default_model_spec,
+    AudioRedactRange, CutSpan, EditDiff, GlossaryApplyHit, GlossaryEntry, InferenceMode,
+    JobProgressUpdate, LabelCorrectionFeedback, LabelCorrectionTelemetryBatch, MediaRef,
+    ModelIntegrityReport, ModelInstallStatus, ModelType, Project, ProjectWorkspaceState,
+    RedactionTrack, ServerErasureOutcome, ShieldConfig, SubtitleStyle, TelemetryErasureReceipt,
+    TelemetryStatus, TextDiffTelemetryBatch, Transcript, WhitelistedFaceInfo, default_model_spec,
 };
 use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
@@ -870,6 +871,25 @@ async fn fix_subtitles_local(
     })
     .await
     .map_err(|e| format!("subtitle fixer worker failed: {e}"))?
+}
+
+/// Reports which Personal Glossary terms a cleanup would rewrite in `transcript`
+/// and how often each matched, read from the same store entries and the same
+/// `enableGlossaryInjection` setting the fixer honors — so the toast the UI shows
+/// after "Fix Subtitles" can never claim a term the applied cleanup did not change.
+#[tauri::command]
+#[specta::specta]
+fn glossary_apply_report_cmd(
+    state: State<'_, AppState>,
+    transcript: Transcript,
+) -> Result<Vec<GlossaryApplyHit>, String> {
+    let use_glossary = read_studio_setting_bool(&state.store, "enableGlossaryInjection", true);
+    let entries = if use_glossary {
+        state.store.all_entries().map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    Ok(glossary_apply_report_for_transcript(&transcript, &entries))
 }
 
 #[tauri::command]
@@ -1815,6 +1835,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             clear_preview_cache,
             transcribe_local,
             fix_subtitles_local,
+            glossary_apply_report_cmd,
             detect_silences_local,
             detect_repeated_takes_local,
             upsert_glossary_term,

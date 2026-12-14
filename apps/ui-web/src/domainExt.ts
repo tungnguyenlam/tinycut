@@ -2,6 +2,7 @@ import type {
   CutReason,
   CutSpan,
   DefaultModelSpec,
+  GlossaryApplyHit,
   GlossaryEntry,
   Project,
   MediaRef,
@@ -7826,4 +7827,120 @@ export function planProjectTransferImport(
     );
   }
   return { ok: true, error: null, project, workspace, notes };
+}
+
+// ============================================================================
+// Personal Glossary apply report (which terms a cleanup actually rewrote)
+// ============================================================================
+
+const GLOSSARY_WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+/**
+ * Mirrors the Rust `apply_glossary_single_pass` closely enough for the storeless
+ * browser demo: one left-to-right pass, longest spoken variant first, spans
+ * masked once matched so a shorter term can never re-match inside text an
+ * earlier (longer) term already claimed. The Tauri path gets the exact report
+ * from `glossaryApplyReport` instead.
+ */
+export function glossaryHitsInText(
+  text: string,
+  glossary: GlossaryEntry[]
+): GlossaryApplyHit[] {
+  const usable = glossary
+    .map((g) => ({
+      variant: g.spoken_variant.trim(),
+      preferred: g.preferred_term,
+    }))
+    .filter((g) => g.variant.length > 0)
+    .sort((a, b) => [...b.variant].length - [...a.variant].length);
+  if (usable.length === 0 || text.trim().length === 0) return [];
+
+  const lower = text.toLowerCase();
+  const masked = new Array<boolean>(text.length).fill(false);
+  const counts = new Map<string, GlossaryApplyHit>();
+  for (const { variant, preferred } of usable) {
+    const needle = variant.toLowerCase();
+    const leadingIsWord = GLOSSARY_WORD_CHAR.test(variant[0] ?? "");
+    const trailingIsWord = GLOSSARY_WORD_CHAR.test(
+      [...variant].at(-1) ?? ""
+    );
+    let from = 0;
+    for (;;) {
+      const idx = lower.indexOf(needle, from);
+      if (idx < 0) break;
+      from = idx + 1;
+      const end = idx + needle.length;
+      const prev = idx > 0 ? text[idx - 1] : undefined;
+      const next = end < text.length ? text[end] : undefined;
+      const leadingOk =
+        !leadingIsWord || prev === undefined || !GLOSSARY_WORD_CHAR.test(prev);
+      const trailingOk =
+        !trailingIsWord || next === undefined || !GLOSSARY_WORD_CHAR.test(next);
+      if (!leadingOk || !trailingOk) continue;
+      let overlapped = false;
+      for (let i = idx; i < end; i += 1) {
+        if (masked[i]) {
+          overlapped = true;
+          break;
+        }
+      }
+      if (overlapped) continue;
+      for (let i = idx; i < end; i += 1) masked[i] = true;
+      const key = `${variant}\u0000${preferred}`;
+      const hit =
+        counts.get(key) ??
+        { spoken_variant: variant, preferred_term: preferred, hits: 0 };
+      hit.hits += 1;
+      counts.set(key, hit);
+    }
+  }
+  return sortGlossaryHits([...counts.values()]);
+}
+
+/** Aggregates [`glossaryHitsInText`] across a whole transcript, one row per term. */
+export function glossaryHitsAcrossTranscript(
+  transcript: Transcript,
+  glossary: GlossaryEntry[]
+): GlossaryApplyHit[] {
+  const merged = new Map<string, GlossaryApplyHit>();
+  for (const seg of transcript.segments) {
+    for (const hit of glossaryHitsInText(seg.text, glossary)) {
+      const key = `${hit.spoken_variant}\u0000${hit.preferred_term}`;
+      const existing = merged.get(key);
+      if (existing) existing.hits += hit.hits;
+      else merged.set(key, { ...hit });
+    }
+  }
+  return sortGlossaryHits([...merged.values()]);
+}
+
+function sortGlossaryHits(hits: GlossaryApplyHit[]): GlossaryApplyHit[] {
+  return hits.sort(
+    (a, b) => b.hits - a.hits || a.spoken_variant.localeCompare(b.spoken_variant)
+  );
+}
+
+/**
+ * Appends the glossary apply report to a cleanup toast: names up to three terms
+ * actually rewritten with their replacement counts, says so explicitly when the
+ * glossary matched nothing (so the creator knows their terms need re-wording),
+ * and leaves the base message untouched when there is no report to append.
+ */
+export function formatGlossaryAppliedToast(
+  base: string,
+  hits: GlossaryApplyHit[]
+): string {
+  if (hits.length === 0) {
+    return `${base} — no Personal Glossary terms matched`;
+  }
+  const terms = hits.length;
+  const total = hits.reduce((sum, h) => sum + h.hits, 0);
+  const named = hits
+    .slice(0, 3)
+    .map((h) => `${h.spoken_variant} → ${h.preferred_term}`)
+    .join(", ");
+  const more = hits.length > 3 ? ", …" : "";
+  const termWord = terms === 1 ? "term" : "terms";
+  const hitWord = total === 1 ? "hit" : "hits";
+  return `${base} — Personal Glossary applied ${terms} ${termWord} (${total} ${hitWord}): ${named}${more}`;
 }

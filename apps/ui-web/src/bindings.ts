@@ -33,6 +33,13 @@ export const commands = {
 	clearPreviewCache: (options?: InvokeOptions) => __TAURI_INVOKE<PreviewCacheClearResult>("clear_preview_cache", undefined, options),
 	transcribeLocal: (media: MediaRef, locale: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Transcript>("transcribe_local", { media, locale }, options),
 	fixSubtitlesLocal: (transcript: Transcript, options?: InvokeOptions) => __TAURI_INVOKE<Transcript>("fix_subtitles_local", { transcript }, options),
+	/**
+	 *  Reports which Personal Glossary terms a cleanup would rewrite in `transcript`
+	 *  and how often each matched, read from the same store entries and the same
+	 *  `enableGlossaryInjection` setting the fixer honors — so the toast the UI shows
+	 *  after "Fix Subtitles" can never claim a term the applied cleanup did not change.
+	 */
+	glossaryApplyReportCmd: (transcript: Transcript, options?: InvokeOptions) => __TAURI_INVOKE<GlossaryApplyHit[]>("glossary_apply_report_cmd", { transcript }, options),
 	detectSilencesLocal: (media: MediaRef, minSilenceMs: number, options?: InvokeOptions) => __TAURI_INVOKE<CutSpan[]>("detect_silences_local", { media, minSilenceMs }, options),
 	detectRepeatedTakesLocal: (transcript: Transcript, options?: InvokeOptions) => __TAURI_INVOKE<CutSpan[]>("detect_repeated_takes_local", { transcript }, options),
 	upsertGlossaryTerm: (spokenVariant: string, preferredTerm: string, options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("upsert_glossary_term", { spokenVariant, preferredTerm }, options),
@@ -154,6 +161,18 @@ export type EditType = "word_fix" | "punctuation" | "line_split" | "rewrite";
 
 /**  Feature area where a user manually corrected a machine-generated or missed label. */
 export type FeatureArea = "subtitles" | "spoken_pii" | "vision_shield" | "auto_cut" | "glossary";
+
+/**
+ *  One Personal Glossary term a subtitle cleanup pass actually rewrote, and how
+ *  many times it matched. Produced by the glossary apply report so the UI can
+ *  tell the creator *which* of their terms the pass changed instead of claiming
+ *  a silent "Glossary applied".
+ */
+export type GlossaryApplyHit = {
+	spoken_variant: string,
+	preferred_term: string,
+	hits: number,
+};
 
 export type GlossaryEntry = {
 	spoken_variant: string,

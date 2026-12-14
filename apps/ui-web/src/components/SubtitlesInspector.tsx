@@ -27,7 +27,9 @@ import {
   countTooShortSubtitles,
   describeSubtitleImport,
   findSearchMatches,
+  formatGlossaryAppliedToast,
   formatSegTime,
+  glossaryHitsAcrossTranscript,
   mergeTranscriptSegments,
   parseSubtitleImport,
   resizeSegmentToReadingSpeed,
@@ -602,19 +604,31 @@ export const SubtitlesInspector: Component = () => {
     }
     const current = state.transcript();
     if (current.segments.length === 0) return;
+    const glossaryEnabled = state.settings().enableGlossaryInjection;
     state.setBusyJob("Fix Subtitles (LLM)");
     try {
       if (isTauriRuntime()) {
         const fixed = await commands.fixSubtitlesLocal(current);
         state.pushUndo("Fix subtitles with local LLM");
         state.setTranscript(fixed);
-        state.notify("success", "Local Qwen + Glossary subtitle fix complete");
+        let toast = "Local Qwen + Glossary subtitle fix complete";
+        if (glossaryEnabled) {
+          try {
+            // Report computed on the pre-fix text: the fixed transcript no longer
+            // holds the spoken variants, and the command applies the same
+            // store entries and setting the fixer just ran with.
+            const hits = await commands.glossaryApplyReportCmd(current);
+            toast = formatGlossaryAppliedToast(toast, hits);
+          } catch {
+            // A missing report must never fail the fix that already succeeded.
+          }
+        }
+        state.notify("success", toast);
       } else {
         state.pushUndo("Fix subtitles with local LLM");
-        const gloss = state.settings().enableGlossaryInjection
-          ? state.glossary()
-          : [];
+        const gloss = glossaryEnabled ? state.glossary() : [];
         const stripFillers = state.settings().enableFillerDetection;
+        const hits = glossaryHitsAcrossTranscript(current, gloss);
         state.setTranscript((tr) => ({
           ...tr,
           segments: tr.segments.map((seg) => {
@@ -629,7 +643,15 @@ export const SubtitlesInspector: Component = () => {
             return { ...seg, llm_draft: nextText, text: nextText };
           }),
         }));
-        state.notify("success", "Preview: applied Glossary + Filler cleanup");
+        state.notify(
+          "success",
+          gloss.length > 0
+            ? formatGlossaryAppliedToast(
+                "Preview: applied Glossary + Filler cleanup",
+                hits
+              )
+            : "Preview: applied Glossary + Filler cleanup"
+        );
       }
     } catch (e) {
       state.notify("error", `Subtitle fix failed: ${String(e)}`);
