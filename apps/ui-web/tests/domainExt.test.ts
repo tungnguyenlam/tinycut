@@ -346,10 +346,63 @@ test("remapTranscriptForCuts mirrors Rust Smart Auto-Cut timestamp compaction", 
   assert.equal(remapped.segments[1].id, "seg-3");
   assert.equal(remapped.segments[1].start_ms, 2800);
   assert.equal(remapped.segments[1].end_ms, 4800);
-  assert.equal(remapped.segments[1].words[0].start_ms, 2800);
-  assert.ok(remapped.segments[1].words[0].end_ms > remapped.segments[1].words[0].start_ms);
-  assert.equal(remapped.segments[1].words[1].start_ms, 3000);
-  assert.equal(remapped.segments[1].words[1].end_ms, 4600);
+  // Like the Rust exporter, a word completely covered by a cut is dropped, not shifted:
+  // "Good" (4600–4900) sits 100% inside the 4500–5000 cut, so only "take" survives.
+  assert.equal(remapped.segments[1].words.length, 1);
+  assert.equal(remapped.segments[1].words[0].word, "take");
+  assert.equal(remapped.segments[1].words[0].start_ms, 3000);
+  assert.equal(remapped.segments[1].words[0].end_ms, 4600);
+});
+
+test("remapTranscriptForCuts keeps sub-threshold words clamped inside the remapped segment", () => {
+  const transcript = {
+    locale: "en-US",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: [
+      {
+        id: "seg-1",
+        start_ms: 0,
+        end_ms: 6000,
+        raw_asr: "hello world again",
+        llm_draft: null,
+        text: "hello world again",
+        speaker: null,
+        words: [
+          // 60% inside the cut (300/500 ms) — below the 80% drop threshold, survives.
+          { word: "hello", start_ms: 1800, end_ms: 2300, confidence: 0.9 },
+          // Exactly 80% inside (400/500 ms) — at the threshold the Rust exporter drops.
+          { word: "world", start_ms: 1900, end_ms: 2400, confidence: 0.9 },
+          // Zero-length word inside the cut — dropped like Rust drops it.
+          { word: "blink", start_ms: 2600, end_ms: 2600, confidence: 0.5 },
+          // Fully surviving word — remapped untouched.
+          { word: "again", start_ms: 5200, end_ms: 5900, confidence: 0.95 },
+        ],
+      },
+    ],
+  };
+  const cuts = [
+    { start_ms: 2000, end_ms: 3000, reason: "silence" as const, enabled: true },
+  ];
+
+  const remapped = remapTranscriptForCuts(transcript, cuts);
+  assert.equal(remapped.segments.length, 1);
+  assert.equal(remapped.segments[0].start_ms, 0);
+  assert.equal(remapped.segments[0].end_ms, 5000);
+  assert.deepEqual(
+    remapped.segments[0].words.map((w) => w.word),
+    ["hello", "again"]
+  );
+  // "hello" straddles the cut: shifted by the 1000 ms removed before its end.
+  assert.equal(remapped.segments[0].words[0].start_ms, 1800);
+  assert.equal(remapped.segments[0].words[0].end_ms, 2000);
+  assert.equal(remapped.segments[0].words[1].start_ms, 4200);
+  assert.equal(remapped.segments[0].words[1].end_ms, 4900);
+  for (const w of remapped.segments[0].words) {
+    assert.ok(w.end_ms > w.start_ms);
+    assert.ok(w.start_ms >= remapped.segments[0].start_ms);
+    assert.ok(w.end_ms <= remapped.segments[0].end_ms);
+  }
 });
 
 test("computeThreeWayDiff extracts Vietnamese/English glossary candidates", () => {

@@ -828,7 +828,11 @@ function cutOverlapMs(
 /**
  * Remaps a `Transcript` onto the compacted post-cut timeline defined by enabled `CutSpan`s.
  * Mirrors `tinycut_ai_audio::remap_transcript_for_cuts` so Export Drawer live preview and
- * clipboard copy match the Rust exporter exactly.
+ * clipboard copy match the Rust exporter exactly: segments at least 80% covered by cuts are
+ * dropped, and so are their words — a word whose span is at least 80% inside removed time (or
+ * a zero-length word sitting inside a cut) exists only on deleted frames and never resurfaces
+ * in the preview. Surviving words are shifted by the removed time before them and clamped into
+ * their segment's remapped `[start_ms, end_ms]`, with `end_ms > start_ms` guaranteed.
  */
 export function remapTranscriptForCuts(
   transcript: Transcript,
@@ -854,11 +858,20 @@ export function remapTranscriptForCuts(
       newStart + 1,
       seg.end_ms - cutTimeBefore(seg.end_ms, merged)
     );
-    const words = seg.words.map((w) => {
-      const ws = Math.max(0, w.start_ms - cutTimeBefore(w.start_ms, merged));
-      const we = Math.max(ws + 1, w.end_ms - cutTimeBefore(w.end_ms, merged));
-      return { ...w, start_ms: ws, end_ms: we };
-    });
+    const words = [];
+    for (const w of seg.words) {
+      const wDur = Math.max(0, w.end_ms - w.start_ms);
+      if (wDur > 0) {
+        if (cutOverlapMs(w.start_ms, w.end_ms, merged) * 100 >= wDur * 80) continue;
+      } else if (merged.some(([cs, ce]) => w.start_ms >= cs && w.start_ms < ce)) {
+        continue;
+      }
+      const remappedStart = Math.max(0, w.start_ms - cutTimeBefore(w.start_ms, merged));
+      let ws = Math.max(newStart, Math.min(newEnd, remappedStart));
+      let we = Math.min(newEnd, Math.max(ws + 1, w.end_ms - cutTimeBefore(w.end_ms, merged)));
+      ws = Math.min(ws, we);
+      words.push({ ...w, start_ms: ws, end_ms: we });
+    }
 
     segments.push({
       ...seg,
