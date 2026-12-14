@@ -3154,6 +3154,51 @@ function classifyNumericSpan(
 
 
 /**
+ * Written phone / card / identifier shape: a leading `+`, then a digit, then
+ * 7+ digits, spaces, dots, hyphens, or parentheses, ending in a digit. Shared
+ * by the label authority (`detectSpokenPii`) and the span narrowing
+ * (`detectSpokenPiiSpans`) so the two can never disagree about *where* a
+ * written number is.
+ */
+const WRITTEN_NUMERIC_SPAN_RE = /\+?\d[\d\s.\-()]{7,}\d/g;
+
+/** One written numeric PII match with its character range in the source text. */
+interface WrittenNumericSpan {
+  span: string;
+  charStart: number;
+  charEnd: number;
+}
+
+/**
+ * Finds every written numeric PII candidate in `text` with positions, refusing
+ * spans **embedded in a longer alphanumeric token**: when the character just
+ * before the match or just after it is a letter or digit (`SKU9876543210123`,
+ * `REF4155550132`, `4155550132x`) the run is part of an order number, part
+ * number, or similar identifier rather than a number a person spoke, so it is
+ * not offered for beeping — the same false-positive stance the known-TLD email
+ * guard and the NANP exchange-code rule take. Whitespace, punctuation, and
+ * underscores around a span stay fine (`call (415) 555-0132.`, `+1-415-555-0132`),
+ * and a `+`-prefixed dial-in counts its `+` as part of the match, so
+ * `x+14155550132` is refused as embedded.
+ */
+function findWrittenNumericSpans(text: string): WrittenNumericSpan[] {
+  const found: WrittenNumericSpan[] = [];
+  for (const m of text.matchAll(WRITTEN_NUMERIC_SPAN_RE)) {
+    const charStart = m.index;
+    const charEnd = charStart + m[0].length;
+    const before = charStart > 0 ? text[charStart - 1] : undefined;
+    const after = charEnd < text.length ? text[charEnd] : undefined;
+    const isAlnum = (ch: string | undefined) =>
+      ch !== undefined && /[A-Za-z0-9]/.test(ch);
+    if (isAlnum(before) || isAlnum(after)) {
+      continue;
+    }
+    found.push({ span: m[0], charStart, charEnd });
+  }
+  return found;
+}
+
+/**
  * Known top-level domains a spoken address ends with. Requiring a real TLD
  * keeps ordinary sentences out: "dropped at five dot five dollars" or "meet
  * at the office" never matches, while "at tinycut dot dev" does.
@@ -3508,9 +3553,9 @@ export function detectSpokenPii(
   }
   // Match contiguous phone / card / CCCD / bank number spans (digits separated only by
   // spaces, hyphens, dots, parentheses, or leading '+') to avoid false positives from
-  // unrelated small numbers scattered across a sentence.
-  const numericSpans = text.match(/\+?\d[\d\s.\-()]{7,}\d/g) ?? [];
-  for (const span of numericSpans) {
+  // unrelated small numbers scattered across a sentence; spans embedded in a longer
+  // alphanumeric token (order numbers, SKUs) are refused by the shared finder.
+  for (const { span } of findWrittenNumericSpans(text)) {
     const digitsOnly = span.replace(/\D/g, "");
     if (digitsOnly.length < 9) {
       continue;
@@ -3632,9 +3677,9 @@ export function detectSpokenPiiSpans(
     options?.card !== false ||
     options?.idNumber !== false
   ) {
-    // Written numeric spans, same shape and per-kind gating as detectSpokenPii.
-    for (const m of text.matchAll(/\+?\d[\d\s.\-()]{7,}\d/g)) {
-      const span = m[0];
+    // Written numeric spans, same shape, embedded-token guard, and per-kind
+    // gating as detectSpokenPii.
+    for (const { span, charStart, charEnd } of findWrittenNumericSpans(text)) {
       const digitsOnly = span.replace(/\D/g, "");
       if (digitsOnly.length < 9) {
         continue;
@@ -3643,18 +3688,18 @@ export function detectSpokenPiiSpans(
       const kind = classifyNumericSpan(digitsOnly, international);
       if (kind === "card") {
         if (options?.card !== false) {
-          spans.push({ kind: "Card #", charStart: m.index, charEnd: m.index + span.length });
+          spans.push({ kind: "Card #", charStart, charEnd });
         }
         continue;
       }
       if (kind === "phone") {
         if (options?.phone !== false) {
-          spans.push({ kind: "Phone #", charStart: m.index, charEnd: m.index + span.length });
+          spans.push({ kind: "Phone #", charStart, charEnd });
         }
         continue;
       }
       if (options?.idNumber !== false) {
-        spans.push({ kind: "ID / Number", charStart: m.index, charEnd: m.index + span.length });
+        spans.push({ kind: "ID / Number", charStart, charEnd });
       }
     }
 
