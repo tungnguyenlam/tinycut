@@ -1185,8 +1185,9 @@ pub struct QuarantinedBatch<T> {
     pub held_back: Vec<usize>,
     /// What held the rows back, for a caller that has to tell the user.
     ///
-    /// Distinguishes the two published bounds so the report can say "your clock is wrong" instead
-    /// of "a field is too long" when every row failed for the same device-level reason.
+    /// Distinguishes the published per-row rules so the report can say "your clock is wrong" or
+    /// "a queued row has no final text" instead of "a field is too long" when the rows failed for
+    /// a different reason than the length bound.
     pub reasons: Vec<QuarantineReason>,
 }
 
@@ -1200,6 +1201,12 @@ pub enum QuarantineReason {
     /// `created_at_unix` fell outside [`CLOCK_SKEW_TOLERANCE_SECS`] of the caller's clock — a
     /// device-clock problem, not a data problem, and unfixable by retrying.
     ImplausibleTimestamp,
+    /// A field the contract requires to be non-empty was empty — for text diffs, `user_final`:
+    /// a correction with no final text is unusable training signal, and a compatible backend
+    /// refuses the whole batch over it
+    /// (`tinycut_core_domain::golden::ERROR_USER_FINAL_EMPTY`). Reachable from a real gesture: a
+    /// creator who deletes every word of a cue produces exactly that row.
+    EmptyRequiredField,
 }
 
 #[cfg(feature = "telemetry")]
@@ -1211,14 +1218,21 @@ impl<T> QuarantinedBatch<T> {
 }
 
 /// Cuts a text-diff batch down to the rows `POST /v1/telemetry/text-diffs` will accept, holding
-/// back every row a **published** bound would refuse.
+/// back every row a **published** rule would refuse.
 ///
-/// The batch-level bounds are [`split_text_diff_batch`]'s job; this is the per-row one. A single
-/// correction whose `raw_asr`, `llm_draft` or `user_final` exceeds [`MAX_TELEMETRY_TEXT_CHARS`]
-/// characters gets the whole batch refused with a non-retryable
-/// [`ERROR_CODE_VALIDATION_FAILED`], so sending it costs every healthy row in the group with it —
-/// and because a queue drain resubmits what it could not send, one wide transcript line holds its
-/// group hostage permanently.
+/// The batch-level bounds are [`split_text_diff_batch`]'s job; this is the per-row one. Two
+/// published rules refuse a row, and each refuses the **whole batch** non-retryably, so sending a
+/// batch that carries one costs every healthy row in the group with it:
+///
+/// * a `raw_asr`, `llm_draft` or `user_final` over [`MAX_TELEMETRY_TEXT_CHARS`] characters;
+/// * an empty (or whitespace-only) `user_final` — a correction with no final text is unusable
+///   training signal, and the refusal behind it is published as
+///   [`ERROR_USER_FINAL_EMPTY`](tinycut_core_domain::golden::ERROR_USER_FINAL_EMPTY).
+///
+/// Because a queue drain resubmits what it could not send, one such row holds its group hostage
+/// permanently: quarantining it first is what lets the rest drain while the row stays queued and
+/// named instead of being silently dropped. `reasons` names which rule(s) actually fired, so the
+/// report can tell the user "a queued row has no final text" instead of blaming the length bound.
 ///
 /// Pair the two: quarantine first, then split what is left, so a drain neither poisons its group
 /// nor overshoots the wire bounds.
@@ -1230,7 +1244,24 @@ pub fn quarantine_text_diff_batch(
     let reasons = if held_back.is_empty() {
         Vec::new()
     } else {
-        vec![QuarantineReason::TextTooLong]
+        let mut reasons = Vec::new();
+        if batch.corrections.iter().enumerate().any(|(index, diff)| {
+            held_back.contains(&index) && diff.user_final.trim().is_empty()
+        }) {
+            reasons.push(QuarantineReason::EmptyRequiredField);
+        }
+        if batch.corrections.iter().enumerate().any(|(index, diff)| {
+            held_back.contains(&index)
+                && (!telemetry_text_within_bound(&diff.raw_asr)
+                    || diff
+                        .llm_draft
+                        .as_deref()
+                        .is_some_and(|draft| !telemetry_text_within_bound(draft))
+                    || !telemetry_text_within_bound(&diff.user_final))
+        }) {
+            reasons.push(QuarantineReason::TextTooLong);
+        }
+        reasons
     };
     QuarantinedBatch {
         sendable: TextDiffTelemetryBatch {
@@ -5997,6 +6028,29 @@ mod tests {
         }
     }
 
+    /// Builds a text-diff batch whose `index`-th `user_final` is empty — the row a creator who
+    /// deleted every word of a cue leaves behind.
+    #[cfg(feature = "telemetry")]
+    fn text_diffs_with_empty_final_rows(empty: &[usize]) -> TextDiffTelemetryBatch {
+        let batch = text_diff_batch(6);
+        TextDiffTelemetryBatch {
+            corrections: batch
+                .corrections
+                .iter()
+                .enumerate()
+                .map(|(index, diff)| EditDiff {
+                    user_final: if empty.contains(&index) {
+                        String::new()
+                    } else {
+                        diff.user_final.clone()
+                    },
+                    ..diff.clone()
+                })
+                .collect(),
+            ..batch
+        }
+    }
+
     /// A single over-wide row must not be able to hold a flush group hostage.
     ///
     /// The refusal for an over-long text field is `validation_failed` and **non-retryable**: the
@@ -6050,6 +6104,62 @@ mod tests {
             assert!(chunk.corrections.len() <= MAX_CORRECTIONS_PER_BATCH);
             assert!(tinycut_core_domain::text_diff_unsendable_rows(&chunk).is_empty());
         }
+    }
+
+    /// A single empty-`user_final` row must not be able to hold a flush group hostage.
+    ///
+    /// The mirror of the over-wide case above, reached from the other published rule: a creator
+    /// who deletes every word of a cue leaves a row whose `user_final` is empty, and a compatible
+    /// backend refuses the whole batch over it — `golden::ERROR_USER_FINAL_EMPTY`, non-retryable,
+    /// identical on every attempt for the life of the install. Quarantining the row before the
+    /// request is what lets the healthy rows drain while it stays queued and named.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn one_empty_user_final_row_no_longer_blocks_its_group() {
+        let batch = text_diffs_with_empty_final_rows(&[1]);
+        let quarantined = quarantine_text_diff_batch(&batch);
+
+        assert!(!quarantined.nothing_held_back());
+        assert_eq!(quarantined.held_back, vec![1]);
+        assert_eq!(
+            quarantined.reasons,
+            vec![QuarantineReason::EmptyRequiredField],
+            "the report must name the rule that actually fired, not the length bound"
+        );
+        assert_eq!(
+            quarantined.sendable.corrections.len(),
+            batch.corrections.len() - 1
+        );
+        // Attribution and order survive the cut, so the server stores what it is sent unchanged.
+        assert_eq!(
+            quarantined.sendable.anonymous_client_id, batch.anonymous_client_id
+        );
+        assert_eq!(quarantined.sendable.locale, batch.locale);
+        assert_eq!(quarantined.sendable.content_domain, batch.content_domain);
+        // The sendable remainder is clean, so it composes with the batch-level split.
+        for chunk in split_text_diff_batch(&quarantined.sendable) {
+            assert!(chunk.corrections.len() <= MAX_CORRECTIONS_PER_BATCH);
+            assert!(tinycut_core_domain::text_diff_unsendable_rows(&chunk).is_empty());
+        }
+    }
+
+    /// A batch broken by both published rules is reported with both causes, so a user-facing
+    /// report never blames the length bound for a row that was empty.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn quarantine_reasons_name_every_rule_that_fired() {
+        let mut batch = text_diffs_with_empty_final_rows(&[1]);
+        batch.corrections[3].user_final = "x".repeat(MAX_TELEMETRY_TEXT_CHARS + 1);
+
+        let quarantined = quarantine_text_diff_batch(&batch);
+        assert_eq!(quarantined.held_back, vec![1, 3]);
+        assert_eq!(
+            quarantined.reasons,
+            vec![
+                QuarantineReason::EmptyRequiredField,
+                QuarantineReason::TextTooLong
+            ]
+        );
     }
 
     /// A clean batch is left untouched, quarantine is not a second row limiter in disguise.

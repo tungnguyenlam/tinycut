@@ -175,14 +175,17 @@ bare status. These details are worth pinning because they surprise:
   requests, preserving correction order and the caller's identity and model metadata.
 - **Each row is bounded too, and a refused row never poisons its group.** Every free-text field of
   a correction (`raw_asr`, `llm_draft`, `user_final`, `machine_text`, `user_text`) fits
-  `MAX_TELEMETRY_TEXT_CHARS` (4,000 **characters**, not bytes) and a `created_at_unix` stamp sits
-  within `CLOCK_SKEW_TOLERANCE_SECS` (300 s) of the server's clock; over either bound the backend
-  refuses the **whole batch** with `validation_failed` naming `details.field` / `details.index` /
-  `details.limit`, non-retryably. The client therefore quarantines before sending
+  `MAX_TELEMETRY_TEXT_CHARS` (4,000 **characters**, not bytes), a `created_at_unix` stamp sits
+  within `CLOCK_SKEW_TOLERANCE_SECS` (300 s) of the server's clock, and a text-diff `user_final`
+  must be non-empty — a correction with no final text is unusable training signal, and the backend
+  refuses the **whole batch** over it with `validation_failed` (`golden::ERROR_USER_FINAL_EMPTY`),
+  naming `details.field` / `details.index` (and `details.limit` for the length bound),
+  non-retryably. The client therefore quarantines before sending
   (`quarantine_text_diff_batch` / `quarantine_label_correction_batch` in `tinycut-sync-client`):
   a Studio flush holds unsendable rows in the queue — never deletes them — still uploads the
   healthy rows of the group, and reports the stuck rows by queue id, distinguishing "your clock is
-  wrong" (a device problem; fix the clock, then sync) from "a field is too long".
+  wrong" (a device problem; fix the clock, then sync), "a queued row has no final text" (a
+  deleted-cue edit the server can never accept) from "a field is too long".
 - **The Cloud Boost handshake publishes its bounds.** `MAX_PROXY_BYTES` (512 MiB),
   `MAX_MEDIA_DURATION_MS` (6 h), `MAX_GLOSSARY_TERMS` (64) and `MAX_GLOSSARY_TERM_CHARS` (64)
   are contract constants rather than one deployment's private. The client refuses a job over any

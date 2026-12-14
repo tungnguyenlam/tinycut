@@ -114,6 +114,23 @@ pub const ERROR_REQUEST_BODY_TOO_LARGE: &str = r#"{"error":{"code":"payload_too_
 /// keys to recover from a refusal is guessing at the contract either way.
 pub const ERROR_FIELD_TOO_LONG: &str = r#"{"error":{"code":"validation_failed","message":"user_final exceeds 4000 characters","details":{"field":"user_final","index":0,"limit":4000}}}"#;
 
+/// A `validation_failed` refusal for a text-diff row whose `user_final` is empty.
+///
+/// `user_final` — the corrected text the creator settled on — is the one [`EditDiff`](crate::EditDiff)
+/// field the contract requires to be non-empty: a correction with no final text is unusable
+/// training signal (the label-correction contract refuses a `text_fix` with no text at all for the
+/// same reason), so a compatible backend refuses the **whole batch** with this body, naming the
+/// offending row under `details.index` / `details.field` exactly as [`ERROR_FIELD_TOO_LONG`] does.
+///
+/// The rule is reachable from a real gesture, not a hypothetical: a creator who deletes every word
+/// of a subtitle cue produces an edit whose final text is empty, and an offline queue built from
+/// those edits would otherwise ask for this refusal on every sync cycle — costing the whole flush
+/// group to one row it can never send. That is why [`text_diff_unsendable_rows`](crate::text_diff_unsendable_rows)
+/// holds such rows back before a drain sends them: the refusal below is the byte the server uses,
+/// and the pre-check is the client declining to earn it.
+pub const ERROR_USER_FINAL_EMPTY: &str =
+    r#"{"error":{"code":"validation_failed","message":"user_final must be non-empty","details":{"field":"user_final","index":0}}}"#;
+
 /// A `validation_failed` refusal for a [`crate::ShieldConfig`] whose temporal padding is over the
 /// published ceiling.
 ///
@@ -246,6 +263,7 @@ mod tests {
             ERROR_SERVICE_UNAVAILABLE,
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
+            ERROR_USER_FINAL_EMPTY,
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
             ERROR_SHIELD_NO_DETECTOR,
             ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
@@ -317,6 +335,7 @@ mod tests {
             ERROR_SERVICE_UNAVAILABLE,
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
+            ERROR_USER_FINAL_EMPTY,
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
             ERROR_SHIELD_NO_DETECTOR,
             ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
@@ -338,6 +357,30 @@ mod tests {
         assert_eq!(validation.error.code, ERROR_CODE_VALIDATION_FAILED);
         assert!(validation.error.details.is_none());
         assert!(!validation.error.is_retryable());
+
+        // The empty-`user_final` refusal names the row and the field the way the over-long
+        // refusal does, but carries no bound: the rule is "must be non-empty", not a size.
+        let empty_final: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_USER_FINAL_EMPTY).expect("decodes");
+        assert_eq!(empty_final.error.code, ERROR_CODE_VALIDATION_FAILED);
+        assert_eq!(
+            empty_final
+                .error
+                .detail("field")
+                .and_then(serde_json::Value::as_str),
+            Some("user_final"),
+            "the empty-final refusal must name the field it refuses"
+        );
+        assert_eq!(
+            empty_final.error.detail("index").and_then(serde_json::Value::as_u64),
+            Some(0),
+            "the empty-final refusal must name the offending row"
+        );
+        assert!(
+            empty_final.error.detail("limit").is_none(),
+            "an empty field breaks no numeric bound, so no limit is published"
+        );
+        assert!(!empty_final.error.is_retryable());
 
         let batch: ApiErrorEnvelope = serde_json::from_str(ERROR_BATCH_TOO_LARGE).expect("decodes");
         assert_eq!(batch.error.code, ERROR_CODE_VALIDATION_FAILED);

@@ -225,7 +225,7 @@ pub fn telemetry_timestamp_within_bound(created_at_unix: u64, now_unix: u64) -> 
 }
 
 /// Indices of the corrections of a `POST /v1/telemetry/text-diffs` batch that a compatible backend
-/// would refuse on a **published** bound.
+/// would refuse on a **published** rule.
 ///
 /// Empty is the answer that matters: it means the batch is sendable as far as this contract can
 /// tell, so a queue drain may hand it to the server. A non-empty list names the rows to hold back
@@ -233,9 +233,14 @@ pub fn telemetry_timestamp_within_bound(created_at_unix: u64, now_unix: u64) -> 
 /// whole-batch and non-retryable, and letting one of them through costs the *entire* batch, not
 /// just that row.
 ///
-/// Only the bounds published here are checked ([`MAX_TELEMETRY_TEXT_CHARS`]). A backend may refuse
-/// a batch for reasons no client can pre-check — a semantic rule about a correction's shape, or a
-/// policy that changed server-side — and those still arrive as an
+/// Two published rules are checked: the [`MAX_TELEMETRY_TEXT_CHARS`] bound on every free-text
+/// field, and the non-empty `user_final` rule behind
+/// [`ERROR_USER_FINAL_EMPTY`](crate::golden::ERROR_USER_FINAL_EMPTY) — a correction whose final
+/// text is empty or whitespace-only is refused wholesale, so a drain holds it back rather than
+/// spending the whole flush group on a row the server can never accept. (The rule is reachable
+/// from a real gesture: a creator who deletes every word of a cue produces exactly that row.)
+/// A backend may still refuse a batch for reasons no client can pre-check — a semantic rule about
+/// a correction's shape, or a policy that changed server-side — and those still arrive as an
 /// [`ERROR_CODE_VALIDATION_FAILED`] envelope to be read through [`ApiErrorBody::detail`].
 pub fn text_diff_unsendable_rows(batch: &TextDiffTelemetryBatch) -> Vec<usize> {
     batch
@@ -249,6 +254,7 @@ pub fn text_diff_unsendable_rows(batch: &TextDiffTelemetryBatch) -> Vec<usize> {
                     .as_deref()
                     .is_some_and(|draft| !telemetry_text_within_bound(draft))
                 || !telemetry_text_within_bound(&diff.user_final)
+                || diff.user_final.trim().is_empty()
         })
         .map(|(index, _)| index)
         .collect()
@@ -3066,6 +3072,64 @@ mod tests {
             text_diff("fine", None, &wide),
         ]);
         assert_eq!(text_diff_unsendable_rows(&batch), vec![0, 2]);
+    }
+
+    /// A row whose `user_final` is empty is unsendable for the same reason an over-long one is:
+    /// the server refuses the whole batch (`golden::ERROR_USER_FINAL_EMPTY`), non-retryably, so a
+    /// drain must hold it back before sending instead of poisoning its flush group with it.
+    ///
+    /// The rule is reachable from a real gesture — a creator who deletes every word of a cue
+    /// produces an edit whose final text is empty — and whitespace-only counts as empty, because
+    /// the refusal trims before deciding.
+    #[test]
+    fn an_empty_user_final_row_is_held_back_like_an_over_long_one() {
+        // Deleted-every-word: `raw_asr` heard something, the creator's final is nothing.
+        let batch = text_diff_batch(vec![
+            text_diff("fine", None, "Fine."),
+            text_diff("general kenobi", Some("General Kenobi."), ""),
+        ]);
+        assert_eq!(text_diff_unsendable_rows(&batch), vec![1]);
+
+        // Whitespace-only is empty for the same rule — the refusal trims before deciding.
+        let batch = text_diff_batch(vec![text_diff("fine", None, "   \t ")]);
+        assert_eq!(text_diff_unsendable_rows(&batch), vec![0]);
+
+        // The other fields may be empty without earning the refusal: `llm_draft` is optional, and
+        // an empty `raw_asr` still says something true ("nothing was heard here").
+        let batch = text_diff_batch(vec![text_diff("", None, "Fine.")]);
+        assert!(text_diff_unsendable_rows(&batch).is_empty());
+
+        // Order survives, so a drain holds back exactly the empty rows and only those.
+        let batch = text_diff_batch(vec![
+            text_diff("fine", None, ""),
+            text_diff("fine", None, "Fine."),
+            text_diff("fine", None, "  "),
+        ]);
+        assert_eq!(text_diff_unsendable_rows(&batch), vec![0, 2]);
+    }
+
+    /// The published empty-`user_final` rule and its golden refusal agree: the body a compatible
+    /// backend answers an empty final with describes exactly the batch this pre-check holds back.
+    #[test]
+    fn the_empty_final_rule_and_its_golden_refusal_agree() {
+        let envelope: ApiErrorEnvelope =
+            serde_json::from_str(crate::golden::ERROR_USER_FINAL_EMPTY).expect("decodes");
+        assert_eq!(envelope.error.code, ERROR_CODE_VALIDATION_FAILED);
+        assert_eq!(
+            envelope
+                .error
+                .detail("field")
+                .and_then(serde_json::Value::as_str),
+            Some("user_final")
+        );
+        assert!(
+            envelope.error.detail("limit").is_none(),
+            "an empty field breaks no numeric bound, so no limit is published"
+        );
+
+        // And a batch carrying an empty-final row is exactly the batch that refusal describes.
+        let batch = text_diff_batch(vec![text_diff("fine", None, "")]);
+        assert_eq!(text_diff_unsendable_rows(&batch), vec![0]);
     }
 
     /// A label correction is held back for an over-long text **or** a stamp outside the skew

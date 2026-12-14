@@ -91,22 +91,29 @@ fn flush_group_label(kind: &str, locale: &str, content_domain: Option<&str>) -> 
 /// Reports a group's quarantined rows in `last_flush_failures`' existing vocabulary.
 ///
 /// A quarantine is a *local* refusal, so nothing server-side ever names these rows: the batch
-/// never leaves, and the server never gets to say which field was too long. Reporting here is
+/// never leaves, and the server never gets to say which rule the rows broke. Reporting here is
 /// what makes the situation diagnosable instead of silent — the queue id is named so a stuck row
-/// can be found, and the cause is stated in terms the user can act on. A group where *every* row
-/// failed the timestamp bound is a device clock problem rather than a telemetry problem, and
-/// saying so is the difference between a user correcting their clock and a user watching the same
-/// flush fail on every attempt forever.
+/// can be found, and the cause is stated in terms the user can act on. `reasons` is the
+/// quarantine's own diagnosis of what actually fired, so the report never blames the length
+/// bound for a row held back for a different reason: a group where *every* row failed the
+/// timestamp bound is a device clock problem rather than a telemetry problem, and saying so is
+/// the difference between a user correcting their clock and a user watching the same flush fail
+/// on every attempt forever; a row held back for an empty `user_final` is a deleted-cue edit the
+/// server can never accept, and saying so is the difference between a user re-typing the cue and
+/// a user watching the same row fail forever.
 fn held_back_failure<T>(
     held_back: &[usize],
     rows: &[(i64, T)],
     label: &str,
-    clock_condemned_all: bool,
+    reasons: &[QuarantineReason],
+    all_rows_held: bool,
 ) -> String {
-    let cause = if clock_condemned_all {
+    let cause = if reasons.contains(&QuarantineReason::ImplausibleTimestamp) && all_rows_held {
         format!(
             "every queued row is stamped more than {CLOCK_SKEW_TOLERANCE_SECS}s away from this device's clock — correct the system clock, then sync again"
         )
+    } else if reasons.contains(&QuarantineReason::EmptyRequiredField) {
+        "a queued row carries no final text — the server refuses a correction whose user_final is empty".to_string()
     } else {
         format!("row(s) exceed the published {MAX_TELEMETRY_TEXT_CHARS}-character text bound")
     };
@@ -210,9 +217,8 @@ async fn flush_telemetry_queue_impl(
                 &quarantined.held_back,
                 &rows,
                 &group_label,
-                quarantined
-                    .reasons
-                    .contains(&QuarantineReason::ImplausibleTimestamp),
+                &quarantined.reasons,
+                false,
             ));
         }
         // Every row of this group is unsendable: no request, and no ids to delete.
@@ -264,8 +270,8 @@ async fn flush_telemetry_queue_impl(
                 &quarantined.held_back,
                 &rows,
                 &group_label,
-                quarantined.reasons.contains(&QuarantineReason::ImplausibleTimestamp)
-                    && quarantined.held_back.len() == rows.len(),
+                &quarantined.reasons,
+                quarantined.held_back.len() == rows.len(),
             ));
         }
         if quarantined.sendable.corrections.is_empty() {
@@ -2873,6 +2879,61 @@ mod tests {
         assert!(
             !report.contains(&addr.to_string()),
             "no request may name the endpoint, because none may be made: {report}"
+        );
+    }
+
+    /// A queued row with an empty `user_final` — the row a creator who deleted every word of a
+    /// cue leaves behind — must not stall a flush group forever.
+    ///
+    /// The same shape of wedge as the over-wide row above, reached from the other published rule:
+    /// a compatible backend refuses the whole batch over an empty `user_final`
+    /// (`golden::ERROR_USER_FINAL_EMPTY`), non-retryably and identically on every attempt, so an
+    /// empty-final row queued by an earlier build costs the whole group on every sync cycle for
+    /// the life of the install. Quarantining it before the request means the healthy row drains,
+    /// the empty one stays queued and is *named* with its real cause, and nothing is silently
+    /// discarded.
+    #[tokio::test]
+    async fn flush_quarantines_an_empty_user_final_row_and_still_drains_its_group() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_telemetry_opt_in(true).unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw us", "final us"), "en-US", Some("vlog"))
+            .unwrap();
+        // Deleted every word of the cue: ASR heard something, the creator's final is nothing.
+        store
+            .enqueue_text_diff(&make_text_diff("raw us", ""), "en-US", Some("vlog"))
+            .unwrap();
+
+        // Exactly one request: the healthy row, without the empty one. Spawning the server for
+        // one connection (not two) is what makes this a hang-proof proof that a second request
+        // can never be made.
+        let (addr, server) = spawn_telemetry_server(&["202 Accepted"], 1).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
+
+        // The healthy row left; the unsendable one is still queued rather than deleted.
+        assert_eq!(
+            store.pending_telemetry_count().unwrap(),
+            1,
+            "the quarantined row must stay queued, never be dropped"
+        );
+        assert_eq!(status.last_flush_failures.len(), 1);
+        let report = &status.last_flush_failures[0];
+        assert!(
+            report.starts_with("text diffs [en-US / vlog]"),
+            "unexpected failure: {report}"
+        );
+        assert!(
+            report.contains("no final text"),
+            "the report must name the empty-final cause, not the length bound: {report}"
+        );
+        // The server saw one request carrying only the sendable row.
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].1.contains("final us"));
+        assert!(
+            !report.contains(&addr.to_string()),
+            "no request may name the endpoint in the report: {report}"
         );
     }
 
