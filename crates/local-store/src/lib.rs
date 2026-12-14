@@ -235,6 +235,41 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Counts glossary rows that [`GlossaryStore::all_entries`] had to skip
+    /// because they cannot be decoded (a wrong-typed column left by a
+    /// hand-edited or bit-rotted store file). Non-zero means the glossary
+    /// holds rows the Studio can neither show nor apply; the rows remain in
+    /// the database untouched until repaired or deleted.
+    pub fn count_unreadable_glossary_rows(&self) -> DomainResult<usize> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT spoken_variant, preferred_term, hit_count FROM glossary_entries")
+            .map_err(|e| DomainError::Storage(format!("failed to query glossary entries: {e}")))?;
+        let rows = stmt
+            .query_map([], Self::glossary_entry_from_row)
+            .map_err(|e| DomainError::Storage(format!("failed to map glossary entries: {e}")))?;
+
+        let mut unreadable = 0usize;
+        for row in rows {
+            if row.is_err() {
+                unreadable += 1;
+            }
+        }
+        Ok(unreadable)
+    }
+
+    /// Decodes one `glossary_entries` row into a [`GlossaryEntry`], failing if
+    /// any column holds the wrong SQL type (a hand-edited or bit-rotted store
+    /// file) — the same stance [`Self::face_from_row`] takes for a corrupt
+    /// whitelist row, so one bad row is skippable instead of fatal.
+    fn glossary_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GlossaryEntry> {
+        Ok(GlossaryEntry {
+            spoken_variant: row.get(0)?,
+            preferred_term: row.get(1)?,
+            hit_count: row.get::<_, i64>(2)?.max(0) as u32,
+        })
+    }
+
     pub fn save_project(&self, project: &Project) -> DomainResult<()> {
         let mode = match project.inference_mode {
             InferenceMode::Local => "local",
@@ -1092,8 +1127,11 @@ impl GlossaryStore for SqliteStore {
             .map_err(|e| DomainError::Storage(format!("failed to map preferred terms: {e}")))?;
 
         let mut terms = Vec::new();
-        for row in rows {
-            terms.push(row.map_err(|e| DomainError::Storage(format!("failed to read term: {e}")))?);
+        // A corrupt row is skipped so healthy terms still load — the same
+        // stance the project and face-whitelist reads take — and counted
+        // by `count_unreadable_glossary_rows`.
+        for term in rows.flatten() {
+            terms.push(term);
         }
         Ok(terms)
     }
@@ -1107,19 +1145,14 @@ impl GlossaryStore for SqliteStore {
             )
             .map_err(|e| DomainError::Storage(format!("failed to query glossary entries: {e}")))?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok(GlossaryEntry {
-                    spoken_variant: r.get(0)?,
-                    preferred_term: r.get(1)?,
-                    hit_count: r.get::<_, i64>(2)?.max(0) as u32,
-                })
-            })
+            .query_map([], Self::glossary_entry_from_row)
             .map_err(|e| DomainError::Storage(format!("failed to map glossary entries: {e}")))?;
 
         let mut entries = Vec::new();
-        for row in rows {
-            entries
-                .push(row.map_err(|e| DomainError::Storage(format!("failed to read entry: {e}")))?);
+        // Unreadable rows are skipped so the healthy glossary stays usable
+        // (a corrupt row can never block subtitle cleanup or the glossary UI).
+        for entry in rows.flatten() {
+            entries.push(entry);
         }
         Ok(entries)
     }
@@ -1892,6 +1925,68 @@ mod tests {
         store.delete_project(healthy.id).unwrap();
         assert!(store.list_projects().unwrap().is_empty());
         assert_eq!(store.count_unreadable_project_rows().unwrap(), 2);
+    }
+
+    #[test]
+    fn corrupt_glossary_rows_are_skipped_without_blocking_cleanup() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.upsert_glossary_term("cơ sơ", "Cursor").unwrap();
+        store.upsert_glossary_term("mác búc", "MacBook").unwrap();
+        assert_eq!(store.count_unreadable_glossary_rows().unwrap(), 0);
+
+        // A row whose hit_count holds text (a hand-edited or bit-rotted store
+        // file): the INTEGER column keeps the text value, so decoding it as a
+        // count fails while the rest of the row still reads.
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO glossary_entries (spoken_key, spoken_variant, preferred_term, hit_count)
+                 VALUES ('broken-a', 'Broken A', 'Broken A', 'not-a-number')",
+                [],
+            )
+            .unwrap();
+        // A row whose spoken_variant and preferred_term are BLOBs: a
+        // TEXT-affinity column keeps them, and decoding either as text fails.
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO glossary_entries (spoken_key, spoken_variant, preferred_term, hit_count)
+                 VALUES ('broken-b', CAST(x'0102' AS BLOB), CAST(x'0304' AS BLOB), 3)",
+                [],
+            )
+            .unwrap();
+
+        // Both corrupt rows are skipped and counted; the healthy terms still
+        // load for subtitle cleanup and the glossary UI instead of the whole
+        // read hard-failing on the first bad row. (`list_preferred_terms`
+        // only decodes the preferred_term column, so the text-typed term of
+        // the hit-count-corrupted row still appears there — it is only
+        // unreadable where its count column is read.)
+        let entries = store.all_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            store.list_preferred_terms().unwrap(),
+            vec![
+                "Broken A".to_string(),
+                "Cursor".to_string(),
+                "MacBook".to_string()
+            ]
+        );
+        assert_eq!(store.count_unreadable_glossary_rows().unwrap(), 2);
+
+        // Deleting the healthy terms leaves the corrupt rows untouched and
+        // still counted — the glossary read never hard-fails.
+        store.delete_glossary_term("cơ sơ").unwrap();
+        store.delete_glossary_term("mác búc").unwrap();
+        assert!(store.all_entries().unwrap().is_empty());
+        // Only the text-decodable term of the hit-count-corrupted row remains.
+        assert_eq!(
+            store.list_preferred_terms().unwrap(),
+            vec!["Broken A".to_string()]
+        );
+        assert_eq!(store.count_unreadable_glossary_rows().unwrap(), 2);
     }
 
     #[test]
