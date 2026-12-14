@@ -651,6 +651,13 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Lists every enrolled face, oldest first. A row that cannot be decoded
+    /// (bit-rotted or hand-edited `embedding_json`, an empty or non-finite
+    /// embedding) is **skipped**, never fatal: one bad row must not lock the
+    /// creator out of the whole whitelist — and through it the entire privacy
+    /// scan, which loads these embeddings before any detection runs. The same
+    /// stance [`Self::list_projects`] takes for corrupt project rows; use
+    /// [`Self::count_unreadable_face_whitelist_rows`] to detect skipped rows.
     pub fn list_face_whitelist(&self) -> DomainResult<Vec<WhitelistedFace>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
@@ -658,32 +665,63 @@ impl SqliteStore {
             .map_err(|e| DomainError::Storage(format!("failed to query face whitelist: {e}")))?;
 
         let rows = stmt
-            .query_map([], |row| {
-                let id: String = row.get(0)?;
-                let label: String = row.get(1)?;
-                let json: String = row.get(2)?;
-                let embedding: Vec<f32> = serde_json::from_str(&json).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                Ok(WhitelistedFace {
-                    id,
-                    label,
-                    embedding,
-                })
-            })
+            .query_map([], Self::face_from_row)
             .map_err(|e| DomainError::Storage(format!("failed to map face whitelist: {e}")))?;
 
-        let mut out = Vec::new();
+        // Unreadable rows are skipped so healthy enrollments stay usable.
+        Ok(rows.flatten().collect())
+    }
+
+    /// Counts face-whitelist rows that [`Self::list_face_whitelist`] had to skip
+    /// because they cannot be decoded (corrupt JSON, wrong-typed column, an
+    /// empty or non-finite embedding). Non-zero means the whitelist holds rows
+    /// the shield can neither match nor show; the rows remain in the database
+    /// untouched until repaired or deleted.
+    pub fn count_unreadable_face_whitelist_rows(&self) -> DomainResult<usize> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT id, label, embedding_json FROM face_whitelist")
+            .map_err(|e| {
+                DomainError::Storage(format!("failed to query face whitelist: {e}"))
+            })?;
+        let rows = stmt
+            .query_map([], Self::face_from_row)
+            .map_err(|e| DomainError::Storage(format!("failed to map face whitelist: {e}")))?;
+
+        let mut unreadable = 0usize;
         for row in rows {
-            out.push(
-                row.map_err(|e| DomainError::Storage(format!("failed to read face row: {e}")))?,
-            );
+            if row.is_err() {
+                unreadable += 1;
+            }
         }
-        Ok(out)
+        Ok(unreadable)
+    }
+
+    /// Decodes one `face_whitelist` row into a [`WhitelistedFace`], failing if
+    /// the stored JSON is corrupt or the embedding is empty/non-finite — the
+    /// same shape [`Self::upsert_face_whitelist`] refuses to write, so a
+    /// hand-edited or bit-rotted row is treated as unreadable instead of
+    /// silently enrolling a degenerate embedding that could never match (or
+    /// worse, match everything).
+    fn face_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WhitelistedFace> {
+        let id: String = row.get(0)?;
+        let label: String = row.get(1)?;
+        let json: String = row.get(2)?;
+        let embedding: Vec<f32> = serde_json::from_str(&json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            )
+        })?;
+        if embedding.is_empty() || !embedding.iter().all(|v| v.is_finite()) {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                "face whitelist embedding must be non-empty and finite".into(),
+            ));
+        }
+        Ok(WhitelistedFace { id, label, embedding })
     }
 
     pub fn list_face_whitelist_info(&self) -> DomainResult<Vec<WhitelistedFaceInfo>> {
@@ -1854,6 +1892,62 @@ mod tests {
         store.delete_project(healthy.id).unwrap();
         assert!(store.list_projects().unwrap().is_empty());
         assert_eq!(store.count_unreadable_project_rows().unwrap(), 2);
+    }
+
+    #[test]
+    fn corrupt_face_whitelist_rows_are_skipped_without_blocking_the_shield() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .upsert_face_whitelist(&WhitelistedFace {
+                id: "creator-1".into(),
+                label: "Host".into(),
+                embedding: vec![0.6, 0.8],
+            })
+            .unwrap();
+        assert_eq!(store.count_unreadable_face_whitelist_rows().unwrap(), 0);
+
+        // A row whose embedding JSON is not valid JSON (bit-rot / partial write).
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO face_whitelist (id, label, embedding_json) VALUES (?1, 'Broken A', 'not-json')",
+                params![Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        // A row whose embedding is empty or carries a non-finite value: a
+        // degenerate embedding must never enroll, even if it decodes.
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO face_whitelist (id, label, embedding_json) VALUES (?1, 'Broken B', '[]')",
+                params![Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO face_whitelist (id, label, embedding_json) VALUES (?1, 'Broken C', '[1.0, null, 3.0]')",
+                params![Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+
+        // The healthy enrollment still loads; the corrupt rows are skipped and
+        // counted instead of failing the whole read (which would block the
+        // privacy scan that loads the whitelist before any detection).
+        let listed = store.list_face_whitelist().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "creator-1");
+        assert_eq!(store.count_unreadable_face_whitelist_rows().unwrap(), 3);
+        assert_eq!(store.list_face_whitelist_info().unwrap().len(), 1);
+
+        // Deleting the healthy face leaves the corrupt rows untouched and
+        // still counts them — the whitelist read never hard-fails.
+        store.delete_face_whitelist("creator-1").unwrap();
+        assert!(store.list_face_whitelist().unwrap().is_empty());
+        assert_eq!(store.count_unreadable_face_whitelist_rows().unwrap(), 3);
     }
 
     #[test]
