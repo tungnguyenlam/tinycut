@@ -3843,18 +3843,26 @@ function detectSecretLeakSpans(text: string): SpokenPiiSpan[] {
     }
   }
 
-  // PEM private-key block: span from the `-----BEGIN` marker to its closing
-  // `-----` (or the text end for a clipped paste), mirroring the shape scan.
+  // PEM private-key block(s): span every `-----BEGIN` marker whose label
+  // carries "private" — the same all-markers sweep `hasPrivateArmorBlock`
+  // (and the scrubber's `redactArmoredPrivateKeys`) runs. Checking only the
+  // first marker would leave a private key that follows a certificate or
+  // public-key block unspanned, so a cue labelled `Sensitive` could narrow
+  // its beep window away from the key and export it unbeeped.
   const lower = lowerAscii(text);
-  const beginRel = lower.indexOf(ARMOR_BEGIN);
-  if (beginRel >= 0) {
+  let armorCursor = 0;
+  for (;;) {
+    const beginRel = lower.indexOf(ARMOR_BEGIN, armorCursor);
+    if (beginRel < 0) break;
     const labelAt = beginRel + ARMOR_BEGIN.length;
     const closeRel = lower.indexOf(ARMOR_MARK, labelAt);
-    const label = closeRel < 0 ? lower.slice(labelAt) : lower.slice(labelAt, closeRel);
+    const label =
+      closeRel < 0 ? lower.slice(labelAt) : lower.slice(labelAt, closeRel);
     if (label.includes("private")) {
       const end = closeRel < 0 ? text.length : closeRel + ARMOR_MARK.length;
       spans.push({ kind: "Sensitive", charStart: beginRel, charEnd: end });
     }
+    armorCursor = closeRel < 0 ? lower.length : closeRel + ARMOR_MARK.length;
   }
 
   const plainTokens = tokens.map((t) => t.text);

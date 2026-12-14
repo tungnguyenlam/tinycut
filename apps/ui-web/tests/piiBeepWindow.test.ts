@@ -240,6 +240,56 @@ test("a PEM block does not hide a later connection-string leak", () => {
   );
 });
 
+test("a private key block after a certificate block still gets a span", () => {
+  // The label authority (`hasPrivateArmorBlock`) sweeps EVERY `-----BEGIN`
+  // marker, so the span map must too: a private key trailing a certificate
+  // or public-key block used to yield no span at all, and a cue carrying any
+  // other spannable PII would narrow its beep window away from the key.
+  const text =
+    "-----BEGIN CERTIFICATE----- MIIB-----END CERTIFICATE----- " +
+    "-----BEGIN PRIVATE KEY----- MIIBVADANBgkqhkiG9w0BAQEFAAOCAQ8 " +
+    "-----END PRIVATE KEY-----";
+  assert.equal(detectSpokenPii(text), "Sensitive");
+  const spans = detectSpokenPiiSpans(text);
+  const secrets = spans.filter((s) => s.kind === "Sensitive");
+  assert.equal(secrets.length, 1, JSON.stringify(spans));
+  assert.equal(
+    slice(text, secrets[0] as SpokenPiiSpan),
+    "-----BEGIN PRIVATE KEY-----"
+  );
+});
+
+test("every private key block in one cue gets its own span", () => {
+  const text =
+    "-----BEGIN PRIVATE KEY----- AAAA -----END PRIVATE KEY----- and " +
+    "-----BEGIN PRIVATE KEY----- BBBB -----END PRIVATE KEY----- done";
+  const secrets = detectSpokenPiiSpans(text).filter(
+    (s) => s.kind === "Sensitive"
+  );
+  assert.equal(secrets.length, 2, JSON.stringify(secrets));
+  assert.ok(secrets.every((s) => slice(text, s).includes("BEGIN PRIVATE")));
+});
+
+test("narrowing beeps a private key that trails a certificate block", () => {
+  // End-to-end guard for the leak: with a phone number in the same cue, the
+  // narrowed window must start at the private key's first token, not skip
+  // ahead to the phone.
+  const text =
+    "my cert -----BEGIN CERTIFICATE----- done then " +
+    "-----BEGIN PRIVATE KEY----- MIIBOA and my number is 0912 345 678 thanks";
+  const times: Array<[number, number]> = text
+    .split(/\s+/)
+    .map((_, i) => [10_000 + i * 500, 10_000 + i * 500 + 400]);
+  const s = seg(text, times);
+  const spans = detectSpokenPiiSpans(text);
+  assert.ok(spans.some((sp) => sp.kind === "Sensitive"));
+  const window = narrowBeepWindowToPiiWords(s, spans);
+  assert.ok(window !== null);
+  // Token 6 is the private key's `-----BEGIN`; token 16 is the phone's `678`.
+  assert.equal(window.start_ms, 10_000 + 6 * 500);
+  assert.equal(window.end_ms, 10_000 + 16 * 500 + 400);
+});
+
 test("clean text produces no spans and no false positives", () => {
   const text = "we shipped release two point zero with three bug fixes today";
   assert.deepEqual(detectSpokenPiiSpans(text), []);
