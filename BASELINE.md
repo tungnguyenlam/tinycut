@@ -282,6 +282,20 @@ bare status. These details are worth pinning because they surprise:
   redirect policy included), the locally cached `manifest.json` merge, and `CloudBoostBackend`'s
   `GET /v1/models/manifest` — so no path can be the one that lets a manifest through the others
   would have refused.
+
+  The rule is published twice, and a backend must enforce the half that fits its door. A **fetch**
+  path wants the boolean `is_safe_model_download_url`: refuse and move on. A door that *writes* a
+  URL — a release registry validating a candidate promotion — wants
+  `model_artifact_url_violation`, which answers the same question and returns a named
+  `ModelArtifactUrlViolation` (`empty`, `whitespace`, `missing_scheme`, `userinfo`, `missing_host`,
+  `scheme_not_allowed`, `insecure_http_host`) carrying the wire field `MODEL_FIELD_DOWNLOAD_URL`
+  (`models[].download_url`) and a `description()`. The two faces are one predicate, so they cannot
+  disagree, and the reason this matters is that a private look-alike rule fails in **both**
+  directions at once: one that forgets the userinfo case accepts a URL every client then refuses —
+  and since `validate_model_manifest` refuses the *whole* catalog over a single bad artifact, one
+  such row takes the model catalog down for every device while the registry still reports the
+  promotion live — while one that demands *more* than the contract (an https-only rule) turns a
+  contract-legal self-hosted model server on loopback into a dead end an operator cannot fix.
 - **The protocol version is negotiable, not assumed.** `GET /v1/version` answers a
   `ServerVersionInfo` — `{ "protocol_version": "v1" }` — and the same value rides in the
   `x-tinycut-protocol-version` response header (`PROTOCOL_VERSION_HEADER`). A client that has never

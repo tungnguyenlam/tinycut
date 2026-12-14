@@ -50,7 +50,8 @@ pub const TELEMETRY_INGEST_RECEIPT: &str = r#"{"accepted":2}"#;
 ///
 /// Decodes into [`crate::TelemetryErasureResponse`]. `objects_purged` counts ephemeral media
 /// deleted with the rows; it is present here because the published DTO always serializes it.
-pub const TELEMETRY_ERASURE_RECEIPT: &str = r#"{"erased":true,"records_deleted":2,"objects_purged":0}"#;
+pub const TELEMETRY_ERASURE_RECEIPT: &str =
+    r#"{"erased":true,"records_deleted":2,"objects_purged":0}"#;
 
 /// `DELETE /v1/telemetry/me` — the `200 OK` receipt for an idempotent repeat that removed nothing.
 ///
@@ -81,8 +82,7 @@ pub const ERROR_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed",
 /// An [`crate::ApiErrorEnvelope`] whose code is [`crate::ERROR_CODE_SERVICE_UNAVAILABLE`], the only
 /// code [`crate::ApiErrorBody::is_retryable`] reports as `true`: the server recorded nothing, so
 /// repeating the byte-identical request may succeed. Carries no `details`.
-pub const ERROR_SERVICE_UNAVAILABLE: &str =
-    r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
+pub const ERROR_SERVICE_UNAVAILABLE: &str = r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
 
 /// A `payload_too_large` refusal naming the published request-body ceiling.
 ///
@@ -97,8 +97,7 @@ pub const ERROR_SERVICE_UNAVAILABLE: &str =
 /// disagree, which is the whole point: before this module published the ceiling, both repos
 /// transcribed a `26214400` (25 MiB) figure the official control plane never emitted, so the two
 /// suites agreed with each other while matching no server.
-pub const ERROR_REQUEST_BODY_TOO_LARGE: &str =
-    r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 33554432 byte limit","details":{"limit_bytes":33554432}}}"#;
+pub const ERROR_REQUEST_BODY_TOO_LARGE: &str = r#"{"error":{"code":"payload_too_large","message":"request body exceeds the 33554432 byte limit","details":{"limit_bytes":33554432}}}"#;
 
 /// A `validation_failed` refusal naming the one correction row and field that broke a batch.
 ///
@@ -154,8 +153,7 @@ pub const ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING: &str = r#"{"error":{"code"
 /// faces" from "nobody looked" ships an unredacted clip. The `field` and `reason` keys are published
 /// under the same dotted convention as every other shield refusal, so a backend and a client cannot
 /// drift apart on the name alone.
-pub const ERROR_SHIELD_NO_DETECTOR: &str =
-    r#"{"error":{"code":"validation_failed","message":"a detect_privacy job with every detector switched off has nothing to detect","details":{"field":"shield_config.detectors","reason":"no_detector_enabled"}}}"#;
+pub const ERROR_SHIELD_NO_DETECTOR: &str = r#"{"error":{"code":"validation_failed","message":"a detect_privacy job with every detector switched off has nothing to detect","details":{"field":"shield_config.detectors","reason":"no_detector_enabled"}}}"#;
 
 /// A `validation_failed` refusal for a [`ShieldConfig`](crate::ShieldConfig) whose spatial padding
 /// ratio is not finite, is negative, or is above the published ceiling
@@ -174,8 +172,7 @@ pub const ERROR_SHIELD_NO_DETECTOR: &str =
 /// it means to run, and a backend that quietly substituted the ceiling would answer a request nobody
 /// made. A `0.0` ratio is legal (no spatial padding) and only a non-finite, negative, or over-ceiling
 /// value is refused, so the absent floor is by design rather than by omission.
-pub const ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING: &str =
-    r#"{"error":{"code":"validation_failed","message":"spatial_padding_ratio must be finite and within 0.0 to the published ceiling","details":{"field":"shield_config.spatial_padding_ratio","limit":1.0,"value":-1.0}}}"#;
+pub const ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING: &str = r#"{"error":{"code":"validation_failed","message":"spatial_padding_ratio must be finite and within 0.0 to the published ceiling","details":{"field":"shield_config.spatial_padding_ratio","limit":1.0,"value":-1.0}}}"#;
 
 #[cfg(test)]
 mod tests {
@@ -207,7 +204,10 @@ mod tests {
         ] {
             let value: serde_json::Value = serde_json::from_str(body)
                 .unwrap_or_else(|error| panic!("golden body is not valid JSON ({error}): {body}"));
-            assert!(value.is_object(), "a golden body must be a JSON object: {body}");
+            assert!(
+                value.is_object(),
+                "a golden body must be a JSON object: {body}"
+            );
         }
     }
 
@@ -290,7 +290,10 @@ mod tests {
         let batch: ApiErrorEnvelope = serde_json::from_str(ERROR_BATCH_TOO_LARGE).expect("decodes");
         assert_eq!(batch.error.code, ERROR_CODE_VALIDATION_FAILED);
         assert_eq!(
-            batch.error.detail("reason").and_then(serde_json::Value::as_str),
+            batch
+                .error
+                .detail("reason")
+                .and_then(serde_json::Value::as_str),
             Some(TELEMETRY_DETAIL_BATCH_TOO_LARGE)
         );
         assert!(!batch.error.is_retryable());
@@ -363,7 +366,10 @@ mod tests {
         );
         // The two keys a queue drain reads to find and quarantine the offending row.
         assert_eq!(
-            envelope.error.detail("field").and_then(serde_json::Value::as_str),
+            envelope
+                .error
+                .detail("field")
+                .and_then(serde_json::Value::as_str),
             Some("user_final")
         );
         assert_eq!(
@@ -560,7 +566,10 @@ mod tests {
         // The `limit` is the published ceiling exactly, and the `value` is the offending ratio. Both
         // are floats on the wire, so they are read back as f64 and compared to the published bound.
         assert_eq!(
-            envelope.error.detail("limit").and_then(serde_json::Value::as_f64),
+            envelope
+                .error
+                .detail("limit")
+                .and_then(serde_json::Value::as_f64),
             Some(f64::from(crate::MAX_SPATIAL_PADDING_RATIO)),
             "the golden body's `limit` must be MAX_SPATIAL_PADDING_RATIO exactly"
         );

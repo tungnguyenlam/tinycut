@@ -925,10 +925,141 @@ pub fn merge_model_releases(base: &ModelManifest, releases: &[ModelArtifact]) ->
     }
 }
 
-/// The one published safety rule for a model download URL, shared by **every** path that fetches
-/// or applies a model catalog or OTA manifest (`/v1/models/manifest`, the locally cached
-/// `manifest.json`, and the pinned built-in catalog), so no fetch path can be the one that skips
-/// the check.
+/// Wire name of the [`ModelArtifact`] field an unsafe download URL is reported under.
+///
+/// Published for the same reason [`SHIELD_FIELD_DETECTORS`] is: a backend that refuses a candidate
+/// release URL — or that discovers one already sitting in its registry — must name the field a
+/// client would have refused it on, so an operator debugging a promotion and a client reporting a
+/// rejected manifest point at the same thing instead of at two spellings of one problem.
+pub const MODEL_FIELD_DOWNLOAD_URL: &str = "models[].download_url";
+
+/// Which published [`ModelArtifact`] download-URL rule a URL breaks.
+///
+/// [`is_safe_model_download_url`] answers the only question most callers have — may this URL be
+/// fetched? — and that is the right answer for a fetch path, which must simply refuse. It is the
+/// wrong answer at the door that *writes* the URL, though: a backend validating a candidate model
+/// release, or an operator reading why a promotion never reached a device, needs to know **which**
+/// rule broke, or the only feedback available is a boolean they have to reverse-engineer.
+///
+/// The variants exist so a backend can enforce this rule and report it in the contract's own words
+/// instead of approximating it with a private predicate. That is not pedantry: an approximated rule
+/// fails in both directions at once. A private check that forgets the userinfo case accepts a URL
+/// every client then refuses — and because [`validate_model_manifest`] refuses the *whole* catalog
+/// over one bad artifact, one such row takes the model catalog down for every device while the
+/// registry still reports the promotion live. A private check that demands more than the contract
+/// (an https-only rule, say) turns a contract-legal self-hosted model server into a dead end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelArtifactUrlViolation {
+    /// The URL is empty, or nothing but whitespace.
+    Empty,
+    /// Whitespace or a control character survives trimming, so the URL could smuggle a separator
+    /// or a terminal escape into a log or a shell.
+    Whitespace,
+    /// No `scheme://` at all — a bare host or a relative path.
+    MissingScheme,
+    /// `user:pass@host` userinfo, refused on every scheme: it hides the host the weights really
+    /// come from and smuggles credentials into a download URL.
+    Userinfo,
+    /// A scheme was present but named no host.
+    MissingHost,
+    /// A scheme other than `https` / loopback `http` (`file:`, `ftp:`, `data:`, …).
+    SchemeNotAllowed,
+    /// `http://` to a non-loopback host: plaintext weights from across the network, which a client
+    /// would fetch only from the caller's own machine.
+    InsecureHttpHost,
+}
+
+impl ModelArtifactUrlViolation {
+    /// The wire path this violation belongs to, for a refusal's `details.field`.
+    pub fn field(self) -> &'static str {
+        MODEL_FIELD_DOWNLOAD_URL
+    }
+
+    /// A short human-readable statement naming the broken rule, for a refusal `message`.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Empty => "download_url must not be empty",
+            Self::Whitespace => {
+                "download_url must not contain whitespace or control characters anywhere"
+            }
+            Self::MissingScheme => "download_url must be an absolute scheme:// URL",
+            Self::Userinfo => "download_url must not carry userinfo (user:pass@host) on any scheme",
+            Self::MissingHost => "download_url must name a host",
+            Self::SchemeNotAllowed => {
+                "download_url must be https://, or http:// to a loopback host only"
+            }
+            Self::InsecureHttpHost => {
+                "http:// download_url is allowed only to a loopback host (127.0.0.1, localhost, [::1])"
+            }
+        }
+    }
+}
+
+/// The one published rule for a [`ModelArtifact`] download URL, as a **named** violation.
+///
+/// `None` is the answer that matters: the URL obeys every published rule, so a backend may serve it
+/// and a client may fetch it. A `Some` names the first rule it breaks, so a backend refusing a
+/// candidate release and a client refusing a served manifest refuse for the same reason and report
+/// it under the same [`ModelArtifactUrlViolation::field`].
+///
+/// [`is_safe_model_download_url`] is this predicate's boolean face, and the two can never disagree:
+/// the boolean *is* `is_none()`. Anything enforcing the rule with its own private predicate — which
+/// is how a registry ends up accepting a URL no client will load — is a divergence waiting to ship.
+pub fn model_artifact_url_violation(raw: &str) -> Option<ModelArtifactUrlViolation> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Some(ModelArtifactUrlViolation::Empty);
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some(ModelArtifactUrlViolation::Whitespace);
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Some(ModelArtifactUrlViolation::MissingScheme);
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    // The authority runs to the first path/query/fragment delimiter.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // Userinfo is judged before the host, so `https://user:pass@host` is named for the credential
+    // smuggle rather than for a host that is in fact present.
+    if authority.contains('@') {
+        return Some(ModelArtifactUrlViolation::Userinfo);
+    }
+    // Host = the authority minus an optional `:port`; an IPv6 literal keeps its brackets. An empty
+    // authority (`https://`, `file:///etc/passwd`) yields an empty host too.
+    let host = match authority.find(']') {
+        Some(end) => &authority[..=end],
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _port)| host),
+    };
+    if host.is_empty() {
+        // No host at all. A known scheme that simply has none is the caller's typo; an unknown one
+        // is the scheme's problem, and naming that is the more useful refusal.
+        return Some(if matches!(scheme.as_str(), "https" | "http") {
+            ModelArtifactUrlViolation::MissingHost
+        } else {
+            ModelArtifactUrlViolation::SchemeNotAllowed
+        });
+    }
+    match scheme.as_str() {
+        "https" => None,
+        "http"
+            if matches!(
+                host.to_ascii_lowercase().as_str(),
+                "127.0.0.1" | "localhost" | "[::1]"
+            ) =>
+        {
+            None
+        }
+        "http" => Some(ModelArtifactUrlViolation::InsecureHttpHost),
+        _ => Some(ModelArtifactUrlViolation::SchemeNotAllowed),
+    }
+}
+
+/// The boolean face of the one published safety rule for a model download URL, shared by **every**
+/// path that fetches or applies a model catalog or OTA manifest (`/v1/models/manifest`, the locally
+/// cached `manifest.json`, and the pinned built-in catalog), so no fetch path can be the one that
+/// skips the check.
 ///
 /// The rule, stated structurally (no URL-crate dependency, so `tinycut-core-domain` stays
 /// WASM-clean):
@@ -941,38 +1072,12 @@ pub fn merge_model_releases(base: &ModelManifest, releases: &[ModelArtifact]) ->
 ///   weights come from and smuggles credentials into a download URL.
 /// - Whitespace or control characters anywhere in the URL are refused, so a URL can never carry
 ///   a smuggled separator or terminal escape into a log or a shell.
+///
+/// A fetch path wants exactly this boolean — refuse, and move on. A door that *writes* a URL wants
+/// [`model_artifact_url_violation`], which answers the same question and names the rule that broke,
+/// because the only feedback a boolean gives an operator is one they have to guess at.
 pub fn is_safe_model_download_url(raw: &str) -> bool {
-    let url = raw.trim();
-    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    let scheme = scheme.to_ascii_lowercase();
-    // The authority runs to the first path/query/fragment delimiter.
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    // Host = the authority minus an optional `:port`; an IPv6 literal keeps its brackets.
-    let host = match authority.find(']') {
-        Some(end) => &authority[..=end],
-        None => authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, _port)| host),
-    };
-    if host.is_empty() {
-        return false;
-    }
-    match scheme.as_str() {
-        "https" => true,
-        "http" => matches!(
-            host.to_ascii_lowercase().as_str(),
-            "127.0.0.1" | "localhost" | "[::1]"
-        ),
-        _ => false,
-    }
+    model_artifact_url_violation(raw).is_none()
 }
 
 /// The one published validation rule for a [`ModelManifest`] — pinned catalog or OTA update —
@@ -987,10 +1092,15 @@ pub fn is_safe_model_download_url(raw: &str) -> bool {
 /// sweep — while every other malformed digest is refused with the whole manifest.
 pub fn validate_model_manifest(manifest: &ModelManifest) -> DomainResult<()> {
     for artifact in &manifest.models {
-        if !is_safe_model_download_url(&artifact.download_url) {
+        // Reported by the published rule rather than by a restated one, so the refusal names the
+        // rule that broke — the difference between "fix this URL" and "this URL is bad".
+        if let Some(violation) = model_artifact_url_violation(&artifact.download_url) {
             return Err(crate::DomainError::Storage(format!(
-                "manifest artifact {:?} has unsafe download_url: {}",
-                artifact.model_type, artifact.download_url
+                "manifest artifact {:?} has an unsafe {}: {} ({})",
+                artifact.model_type,
+                violation.field(),
+                violation.description(),
+                artifact.download_url
             )));
         }
         let sha = artifact.sha256.trim();
@@ -1502,7 +1612,8 @@ mod tests {
         // moving it here means the control plane, the client's splitter and both repos' golden
         // fixtures move together or not at all. Pinning the number is what makes that reviewable.
         assert_eq!(
-            MAX_REQUEST_BODY_BYTES, 32 * 1024 * 1024,
+            MAX_REQUEST_BODY_BYTES,
+            32 * 1024 * 1024,
             "the /v1 request-body ceiling is published; changing it is a contract change"
         );
         // A body ceiling is a *byte* bound and the batch bound above is a *row* bound. Neither
@@ -2181,32 +2292,160 @@ mod tests {
     #[test]
     fn manifest_download_urls_allow_https_and_loopback_http_only() {
         // HTTPS to any host: the CDN and model-host cases.
-        assert!(is_safe_model_download_url("https://cdn.tinycut.test/asr/model.bin"));
+        assert!(is_safe_model_download_url(
+            "https://cdn.tinycut.test/asr/model.bin"
+        ));
         assert!(is_safe_model_download_url(
             "https://huggingface.co/org/repo/resolve/abc/weights.gguf?download=1"
         ));
         assert!(is_safe_model_download_url("HTTPS://Example.COM/model.bin"));
         // HTTP only to a loopback host, any port — the local dev model server.
-        assert!(is_safe_model_download_url("http://127.0.0.1:8080/model.bin"));
+        assert!(is_safe_model_download_url(
+            "http://127.0.0.1:8080/model.bin"
+        ));
         assert!(is_safe_model_download_url("http://localhost/model.bin"));
         assert!(is_safe_model_download_url("http://[::1]:9000/model.bin"));
         assert!(is_safe_model_download_url("  http://LOCALHOST/model.bin  "));
 
         // HTTP to anything else is refused, including look-alike hosts.
-        assert!(!is_safe_model_download_url("http://127.0.0.1.evil.test/model.bin"));
+        assert!(!is_safe_model_download_url(
+            "http://127.0.0.1.evil.test/model.bin"
+        ));
         assert!(!is_safe_model_download_url("http://evil.test/model.bin"));
         // Any other scheme is refused.
         assert!(!is_safe_model_download_url("file:///etc/passwd"));
-        assert!(!is_safe_model_download_url("ftp://cdn.tinycut.test/model.bin"));
-        assert!(!is_safe_model_download_url("data:application/octet-stream,xx"));
+        assert!(!is_safe_model_download_url(
+            "ftp://cdn.tinycut.test/model.bin"
+        ));
+        assert!(!is_safe_model_download_url(
+            "data:application/octet-stream,xx"
+        ));
         assert!(!is_safe_model_download_url("cdn.tinycut.test/model.bin"));
         assert!(!is_safe_model_download_url(""));
         // Userinfo hides the real host and smuggles credentials: refused on every scheme.
-        assert!(!is_safe_model_download_url("http://user:pass@localhost/model.bin"));
-        assert!(!is_safe_model_download_url("https://user@cdn.tinycut.test/model.bin"));
+        assert!(!is_safe_model_download_url(
+            "http://user:pass@localhost/model.bin"
+        ));
+        assert!(!is_safe_model_download_url(
+            "https://user@cdn.tinycut.test/model.bin"
+        ));
         // Whitespace or control characters anywhere are refused.
-        assert!(!is_safe_model_download_url("https://cdn.tinycut.test/mod el.bin"));
-        assert!(!is_safe_model_download_url("https://cdn.tinycut.test/mod\u{7}el.bin"));
+        assert!(!is_safe_model_download_url(
+            "https://cdn.tinycut.test/mod el.bin"
+        ));
+        assert!(!is_safe_model_download_url(
+            "https://cdn.tinycut.test/mod\u{7}el.bin"
+        ));
+    }
+
+    /// The boolean face and the named face are one rule, so they can never disagree — which is the
+    /// whole point of publishing the violation: a backend enforcing *this* predicate cannot drift
+    /// from a client enforcing it, while a backend enforcing a private look-alike can.
+    #[test]
+    fn the_named_violation_and_the_boolean_are_the_same_rule() {
+        let safe = [
+            "https://cdn.tinycut.test/asr/model.bin",
+            "HTTPS://Example.COM/model.bin",
+            "http://127.0.0.1:8080/model.bin",
+            "http://localhost/model.bin",
+            "http://[::1]:9000/model.bin",
+            "  http://LOCALHOST/model.bin  ",
+            "https://huggingface.co/org/repo/resolve/abc/weights.gguf?download=1",
+        ];
+        let unsafe_with_reason = [
+            ("", ModelArtifactUrlViolation::Empty),
+            ("   ", ModelArtifactUrlViolation::Empty),
+            (
+                "cdn.tinycut.test/model.bin",
+                ModelArtifactUrlViolation::MissingScheme,
+            ),
+            (
+                "data:application/octet-stream,xx",
+                ModelArtifactUrlViolation::MissingScheme,
+            ),
+            (
+                "https://cdn.tinycut.test/mod el.bin",
+                ModelArtifactUrlViolation::Whitespace,
+            ),
+            (
+                "https://cdn.tinycut.test/mod\u{7}el.bin",
+                ModelArtifactUrlViolation::Whitespace,
+            ),
+            (
+                "https://user@cdn.tinycut.test/model.bin",
+                ModelArtifactUrlViolation::Userinfo,
+            ),
+            (
+                "http://user:pass@localhost/model.bin",
+                ModelArtifactUrlViolation::Userinfo,
+            ),
+            ("https://", ModelArtifactUrlViolation::MissingHost),
+            (
+                "https://:8080/model.bin",
+                ModelArtifactUrlViolation::MissingHost,
+            ),
+            (
+                "ftp://cdn.tinycut.test/model.bin",
+                ModelArtifactUrlViolation::SchemeNotAllowed,
+            ),
+            (
+                "file:///etc/passwd",
+                ModelArtifactUrlViolation::SchemeNotAllowed,
+            ),
+            (
+                "http://evil.test/model.bin",
+                ModelArtifactUrlViolation::InsecureHttpHost,
+            ),
+            (
+                "http://127.0.0.1.evil.test/model.bin",
+                ModelArtifactUrlViolation::InsecureHttpHost,
+            ),
+        ];
+
+        for url in safe {
+            assert_eq!(
+                model_artifact_url_violation(url),
+                None,
+                "{url:?} must be safe under both faces of the rule"
+            );
+            assert!(is_safe_model_download_url(url), "{url:?} must be safe");
+        }
+        for (url, violation) in unsafe_with_reason {
+            assert_eq!(
+                model_artifact_url_violation(url),
+                Some(violation),
+                "{url:?} must be refused by the published rule it breaks"
+            );
+            assert!(
+                !is_safe_model_download_url(url),
+                "{url:?} must be refused by both faces of the rule"
+            );
+        }
+
+        // Every variant names a wire path and a reason, and no two reasons are the same sentence —
+        // an operator reading `description()` has to be able to tell the variants apart.
+        assert_eq!(MODEL_FIELD_DOWNLOAD_URL, "models[].download_url");
+        let mut descriptions: Vec<&str> = Vec::new();
+        for violation in [
+            ModelArtifactUrlViolation::Empty,
+            ModelArtifactUrlViolation::Whitespace,
+            ModelArtifactUrlViolation::MissingScheme,
+            ModelArtifactUrlViolation::Userinfo,
+            ModelArtifactUrlViolation::MissingHost,
+            ModelArtifactUrlViolation::SchemeNotAllowed,
+            ModelArtifactUrlViolation::InsecureHttpHost,
+        ] {
+            assert_eq!(violation.field(), MODEL_FIELD_DOWNLOAD_URL);
+            assert!(!violation.description().is_empty());
+            descriptions.push(violation.description());
+        }
+        descriptions.sort_unstable();
+        descriptions.dedup();
+        assert_eq!(
+            descriptions.len(),
+            7,
+            "every variant must carry a distinct description"
+        );
     }
 
     #[test]
@@ -2230,6 +2469,17 @@ mod tests {
         assert!(
             validate_model_manifest(&with_url("http://127.0.0.1:8080/m.bin")).is_ok(),
             "loopback HTTP stays legal for local dev"
+        );
+
+        // One bad artifact refuses the whole catalog, so the refusal has to say which rule broke —
+        // "fix this URL" rather than "this URL is bad" — naming both the field and the reason.
+        let refusal = validate_model_manifest(&with_url("https://user:pass@cdn/m.bin"))
+            .expect_err("a userinfo URL must refuse the whole manifest");
+        let text = refusal.to_string();
+        assert!(text.contains(MODEL_FIELD_DOWNLOAD_URL), "{text}");
+        assert!(
+            text.contains(ModelArtifactUrlViolation::Userinfo.description()),
+            "{text}"
         );
 
         // A malformed digest can never match a real file; refusing the whole manifest is the
@@ -2560,10 +2810,12 @@ mod tests {
     #[test]
     fn the_text_bound_is_inclusive_and_counted_in_characters() {
         assert!(telemetry_text_within_bound(""));
-        assert!(telemetry_text_within_bound(&"x".repeat(MAX_TELEMETRY_TEXT_CHARS)));
-        assert!(!telemetry_text_within_bound(&"x".repeat(
-            MAX_TELEMETRY_TEXT_CHARS + 1
-        )));
+        assert!(telemetry_text_within_bound(
+            &"x".repeat(MAX_TELEMETRY_TEXT_CHARS)
+        ));
+        assert!(!telemetry_text_within_bound(
+            &"x".repeat(MAX_TELEMETRY_TEXT_CHARS + 1)
+        ));
 
         // 4,000 two-byte characters are 8,000 UTF-8 bytes and still legal; a byte-counting check
         // would refuse them, and a client that did would silently drop real transcripts.

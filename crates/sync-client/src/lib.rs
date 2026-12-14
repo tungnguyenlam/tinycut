@@ -3196,9 +3196,19 @@ mod tests {
         )
         .await;
         let err = backend.fetch_model_manifest().await.unwrap_err();
+        // The refusal names the published field *and* the rule that broke, so the message points at
+        // a fixable URL rather than at "this URL is bad" — the same words a backend refusing a
+        // candidate release uses, because both come from one published predicate.
+        let text = err.to_string();
         assert!(
-            err.to_string().contains("unsafe download_url"),
-            "expected the artifact-safety refusal, got: {err}"
+            text.contains(tinycut_core_domain::MODEL_FIELD_DOWNLOAD_URL),
+            "expected the artifact-safety refusal to name the field, got: {err}"
+        );
+        assert!(
+            text.contains(
+                tinycut_core_domain::ModelArtifactUrlViolation::InsecureHttpHost.description()
+            ),
+            "expected the artifact-safety refusal to name the rule, got: {err}"
         );
         server.await.unwrap();
 
