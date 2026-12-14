@@ -1348,16 +1348,48 @@ async fn export_smart_cut_audio(
     .map_err(|e| format!("smart cut audio export worker failed: {e}"))?
 }
 
+/// Writes `contents` to `target` **atomically**: the bytes land in a sibling temp file
+/// first, then a single rename replaces the target name. A write that fails mid-way
+/// (full disk, lost permission, cancelled export) therefore never leaves a truncated
+/// file under the name the user picked for a good export — the same "no partial
+/// exports" rule [`tinycut_media_engine::FrameVideoWriter`] enforces for burned-in
+/// video — and a pre-existing file stays untouched until the full replacement is
+/// ready. The temp file is removed whenever anything goes wrong.
+fn write_text_atomically(target: &Path, contents: &str) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let file_name = target
+        .file_name()
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| format!("cannot save: {} has no file name", target.display()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".{}.tinycut-tmp-{}-{nanos}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+    match std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, target)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Never leave a half-written temp behind; whatever the target held before
+            // is still exactly what it held before this call.
+            let _ = std::fs::remove_file(&tmp);
+            Err(e.to_string())
+        }
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 fn save_text_file(path: String, contents: String) -> Result<String, String> {
     let target = Path::new(path.trim());
-    if let Some(parent) = target.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(target, contents).map_err(|e| e.to_string())?;
+    write_text_atomically(target, &contents)?;
     Ok(target.display().to_string())
 }
 
@@ -2558,5 +2590,68 @@ mod tests {
         assert_eq!(store.pending_label_correction_count().unwrap(), 0);
         assert!(!store.get_telemetry_opt_in().unwrap());
         server.abort();
+    }
+
+    fn unique_temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "tinycut-save-atomic-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn save_text_file_writes_atomically_and_leaves_no_temp_files() {
+        let root = unique_temp_root("write");
+        let target = root.join("nested").join("censor-report.md");
+
+        // Parents are created on demand and the file lands complete.
+        save_text_file(target.display().to_string(), "# first\n".into()).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "# first\n");
+
+        // Re-saving replaces the previous export in place.
+        save_text_file(target.display().to_string(), "# second\n".into()).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "# second\n");
+
+        let leftovers: Vec<String> = std::fs::read_dir(root.join("nested"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("tinycut-tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a successful export must not leave temp files behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_text_export_keeps_the_previous_file_and_cleans_its_temp() {
+        let root = unique_temp_root("fail");
+        let target = root.join("report.md");
+
+        // An unwritable target (a directory here) must fail the save, keep whatever the
+        // name held before, and never leave a half-written temp next to it.
+        std::fs::create_dir(&target).unwrap();
+        let err = save_text_file(target.display().to_string(), "payload".into())
+            .expect_err("renaming a file over a directory must fail");
+        assert!(!err.is_empty());
+        assert!(target.is_dir(), "the pre-existing target must be untouched");
+
+        let temps: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("tinycut-tmp"))
+            .collect();
+        assert!(
+            temps.is_empty(),
+            "a failed export must remove its temp file: {temps:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
