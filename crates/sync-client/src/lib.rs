@@ -647,6 +647,19 @@ fn scrub_token(token: &str) -> String {
             return format!("{lhs}={redacted}");
         }
     }
+    // Single-token `password:hunter2` / `api_key:sk-...` pairs (a colon with no space) are the
+    // shape a config paste or log line actually carries, and the on-screen classifier flags
+    // them too — so the scrubber must redact them as well, or the very secret the classifier
+    // would beep rides through opt-in telemetry as ordinary prose. The marker normalizes to
+    // `key=[REDACTED_KEY]`, the same shape the multi-token `api_key: abc123` path emits.
+    if !is_url && !trimmed.contains("://") && let Some((lhs, rhs)) = trimmed.split_once(':') {
+        let lhs_key = trim_token_delimiters(lhs).to_ascii_lowercase();
+        if CREDENTIAL_KEYS.contains(&lhs_key.as_str())
+            && is_plaintext_credential_value(rhs)
+        {
+            return format!("{lhs_key}=[REDACTED_KEY]");
+        }
+    }
     if let Some(redacted) = scrub_value_kind(trimmed) {
         return redacted.into();
     }
@@ -2940,6 +2953,25 @@ mod tests {
             scrub_pii("ask them for the password to log in"),
             "ask them for the password to log in"
         );
+
+        // The glued-colon single-token pair (`password:hunter2`, `api_key:sk-...`) is the shape
+        // a log line or config paste carries; it must redact like every other assignment form.
+        assert_eq!(
+            scrub_pii("config api_key:sk-proj-abcdefghijklmnop and password:hunter2 saved"),
+            "config api_key=[REDACTED_KEY] and password=[REDACTED_KEY] saved"
+        );
+
+        // Colon splitting never touches URLs (their `scheme:` is not a credential key) or
+        // ordinary colon prose around a non-credential label.
+        assert_eq!(
+            scrub_pii("visit postgres://admin:s3cret@db.internal:5432/analytics at 10:30"),
+            "visit [REDACTED_URL] at 10:30"
+        );
+        assert_eq!(
+            scrub_pii("note:the meeting starts at noon"),
+            "note:the meeting starts at noon"
+        );
+        assert_eq!(scrub_pii("password:"), "password:");
 
         // Connection strings with userinfo credentials scrub as URLs, not as vague emails.
         assert_eq!(

@@ -127,6 +127,14 @@ test("a plaintext credential assignment spans key through value", () => {
   assert.equal(slice(text, secrets[0] as SpokenPiiSpan), "password=hunter2");
 });
 
+test("a glued-colon credential pair spans the whole token", () => {
+  const text = "oops password:hunter2 and keep going";
+  const spans = detectSpokenPiiSpans(text);
+  const secrets = spans.filter((s) => s.kind === "Sensitive");
+  assert.equal(secrets.length, 1);
+  assert.equal(slice(text, secrets[0] as SpokenPiiSpan), "password:hunter2");
+});
+
 test("a spaced credential pair spans the key token and the secret token", () => {
   const text = "set password: hunter2 done";
   const spans = detectSpokenPiiSpans(text);

@@ -946,6 +946,23 @@ test("scrubPiiLocal redacts JWTs, credential assignments, and credential URLs", 
     "password=[REDACTED_KEY] and api_key=[REDACTED_KEY] and pwd=[REDACTED_KEY] done"
   );
 
+  // The glued-colon single-token pair (`password:hunter2`, `api_key:sk-…`) is the
+  // shape a log line or config paste carries; it redacts like every other form.
+  assert.equal(
+    scrubPiiLocal("config api_key:sk-proj-abcdefghijklmnop and password:hunter2 saved"),
+    "config api_key=[REDACTED_KEY] and password=[REDACTED_KEY] saved"
+  );
+  // Colon splitting never touches URLs (their `scheme:` is not a credential key)
+  // or ordinary prose around a non-credential label.
+  assert.equal(
+    scrubPiiLocal("visit postgres://admin:s3cret@db.internal:5432/analytics at 10:30"),
+    "visit [REDACTED_URL] at 10:30"
+  );
+  assert.equal(
+    scrubPiiLocal("note:the meeting starts at noon"),
+    "note:the meeting starts at noon"
+  );
+
   // Masked placeholders and prose mentions of a label are left intact.
   assert.equal(scrubPiiLocal("password: ******"), "password: ******");
   assert.equal(
@@ -1156,6 +1173,16 @@ test("detectSpokenPii flags pasted secret leaks (JWT, PEM, credentials, connecti
   assert.equal(detectSpokenPii("set password: hunter2 right"), "Sensitive");
   assert.equal(detectSpokenPii("api_key = abc123xyz ok"), "Sensitive");
   assert.equal(detectSpokenPii("password=hunter2"), "Sensitive");
+  // The glued-colon single-token pair (`password:hunter2`) is a log-line shape
+  // and must label like the `=` form.
+  assert.equal(detectSpokenPii("config password:hunter2 saved"), "Sensitive");
+  assert.equal(
+    detectSpokenPii("reload secret:Sup3rS3cret now"),
+    "Sensitive"
+  );
+  // A time or a non-credential label before a colon is never a leak.
+  assert.equal(detectSpokenPii("deploy at 10:30 sharp"), null);
+  assert.equal(detectSpokenPii("note:the meeting starts at noon"), null);
   // Connection strings with `user:pass@` userinfo leak credentials even when
   // the host also matches the email shape — the leak label wins over Email.
   assert.equal(

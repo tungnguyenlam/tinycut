@@ -3528,6 +3528,23 @@ function detectSecretLeak(text: string): "API Key" | "Sensitive" | null {
         return "Sensitive";
       }
     }
+    // The glued-colon single-token pair (`password:hunter2`, `api_key:sk-…`) is
+    // the shape a log line or config paste carries and the on-screen classifier
+    // flags it too, so the detector must label it as well (tokens with `://`
+    // are connection strings — the userinfo check above already owns them).
+    const colonIdx =
+      !lowerAscii(trimmed).startsWith("http") && !trimmed.includes("://")
+        ? trimmed.indexOf(":")
+        : -1;
+    if (colonIdx > 0) {
+      const lhsKey = lowerAscii(trimTokenDelimiters(trimmed.slice(0, colonIdx)));
+      if (
+        CREDENTIAL_KEYS.includes(lhsKey) &&
+        isPlaintextSecretValue(trimmed.slice(colonIdx + 1))
+      ) {
+        return "Sensitive";
+      }
+    }
   }
   return null;
 }
@@ -3827,6 +3844,25 @@ function detectSecretLeakSpans(text: string): SpokenPiiSpan[] {
       if (
         CREDENTIAL_KEYS.includes(lhsKey) &&
         isPlaintextSecretValue(trimmed.slice(eqIdx + 1))
+      ) {
+        spans.push({
+          kind: "Sensitive",
+          charStart: token.start,
+          charEnd: token.start + token.text.length,
+        });
+      }
+    }
+    // The glued-colon pair (`password:hunter2`, `api_key:sk-…`), same rule as
+    // `detectSecretLeak`; `://` tokens belong to the userinfo check above.
+    const colonIdx =
+      !lowerAscii(trimmed).startsWith("http") && !trimmed.includes("://")
+        ? trimmed.indexOf(":")
+        : -1;
+    if (colonIdx > 0) {
+      const lhsKey = lowerAscii(trimTokenDelimiters(trimmed.slice(0, colonIdx)));
+      if (
+        CREDENTIAL_KEYS.includes(lhsKey) &&
+        isPlaintextSecretValue(trimmed.slice(colonIdx + 1))
       ) {
         spans.push({
           kind: "Sensitive",
@@ -4431,6 +4467,21 @@ export function scrubPiiLocal(input: string): string {
       const redacted = scrubVal(rhs);
       if (redacted) {
         out.push(`${lhs}=${redacted}`);
+        i++;
+        continue;
+      }
+    }
+    // Single-token `password:hunter2` / `api_key:sk-…` pairs, mirroring the
+    // Rust scrubber; the marker normalizes to `key=[REDACTED_KEY]` like the
+    // spaced `api_key: abc123` path, and `://` tokens stay with the URL rules.
+    const colonIdx = !isUrl && !trimmed.includes("://") ? trimmed.indexOf(":") : -1;
+    if (colonIdx > 0) {
+      const lhsKey = lowerAscii(trimDelims(trimmed.slice(0, colonIdx)));
+      if (
+        CREDENTIAL_KEYS.includes(lhsKey) &&
+        isPlaintextCredentialValue(trimmed.slice(colonIdx + 1))
+      ) {
+        out.push(`${lhsKey}=[REDACTED_KEY]`);
         i++;
         continue;
       }
