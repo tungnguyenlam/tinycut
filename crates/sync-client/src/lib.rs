@@ -174,8 +174,10 @@ const SPOKEN_DIGIT_WORDS: [(&str, u8); 12] = [
 const SPOKEN_DIGIT_REPETITIONS: [(&str, usize); 2] = [("double", 2), ("triple", 3)];
 
 /// Words that may sit inside a dictation run without breaking it: written separators spoken
-/// aloud.
-const SPOKEN_RUN_SEPARATORS: [&str; 3] = ["dash", "hyphen", "separator"];
+/// aloud, or a spoken "pause" a reader drops in while dictating a long number. Mirrors the
+/// client-side detector's `SPOKEN_RUN_SEPARATORS`, so a dictation the detector flags as PII can
+/// never ride through the scrubber as ordinary prose.
+const SPOKEN_RUN_SEPARATORS: [&str; 4] = ["dash", "hyphen", "separator", "pause"];
 
 /// Minimum collapsed length before a spoken-digit run counts as an identifier.
 const SPOKEN_DIGIT_RUN_MIN_DIGITS: usize = 9;
@@ -2781,6 +2783,18 @@ mod tests {
             "read [REDACTED_NUMBER]"
         );
 
+        // A spoken "pause" the dictating reader drops in mid-number does not break the run either,
+        // matching the client-side detector's `SPOKEN_RUN_SEPARATORS` (regression: a read-aloud
+        // number punctuated with "pause" used to escape the scrubber in two halves of <9 digits).
+        assert_eq!(
+            scrub_pii("read zero nine one two pause three four five six seven eight"),
+            "read [REDACTED_NUMBER]"
+        );
+        assert_eq!(
+            scrub_pii("the code is double oh nine dash pause one two three four five six seven"),
+            "the code is [REDACTED_NUMBER]"
+        );
+
         // A dictation next to a written number scrubs both, each as its own span.
         assert_eq!(
             scrub_pii("zero zero zero one two three four five six seven or 0912345678"),
@@ -2793,6 +2807,8 @@ mod tests {
             "oh no the double oh is gone",
             "plus minus equals zero",
             "double check the separator",
+            "please pause the recording",
+            "one two pause three",
         ] {
             assert_eq!(scrub_pii(safe), safe, "must not scrub: {safe}");
         }
