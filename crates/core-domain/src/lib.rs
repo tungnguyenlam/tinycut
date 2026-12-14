@@ -9,7 +9,8 @@ pub use uuid::Uuid;
 pub mod golden;
 pub mod protocol;
 pub use protocol::{
-    ANONYMOUS_CLIENT_ID_HEADER, ApiErrorBody, ApiErrorEnvelope, CLOCK_SKEW_TOLERANCE_SECS,
+    ANONYMOUS_CLIENT_ID_HEADER, ApiErrorBody, ApiErrorEnvelope, BackendConnectionReport,
+    CLOCK_SKEW_TOLERANCE_SECS,
     CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind,
     CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, ERROR_CODE_ANONYMOUS_ID_MISMATCH,
     ERROR_CODE_CONFLICT, ERROR_CODE_INTERNAL, ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MALFORMED_JSON,

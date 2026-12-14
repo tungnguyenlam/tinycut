@@ -9,6 +9,7 @@ import {
 } from "solid-js";
 import type {
   AudioRedactMode,
+  BackendConnectionReport,
   BlurStyle,
   ModelType,
   Project,
@@ -28,6 +29,7 @@ import {
   resolveModelIntegrityBadge,
   resolveModelIntegrityNotice,
   summarizeModelIntegrity,
+  describeBackendConnection,
 } from "../domainExt";
 import {
   IconArrowLeft,
@@ -292,6 +294,39 @@ export const SettingsPage: Component = () => {
     summarizeModelIntegrity(Object.values(state.modelIntegrity()))
   );
   const corruptModelCount = createMemo(() => integritySummary().corrupted);
+
+  /**
+   * Last `GET /v1/version` probe verdict, or `null` before the first check. Kept in component
+   * state on purpose: the probe is a read-only diagnostic, never project data.
+   */
+  const [backendReport, setBackendReport] = createSignal<BackendConnectionReport | null>(null);
+
+  /**
+   * Probes the configured `/v1` backend and reports whether it is reachable and speaks the
+   * protocol version this build implements — the user-visible face of the contract's
+   * compatibility gate, so a foreign or missing backend is one click away from being explained
+   * instead of surfacing later as a confusing per-job failure.
+   */
+  async function onCheckBackendConnection(): Promise<void> {
+    state.setBusyJob("Checking backend connection");
+    try {
+      if (!isTauriRuntime()) {
+        state.notify(
+          "info",
+          "Preview build: backend connection check needs the desktop app"
+        );
+        return;
+      }
+      const report = await commands.checkBackendConnection();
+      setBackendReport(report);
+      const notice = describeBackendConnection(report);
+      state.notify(notice.tone, notice.message);
+    } catch (e) {
+      state.notify("error", `Backend connection check failed: ${String(e)}`);
+    } finally {
+      state.clearBusyJob();
+    }
+  }
 
   /**
    * Hash-checks every cached weights file against the digest its catalog entry pins, so a
@@ -1197,6 +1232,37 @@ export const SettingsPage: Component = () => {
                       void state.setTelemetryOptIn(!state.optInTelemetry())
                     }
                   />
+
+                  <Show when={matchesQuery("Local feedback queue inspect clear erase")}>
+                    <div class="tc-form-row">
+                      <div class="tc-settings-row__info">
+                        <div class="tc-form-row__label">Backend connection</div>
+                        <div class="tc-form-row__sub tc-mono">
+                          <Show
+                            when={backendReport()}
+                            fallback={
+                              "Probes GET /v1/version on the configured endpoint — never sends project data"
+                            }
+                          >
+                            {(report) =>
+                              report().compatible
+                                ? `Reachable — speaks protocol ${report().protocol_version} (probe ${report().latency_ms} ms)`
+                                : `Reachable, but speaks protocol ${report().protocol_version}; this build implements ${report().expected_protocol_version} — jobs and telemetry would be refused`
+                            }
+                          </Show>
+                        </div>
+                      </div>
+                      <div class="tc-flex-row tc-gap-1">
+                        <button
+                          class="tc-btn tc-btn--ghost tc-btn--sm"
+                          title="Probe the configured /v1 backend for reachability and protocol compatibility"
+                          onClick={() => void onCheckBackendConnection()}
+                        >
+                          Check connection
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
 
                   <Show when={matchesQuery("Local feedback queue inspect clear erase")}>
                     <div class="tc-form-row">

@@ -81,6 +81,11 @@ export const commands = {
 	 *  pinned catalog stays authoritative.
 	 */
 	refreshModelManifest: (options?: InvokeOptions) => __TAURI_INVOKE<ModelManifest>("refresh_model_manifest", undefined, options),
+	/**
+	 *  Answers *Settings → Privacy Firewall → Check connection*: is the configured `/v1` backend
+	 *  reachable, and does it speak the protocol version this build implements?
+	 */
+	checkBackendConnection: (options?: InvokeOptions) => __TAURI_INVOKE<BackendConnectionReport>("check_backend_connection", undefined, options),
 	downloadModel: (task: ModelType, options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("download_model", { task }, options),
 	downloadAllDefaultModels: (options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("download_all_default_models", undefined, options),
 	deleteModel: (task: ModelType, options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("delete_model", { task }, options),
@@ -119,6 +124,27 @@ export type AudioRedactRange = {
 	start_ms: number,
 	end_ms: number,
 	mode: AudioRedactMode,
+};
+
+/**
+ *  Client-side verdict of a `GET /v1/version` connection probe, surfaced by the Studio's
+ *  *Settings → Privacy Firewall* "Check connection" action.
+ * 
+ *  This is **not** a wire shape — the contract only defines [`ServerVersionInfo`]; this struct is
+ *  what the client records after comparing that answer to the [`PROTOCOL_VERSION`] it implements,
+ *  so the UI can tell "reachable and compatible" apart from "reachable, but a different protocol"
+ *  without re-probing. An incompatible answer is a *successful* probe with `compatible: false`,
+ *  never an error: the backend is up, it just speaks a version tag this build refuses.
+ */
+export type BackendConnectionReport = {
+	/**  The protocol version the backend answered with, verbatim from its body. */
+	protocol_version: string,
+	/**  The protocol tag this client build implements (always [`PROTOCOL_VERSION`]). */
+	expected_protocol_version: string,
+	/**  `true` when the backend speaks exactly the tag this client implements. */
+	compatible: boolean,
+	/**  Wall-clock milliseconds the probe took, so a slow self-hosted backend is visible. */
+	latency_ms: number,
 };
 
 export type BlurStyle = "gaussian" | "pixelate" | "solid_mask";

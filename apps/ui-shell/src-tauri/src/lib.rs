@@ -8,12 +8,12 @@ use tinycut_ai_audio::{
     remap_transcript_for_cuts,
 };
 use tinycut_core_domain::{
-    AudioRedactRange, CutSpan, EditDiff, GlossaryApplyHit, GlossaryEntry, InferenceMode,
-    JobProgressUpdate, LabelCorrectionFeedback, LabelCorrectionTelemetryBatch, MediaRef,
-    ModelIntegrityReport, ModelInstallStatus, ModelManifest, ModelType, NormalizedBox, Project,
-    ProjectWorkspaceState, RedactionKind, RedactionTrack, ServerErasureOutcome, ShieldConfig,
-    SubtitleStyle, TelemetryErasureReceipt, TelemetryStatus, TextDiffTelemetryBatch, Transcript,
-    VisionHardNegativeRequest, WhitelistedFaceInfo, default_model_spec,
+    AudioRedactRange, BackendConnectionReport, CutSpan, EditDiff, GlossaryApplyHit, GlossaryEntry,
+    InferenceMode, JobProgressUpdate, LabelCorrectionFeedback, LabelCorrectionTelemetryBatch,
+    MediaRef, ModelIntegrityReport, ModelInstallStatus, ModelManifest, ModelType, NormalizedBox,
+    Project, ProjectWorkspaceState, RedactionKind, RedactionTrack, ServerErasureOutcome,
+    ShieldConfig, SubtitleStyle, TelemetryErasureReceipt, TelemetryStatus, TextDiffTelemetryBatch,
+    Transcript, VisionHardNegativeRequest, WhitelistedFaceInfo, default_model_spec,
 };
 use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
@@ -1502,6 +1502,42 @@ async fn refresh_model_manifest(
     refresh_model_manifest_impl(models, endpoint).await
 }
 
+/// Probes the configured backend with the published `GET /v1/version` handshake and turns its
+/// answer into a [`BackendConnectionReport`]: the protocol version it speaks, whether that is the
+/// exact tag this client implements, and how long the probe took.
+///
+/// This is the user-visible face of the compatibility gate the contract publishes — a fresh
+/// install, a self-hosted server, or a changed `TINYCUT_API_BASE_URL` gets one clear verdict
+/// ("reachable and compatible" vs "reachable, but a different protocol") instead of every later
+/// job or telemetry call failing with a confusing per-endpoint error. An incompatible answer is a
+/// successful probe with `compatible: false`, never an error; only an unreachable or non-contract
+/// endpoint fails.
+async fn check_backend_connection_impl(
+    endpoint: Option<ApiEndpointConfig>,
+) -> Result<BackendConnectionReport, String> {
+    let Some(endpoint) = endpoint else {
+        return Err(
+            "no API base URL configured — set TINYCUT_API_BASE_URL to check the backend connection"
+                .into(),
+        );
+    };
+    let backend = CloudBoostBackend::new(endpoint.base_url, endpoint.auth_token);
+    let started = std::time::Instant::now();
+    let info = backend.server_version().await.map_err(|e| e.to_string())?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    Ok(BackendConnectionReport::from_version_info(&info, latency_ms))
+}
+
+/// Answers *Settings → Privacy Firewall → Check connection*: is the configured `/v1` backend
+/// reachable, and does it speak the protocol version this build implements?
+#[tauri::command]
+#[specta::specta]
+async fn check_backend_connection(
+) -> Result<BackendConnectionReport, String> {
+    let endpoint = ApiEndpointConfig::from_env(std::env::var("TINYCUT_API_TOKEN").ok());
+    check_backend_connection_impl(endpoint).await
+}
+
 #[tauri::command]
 #[specta::specta]
 async fn download_model(
@@ -2073,6 +2109,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             list_models,
             verify_model_integrity,
             refresh_model_manifest,
+            check_backend_connection,
             download_model,
             download_all_default_models,
             delete_model,
@@ -2428,6 +2465,59 @@ mod tests {
         // A refused refresh never overwrites a good cached manifest.
         assert_eq!(models.load_cached_manifest().unwrap(), previous);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn check_backend_connection_requires_a_configured_endpoint() {
+        let err = check_backend_connection_impl(None).await.unwrap_err();
+        assert!(err.contains("TINYCUT_API_BASE_URL"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn check_backend_connection_reports_a_compatible_v1_backend() {
+        let body = r#"{"protocol_version":"v1"}"#.to_string();
+        let (addr, server) = spawn_manifest_server(body).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+
+        let report = check_backend_connection_impl(Some(endpoint)).await.unwrap();
+        assert!(report.compatible);
+        assert_eq!(report.protocol_version, "v1");
+        assert_eq!(
+            report.expected_protocol_version,
+            tinycut_core_domain::PROTOCOL_VERSION
+        );
+        let head = server.await.unwrap();
+        assert!(
+            head.starts_with("GET /v1/version"),
+            "unexpected request: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_backend_connection_flags_a_foreign_protocol_as_incompatible_not_an_error() {
+        // The contract's whole point: a `v2` backend is reachable, so the probe succeeds and
+        // carries the verdict — it must not surface as a failed check the user cannot act on.
+        let body = r#"{"protocol_version":"v2"}"#.to_string();
+        let (addr, server) = spawn_manifest_server(body).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+
+        let report = check_backend_connection_impl(Some(endpoint)).await.unwrap();
+        assert!(!report.compatible);
+        assert_eq!(report.protocol_version, "v2");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_backend_connection_surfaces_an_unreachable_backend_as_an_error() {
+        // Bind then drop the listener so the probe meets a closed port: the check must fail
+        // with the client's actionable error instead of reporting a bogus verdict.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+
+        let err = check_backend_connection_impl(Some(endpoint)).await.unwrap_err();
+        assert!(err.contains("version probe"), "unexpected error: {err}");
     }
 
     fn make_label_feedback(locale: &str, content_domain: Option<&str>) -> LabelCorrectionFeedback {

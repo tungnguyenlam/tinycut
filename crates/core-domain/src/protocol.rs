@@ -48,6 +48,39 @@ impl ServerVersionInfo {
     }
 }
 
+/// Client-side verdict of a `GET /v1/version` connection probe, surfaced by the Studio's
+/// *Settings → Privacy Firewall* "Check connection" action.
+///
+/// This is **not** a wire shape — the contract only defines [`ServerVersionInfo`]; this struct is
+/// what the client records after comparing that answer to the [`PROTOCOL_VERSION`] it implements,
+/// so the UI can tell "reachable and compatible" apart from "reachable, but a different protocol"
+/// without re-probing. An incompatible answer is a *successful* probe with `compatible: false`,
+/// never an error: the backend is up, it just speaks a version tag this build refuses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct BackendConnectionReport {
+    /// The protocol version the backend answered with, verbatim from its body.
+    pub protocol_version: String,
+    /// The protocol tag this client build implements (always [`PROTOCOL_VERSION`]).
+    pub expected_protocol_version: String,
+    /// `true` when the backend speaks exactly the tag this client implements.
+    pub compatible: bool,
+    /// Wall-clock milliseconds the probe took, so a slow self-hosted backend is visible.
+    pub latency_ms: u64,
+}
+
+impl BackendConnectionReport {
+    /// Builds the verdict for a probe answer against the version tag this client implements.
+    pub fn from_version_info(info: &ServerVersionInfo, latency_ms: u64) -> Self {
+        Self {
+            protocol_version: info.protocol_version.clone(),
+            expected_protocol_version: PROTOCOL_VERSION.to_string(),
+            compatible: info.supports(PROTOCOL_VERSION),
+            latency_ms,
+        }
+    }
+}
+
 /// Batch of locally PII-scrubbed, opt-in subtitle corrections sent to
 /// `POST /v1/telemetry/text-diffs`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1387,6 +1420,27 @@ mod tests {
         let v2 = ServerVersionInfo::new("v2");
         assert!(!v2.supports(PROTOCOL_VERSION));
         assert!(v2.supports("v2"));
+    }
+
+    #[test]
+    fn a_connection_report_turns_the_probe_answer_into_a_verdict() {
+        // A compatible answer keeps the backend's own version string and names the tag this
+        // client implements beside it.
+        let ok = BackendConnectionReport::from_version_info(&ServerVersionInfo::new("v1"), 42);
+        assert!(ok.compatible);
+        assert_eq!(ok.protocol_version, "v1");
+        assert_eq!(ok.expected_protocol_version, PROTOCOL_VERSION);
+        assert_eq!(ok.latency_ms, 42);
+
+        // A foreign tag is a successful probe with `compatible: false`, never a lost report.
+        let foreign = BackendConnectionReport::from_version_info(&ServerVersionInfo::new("v2"), 7);
+        assert!(!foreign.compatible);
+        assert_eq!(foreign.protocol_version, "v2");
+
+        // And the verdict round-trips as JSON so the UI receives it through the typed bindings.
+        let json = serde_json::to_string(&ok).unwrap();
+        let back: BackendConnectionReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ok);
     }
 
     #[test]

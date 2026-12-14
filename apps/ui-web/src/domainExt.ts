@@ -5695,6 +5695,53 @@ export function resolveModelIntegrityNotice(
 }
 
 // ============================================================================
+// Backend connection check (Settings → Privacy Firewall)
+// ============================================================================
+
+/** The probe verdict the desktop shell returns from `check_backend_connection`. */
+export interface BackendConnectionLike {
+  /** Protocol version string the backend answered with, verbatim. */
+  protocol_version: string;
+  /** Protocol tag this client build implements (always the contract's `v1`). */
+  expected_protocol_version: string;
+  /** `true` when the backend speaks exactly the tag this build implements. */
+  compatible: boolean;
+  /** Wall-clock milliseconds the probe took. */
+  latency_ms: number;
+}
+
+/** The single toast line shown after a connection check. */
+export interface BackendConnectionNotice {
+  tone: "success" | "warning";
+  message: string;
+}
+
+/**
+ * Turns a `GET /v1/version` probe verdict into the one line the Settings toast shows.
+ *
+ * A compatible backend is a success with its protocol tag and probe latency; a foreign tag is a
+ * *warning*, not a failure — the backend is reachable, it just speaks a version this build
+ * refuses, and the message says exactly what that means (jobs and telemetry refused) instead of
+ * leaving "incompatible" unexplained. An unreachable endpoint never reaches this helper: the
+ * shell fails the command before a report exists.
+ */
+export function describeBackendConnection(
+  report: BackendConnectionLike
+): BackendConnectionNotice {
+  const spoken = report.protocol_version.trim() || "(empty)";
+  if (report.compatible) {
+    return {
+      tone: "success",
+      message: `Backend reachable — speaks protocol ${spoken} (probe ${report.latency_ms} ms).`,
+    };
+  }
+  return {
+    tone: "warning",
+    message: `Backend reachable but speaks protocol ${spoken}; this build implements ${report.expected_protocol_version}, so Cloud Boost jobs and telemetry would be refused.`,
+  };
+}
+
+// ============================================================================
 // Session Restore (resume where you left off)
 // ============================================================================
 

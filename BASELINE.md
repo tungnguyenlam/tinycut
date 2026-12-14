@@ -330,6 +330,7 @@ bare status. These details are worth pinning because they surprise:
   `v2` backend answering with a differently-shaped snapshot would therefore surface as an opaque
   *invalid job status JSON* — the very confusion the gate exists to prevent — reported as though
   the stream had merely dropped.
+- **The compatibility gate is one click away in the Studio.** *Settings → Privacy Firewall → Check connection* runs the `GET /v1/version` probe on demand and reports a `BackendConnectionReport` — the version the backend speaks, the tag this build implements, whether they match, and the probe latency. A reachable-but-foreign backend is a **warning verdict, never a failed check** (the backend is up; it just speaks a version this build refuses, and the toast says jobs and telemetry would be refused); only an unreachable or non-contract endpoint fails, quoting the server's own refusal. The verdict is computed by `BackendConnectionReport::from_version_info` and turned into the toast line by `describeBackendConnection`, so shell and UI cannot drift on what "incompatible" means.
 
 ### Failure envelope
 
