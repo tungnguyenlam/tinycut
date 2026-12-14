@@ -390,3 +390,58 @@ test("describeSubtitleImport pluralizes a single cue", () => {
     "Imported 1 subtitle cue from a.srt."
   );
 });
+// ---------------------------------------------------------------------------
+// Literal angle-bracket text must survive (regression: the importer used to
+// strip every `<…>` span, silently destroying legitimate caption content)
+// ---------------------------------------------------------------------------
+
+test("SRT import keeps literal angle-bracket text such as math expressions", () => {
+  const raw = [
+    "1",
+    "00:00:01,000 --> 00:00:03,000",
+    "if a < b and c > d",
+    "",
+    "2",
+    "00:00:04,000 --> 00:00:06,000",
+    "score 3<5>2 and user<3",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    result.cues.map((c) => c.text),
+    ["if a < b and c > d", "score 3<5>2 and user<3"]
+  );
+});
+
+test("WebVTT import keeps literal angle brackets but still strips spec tags", () => {
+  const raw =
+    "WEBVTT\n\n" +
+    "00:00:01.000 --> 00:00:03.000\n" +
+    "<b>bold</b> <i>ital</i> <u>under</u> <c.yellow>class</c> <v Alex>voice\n" +
+    "<ruby>漢<rt>kan</rt></ruby> <00:02.500>tick\n" +
+    "\n" +
+    "00:00:04.000 --> 00:00:06.000\n" +
+    "compare 10 < 20 with a -> arrow\n";
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues[0].text, "bold ital under class voice\n漢kan tick");
+  assert.equal(result.cues[1].text, "compare 10 < 20 with a -> arrow");
+});
+
+test("ASS import keeps literal angle-bracket text while dropping overrides", () => {
+  const raw = [
+    "[Script Info]",
+    "Title: brackets",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}if a < b then c > d",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "ass");
+  assert.equal(result.cues.length, 1);
+  assert.equal(result.cues[0].text, "if a < b then c > d");
+});

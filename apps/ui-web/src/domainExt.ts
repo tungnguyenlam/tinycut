@@ -7135,10 +7135,22 @@ function parseSubtitleTimestamp(raw: string): number | null {
 const SUBTITLE_TIMING_RE =
   /^(\d{1,2}:\d{1,2}:\d{1,2}[,.]\d{1,3}|\d{1,2}:\d{1,2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{1,2}:\d{1,2}[,.]\d{1,3}|\d{1,2}:\d{1,2}[,.]\d{1,3})/;
 
-/** Inline presentation tags (`<i>`, `<v Name>`, `<c.yellow>`) are dropped; the words stay. */
+/**
+ * Inline presentation tags (`<i>`, `<v Name>`, `<c.yellow>`) are dropped; the
+ * words stay. Only the tags the WebVTT/SSA specs define are matched —
+ * formatting (`<b>`, `<i>`, `<u>`, `<ruby>`/`<rt>`, `<vp>`), class tags
+ * (`<c>`, `<c.class>`), voice spans (`<v Name>`), and embedded cue
+ * timestamps (`<00:00.000>`) — because caption text is user content: an
+ * earlier `/<[^<>]*>/` rule silently destroyed legitimate literals like
+ * `if a < b and c > d` on import, so anything not shaped like a known tag
+ * now survives verbatim.
+ */
+const SUBTITLE_PRESENTATION_TAG_RE =
+  /<\/?(?:b|i|u|ruby|rt|vp|c(?:\.[A-Za-z0-9_-]+)?|v(?:\s[^<>]*)?|\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)>/g;
+
 function stripSubtitleMarkup(text: string): string {
   return text
-    .replace(/<[^<>\n]*>/g, "")
+    .replace(SUBTITLE_PRESENTATION_TAG_RE, "")
     .replace(/\u00a0/g, " ");
 }
 
