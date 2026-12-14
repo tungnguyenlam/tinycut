@@ -133,6 +133,33 @@ impl Drop for SampledFrameStream {
 /// speech windows so cue bounds and censor bounds agree.
 pub const AUDIO_REDACT_ZERO_LEAK_PAD_MS: u64 = 150;
 
+/// Normalizes a Smart Auto-Cut keep plan `(start_ms, end_ms)` for an FFmpeg render: drops
+/// empty/reversed ranges, sorts chronologically, and merges overlapping or touching ranges
+/// into one. Every keep-range consumer applies this one rule — the cut EDL / cut FCPXML /
+/// censor-report exporters and the smart-cut video/audio renders alike — so an unsorted or
+/// overlapping plan still renders (and exports) exactly the media its union describes:
+/// no segment duplicated where two ranges overlap, no out-of-order concat, and no zero-length
+/// entry, matching what the NLE formats promise the same plan produces.
+///
+/// Concatenating an un-normalized plan would splice overlapping spans twice — an audible
+/// stutter where the ranges intersect — or reorder segments the plan never meant to move.
+pub fn normalize_keep_ranges_ms(keep_ranges_ms: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut keeps: Vec<(u64, u64)> = keep_ranges_ms
+        .iter()
+        .copied()
+        .filter(|&(s, e)| e > s)
+        .collect();
+    keeps.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(keeps.len());
+    for (s, e) in keeps {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
+}
+
 /// Grows every censor window by `pad_ms` on both sides (clamped at 0), drops windows with no
 /// length, and coalesces windows that overlap or touch once grown.
 ///
@@ -532,11 +559,9 @@ impl FrameVideoWriter {
             "pipe:0".into(),
         ];
 
-        let valid_keep_ranges: Vec<(u64, u64)> = keep_ranges_ms
-            .iter()
-            .copied()
-            .filter(|&(s, e)| e > s)
-            .collect();
+        // The one keep-plan rule (drop degenerate, sort, merge overlaps/touching) so a
+        // hand-built or overlapping plan cannot splice the same audio twice.
+        let valid_keep_ranges: Vec<(u64, u64)> = normalize_keep_ranges_ms(keep_ranges_ms);
 
         if let Some((audio_path, audio_codec)) = audio_source {
             let audio_str = audio_path
@@ -1876,9 +1901,11 @@ impl FfmpegMediaExtractor {
         } else {
             1
         };
-        let valid_ranges: Vec<(u64, u64)> = keep_ranges_ms
-            .iter()
-            .copied()
+        // One keep-plan rule for every export path, then the video's own frame floor: a
+        // sub-frame sliver is still refused, but an unsorted or overlapping plan is sorted
+        // and merged first so the concat plays the union exactly once, in order.
+        let valid_ranges: Vec<(u64, u64)> = normalize_keep_ranges_ms(keep_ranges_ms)
+            .into_iter()
             .filter(|&(start_ms, end_ms)| end_ms.saturating_sub(start_ms) >= min_frame_ms.max(1))
             .collect();
         if valid_ranges.is_empty() {
@@ -2073,9 +2100,11 @@ impl FfmpegMediaExtractor {
             }
         };
 
-        let valid_ranges: Vec<(u64, u64)> = keep_ranges_ms
-            .iter()
-            .copied()
+        // The one keep-plan rule for every export path: an unsorted or overlapping plan is
+        // sorted and merged here too, so the audio concat can never play an overlapping span
+        // twice or splice segments out of order.
+        let valid_ranges: Vec<(u64, u64)> = normalize_keep_ranges_ms(keep_ranges_ms)
+            .into_iter()
             .filter(|&(start_ms, end_ms)| end_ms.saturating_sub(start_ms) >= 1)
             .collect();
         if valid_ranges.is_empty() {
@@ -3335,6 +3364,99 @@ mod tests {
         // Empty-length and inverted windows are dropped
         assert!(pad_audio_redaction_ranges(&[mute(700, 700), mute(900, 800)], 150).is_empty());
         assert!(pad_audio_redaction_ranges(&[], 150).is_empty());
+    }
+
+    #[test]
+    fn normalize_keep_ranges_drops_sorts_and_merges_through_one_rule() {
+        // Sorted chronologically, degenerate spans dropped.
+        assert_eq!(
+            normalize_keep_ranges_ms(&[(1200, 1700), (0, 500), (900, 900), (1500, 800)]),
+            vec![(0, 500), (1200, 1700)]
+        );
+
+        // Overlapping spans merge into their union instead of concatenating twice.
+        assert_eq!(
+            normalize_keep_ranges_ms(&[(0, 900), (300, 1200), (1100, 1700)]),
+            vec![(0, 1700)]
+        );
+
+        // Touching spans merge into one contiguous range.
+        assert_eq!(
+            normalize_keep_ranges_ms(&[(0, 500), (500, 1000)]),
+            vec![(0, 1000)]
+        );
+
+        // An enclosing span swallows the spans inside it.
+        assert_eq!(
+            normalize_keep_ranges_ms(&[(0, 2000), (100, 200), (500, 600)]),
+            vec![(0, 2000)]
+        );
+
+        // An empty or fully degenerate plan normalizes to empty.
+        assert!(normalize_keep_ranges_ms(&[]).is_empty());
+        assert!(normalize_keep_ranges_ms(&[(500, 500), (900, 100)]).is_empty());
+    }
+
+    #[test]
+    fn export_smart_cut_audio_renders_an_unsorted_overlapping_plan_once() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_smart_cut_audio_norm_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_m4a = tmp_dir.join("source_2s.m4a");
+        generate_test_audio(&src_m4a, 2);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor
+            .probe_media(&src_m4a)
+            .expect("probe should succeed");
+
+        // An unsorted, overlapping plan whose union is (0, 900) + (1200, 1700) = 1400 ms.
+        // Concatenating the raw plan would play the 300 ms overlap twice (1700 ms) in the
+        // caller's order; the normalized render must play the union exactly once.
+        let keep_ranges = vec![(1200, 1700), (0, 500), (300, 900)];
+        let out_path = extractor
+            .export_smart_cut_audio(&media, &keep_ranges, &[], &tmp_dir.join("cut.m4a"))
+            .expect("export_smart_cut_audio should succeed on an unnormalized plan");
+        let cut_media = extractor
+            .probe_media(&out_path)
+            .expect("probe on smart-cut m4a should succeed");
+        assert!(
+            (1250..=1550).contains(&cut_media.duration_ms),
+            "expected the ~1400ms union of the plan, got {}ms",
+            cut_media.duration_ms
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn export_smart_cut_video_renders_an_unsorted_overlapping_plan_once() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_smart_cut_video_norm_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("source_2s.mp4");
+        generate_test_video(&src_mp4, 160, 120, 10, 2);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor
+            .probe_media(&src_mp4)
+            .expect("probe should succeed");
+
+        // Same union as the audio case: (0, 900) + (1200, 1700) = 1400 ms.
+        let keep_ranges = vec![(1200, 1700), (0, 500), (300, 900)];
+        let out_path = extractor
+            .export_smart_cut_video(&media, &keep_ranges, &[], &tmp_dir.join("cut.mp4"))
+            .expect("export_smart_cut_video should succeed on an unnormalized plan");
+        let cut_media = extractor
+            .probe_media(&out_path)
+            .expect("probe on smart-cut mp4 should succeed");
+        assert!(
+            (1250..=1550).contains(&cut_media.duration_ms),
+            "expected the ~1400ms union of the plan, got {}ms",
+            cut_media.duration_ms
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

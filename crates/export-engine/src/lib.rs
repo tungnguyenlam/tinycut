@@ -4,7 +4,9 @@ use tinycut_core_domain::{
     RedactionKeyframe, RedactionKind, RedactionTrack, ShieldConfig, SubtitleStyle, Transcript,
     TranscriptSegment, WordTiming,
 };
-use tinycut_media_engine::{AUDIO_REDACT_ZERO_LEAK_PAD_MS, pad_audio_redaction_ranges};
+use tinycut_media_engine::{
+    AUDIO_REDACT_ZERO_LEAK_PAD_MS, normalize_keep_ranges_ms, pad_audio_redaction_ranges,
+};
 
 fn format_srt_timestamp(ms: u64) -> String {
     let hours = ms / 3_600_000;
@@ -1715,29 +1717,9 @@ pub fn render_alpha_mask_frame_rgba(width: u32, height: u32, boxes: &[Normalized
     buf
 }
 
-/// Normalizes a Smart Auto-Cut keep plan `(start_ms, end_ms)` for export:
-/// drops empty/reversed ranges, sorts chronologically, and merges overlapping
-/// or touching ranges into one. Every keep-range consumer applies this one rule
-/// — the cut EDL and FCPXML exporters and the censor report alike — so an
-/// unsorted, overlapping, or degenerate plan still exports well-formed output:
-/// chronological events with contiguous record timecodes, non-overlapping asset
-/// clips, and no zero-length entries.
-fn normalize_keep_ranges_ms(keep_ranges_ms: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let mut keeps: Vec<(u64, u64)> = keep_ranges_ms
-        .iter()
-        .copied()
-        .filter(|&(s, e)| e > s)
-        .collect();
-    keeps.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(keeps.len());
-    for (s, e) in keeps {
-        match merged.last_mut() {
-            Some(last) if s <= last.1 => last.1 = last.1.max(e),
-            _ => merged.push((s, e)),
-        }
-    }
-    merged
-}
+// The one keep-plan rule lives in `tinycut_media_engine::normalize_keep_ranges_ms` — the very
+// rule the smart-cut video/audio renders apply — so the NLE-format exporters and the FFmpeg
+// exports can never disagree about what a plan removes.
 
 /// Exports Smart Auto-Cut keep ranges `(start_ms, end_ms)` as a CMX 3600 EDL with source IN/OUT
 /// timecodes and contiguous record IN/OUT timecodes for DaVinci Resolve and Premiere Pro.
