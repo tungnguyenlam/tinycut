@@ -1102,7 +1102,58 @@ pub fn purge_preview_proxy_cache(cache_dir: &Path) -> DomainResult<PreviewCacheS
 
 /// Bumped whenever the on-disk waveform cache layout changes; a file written by an
 /// older build is treated as a miss and rewritten instead of decoded.
-const WAVEFORM_CACHE_VERSION: u32 = 1;
+/// v2: peaks are now normalized by a robust high percentile instead of the global
+/// maximum, so a cached v1 row (flattened by one loud transient) is never re-served.
+const WAVEFORM_CACHE_VERSION: u32 = 2;
+
+/// The bucket-peak percentile [`compute_waveform_peaks`] normalizes against. A single
+/// loud transient (a mic click, a door slam, a clipped sample) no longer sets the scale
+/// for the whole lane: buckets are divided by this high percentile of the raw bucket
+/// peaks and clamped, so the loudest buckets saturate at 1.0 while normal speech keeps
+/// a readable height. At 0.98 a handful of outlier buckets in a 64–256-bucket lane
+/// cannot move the reference; on tiny bucket counts the index collapses onto the
+/// maximum, preserving the old behaviour exactly.
+const WAVEFORM_NORMALIZE_PERCENTILE: f32 = 0.98;
+
+/// Pure bucket-peak computation + robust normalization for [`FfmpegMediaExtractor::extract_waveform_peaks`],
+/// split out so the normalization rule is unit-testable without decoding a media file.
+///
+/// `pcm` is 16kHz mono; each bucket holds the maximum absolute sample of its slice.
+/// The returned peaks are in `[0.0, 1.0]`, normalized by the
+/// [`WAVEFORM_NORMALIZE_PERCENTILE`] percentile of the raw bucket peaks (clamped, so
+/// outlier buckets saturate at 1.0 instead of squashing everything else toward zero).
+fn compute_waveform_peaks(pcm: &[f32], num_buckets: usize) -> Vec<f32> {
+    let mut peaks = vec![0.0_f32; num_buckets];
+    if pcm.is_empty() || num_buckets == 0 {
+        return peaks;
+    }
+    let len = pcm.len();
+    for (slot, p) in peaks.iter_mut().enumerate() {
+        let start = (slot * len) / num_buckets;
+        let mut end = ((slot + 1) * len) / num_buckets;
+        if end <= start {
+            end = (start + 1).min(len);
+        }
+        *p = pcm[start..end]
+            .iter()
+            .fold(0.0_f32, |acc, &sample| acc.max(sample.abs()));
+    }
+
+    let global_max = peaks.iter().copied().fold(0.0_f32, f32::max);
+    if global_max <= 0.0 {
+        return peaks;
+    }
+    let mut sorted = peaks.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let ref_idx = (((num_buckets - 1) as f32) * WAVEFORM_NORMALIZE_PERCENTILE).round() as usize;
+    let reference = sorted[ref_idx.min(num_buckets - 1)].max(0.0);
+    // A reference of 0 (pathological) falls back to the global maximum, the historical scale.
+    let scale = if reference > 0.0 { reference } else { global_max };
+    for p in &mut peaks {
+        *p = (*p / scale).clamp(0.0, 1.0);
+    }
+    peaks
+}
 
 /// On-disk payload of a cached waveform peak row.
 ///
@@ -1724,36 +1775,7 @@ impl FfmpegMediaExtractor {
             return Ok(Vec::new());
         }
         let pcm = self.extract_pcm_16k(media)?;
-        if pcm.is_empty() {
-            return Ok(vec![0.0_f32; num_buckets]);
-        }
-
-        let len = pcm.len();
-        let mut peaks = Vec::with_capacity(num_buckets);
-        let mut global_max = 0.0_f32;
-
-        for b in 0..num_buckets {
-            let start = (b * len) / num_buckets;
-            let mut end = ((b + 1) * len) / num_buckets;
-            if end <= start {
-                end = (start + 1).min(len);
-            }
-            let peak = pcm[start..end]
-                .iter()
-                .fold(0.0_f32, |acc, &sample| acc.max(sample.abs()));
-            if peak > global_max {
-                global_max = peak;
-            }
-            peaks.push(peak);
-        }
-
-        if global_max > 0.0 {
-            for p in &mut peaks {
-                *p = (*p / global_max).clamp(0.0, 1.0);
-            }
-        }
-
-        Ok(peaks)
+        Ok(compute_waveform_peaks(&pcm, num_buckets))
     }
 
     /// [`Self::extract_waveform_peaks`] with a persistent on-disk cache in `cache_dir`
@@ -2603,6 +2625,71 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    #[test]
+    fn waveform_normalization_survives_a_single_loud_transient() {
+        // 64 buckets of 16 samples: alternating quiet/normal "speech" amplitudes,
+        // with one bucket carrying a full-scale click (mic pop / door slam).
+        let mut pcm = Vec::new();
+        for b in 0..64usize {
+            let amp = if b == 40 { 1.0 } else if b % 2 == 0 { 0.2 } else { 0.35 };
+            for _ in 0..16 {
+                pcm.push(amp);
+            }
+        }
+
+        let peaks = compute_waveform_peaks(&pcm, 64);
+        assert_eq!(peaks.len(), 64);
+        assert!(peaks.iter().all(|&p| (0.0..=1.0).contains(&p)));
+
+        // The click bucket saturates at 1.0 and stays the tallest bar.
+        assert!((peaks[40] - 1.0).abs() < 1e-6);
+        // Normal speech keeps a readable height instead of being flattened to
+        // 0.2 / 1.0 = 0.2 and 0.35 by the old global-maximum normalization.
+        for (b, &peak) in peaks.iter().enumerate() {
+            if b == 40 {
+                continue;
+            }
+            let expected = if b % 2 == 0 { 0.2_f32 } else { 0.35 };
+            let scaled = expected / 0.35; // reference is the loudest normal bucket
+            assert!(
+                (peak - scaled).abs() < 1e-4,
+                "bucket {b}: expected {scaled}, got {peak}"
+            );
+            assert!(peak >= 0.5, "bucket {b} flattened to {peak}");
+        }
+    }
+
+    #[test]
+    fn waveform_normalization_keeps_legacy_behaviour_for_uniform_and_silent_audio() {
+        // Uniform speech-like peaks: every bucket equals the maximum, so the
+        // percentile reference is the maximum itself and the loudest bucket is 1.0.
+        let mut pcm = Vec::new();
+        for b in 0..32usize {
+            let amp = if b % 4 == 0 { 1.0 } else { 0.5 };
+            for _ in 0..16 {
+                pcm.push(amp);
+            }
+        }
+        let peaks = compute_waveform_peaks(&pcm, 32);
+        let max_peak = peaks.iter().copied().fold(0.0_f32, f32::max);
+        assert!((max_peak - 1.0).abs() < 1e-6);
+        for (b, p) in peaks.iter().enumerate() {
+            let expected = if b % 4 == 0 { 1.0 } else { 0.5 };
+            assert!((p - expected).abs() < 1e-6, "bucket {b}: {p}");
+        }
+
+        // Silence stays a flat zero lane.
+        let silent = vec![0.0_f32; 640];
+        assert!(compute_waveform_peaks(&silent, 64).iter().all(|&p| p == 0.0));
+
+        // More buckets than samples never panics: every bucket still gets a value.
+        let sparse: Vec<f32> = (0..4).map(|i| i as f32 / 4.0).collect();
+        let many = compute_waveform_peaks(&sparse, 16);
+        assert_eq!(many.len(), 16);
+        assert!(many.iter().all(|&p| (0.0..=1.0).contains(&p)));
+        assert!((many.iter().copied().fold(0.0_f32, f32::max) - 1.0).abs() < 1e-6);
     }
 
     #[test]
