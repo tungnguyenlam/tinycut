@@ -970,6 +970,22 @@ pub enum ModelArtifactUrlViolation {
 }
 
 impl ModelArtifactUrlViolation {
+    /// Every variant, in the order [`model_artifact_url_violation`] tests them.
+    ///
+    /// Published so a backend — or this crate's own tests — can enumerate the rule instead of
+    /// hand-listing it, which is what keeps a newly added variant from shipping without a wire
+    /// `reason()`. [`Self::reason`] identifiers are wire contract, so the check that every variant
+    /// owns a distinct one belongs next to the enum rather than in one repo's test module.
+    pub const ALL: [Self; 7] = [
+        Self::Empty,
+        Self::Whitespace,
+        Self::MissingScheme,
+        Self::Userinfo,
+        Self::MissingHost,
+        Self::SchemeNotAllowed,
+        Self::InsecureHttpHost,
+    ];
+
     /// The wire path this violation belongs to, for a refusal's `details.field`.
     pub fn field(self) -> &'static str {
         MODEL_FIELD_DOWNLOAD_URL

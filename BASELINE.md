@@ -296,6 +296,17 @@ bare status. These details are worth pinning because they surprise:
   such row takes the model catalog down for every device while the registry still reports the
   promotion live — while one that demands *more* than the contract (an https-only rule) turns a
   contract-legal self-hosted model server on loopback into a dead end an operator cannot fix.
+
+  A backend that refuses a candidate release URL answers with the golden body
+  `ERROR_MODEL_DOWNLOAD_URL_UNSAFE`, and the field it names there is the contract's
+  `MODEL_FIELD_DOWNLOAD_URL` (`models[].download_url`) — **not** the column its own registry stores
+  the URL in. Both doors enforce one rule, so both must name it the same way: a registry reporting
+  `r2_download_url` beside a manifest path reporting `models[].download_url` leaves an operator and
+  a client pointing at two spellings of one defect — and because the fetch-side rule refuses the
+  *entire* catalog over a single artifact, that mismatch costs every device its model catalog while
+  the registry still reports the promotion live. `details.reason` carries the named
+  `ModelArtifactUrlViolation` identifier so an alert rule can group on it, and every variant owns a
+  distinct one (`ModelArtifactUrlViolation::ALL` enumerates them).
 - **The protocol version is negotiable, not assumed.** `GET /v1/version` answers a
   `ServerVersionInfo` — `{ "protocol_version": "v1" }` — and the same value rides in the
   `x-tinycut-protocol-version` response header (`PROTOCOL_VERSION_HEADER`). A client that has never

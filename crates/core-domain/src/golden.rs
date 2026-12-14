@@ -174,14 +174,42 @@ pub const ERROR_SHIELD_NO_DETECTOR: &str = r#"{"error":{"code":"validation_faile
 /// value is refused, so the absent floor is by design rather than by omission.
 pub const ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING: &str = r#"{"error":{"code":"validation_failed","message":"spatial_padding_ratio must be finite and within 0.0 to the published ceiling","details":{"field":"shield_config.spatial_padding_ratio","limit":1.0,"value":-1.0}}}"#;
 
+/// A `validation_failed` refusal for a model-release download URL the published artifact-safety
+/// rule rejects — the body a backend answers a *promotion* with.
+///
+/// The odd one out among these goldens: every other refusal is answered to a client mid-session,
+/// while this one is answered to an **operator** at the door that writes a URL (the release
+/// registry, on a self-hosted backend a `POST` that activates a checkpoint). It exists because the
+/// same rule is enforced at two doors and the two must not name the same problem differently. A
+/// registry that reported the column it stores the URL in (`r2_download_url`) while
+/// [`validate_model_manifest`](crate::validate_model_manifest) reports the wire field an open
+/// client actually refused on (`models[].download_url`) leaves an operator and a client pointing at
+/// two spellings of one defect — and the fetch-side rule refuses the *whole* catalog over a single
+/// bad artifact, so that mismatch costs every device its model catalog while the registry still
+/// reports the promotion live.
+///
+/// So `details.field` is [`MODEL_FIELD_DOWNLOAD_URL`] — the published wire path, reached through
+/// [`ModelArtifactUrlViolation::field`] rather than retyped — and `details.reason` is that
+/// violation's [`ModelArtifactUrlViolation::reason`], the stable identifier an alert rule or a
+/// dashboard grouping keys on. The `message` is the violation's own
+/// [`ModelArtifactUrlViolation::description`], matching the three `shield_config` goldens, so no
+/// private prose is frozen here.
+///
+/// The example URL carries `user:pass@` userinfo: the case a private look-alike rule most often
+/// forgets, and the one the contract refuses on **every** scheme because it hides the host the
+/// weights really come from. The refusal is **not retryable** and is deliberately whole-request —
+/// nothing is stored, so no half-promoted release can outlive the refusal.
+pub const ERROR_MODEL_DOWNLOAD_URL_UNSAFE: &str = r#"{"error":{"code":"validation_failed","message":"download_url must not carry userinfo (user:pass@host) on any scheme","details":{"field":"models[].download_url","reason":"download_url_userinfo"}}}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         ApiErrorEnvelope, ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_VALIDATION_FAILED,
-        PROTOCOL_VERSION, SHIELD_DETAIL_NO_DETECTOR, SHIELD_FIELD_SPATIAL_PADDING_RATIO,
-        SHIELD_FIELD_TEMPORAL_PADDING_FRAMES, ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE,
-        TelemetryErasureResponse, TelemetryIngestReceipt,
+        MODEL_FIELD_DOWNLOAD_URL, PROTOCOL_VERSION, SHIELD_DETAIL_NO_DETECTOR,
+        SHIELD_FIELD_SPATIAL_PADDING_RATIO, SHIELD_FIELD_TEMPORAL_PADDING_FRAMES,
+        ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse,
+        TelemetryIngestReceipt,
     };
 
     /// Every published golden body must be parseable JSON, so a typo in a constant fails here
@@ -201,6 +229,7 @@ mod tests {
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
             ERROR_SHIELD_NO_DETECTOR,
             ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
+            ERROR_MODEL_DOWNLOAD_URL_UNSAFE,
         ] {
             let value: serde_json::Value = serde_json::from_str(body)
                 .unwrap_or_else(|error| panic!("golden body is not valid JSON ({error}): {body}"));
@@ -270,6 +299,7 @@ mod tests {
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
             ERROR_SHIELD_NO_DETECTOR,
             ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
+            ERROR_MODEL_DOWNLOAD_URL_UNSAFE,
         ] {
             let decoded: ApiErrorEnvelope = serde_json::from_str(golden).expect("decodes");
             assert_eq!(
@@ -614,5 +644,147 @@ mod tests {
             ..ShieldConfig::default()
         };
         assert!(!crate::shield_config_within_bound(&nan));
+    }
+
+    /// The cross-repo drift guard for the model-release URL refusal — the one golden answered to an
+    /// operator at the door that *writes* a URL rather than to a client mid-session.
+    ///
+    /// Everything a refusal here publishes comes from the published rule rather than from prose this
+    /// module retyped: `details.field` is [`MODEL_FIELD_DOWNLOAD_URL`], `details.reason` is that
+    /// violation's own [`ModelArtifactUrlViolation::reason`], and the `message` is its
+    /// [`ModelArtifactUrlViolation::description`]. Pinned byte-for-byte here and, after the next
+    /// `cargo update`, against the live registry refusal in `tinycut-cloud`, so a backend that
+    /// reported the column name instead of the wire field — the two-spellings-of-one-problem
+    /// failure — fails both repos at the same moment.
+    #[test]
+    fn the_published_model_url_refusal_matches_its_golden_body() {
+        use crate::{ModelArtifactUrlViolation, is_safe_model_download_url, model_artifact_url_violation};
+
+        let envelope: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_MODEL_DOWNLOAD_URL_UNSAFE).expect("decodes");
+        assert_eq!(envelope.error.code, crate::ERROR_CODE_VALIDATION_FAILED);
+        // Not retryable: resubmitting the same URL gets the same refusal, and nothing was stored.
+        assert!(!envelope.error.is_retryable());
+        assert_eq!(
+            envelope
+                .error
+                .detail("field")
+                .and_then(serde_json::Value::as_str),
+            Some(MODEL_FIELD_DOWNLOAD_URL),
+            "the refusal must name the field a client refuses on, not a backend's own column"
+        );
+        assert_eq!(
+            envelope
+                .error
+                .detail("reason")
+                .and_then(serde_json::Value::as_str),
+            Some(ModelArtifactUrlViolation::Userinfo.reason()),
+            "the refusal must carry the published reason an alert rule can key on"
+        );
+        // A URL rule breaks no numeric bound, so a `limit` has no place here — the same separation
+        // that keeps this golden distinct from the padding refusals.
+        assert!(envelope.error.detail("limit").is_none());
+        assert_eq!(
+            envelope.error.message,
+            ModelArtifactUrlViolation::Userinfo.description()
+        );
+
+        // The refused URL really is the one the published rule names for that violation, and the
+        // boolean face agrees — the two faces are one predicate, so they cannot disagree.
+        let smuggled = "https://user:pass@models.tinycut.app/asr/v1/model.gguf";
+        assert_eq!(
+            model_artifact_url_violation(smuggled),
+            Some(ModelArtifactUrlViolation::Userinfo)
+        );
+        assert!(!is_safe_model_download_url(smuggled));
+        // Userinfo is refused on **every** scheme, not only https, or a private look-alike rule that
+        // checked the scheme first would wave a credentialed `http://` URL through.
+        assert_eq!(
+            model_artifact_url_violation("http://user:pass@127.0.0.1:8080/asr/v1/model.gguf"),
+            Some(ModelArtifactUrlViolation::Userinfo)
+        );
+
+        // The other direction, which a stricter-than-contract rule gets wrong: `http://` to a
+        // loopback host is legal, so a developer's local model server must never earn this refusal.
+        assert!(is_safe_model_download_url(
+            "http://127.0.0.1:8080/asr/v1/model.gguf"
+        ));
+        assert!(is_safe_model_download_url(
+            "https://models.tinycut.app/asr/v1/model.gguf"
+        ));
+
+        // The fetch-side door refuses the whole manifest over this one artifact, which is exactly why
+        // the write-side door must report it under the same field name rather than its own.
+        let mut manifest = crate::default_model_manifest(0);
+        manifest.models[0].download_url = smuggled.to_string();
+        assert!(crate::validate_model_manifest(&manifest).is_err());
+    }
+
+    /// Every published violation owns a distinct, non-empty wire `reason`, and every one reports the
+    /// one published `field`.
+    ///
+    /// [`ModelArtifactUrlViolation::reason`] identifiers are wire contract: a backend puts one in
+    /// `details.reason` and an operator's alert rule keys on it, so a variant added without one — or
+    /// with a reason copy-pasted from its neighbour — would ship a refusal two different problems
+    /// cannot be told apart in. Enumerated from [`ModelArtifactUrlViolation::ALL`] so a new variant
+    /// cannot skip the check.
+    #[test]
+    fn every_published_url_violation_has_its_own_wire_reason() {
+        let mut reasons: Vec<&str> = Vec::new();
+        for violation in crate::ModelArtifactUrlViolation::ALL {
+            assert_eq!(
+                violation.field(),
+                MODEL_FIELD_DOWNLOAD_URL,
+                "{:?} must report the published wire field",
+                violation
+            );
+            let reason = violation.reason();
+            assert!(
+                !reason.is_empty() && reason.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{:?} reason {reason:?} is not a stable snake_case identifier",
+                violation
+            );
+            assert!(
+                !reasons.contains(&reason),
+                "{:?} reuses the reason {reason:?}; two problems must not share an identifier",
+                violation
+            );
+            // Every variant is reachable from the predicate, and every one is unsafe: `reason()`
+            // describes a refusal, so `is_safe_model_download_url` must agree it is one.
+            let some_url = match violation {
+                crate::ModelArtifactUrlViolation::Empty => "   ".to_string(),
+                crate::ModelArtifactUrlViolation::Whitespace => {
+                    // A terminal escape smuggled into the host: `is_control`, not `is_whitespace`,
+                    // which is why the rule checks both.
+                    "https://models.tinycut.app/asr/\u{1b}v1/model.gguf".to_string()
+                }
+                crate::ModelArtifactUrlViolation::MissingScheme => {
+                    "models.tinycut.app/asr/v1/model.gguf".to_string()
+                }
+                crate::ModelArtifactUrlViolation::Userinfo => {
+                    "https://user:pass@models.tinycut.app/asr/v1/model.gguf".to_string()
+                }
+                crate::ModelArtifactUrlViolation::MissingHost => "https://".to_string(),
+                crate::ModelArtifactUrlViolation::SchemeNotAllowed => {
+                    "ftp://models.tinycut.app/asr/v1/model.gguf".to_string()
+                }
+                crate::ModelArtifactUrlViolation::InsecureHttpHost => {
+                    "http://models.tinycut.app/asr/v1/model.gguf".to_string()
+                }
+            };
+            assert_eq!(
+                crate::model_artifact_url_violation(&some_url),
+                Some(violation),
+                "{some_url} must reach {:?}",
+                violation
+            );
+            assert!(!crate::is_safe_model_download_url(&some_url));
+            reasons.push(reason);
+        }
+        assert_eq!(
+            reasons.len(),
+            crate::ModelArtifactUrlViolation::ALL.len(),
+            "every variant must be enumerated"
+        );
     }
 }
