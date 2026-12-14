@@ -1188,6 +1188,25 @@ mod tests {
     }
 
     #[test]
+    fn screen_pii_never_flags_a_number_embedded_in_a_longer_alphanumeric_token() {
+        // The on-screen mirror of the spoken-PII flagger's rule: a digit run glued into a
+        // longer alphanumeric token is a part number, order reference, or SKU — not a number
+        // anyone spoke — so a dashboard of order references never gets redacted as PII.
+        assert!(!image_ops::is_screen_pii_text("SKU9876543210123"));
+        assert!(!image_ops::is_screen_pii_text("REF4155550132x"));
+        assert!(!image_ops::is_screen_pii_text("x+14155550132"));
+        // Whitespace- or punctuation-delimited numbers still flag, even when hyphens touch
+        // them — the same stance the spoken finder takes (its matches end at a digit, so
+        // adjacent hyphens are "just punctuation", which is why `SKU-9876543210123` flags
+        // on both sides while `SKU9876543210123` never does).
+        assert!(image_ops::is_screen_pii_text("order SKU-9876543210123 shipped"));
+        assert!(image_ops::is_screen_pii_text("order-4155550132-ref"));
+        assert!(image_ops::is_screen_pii_text("call 4155550132 now"));
+        assert!(image_ops::is_screen_pii_text("call (415) 555-0132."));
+        assert!(image_ops::is_screen_pii_text("dial +1-415-555-0132"));
+    }
+
+    #[test]
     fn screen_pii_classifier_flags_modern_provider_tokens() {
         // Stripe secret/restricted keys (the publishable `pk_live_` was already covered — the
         // *secret* half of the pair must not slip through), GitHub fine-grained & app tokens,

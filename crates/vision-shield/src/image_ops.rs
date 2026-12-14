@@ -509,23 +509,49 @@ pub fn is_screen_pii_text(text: &str) -> bool {
         return false;
     }
 
-    // Long digit runs (phones, bank accounts, credit cards, Vietnamese 12-digit CCCD).
-    let mut digits_total = 0usize;
-    let mut max_run = 0usize;
-    let mut cur_run = 0usize;
-    for ch in trimmed.chars() {
-        if ch.is_ascii_digit() {
-            digits_total += 1;
-            cur_run += 1;
-            max_run = max_run.max(cur_run);
-        } else if matches!(ch, '-' | ' ' | '.' | '+' | '(' | ')') {
-            // Separators allowed within a phone/card number.
-        } else {
-            cur_run = 0;
+    // Long digit runs (phones, bank accounts, credit cards, Vietnamese 12-digit CCCD),
+    // scanned as maximal runs of digits and phone separators ('-', ' ', '.', '+', '(', ')').
+    // A run glued into a longer alphanumeric token is a part number, order reference, or
+    // similar identifier rather than a number anyone spoke or typed into a form — the exact
+    // false-positive stance the spoken-PII flagger's shared written-number finder takes
+    // (`SKU9876543210123`, `REF4155550132x`, `x+14155550132`) — so the shield never redacts
+    // one, keeping the on-screen classifier in step with the flagger. The check looks at the
+    // characters around the number proper (a leading '+' dial prefix counts as part of it):
+    // punctuation- or whitespace-delimited numbers still flag, even when hyphens touch them
+    // (`order-4155550132-ref`), exactly as the spoken flagger flags them.
+    let chars: Vec<char> = trimmed.chars().collect();
+    let is_number_char =
+        |c: char| c.is_ascii_digit() || matches!(c, '-' | ' ' | '.' | '+' | '(' | ')');
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !is_number_char(chars[i]) {
+            i += 1;
+            continue;
         }
-    }
-    if digits_total >= 9 && max_run >= 8 {
-        return true;
+        let run_start = i;
+        while i < chars.len() && is_number_char(chars[i]) {
+            i += 1;
+        }
+        let run = &chars[run_start..i];
+        // The number proper starts at its first digit, unless a leading '+' dial prefix
+        // is glued to it (then the '+' is part of the match, as in the spoken finder).
+        let mut num_start = 0usize;
+        if !(run.len() >= 2 && run[0] == '+' && run[1].is_ascii_digit()) {
+            while num_start < run.len() && !run[num_start].is_ascii_digit() {
+                num_start += 1;
+            }
+        }
+        let mut num_end = run.len();
+        while num_end > num_start && !run[num_end - 1].is_ascii_digit() {
+            num_end -= 1;
+        }
+        let digits = run.iter().filter(|c| c.is_ascii_digit()).count();
+        let embedded = (run_start + num_start > 0
+            && chars[run_start + num_start - 1].is_ascii_alphanumeric())
+            || (num_end < run.len() && chars[run_start + num_end].is_ascii_alphanumeric());
+        if digits >= 9 && run.len() >= 8 && !embedded {
+            return true;
+        }
     }
 
     false
