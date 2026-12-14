@@ -248,8 +248,20 @@ fn build_audio_redaction_filter_for(
     }
 }
 
-fn probe_audio_codec(ffprobe_bin: &str, path: &Path) -> Option<String> {
-    let path_str = path.to_str()?;
+/// Strict audio-presence probe: `Ok(Some(codec))` when the file has an audio
+/// stream, `Ok(None)` only when `ffprobe` inspected the file and confirmed it
+/// has **no** audio stream, and `Err` when the probe itself could not run —
+/// a missing or broken `ffprobe`, a non-UTF-8 path, or a file `ffprobe` could
+/// not read (absent, corrupt, or not media at all).
+///
+/// Callers that decide whether an export carries audio must treat `Err` as
+/// *unknown* and surface it. Reading a failed probe as `false` ("no audio")
+/// silently converts a video-with-audio into a silent export: the two states
+/// are indistinguishable at a `bool` call site, and only one of them is real.
+pub fn probe_audio_stream_presence(ffprobe_bin: &str, path: &Path) -> DomainResult<Option<String>> {
+    let path_str = path.to_str().ok_or_else(|| {
+        DomainError::Media(format!("non-UTF-8 media path: {}", path.display()))
+    })?;
     let out = detached_stdin(Command::new(ffprobe_bin))
         .args([
             "-v",
@@ -263,14 +275,35 @@ fn probe_audio_codec(ffprobe_bin: &str, path: &Path) -> Option<String> {
             path_str,
         ])
         .output()
-        .ok()?;
+        .map_err(|e| toolchain_spawn_error(ffprobe_bin, FFPROBE_BIN_ENV, &e))?;
     if !out.status.success() {
-        return None;
+        let detail = String::from_utf8_lossy(&out.stderr);
+        let detail = detail.trim();
+        return Err(DomainError::Media(format!(
+            "could not probe {} for an audio stream ({ffprobe_bin} exited with {}){}",
+            path_str,
+            out.status,
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        )));
     }
     let codec = String::from_utf8_lossy(&out.stdout)
         .trim()
         .to_ascii_lowercase();
-    (!codec.is_empty()).then_some(codec)
+    Ok((!codec.is_empty()).then_some(codec))
+}
+
+/// Best-effort audio-codec probe: a probe that could not run reads as `None`,
+/// like a file without audio. Only for decisions where either answer is
+/// acceptable (e.g. choosing a copy codec); an export that includes or drops
+/// the audio track must use [`probe_audio_stream_presence`] instead.
+fn probe_audio_codec(ffprobe_bin: &str, path: &Path) -> Option<String> {
+    probe_audio_stream_presence(ffprobe_bin, path)
+        .ok()
+        .flatten()
 }
 
 fn is_mp4_copyable_audio_codec(codec: &str) -> bool {
@@ -278,7 +311,10 @@ fn is_mp4_copyable_audio_codec(codec: &str) -> bool {
 }
 
 fn probe_has_audio_stream(ffprobe_bin: &str, path: &Path) -> bool {
-    probe_audio_codec(ffprobe_bin, path).is_some()
+    probe_audio_stream_presence(ffprobe_bin, path)
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 fn derive_ffprobe_bin(ffmpeg_bin: &str) -> String {
@@ -1722,8 +1758,20 @@ impl FfmpegMediaExtractor {
     }
 
     /// Returns `true` if `path` contains at least one audio stream according to `ffprobe`.
+    /// Best-effort audio-stream check: a probe that could not run (missing
+    /// `ffprobe`, unreadable file) reads as `false`. Exports that include or
+    /// drop the audio track use [`FfmpegMediaExtractor::audio_stream_presence`],
+    /// which surfaces a failed probe instead.
     pub fn has_audio_stream(&self, path: &Path) -> bool {
         probe_has_audio_stream(&self.ffprobe_bin, path)
+    }
+
+    /// Strict audio-stream check: `Ok(Some(codec))` when the file has an audio
+    /// stream, `Ok(None)` when `ffprobe` confirmed it has none, and `Err` when
+    /// the probe itself could not run — never a silent "no audio" for a
+    /// failed probe.
+    pub fn audio_stream_presence(&self, path: &Path) -> DomainResult<Option<String>> {
+        probe_audio_stream_presence(&self.ffprobe_bin, path)
     }
 
     /// Opens a streaming `FrameVideoWriter` configured with this extractor's `ffmpeg` binary.
@@ -1806,6 +1854,11 @@ impl FfmpegMediaExtractor {
 
     /// Exports a Smart Auto-Cut jump-cut MP4 containing only `keep_ranges_ms`, optionally applying
     /// `audio_redactions` (in source timeline coordinates) before trimming and concatenating.
+    ///
+    /// The audio track is included when the source really has one: the `ffprobe` presence check
+    /// distinguishes a confirmed silent file from a probe that could not run, and a failed probe
+    /// (missing `ffprobe`, unreadable file) refuses the export with an actionable error instead
+    /// of silently shipping a video with its audio dropped.
     pub fn export_smart_cut_video(
         &self,
         media: &MediaRef,
@@ -1848,7 +1901,18 @@ impl FfmpegMediaExtractor {
             })?;
         }
 
-        let has_audio = self.has_audio_stream(Path::new(&media.path));
+        // A probe that cannot run is an error, not "no audio": silently
+        // dropping the audio track of a video-with-audio is worse than
+        // refusing the export with an actionable message.
+        let has_audio = self
+            .audio_stream_presence(Path::new(&media.path))
+            .map_err(|e| {
+                DomainError::Media(format!(
+                    "cannot decide whether {} keeps its audio track: {e}",
+                    media.path
+                ))
+            })?
+            .is_some();
         let k = valid_ranges.len();
         let mut filter_parts: Vec<String> = Vec::new();
         let mut audio_base = "[0:a]".to_string();
@@ -1970,7 +2034,9 @@ impl FfmpegMediaExtractor {
     ///
     /// The output codec follows the output file's extension: `.mp3` → LAME, `.m4a`/`.mp4`/`.aac`
     /// → AAC, `.wav` → PCM; anything else is refused up front instead of failing inside ffmpeg.
-    /// A file without an audio stream is refused before any encoding work starts.
+    /// A file whose audio absence `ffprobe` **confirmed** is refused before any encoding work;
+    /// a probe that could not run (missing `ffprobe`, unreadable file) is surfaced as its own
+    /// actionable error, never mislabeled "no audio stream".
     pub fn export_smart_cut_audio(
         &self,
         media: &MediaRef,
@@ -1978,10 +2044,17 @@ impl FfmpegMediaExtractor {
         audio_redactions: &[AudioRedactRange],
         output_path: &Path,
     ) -> DomainResult<PathBuf> {
-        if !self.has_audio_stream(Path::new(&media.path)) {
-            return Err(DomainError::Media(
-                "export_smart_cut_audio requires a file with an audio stream".into(),
-            ));
+        // Only a *confirmed* absence of an audio stream is refused here; a
+        // probe that could not run is surfaced as its own actionable error
+        // instead of mislabeling it "no audio stream".
+        match self.audio_stream_presence(Path::new(&media.path)) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(DomainError::Media(
+                    "export_smart_cut_audio requires a file with an audio stream".into(),
+                ))
+            }
+            Err(e) => return Err(e),
         }
 
         let output_ext = output_path
@@ -3666,6 +3739,95 @@ mod tests {
             "error should name the missing audio stream: {err}"
         );
         assert!(!out.exists(), "refused export must not create a file");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audio_stream_presence_separates_confirmed_silence_from_probe_failure() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_presence_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("with_audio.mp4");
+        generate_test_video(&src_mp4, 64, 48, 10, 1);
+        let silent_mp4 = tmp_dir.join("silent.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x64:rate=10",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                silent_mp4.to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg must be installed to generate test video");
+        assert!(status.success());
+
+        let extractor = FfmpegMediaExtractor::default();
+        // A real audio stream reads as Some(codec), a confirmed silent file as None.
+        assert!(matches!(
+            extractor.audio_stream_presence(&src_mp4),
+            Ok(Some(_))
+        ));
+        assert_eq!(extractor.audio_stream_presence(&silent_mp4).unwrap(), None);
+
+        // A file ffprobe cannot read is a probe failure, never a silent "no audio".
+        let missing = tmp_dir.join("missing.mp4");
+        let err = extractor
+            .audio_stream_presence(&missing)
+            .expect_err("a nonexistent file must not read as confirmed silence");
+        let msg = err.to_string();
+        assert!(msg.contains("could not probe"), "{msg}");
+        assert!(msg.contains("missing.mp4"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn smart_cut_exports_refuse_a_broken_toolchain_instead_of_dropping_audio() {
+        // A bogus ffprobe makes the presence probe unrunnable: both jump-cut
+        // exports must fail with the actionable toolchain message rather than
+        // silently export a video without its audio track (or mislabel the
+        // probe failure "no audio stream").
+        let extractor =
+            FfmpegMediaExtractor::new("tinycut-missing-ffmpeg", "tinycut-missing-ffprobe");
+        let media = sample_media_ref("/tmp/tinycut-presence-check.mp4");
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_toolchain_refusal_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let out_mp4 = tmp_dir.join("cut.mp4");
+        let out_m4a = tmp_dir.join("cut.m4a");
+
+        let err = extractor
+            .export_smart_cut_video(&media, &[(0, 500)], &[], &out_mp4)
+            .expect_err("a video export must not proceed when audio presence is unknown");
+        let msg = err.to_string();
+        assert!(msg.contains("tinycut-missing-ffprobe"), "{msg}");
+        assert!(msg.contains(FFPROBE_BIN_ENV), "{msg}");
+
+        let err = extractor
+            .export_smart_cut_audio(&media, &[(0, 500)], &[], &out_m4a)
+            .expect_err("an audio export must not proceed when audio presence is unknown");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(FFPROBE_BIN_ENV),
+            "probe failure must name the override: {msg}"
+        );
+        assert!(
+            !msg.contains("requires a file with an audio stream"),
+            "a failed probe must never be mislabeled as confirmed silence: {msg}"
+        );
+
+        assert!(!out_mp4.exists(), "refused export must not create a file");
+        assert!(!out_m4a.exists(), "refused export must not create a file");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
