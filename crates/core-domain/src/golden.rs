@@ -201,12 +201,32 @@ pub const ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING: &str = r#"{"error":{"code":
 /// nothing is stored, so no half-promoted release can outlive the refusal.
 pub const ERROR_MODEL_DOWNLOAD_URL_UNSAFE: &str = r#"{"error":{"code":"validation_failed","message":"download_url must not carry userinfo (user:pass@host) on any scheme","details":{"field":"models[].download_url","reason":"download_url_userinfo"}}}"#;
 
+/// A `job_not_found` refusal for a Cloud Boost job id the server does not know — the body a
+/// compatible backend answers `GET /v1/jobs/{job_id}`, `.../stream`, and `.../result` with when the
+/// id is wrong or the job has already been purged.
+///
+/// The unguessable UUIDv4 `job_id` is the *only* capability for a Cloud Boost job (the open client
+/// sends no account identity on these routes), so this refusal is final: there is no other way to
+/// reach the job and repeating the same id cannot conjure it. That is what separates it from
+/// `conflict`, which a job still processing answers with — a different code, and a job that may yet
+/// succeed. `details.job_id` echoes the id that was looked up, so a client can log which job it lost
+/// track of without parsing the prose `message`.
+///
+/// The refusal is **not retryable** — the only retryable code in the contract is
+/// [`crate::ERROR_CODE_SERVICE_UNAVAILABLE`] — and it carries the looked-up id back verbatim rather
+/// than a count, so two clients that queried different unknown ids are never told they failed the
+/// same way. The `9f1b0c2e-…` below is a fixed example id; the control plane's parity suite pins its
+/// live unknown-job `404` to these exact bytes, so a re-worded message or a renamed `details` key
+/// fails both suites at once instead of two locally-agreeing literals drifting from the contract.
+pub const ERROR_JOB_NOT_FOUND: &str = r#"{"error":{"code":"job_not_found","message":"unknown or expired Cloud Boost job","details":{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"}}}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        ApiErrorEnvelope, ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_VALIDATION_FAILED,
-        MODEL_FIELD_DOWNLOAD_URL, PROTOCOL_VERSION, SHIELD_DETAIL_NO_DETECTOR,
+        ApiErrorEnvelope, ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_SERVICE_UNAVAILABLE,
+        ERROR_CODE_VALIDATION_FAILED, MODEL_FIELD_DOWNLOAD_URL, PROTOCOL_VERSION,
+        SHIELD_DETAIL_NO_DETECTOR,
         SHIELD_FIELD_SPATIAL_PADDING_RATIO, SHIELD_FIELD_TEMPORAL_PADDING_FRAMES,
         ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse,
         TelemetryIngestReceipt,
@@ -230,6 +250,7 @@ mod tests {
             ERROR_SHIELD_NO_DETECTOR,
             ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
             ERROR_MODEL_DOWNLOAD_URL_UNSAFE,
+            ERROR_JOB_NOT_FOUND,
         ] {
             let value: serde_json::Value = serde_json::from_str(body)
                 .unwrap_or_else(|error| panic!("golden body is not valid JSON ({error}): {body}"));
@@ -300,6 +321,7 @@ mod tests {
             ERROR_SHIELD_NO_DETECTOR,
             ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
             ERROR_MODEL_DOWNLOAD_URL_UNSAFE,
+            ERROR_JOB_NOT_FOUND,
         ] {
             let decoded: ApiErrorEnvelope = serde_json::from_str(golden).expect("decodes");
             assert_eq!(
@@ -332,6 +354,24 @@ mod tests {
             serde_json::from_str(ERROR_SERVICE_UNAVAILABLE).expect("decodes");
         assert_eq!(unavailable.error.code, ERROR_CODE_SERVICE_UNAVAILABLE);
         assert!(unavailable.error.is_retryable());
+
+        // The unknown-job 404 is the one job refusal a client must NOT retry: the id is the only
+        // capability for a Cloud Boost job, so a wrong or purged id is final, while a job still
+        // processing answers `conflict` (a different code) and may succeed later. `details.job_id`
+        // echoes the looked-up id, so a client logs which job it lost track of without parsing the
+        // prose message.
+        let missing: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_JOB_NOT_FOUND).expect("decodes");
+        assert_eq!(missing.error.code, ERROR_CODE_JOB_NOT_FOUND);
+        assert!(!missing.error.is_retryable());
+        assert_eq!(
+            missing
+                .error
+                .detail("job_id")
+                .and_then(serde_json::Value::as_str),
+            Some("9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"),
+            "the golden body must echo the looked-up job_id under details.job_id"
+        );
     }
 
     /// The cross-repo drift guard for the request-body ceiling.

@@ -1295,7 +1295,11 @@ mod tests {
     /// limit that no compatible backend served while the control plane enforced 32 MiB, so the two
     /// suites agreed with each other and with neither server.
     const GOLDEN_WITH_DETAILS: &str = crate::golden::ERROR_REQUEST_BODY_TOO_LARGE;
-    const GOLDEN_JOB_NOT_FOUND: &str = r#"{"error":{"code":"job_not_found","message":"unknown or expired Cloud Boost job","details":{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"}}}"#;
+    /// Sourced from the published golden body, not re-typed: the control plane's parity suite pins
+    /// its live unknown-job `404` to `crate::golden::ERROR_JOB_NOT_FOUND` byte-for-byte, so this
+    /// fixture and the server's refusal cannot drift apart on the message or the `details.job_id`
+    /// key without failing one of the two suites.
+    const GOLDEN_JOB_NOT_FOUND: &str = crate::golden::ERROR_JOB_NOT_FOUND;
     const GOLDEN_UNAVAILABLE: &str = crate::golden::ERROR_SERVICE_UNAVAILABLE;
 
     /// Every documented code must survive the wire unchanged, so a client build that predates a
