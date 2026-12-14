@@ -28,7 +28,10 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tinycut-core-domain = { path = "../core-domain", default-features = false }
 tinycut-media-engine = { path = "../media-engine", optional = true }
-tokio = { workspace = true, optional = true, default-features = false, features = ["time"] }
+# Declared locally (not `workspace = true`): the workspace tokio enables default features
+# ("full"), and Cargo forbids overriding that with `default-features = false`. This crate
+# intentionally keeps a minimal tokio surface for auditable, feature-gated builds.
+tokio = { version = "1", default-features = false, features = ["time"], optional = true }
 
 [dev-dependencies]
 # Present in every test build regardless of features, so the shared error-envelope decoder stays
