@@ -333,6 +333,33 @@ export const SettingsPage: Component = () => {
     });
   }
 
+  /**
+   * Pulls the latest `/v1/models/manifest` from the configured API into the local cache,
+   * so the next download merges the backend's promoted releases onto the built-in catalog.
+   * Purely optional: with no cached manifest the pinned defaults stay authoritative.
+   */
+  async function onRefreshCatalog(): Promise<void> {
+    state.setBusyJob("Refreshing model catalog");
+    try {
+      if (!isTauriRuntime()) {
+        state.notify(
+          "info",
+          "Preview build: model catalog refresh needs the desktop app"
+        );
+        return;
+      }
+      const manifest = await commands.refreshModelManifest();
+      state.notify(
+        "success",
+        `Model catalog updated — downloads now use ${manifest.models.length} backend-pinned release(s)`
+      );
+    } catch (e) {
+      state.notify("error", `Model catalog refresh failed: ${String(e)}`);
+    } finally {
+      state.clearBusyJob();
+    }
+  }
+
   async function onDownloadAll(): Promise<void> {
     state.setBusyJob("Downloading default models");
     try {
@@ -2166,6 +2193,16 @@ export const SettingsPage: Component = () => {
                       {busy() && state.busyJob()?.startsWith("Verifying")
                         ? "Verifying…"
                         : "Verify integrity"}
+                    </button>
+                    <button
+                      class="tc-btn tc-btn--ghost tc-btn--sm"
+                      disabled={busy()}
+                      title="Fetch the latest model catalog from the configured API so downloads pick up promoted model releases (needs TINYCUT_API_BASE_URL)"
+                      onClick={() => void onRefreshCatalog()}
+                    >
+                      {busy() && state.busyJob()?.startsWith("Refreshing")
+                        ? "Refreshing…"
+                        : "Refresh catalog"}
                     </button>
                     <Show when={installedModelsCount() < state.models().length}>
                       <button

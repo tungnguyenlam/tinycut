@@ -10,9 +10,10 @@ use tinycut_ai_audio::{
 use tinycut_core_domain::{
     AudioRedactRange, CutSpan, EditDiff, GlossaryApplyHit, GlossaryEntry, InferenceMode,
     JobProgressUpdate, LabelCorrectionFeedback, LabelCorrectionTelemetryBatch, MediaRef,
-    ModelIntegrityReport, ModelInstallStatus, ModelType, Project, ProjectWorkspaceState,
-    RedactionTrack, ServerErasureOutcome, ShieldConfig, SubtitleStyle, TelemetryErasureReceipt,
-    TelemetryStatus, TextDiffTelemetryBatch, Transcript, WhitelistedFaceInfo, default_model_spec,
+    ModelIntegrityReport, ModelInstallStatus, ModelManifest, ModelType, Project,
+    ProjectWorkspaceState, RedactionTrack, ServerErasureOutcome, ShieldConfig, SubtitleStyle,
+    TelemetryErasureReceipt, TelemetryStatus, TextDiffTelemetryBatch, Transcript,
+    WhitelistedFaceInfo, default_model_spec,
 };
 use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
@@ -30,9 +31,9 @@ use tinycut_media_engine::{
 };
 use tinycut_model_hub::ModelManager;
 use tinycut_sync_client::{
-    CLOCK_SKEW_TOLERANCE_SECS, MAX_TELEMETRY_TEXT_CHARS, QuarantineReason, ApiEndpointConfig,
-    TelemetryClient, quarantine_label_correction_batch, quarantine_text_diff_batch,
-    scrub_label_correction, scrub_pii,
+    CLOCK_SKEW_TOLERANCE_SECS, MAX_TELEMETRY_TEXT_CHARS, CloudBoostBackend, QuarantineReason,
+    ApiEndpointConfig, TelemetryClient, quarantine_label_correction_batch,
+    quarantine_text_diff_batch, scrub_label_correction, scrub_pii,
 };
 use tinycut_vision_shield::{
     LocalVisionEngine, apply_zero_leak_padding, interpolate_boxes_for_frame,
@@ -1458,6 +1459,46 @@ async fn verify_model_integrity(
         .map_err(|e| format!("model integrity sweep failed: {e}"))
 }
 
+/// Fetches `GET /v1/models/manifest` from the configured `/v1` backend and caches it at
+/// `{models_dir}/manifest.json`, so the next model download merges the backend's promoted
+/// releases onto the built-in catalog instead of always fetching the pinned defaults.
+/// The response passes the same published artifact-safety validation the downloader applies
+/// (`validate_model_manifest`), so a manifest no fetch path would accept never reaches the
+/// cache — and a refused refresh leaves any previously cached manifest untouched.
+async fn refresh_model_manifest_impl(
+    models: ModelManager,
+    endpoint: Option<ApiEndpointConfig>,
+) -> Result<ModelManifest, String> {
+    let Some(endpoint) = endpoint else {
+        return Err(
+            "no API base URL configured — set TINYCUT_API_BASE_URL to check for model updates"
+                .into(),
+        );
+    };
+    let backend = CloudBoostBackend::new(endpoint.base_url, endpoint.auth_token);
+    let manifest = backend
+        .fetch_model_manifest()
+        .await
+        .map_err(|e| e.to_string())?;
+    models
+        .save_cached_manifest(&manifest)
+        .map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+/// Pulls the latest OTA model catalog from the configured backend into the local cache that
+/// [`download_model`] reads. Never blocks a download: with no cached manifest the built-in
+/// pinned catalog stays authoritative.
+#[tauri::command]
+#[specta::specta]
+async fn refresh_model_manifest(
+    state: State<'_, AppState>,
+) -> Result<ModelManifest, String> {
+    let models = state.models.clone();
+    let endpoint = ApiEndpointConfig::from_env(std::env::var("TINYCUT_API_TOKEN").ok());
+    refresh_model_manifest_impl(models, endpoint).await
+}
+
 #[tauri::command]
 #[specta::specta]
 async fn download_model(
@@ -1884,6 +1925,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             detect_privacy_local,
             list_models,
             verify_model_integrity,
+            refresh_model_manifest,
             download_model,
             download_all_default_models,
             delete_model,
@@ -2121,6 +2163,122 @@ mod tests {
             demo.as_deref().is_some_and(|p| p.ends_with("tinycut_demo.mp4")),
             "expected demo/tinycut_demo.mp4 to be discoverable, got {demo:?}"
         );
+    }
+
+    fn make_ota_manifest() -> ModelManifest {
+        use tinycut_core_domain::{DeviceTier, ModelArtifact};
+        ModelManifest {
+            generated_at_unix: 1_700_000_000,
+            models: vec![ModelArtifact {
+                model_type: ModelType::FaceDetector,
+                tier: DeviceTier::Desktop,
+                version: "ota-1".into(),
+                download_url: "https://models.tinycut.test/face.onnx".into(),
+                sha256: "ab".repeat(32),
+                size_bytes: 4_096,
+            }],
+        }
+    }
+
+    /// Minimal loopback `/v1` server: answers the first request with `body` as JSON and
+    /// returns the request line + headers so tests can assert on the path asked for.
+    async fn spawn_manifest_server(
+        body: String,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return String::new();
+            };
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                match sock.read(&mut byte).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => buf.push(byte[0]),
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(response.as_bytes()).await;
+            let _ = sock.shutdown().await;
+            head
+        });
+        (addr, handle)
+    }
+
+    fn temp_models_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tinycut-manifest-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn refresh_model_manifest_requires_a_configured_endpoint() {
+        let dir = temp_models_dir("no-endpoint");
+        let models = ModelManager::with_dir(dir.clone());
+        let err = refresh_model_manifest_impl(models, None).await.unwrap_err();
+        assert!(err.contains("TINYCUT_API_BASE_URL"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_model_manifest_caches_the_served_catalog() {
+        let dir = temp_models_dir("cache");
+        let models = ModelManager::with_dir(dir.clone());
+        let manifest = make_ota_manifest();
+        let body = serde_json::to_string(&manifest).unwrap();
+        let (addr, server) = spawn_manifest_server(body).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+
+        let fetched = refresh_model_manifest_impl(models.clone(), Some(endpoint))
+            .await
+            .unwrap();
+        assert_eq!(fetched, manifest);
+        let head = server.await.unwrap();
+        assert!(
+            head.starts_with("GET /v1/models/manifest"),
+            "unexpected request: {head}"
+        );
+
+        // The cached copy is exactly what `download_model` reads back on the next run.
+        let cached = models
+            .load_cached_manifest()
+            .expect("the served manifest must be cached");
+        assert_eq!(cached, manifest);
+        assert!(dir.join("manifest.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_model_manifest_refuses_an_unsafe_catalog_and_keeps_the_previous_cache() {
+        let dir = temp_models_dir("unsafe");
+        let models = ModelManager::with_dir(dir.clone());
+        let previous = make_ota_manifest();
+        models.save_cached_manifest(&previous).unwrap();
+
+        // A promoted release pointing at plain HTTP on a public host fails the published
+        // artifact-safety rule, so the refresh must refuse it before touching the cache.
+        let mut unsafe_manifest = make_ota_manifest();
+        unsafe_manifest.models[0].download_url = "http://models.example.com/face.onnx".into();
+        let body = serde_json::to_string(&unsafe_manifest).unwrap();
+        let (addr, server) = spawn_manifest_server(body).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+
+        let err = refresh_model_manifest_impl(models.clone(), Some(endpoint))
+            .await
+            .unwrap_err();
+        assert!(err.contains("manifest"), "unexpected error: {err}");
+        server.await.unwrap();
+
+        // A refused refresh never overwrites a good cached manifest.
+        assert_eq!(models.load_cached_manifest().unwrap(), previous);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn make_label_feedback(locale: &str, content_domain: Option<&str>) -> LabelCorrectionFeedback {

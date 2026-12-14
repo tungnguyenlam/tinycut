@@ -75,6 +75,12 @@ export const commands = {
 	 *  a whole-disk read.
 	 */
 	verifyModelIntegrity: (options?: InvokeOptions) => __TAURI_INVOKE<ModelIntegrityReport[]>("verify_model_integrity", undefined, options),
+	/**
+	 *  Pulls the latest OTA model catalog from the configured backend into the local cache that
+	 *  [`download_model`] reads. Never blocks a download: with no cached manifest the built-in
+	 *  pinned catalog stays authoritative.
+	 */
+	refreshModelManifest: (options?: InvokeOptions) => __TAURI_INVOKE<ModelManifest>("refresh_model_manifest", undefined, options),
 	downloadModel: (task: ModelType, options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("download_model", { task }, options),
 	downloadAllDefaultModels: (options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("download_all_default_models", undefined, options),
 	deleteModel: (task: ModelType, options?: InvokeOptions) => __TAURI_INVOKE<ModelInstallStatus[]>("delete_model", { task }, options),
@@ -216,6 +222,15 @@ export type MediaRef = {
 	fps: number,
 };
 
+export type ModelArtifact = {
+	model_type: ModelType,
+	tier: DeviceTier,
+	version: string,
+	download_url: string,
+	sha256: string,
+	size_bytes: number,
+};
+
 export type ModelInstallStatus = {
 	spec: DefaultModelSpec,
 	installed: boolean,
@@ -257,6 +272,11 @@ export type ModelIntegrityState =
 "corrupted" | 
 /**  Present, but the catalog pins no digest for it, so there is nothing to check against. */
 "unpinned";
+
+export type ModelManifest = {
+	generated_at_unix: number,
+	models: ModelArtifact[],
+};
 
 export type ModelType = 
 /**  Speech-to-text ASR (Whisper GGML). */
