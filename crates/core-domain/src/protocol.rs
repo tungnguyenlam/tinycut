@@ -975,6 +975,25 @@ impl ModelArtifactUrlViolation {
         MODEL_FIELD_DOWNLOAD_URL
     }
 
+    /// The stable `details.reason` identifier this violation is reported under, for a refusal that
+    /// carries a machine-readable reason alongside the prose.
+    ///
+    /// These identifiers **are** the variant names in `snake_case`, and they are part of the wire
+    /// contract: a backend puts one in `details.reason`, so a client, an operator's alert rule, or a
+    /// dashboard grouping can key on it and a rename here would be a breaking change. `description()`
+    /// is the prose for a human and is *not* an identifier — rewording it must stay safe.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Empty => "download_url_empty",
+            Self::Whitespace => "download_url_whitespace_or_control",
+            Self::MissingScheme => "download_url_missing_scheme",
+            Self::Userinfo => "download_url_userinfo",
+            Self::MissingHost => "download_url_missing_host",
+            Self::SchemeNotAllowed => "download_url_scheme_not_allowed",
+            Self::InsecureHttpHost => "download_url_insecure_http_host",
+        }
+    }
+
     /// A short human-readable statement naming the broken rule, for a refusal `message`.
     pub fn description(self) -> &'static str {
         match self {
@@ -2426,6 +2445,7 @@ mod tests {
         // an operator reading `description()` has to be able to tell the variants apart.
         assert_eq!(MODEL_FIELD_DOWNLOAD_URL, "models[].download_url");
         let mut descriptions: Vec<&str> = Vec::new();
+        let mut reasons: Vec<&str> = Vec::new();
         for violation in [
             ModelArtifactUrlViolation::Empty,
             ModelArtifactUrlViolation::Whitespace,
@@ -2438,6 +2458,7 @@ mod tests {
             assert_eq!(violation.field(), MODEL_FIELD_DOWNLOAD_URL);
             assert!(!violation.description().is_empty());
             descriptions.push(violation.description());
+            reasons.push(violation.reason());
         }
         descriptions.sort_unstable();
         descriptions.dedup();
@@ -2446,6 +2467,73 @@ mod tests {
             7,
             "every variant must carry a distinct description"
         );
+        reasons.sort_unstable();
+        reasons.dedup();
+        assert_eq!(
+            reasons.len(),
+            7,
+            "every variant must carry a distinct reason"
+        );
+    }
+
+    /// `details.reason` is an identifier, so its spelling is pinned the way every other wire literal
+    /// is: a backend emits these into a refusal a client may branch on, and rewording one here would
+    /// silently change what that refusal says.
+    #[test]
+    fn the_violation_reason_spellings_are_pinned() {
+        assert_eq!(
+            ModelArtifactUrlViolation::Empty.reason(),
+            "download_url_empty"
+        );
+        assert_eq!(
+            ModelArtifactUrlViolation::Whitespace.reason(),
+            "download_url_whitespace_or_control"
+        );
+        assert_eq!(
+            ModelArtifactUrlViolation::MissingScheme.reason(),
+            "download_url_missing_scheme"
+        );
+        assert_eq!(
+            ModelArtifactUrlViolation::Userinfo.reason(),
+            "download_url_userinfo"
+        );
+        assert_eq!(
+            ModelArtifactUrlViolation::MissingHost.reason(),
+            "download_url_missing_host"
+        );
+        assert_eq!(
+            ModelArtifactUrlViolation::SchemeNotAllowed.reason(),
+            "download_url_scheme_not_allowed"
+        );
+        assert_eq!(
+            ModelArtifactUrlViolation::InsecureHttpHost.reason(),
+            "download_url_insecure_http_host"
+        );
+
+        // Every identifier is snake_case ASCII, so it stays usable as a log field value, a URL
+        // query parameter, or a dashboard group key without quoting.
+        let all = [
+            ModelArtifactUrlViolation::Empty,
+            ModelArtifactUrlViolation::Whitespace,
+            ModelArtifactUrlViolation::MissingScheme,
+            ModelArtifactUrlViolation::Userinfo,
+            ModelArtifactUrlViolation::MissingHost,
+            ModelArtifactUrlViolation::SchemeNotAllowed,
+            ModelArtifactUrlViolation::InsecureHttpHost,
+        ]
+        .map(ModelArtifactUrlViolation::reason);
+        for reason in all {
+            assert!(
+                reason
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "`{reason}` is not a plain snake_case identifier"
+            );
+            assert!(
+                !reason.starts_with('_') && !reason.ends_with('_'),
+                "`{reason}` has an empty segment"
+            );
+        }
     }
 
     #[test]
