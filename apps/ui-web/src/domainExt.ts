@@ -6961,10 +6961,10 @@ export function formatGlossaryImportToast(plan: GlossaryImportPlan): string {
 }
 
 // ============================================================================
-// Subtitle import (SRT / WebVTT / ASS) — bring an existing transcript into Studio
+// Subtitle import (SRT / WebVTT / ASS / TinyCut JSON) — bring an existing transcript into Studio
 // ============================================================================
 
-/** One cue recovered from an imported SubRip, WebVTT, or ASS/SSA file. */
+/** One cue recovered from an imported SubRip, WebVTT, ASS/SSA, or TinyCut JSON file. */
 export interface SubtitleImportCue {
   start_ms: number;
   end_ms: number;
@@ -6978,12 +6978,19 @@ export interface SubtitleImportCue {
    * labels.
    */
   speaker: string | null;
+  /**
+   * ASR word-level timings preserved from TinyCut's own machine-readable
+   * `.json` transcript export (already sanitized against the persisted
+   * schema). `undefined` for SRT / WebVTT / ASS imports, whose files carry no
+   * word timings — the file is the ASR record for those formats.
+   */
+  words?: WordTiming[];
 }
 
 export interface SubtitleImportResult {
   ok: boolean;
   /** Detected source format; `null` when the file has no recognizable content. */
-  format: "srt" | "vtt" | "ass" | null;
+  format: "srt" | "vtt" | "ass" | "tinycut-json" | null;
   cues: SubtitleImportCue[];
   /** Blocks that could not become a cue (no/bad timing, end before start). */
   skipped: number;
@@ -7212,6 +7219,21 @@ export function parseSubtitleImport(raw: string): SubtitleImportResult {
   if (/^\[Script Info\]/i.test(firstLine)) {
     return parseAssImport(normalized);
   }
+  // TinyCut's own machine-readable transcript JSON announces itself as an object.
+  if (firstLine.startsWith("{")) {
+    return parseTinyCutJsonImport(normalized);
+  }
+  // A bare `[` opener is a JSON-array attempt: when it parses as JSON it is
+  // refused as a transcript below; when it does not, the file stays ordinary
+  // (malformed) subtitle text and falls through to the SRT/VTT path.
+  if (firstLine.startsWith("[")) {
+    try {
+      JSON.parse(normalized);
+      return parseTinyCutJsonImport(normalized);
+    } catch {
+      // not JSON after all — parse it as subtitles
+    }
+  }
   const blocks = normalized
     .split(/\n[ \t]*\n/)
     .map((b) => b.split("\n"))
@@ -7274,6 +7296,127 @@ export function parseSubtitleImport(raw: string): SubtitleImportResult {
   return { ok: true, format, cues, skipped, error: null };
 }
 
+/**
+ * Same 32 MiB ceiling the portable project file applies, enforced before
+ * `JSON.parse` so a runaway file never spends the tab's memory parsing.
+ */
+const SUBTITLE_JSON_MAX_CHARS = 32 * 1024 * 1024;
+
+/** The transcript-JSON schema version this importer reads (the one `export_json` writes). */
+const TRANSCRIPT_JSON_IMPORT_VERSION = 1;
+
+/**
+ * Parses TinyCut's own machine-readable transcript JSON (the `.json` export:
+ * `{ "version": 1, "locale": …, "cues": [ … ] }`) into importable cues.
+ *
+ * Every field is read as untrusted: a cue survives only with whole-millisecond
+ * `start_ms`/`end_ms` timings whose end passes its start and non-empty text
+ * after trimming and dropping blank lines; a malformed cue counts in `skipped`
+ * instead of failing the file. The `speaker` goes through the same
+ * `safeSpeakerLabel` sanitization as the SRT/VTT/ASS paths, and `words` through
+ * the same `sanitizeWordTimings` the project-file import uses, so a hand-
+ * edited or foreign document can never smuggle a bad word row into karaoke
+ * highlight or the narrowed beep windows. Cues come back sorted
+ * chronologically (stable, so equal starts keep file order).
+ *
+ * A document that is not JSON at all, is not an object, misses the `version`
+ * field, carries an unsupported version, or has no `cues` array is refused
+ * with a clear error — never silently read as an empty transcript.
+ */
+function parseTinyCutJsonImport(normalized: string): SubtitleImportResult {
+  const fail = (error: string): SubtitleImportResult => ({
+    ok: false,
+    format: "tinycut-json",
+    cues: [],
+    skipped: 0,
+    error,
+  });
+  if (normalized.length > SUBTITLE_JSON_MAX_CHARS) {
+    return fail("The transcript JSON is too large to import (32 MiB limit).");
+  }
+  let doc: unknown;
+  try {
+    doc = JSON.parse(normalized);
+  } catch {
+    return fail("The file could not be parsed as JSON.");
+  }
+  if (!isPlainObject(doc)) {
+    return fail("The transcript JSON is not a JSON object.");
+  }
+  if (doc.version === undefined) {
+    return fail(
+      `The transcript JSON is missing its \`version\` field (TinyCut writes version ${TRANSCRIPT_JSON_IMPORT_VERSION}).`
+    );
+  }
+  if (doc.version !== TRANSCRIPT_JSON_IMPORT_VERSION) {
+    return fail(
+      `Unsupported transcript JSON version: ${JSON.stringify(doc.version)}. TinyCut reads version ${TRANSCRIPT_JSON_IMPORT_VERSION}.`
+    );
+  }
+  if (!Array.isArray(doc.cues)) {
+    return fail("The transcript JSON has no `cues` array.");
+  }
+
+  const cues: SubtitleImportCue[] = [];
+  let skipped = 0;
+  for (const rawCue of doc.cues) {
+    if (!isPlainObject(rawCue)) {
+      skipped += 1;
+      continue;
+    }
+    const start = nonNegativeInt(rawCue.start_ms);
+    const end = nonNegativeInt(rawCue.end_ms);
+    if (start === null || end === null || end <= start) {
+      skipped += 1;
+      continue;
+    }
+    if (typeof rawCue.text !== "string") {
+      skipped += 1;
+      continue;
+    }
+    const text = rawCue.text
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0)
+      .join("\n");
+    if (text.length === 0) {
+      skipped += 1;
+      continue;
+    }
+    const words = sanitizeWordTimings(rawCue.words).filter(
+      (w) => w.end_ms >= w.start_ms
+    );
+    const cue: SubtitleImportCue = {
+      start_ms: start,
+      end_ms: end,
+      text,
+      speaker:
+        typeof rawCue.speaker === "string"
+          ? safeSpeakerLabel(rawCue.speaker)
+          : null,
+    };
+    if (words.length > 0) cue.words = words;
+    cues.push(cue);
+  }
+
+  if (cues.length === 0) {
+    return {
+      ok: false,
+      format: "tinycut-json",
+      cues: [],
+      skipped,
+      error:
+        skipped > 0
+          ? "No usable cues: every entry in `cues` had an invalid timing or text."
+          : "The transcript JSON carries no cues.",
+    };
+  }
+
+  cues.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  return { ok: true, format: "tinycut-json", cues, skipped, error: null };
+}
+
 /** One-line summary of a subtitle import for the toast that follows it. */
 export function describeSubtitleImport(
   result: SubtitleImportResult,
@@ -7283,6 +7426,10 @@ export function describeSubtitleImport(
   let msg = `Imported ${n} subtitle ${n === 1 ? "cue" : "cues"} from ${fileName}.`;
   if (result.skipped > 0) {
     msg += ` ${result.skipped} malformed block${result.skipped === 1 ? "" : "s"} skipped.`;
+  }
+  const withWords = result.cues.filter((c) => (c.words?.length ?? 0) > 0).length;
+  if (withWords > 0) {
+    msg += ` ${withWords} cue${withWords === 1 ? "" : "s"} restored word-level timings.`;
   }
   return msg;
 }

@@ -532,7 +532,7 @@ export const SubtitlesInspector: Component = () => {
       llm_draft: null,
       text: c.text,
       speaker: c.speaker,
-      words: [],
+      words: c.words ?? [],
     }));
     const cfg = state.settings();
     const opts = spokenPiiOptionsFromSettings(cfg);
@@ -547,7 +547,8 @@ export const SubtitlesInspector: Component = () => {
     state.pushUndo("Import subtitle file");
     state.setTranscript({
       locale: state.project().locale,
-      asr_model_version: "subtitle-import",
+      asr_model_version:
+        result.format === "tinycut-json" ? "tinycut-json-import" : "subtitle-import",
       llm_model_version: null,
       segments: segs,
     });
@@ -809,10 +810,10 @@ export const SubtitlesInspector: Component = () => {
             <IconPlus />
             Add
           </button>
-          <button aria-label="Import an existing SRT, WebVTT, or ASS subtitle file as the transcript"
+          <button aria-label="Import an existing SRT, WebVTT, ASS, or TinyCut JSON subtitle file as the transcript"
             class="tc-btn tc-btn--ghost tc-btn--sm"
             disabled={busy()}
-            title="Import an existing SRT, WebVTT, or ASS subtitle file as the transcript"
+            title="Import an existing SRT, WebVTT, ASS, or TinyCut JSON subtitle file as the transcript"
             onClick={() => subtitleImportInput?.click()}
           >
             <IconUpload />
@@ -821,9 +822,9 @@ export const SubtitlesInspector: Component = () => {
           <input
             ref={subtitleImportInput}
             type="file"
-            accept=".srt,.vtt,.ass,text/plain"
+            accept=".srt,.vtt,.ass,.json,text/plain"
             style="display:none"
-            aria-label="Import an existing SRT, WebVTT, or ASS subtitle file"
+            aria-label="Import an existing SRT, WebVTT, ASS, or TinyCut JSON subtitle file"
             onChange={(e) => {
               const file = e.currentTarget.files?.[0];
               e.currentTarget.value = "";
@@ -1206,11 +1207,11 @@ export const SubtitlesInspector: Component = () => {
                     <button
                       class="tc-btn"
                       disabled={busy()}
-                      title="Import an existing SRT, WebVTT, or ASS subtitle file as the transcript"
+                      title="Import an existing SRT, WebVTT, ASS, or TinyCut JSON subtitle file as the transcript"
                       onClick={() => subtitleImportInput?.click()}
                     >
                       <IconUpload />
-                      Import SRT / VTT / ASS…
+                      Import SRT / VTT / ASS / JSON…
                     </button>
                   </div>
                 ) : (
