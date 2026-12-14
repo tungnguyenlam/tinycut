@@ -58,7 +58,7 @@ export const commands = {
 	 */
 	exportPiiCensorReportCmd: (audioRedactions: AudioRedactRange[], media: MediaRef, cutSpans: CutSpan[], options?: InvokeOptions) => __TAURI_INVOKE<string>("export_pii_censor_report_cmd", { audioRedactions, media, cutSpans }, options),
 	exportRedactedVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, audioRedactions: AudioRedactRange[], cutSpans: CutSpan[] | null, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redacted_video", { media, tracks, config, audioRedactions, cutSpans, outputPath }, options),
-	exportAlphaMaskVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_alpha_mask_video", { media, tracks, config, outputPath }, options),
+	exportAlphaMaskVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, cutSpans: CutSpan[] | null, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_alpha_mask_video", { media, tracks, config, cutSpans, outputPath }, options),
 	exportSmartCutVideo: (media: MediaRef, cutSpans: CutSpan[], audioRedactions: AudioRedactRange[], outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_smart_cut_video", { media, cutSpans, audioRedactions, outputPath }, options),
 	/**
 	 *  Audio-only sibling of [`export_smart_cut_video`]: jump-cuts an audio file (podcast, voice

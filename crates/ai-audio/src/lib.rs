@@ -1759,6 +1759,18 @@ pub fn compute_keep_ranges(duration_ms: u64, cuts: &[CutSpan]) -> Vec<(u64, u64)
     keep
 }
 
+/// The single frame-survival rule the cut-aware video exporters share: a source frame belongs
+/// to the post-cut timeline exactly when its timestamp falls inside a surviving keep range —
+/// start-inclusive, end-exclusive, the same half-open span [`compute_keep_ranges`] builds and
+/// the encoders trim to. Burn-in and alpha-mask exports both consult this so a frame the
+/// jump-cut video drops can never be written into the overlay, and a frame the video keeps can
+/// never fall out of it.
+pub fn source_frame_is_kept(frame_ms: u64, keep_ranges: &[(u64, u64)]) -> bool {
+    keep_ranges
+        .iter()
+        .any(|&(start_ms, end_ms)| frame_ms >= start_ms && frame_ms < end_ms)
+}
+
 fn cut_time_before(ts_ms: u64, merged_cuts: &[(u64, u64)]) -> u64 {
     let mut removed = 0_u64;
     for &(start, end) in merged_cuts {
@@ -2416,6 +2428,55 @@ mod tests {
             enabled: true,
         }];
         assert!(compute_keep_ranges(10_000, &full_cut).is_empty());
+    }
+
+    /// The frame-survival rule the cut-aware burn-in and alpha-mask exporters share: start-
+    /// inclusive, end-exclusive against the same half-open keep ranges `compute_keep_ranges`
+    /// emits, so an overlay frame lands exactly on the frames the jump-cut encoder keeps.
+    #[test]
+    fn source_frame_survival_matches_the_half_open_keep_ranges() {
+        let keep = vec![(0, 3_000), (6_000, 9_000)];
+
+        assert!(source_frame_is_kept(0, &keep), "the first frame is kept");
+        assert!(
+            source_frame_is_kept(2_999, &keep),
+            "the last millisecond of a kept span is kept"
+        );
+        assert!(
+            !source_frame_is_kept(3_000, &keep),
+            "the span's end is exclusive, exactly like the encoder trim"
+        );
+        assert!(source_frame_is_kept(6_000, &keep), "the next span starts kept");
+        assert!(!source_frame_is_kept(5_999, &keep), "cut frames never survive");
+        assert!(!source_frame_is_kept(9_000, &keep), "past the last span");
+
+        assert!(
+            !source_frame_is_kept(123, &[]),
+            "an empty keep plan keeps nothing — the caller refuses instead of exporting"
+        );
+    }
+
+    /// A 30 fps export writes a frame every ~33.33 ms; each frame's timestamp must land on the
+    /// same side of a cut boundary the millisecond timeline does, or the overlay drifts across
+    /// the jump.
+    #[test]
+    fn source_frame_survival_agrees_with_the_post_cut_frame_timestamps() {
+        let keep = compute_keep_ranges(1_000, &[cut(300, 600, CutReason::Manual, true)]);
+        assert_eq!(keep, vec![(0, 300), (600, 1_000)]);
+
+        let fps = 30.0_f64;
+        let frame_ms = |i: u64| ((i as f64) * 1000.0 / fps).round() as u64;
+
+        // Frames 0..=8 cover [0, 300); frame 9 is 300 ms — inside the removed span.
+        for i in 0..9 {
+            assert!(source_frame_is_kept(frame_ms(i), &keep), "frame {i}");
+        }
+        assert!(!source_frame_is_kept(frame_ms(9), &keep), "frame 9");
+        assert!(!source_frame_is_kept(frame_ms(17), &keep), "frame 17");
+        // Frame 18 is 600 ms — the second kept span starts exactly there.
+        for i in 18..30 {
+            assert!(source_frame_is_kept(frame_ms(i), &keep), "frame {i}");
+        }
     }
 
     fn cut(start_ms: u64, end_ms: u64, reason: CutReason, enabled: bool) -> CutSpan {

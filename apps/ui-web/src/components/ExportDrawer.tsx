@@ -442,13 +442,22 @@ export const ExportDrawer: Component = () => {
     setExportingAlpha(true);
     state.setBusyJob("Exporting Alpha Mask MOV");
     try {
+      // Cut-aware like every other export path: with the Smart Cut timing toggle on, the
+      // matte drops the same frames the jump-cut MP4 export drops, so the NLE overlay
+      // composites on the post-cut timeline instead of drifting across the jump.
+      const cutsToApply =
+        state.exportApplyCuts() && hasEnabledCuts() ? state.cutSpans() : null;
       const saved = await commands.exportAlphaMaskVideo(
         media,
         state.tracks(),
         state.shieldCfg(),
+        cutsToApply,
         outPath
       );
-      state.notify("success", `Exported Alpha Mask MOV → ${saved}`);
+      state.notify(
+        "success",
+        `Exported Alpha Mask MOV${cutsToApply ? " (cut-aware)" : ""} → ${saved}`
+      );
     } catch (e) {
       state.notify("error", `Alpha mask export failed: ${String(e)}`);
     } finally {
@@ -1069,6 +1078,9 @@ export const ExportDrawer: Component = () => {
                 <div class="tc-flex-between">
                   <span class="tc-form-row__sub">
                     Transparent RGBA matte overlay for compositing
+                    {hasEnabledCuts() && state.exportApplyCuts()
+                      ? " — cut-aware: dropped frames match the jump-cut export"
+                      : ""}
                   </span>
                   <button
                     class="tc-btn tc-btn--sm"

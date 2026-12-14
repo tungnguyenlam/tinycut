@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tinycut_ai_audio::{
-    LocalAudioEngine, compute_keep_ranges, detect_repeated_takes, glossary_apply_report_for_transcript,
-    remap_transcript_for_cuts,
+    LocalAudioEngine, compute_keep_ranges, detect_repeated_takes,
+    glossary_apply_report_for_transcript, remap_transcript_for_cuts, source_frame_is_kept,
 };
 use tinycut_core_domain::{
     AudioRedactRange, BackendConnectionReport, CutSpan, EditDiff, GlossaryApplyHit, GlossaryEntry,
@@ -1154,10 +1154,7 @@ async fn export_redacted_video(
             if has_enabled_cuts {
                 let frame_ms =
                     ((frame.frame_index as f64) * 1000.0 / fps as f64).round() as u64;
-                let kept = keep_ranges
-                    .iter()
-                    .any(|&(start_ms, end_ms)| frame_ms >= start_ms && frame_ms < end_ms);
-                if !kept {
+                if !source_frame_is_kept(frame_ms, &keep_ranges) {
                     continue;
                 }
             }
@@ -1218,6 +1215,7 @@ async fn export_alpha_mask_video(
     media: MediaRef,
     tracks: Vec<RedactionTrack>,
     config: ShieldConfig,
+    cut_spans: Option<Vec<CutSpan>>,
     output_path: String,
 ) -> Result<String, String> {
     let trimmed = output_path.trim().to_string();
@@ -1247,18 +1245,42 @@ async fn export_alpha_mask_video(
             .map(|t| apply_zero_leak_padding(t, &config, total_frames))
             .collect();
 
+        // Cut-aware like every other export path: a jump-cut MP4 drops its cut frames, so the
+        // overlay matte must drop them too — one mask frame per *surviving* video frame, or the
+        // compositor drifts across every jump in the NLE.
+        let cuts = cut_spans.unwrap_or_default();
+        let has_enabled_cuts = cuts.iter().any(|c| c.enabled && c.end_ms > c.start_ms);
+        let keep_ranges: Vec<(u64, u64)> = if has_enabled_cuts {
+            let ranges = compute_keep_ranges(media.duration_ms, &cuts);
+            if ranges.is_empty() {
+                return Err("All timeline ranges are cut; disable at least one cut to export".into());
+            }
+            ranges
+        } else {
+            Vec::new()
+        };
+
         let out_path = PathBuf::from(&trimmed);
         let mut writer = extractor
             .open_alpha_mask_writer(width, height, fps, &out_path)
             .map_err(|e| e.to_string())?;
 
         let mut last_pct: u8 = 2;
+        let mut written_frames: u64 = 0;
         for frame_index in 0..total_frames {
+            if has_enabled_cuts {
+                let frame_ms =
+                    ((frame_index as f64) * 1000.0 / fps as f64).round() as u64;
+                if !source_frame_is_kept(frame_ms, &keep_ranges) {
+                    continue;
+                }
+            }
             let boxes = interpolate_boxes_for_frame(&padded_tracks, frame_index);
             let mask_rgba = render_alpha_mask_frame_rgba(width, height, &boxes);
             writer
                 .write_frame_rgba(&mask_rgba)
                 .map_err(|e| e.to_string())?;
+            written_frames += 1;
             let pct = (5 + ((frame_index * 90) / total_frames)) as u8;
             if pct > last_pct {
                 last_pct = pct;
@@ -1271,9 +1293,17 @@ async fn export_alpha_mask_video(
                 );
             }
         }
+        if written_frames == 0 {
+            return Err("No frames remained after applying Smart Auto-Cut spans".into());
+        }
         emit_progress(&app, "export_alpha", "finalize", 97, "Finalizing alpha mask…");
         writer.finish().map_err(|e| e.to_string())?;
-        emit_progress(&app, "export_alpha", "done", 100, "Alpha mask video exported");
+        let done_msg = if has_enabled_cuts {
+            "Cut-aware Alpha mask video exported"
+        } else {
+            "Alpha mask video exported"
+        };
+        emit_progress(&app, "export_alpha", "done", 100, done_msg);
         Ok(out_path.display().to_string())
     })
     .await
