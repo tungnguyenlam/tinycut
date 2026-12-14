@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-label="TinyCut — fast, local-first AI tricks for creators">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b0e1a"/>
+      <stop offset="0.55" stop-color="#101528"/>
+      <stop offset="1" stop-color="#0a1020"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="0.5" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#e879f9"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0"/>
+      <stop offset="0.15" stop-color="#38bdf8"/>
+      <stop offset="0.5" stop-color="#818cf8"/>
+      <stop offset="0.85" stop-color="#e879f9"/>
+      <stop offset="1" stop-color="#e879f9" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1e2745" stroke-width="1"/>
+    </pattern>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="18" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- background -->
+  <rect width="1280" height="420" fill="url(#bg)"/>
+  <rect width="1280" height="420" fill="url(#grid)" opacity="0.5"/>
+  <circle cx="1150" cy="60" r="220" fill="#38bdf8" opacity="0.06"/>
+  <circle cx="120" cy="380" r="260" fill="#e879f9" opacity="0.05"/>
+
+  <!-- waveform strip (timeline motif) -->
+  <g transform="translate(140,352)" fill="url(#wave)">
+    <rect x="0"    y="-14" width="5" height="28" rx="2.5"/>
+    <rect x="14"   y="-26" width="5" height="52" rx="2.5"/>
+    <rect x="28"   y="-10" width="5" height="20" rx="2.5"/>
+    <rect x="42"   y="-32" width="5" height="64" rx="2.5"/>
+    <rect x="56"   y="-18" width="5" height="36" rx="2.5"/>
+    <rect x="70"   y="-8"  width="5" height="16" rx="2.5"/>
+    <rect x="84"   y="-24" width="5" height="48" rx="2.5"/>
+    <rect x="98"   y="-12" width="5" height="24" rx="2.5"/>
+    <rect x="112"  y="-30" width="5" height="60" rx="2.5"/>
+    <rect x="126"  y="-16" width="5" height="32" rx="2.5"/>
+    <rect x="140"  y="-6"  width="5" height="12" rx="2.5"/>
+    <rect x="154"  y="-22" width="5" height="44" rx="2.5"/>
+    <rect x="168"  y="-12" width="5" height="24" rx="2.5"/>
+    <rect x="182"  y="-28" width="5" height="56" rx="2.5"/>
+    <rect x="196"  y="-14" width="5" height="28" rx="2.5"/>
+    <rect x="210"  y="-4"  width="5" height="8"  rx="2"/>
+    <rect x="224"  y="-20" width="5" height="40" rx="2.5"/>
+    <rect x="238"  y="-10" width="5" height="20" rx="2.5"/>
+    <rect x="252"  y="-26" width="5" height="52" rx="2.5"/>
+    <rect x="266"  y="-16" width="5" height="32" rx="2.5"/>
+    <rect x="280"  y="-8"  width="5" height="16" rx="2.5"/>
+    <rect x="294"  y="-22" width="5" height="44" rx="2.5"/>
+    <rect x="308"  y="-12" width="5" height="24" rx="2.5"/>
+    <rect x="322"  y="-30" width="5" height="60" rx="2.5"/>
+    <rect x="336"  y="-14" width="5" height="28" rx="2.5"/>
+    <rect x="350"  y="-6"  width="5" height="12" rx="2"/>
+    <rect x="364"  y="-18" width="5" height="36" rx="2.5"/>
+    <rect x="378"  y="-10" width="5" height="20" rx="2.5"/>
+  </g>
+  <!-- playhead -->
+  <g transform="translate(330,318)">
+    <rect x="-1.5" y="0" width="3" height="68" fill="#f8fafc" opacity="0.9"/>
+    <path d="M-7 0 h14 l-7 10 z" fill="#f8fafc"/>
+  </g>
+  <!-- cut marker on timeline -->
+  <g transform="translate(446,318)">
+    <rect x="-1.5" y="8" width="3" height="52" fill="#e879f9" stroke-dasharray="4 4"/>
+  </g>
+
+  <!-- logo: scissors in rounded square -->
+  <g transform="translate(140,96)">
+    <rect width="104" height="104" rx="26" fill="#111834" stroke="url(#accent)" stroke-width="2.5"/>
+    <g stroke="url(#accent)" stroke-width="6" stroke-linecap="round" fill="none" filter="url(#glow)">
+      <circle cx="34" cy="34" r="10"/>
+      <circle cx="34" cy="70" r="10"/>
+      <path d="M43 39 L76 68"/>
+      <path d="M43 65 L76 36"/>
+    </g>
+  </g>
+
+  <!-- wordmark -->
+  <text x="276" y="168" font-family="'Segoe UI', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="88" font-weight="800" letter-spacing="-2">
+    <tspan fill="#f1f5f9">Tiny</tspan><tspan fill="url(#accent)">Cut</tspan>
+  </text>
+  <text x="280" y="216" font-family="'Segoe UI', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="27" font-weight="400" fill="#94a3b8" letter-spacing="0.5">
+    Fast, local-first AI tricks for creators.
+  </text>
+
+  <!-- feature chips -->
+  <g font-family="'Segoe UI', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="17" font-weight="600">
+    <g transform="translate(140,250)">
+      <rect width="196" height="40" rx="20" fill="#0ea5e9" fill-opacity="0.12" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="98" y="26" text-anchor="middle" fill="#7dd3fc">🎙 Local Whisper ASR</text>
+    </g>
+    <g transform="translate(352,250)">
+      <rect width="196" height="40" rx="20" fill="#818cf8" fill-opacity="0.12" stroke="#818cf8" stroke-opacity="0.45"/>
+      <text x="98" y="26" text-anchor="middle" fill="#a5b4fc">✂ Smart Auto-Cut</text>
+    </g>
+    <g transform="translate(564,250)">
+      <rect width="216" height="40" rx="20" fill="#e879f9" fill-opacity="0.12" stroke="#e879f9" stroke-opacity="0.45"/>
+      <text x="108" y="26" text-anchor="middle" fill="#f0abfc">🛡 Privacy Shield</text>
+    </g>
+    <g transform="translate(796,250)">
+      <rect width="186" height="40" rx="20" fill="#34d399" fill-opacity="0.12" stroke="#34d399" stroke-opacity="0.45"/>
+      <text x="93" y="26" text-anchor="middle" fill="#6ee7b7">🔌 100% Offline</text>
+    </g>
+  </g>
+
+  <!-- right side: export formats -->
+  <g font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="15" fill="#64748b" transform="translate(880,96)">
+    <text x="0" y="14">&gt; tinycut export --format</text>
+    <text x="0" y="42" fill="#38bdf8">srt vtt ass fcpxml</text>
+    <text x="0" y="66" fill="#818cf8">premiere_xml edl csv</text>
+    <text x="0" y="90" fill="#e879f9">json alpha_mask m4a</text>
+    <text x="0" y="122" fill="#334155">// one take, every pipeline</text>
+  </g>
+</svg>

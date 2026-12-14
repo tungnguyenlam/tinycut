@@ -1,10 +1,6 @@
 <div align="center">
 
-# ✂️ TinyCut
-
-### Fast, local-first AI tricks for creators
-
-**Clean subtitles · Smart jump-cuts · Instant privacy protection — 100% on-device, offline by default.**
+<img src="./assets/banner.svg" alt="TinyCut — fast, local-first AI tricks for creators" width="100%"/>
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](./LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024_edition-orange?logo=rust&logoColor=white)
@@ -14,19 +10,40 @@
 ![ONNX](https://img.shields.io/badge/ML-ONNX_Runtime-005CED?logo=onnx&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-555)
 
-[📽 Watch the demo](./demo/tinycut_demo.mp4) · [🚀 Quick Start](#-quick-start) · [📐 Architecture](#-architecture) · [📖 Baseline Spec](./BASELINE.md) · [🔁 Workflow](./WORKFLOW.md)
+[📽 Demo](./demo/tinycut_demo.mp4) · [🚀 Quick Start](#-quick-start) · [🏗 Architecture](#-architecture) · [⌨ Shortcuts](#-keyboard-first-editing) · [📖 Baseline Spec](./BASELINE.md) · [🔁 Workflow](./WORKFLOW.md)
 
 </div>
 
----
+## Contents
+
+<details open>
+<summary><b>Table of contents</b></summary>
+
+- [What is TinyCut?](#-what-is-tinycut) · [Why TinyCut?](#-why-tinycut)
+- [Feature Pillars](#-feature-pillars) · [Privacy Guarantees](#-privacy-guarantees-hard-rules)
+- [Architecture](#-architecture) · [Quick Start](#-quick-start)
+- [Keyboard-First Editing](#-keyboard-first-editing) · [Exports](#-one-click-exports)
+- [Roadmap](#-roadmap) · [Rollout](#-audience-rollout) · [Docs](#-documentation) · [Contributing](#-contributing) · [License](#%EF%B8%8F-open-core--license)
+
+</details>
 
 ## 🎬 What is TinyCut?
 
-TinyCut is a **Rust-first, cross-platform creator utility** for YouTube, TikTok, Reels, podcasts, and screen recordings. It kills the painful, repetitive pre-edit and post-edit bottlenecks — turning a raw take into clean, captioned, privacy-safe footage without anything ever leaving your machine.
+TinyCut is a **Rust-first, cross-platform creator utility** for YouTube, TikTok, Reels, podcasts, and screen recordings. It kills the painful, repetitive pre-edit and post-edit bottlenecks — turning a raw take into clean, captioned, privacy-safe footage **without anything ever leaving your machine**.
 
 > 🌍 English-first for global creators, expanding country by country with localized ASR packs, regional plate & PII detectors, and native IME support.
 
-▶ **[Watch the 45-second demo](./demo/tinycut_demo.mp4)** — every feature shown below in action (media licensed [CC BY, see attribution](./demo/ATTRIBUTION.md)).
+▶ **[Watch the 45-second demo](./demo/tinycut_demo.mp4)** — every feature below in action (media licensed [CC BY, see attribution](./demo/ATTRIBUTION.md)).
+
+## 🤔 Why TinyCut?
+
+| | TinyCut | Cloud AI editors |
+|---|---------|------------------|
+| **Privacy** | 100% on-device by default; air-gapped build possible | Footage uploaded to third parties |
+| **Cost** | Free, MIT/Apache model weights only | Subscription per export minute |
+| **Speed** | Local pipeline, no upload/download waits | Bounded by upload bandwidth & queue |
+| **Auditable** | PII scrubber & NDA lock are open source, feature-gated | Black box |
+| **Ownership** | AGPL, self-host, fork, point at any `/v1` server | Locked to vendor |
 
 ## ✨ Feature Pillars
 
@@ -37,18 +54,18 @@ TinyCut is a **Rust-first, cross-platform creator utility** for YouTube, TikTok,
 ### 🎙 Smart Subtitles & Auto-Cut
 - **Local Whisper ASR** + LLM cleanup — punctuation, casing, brand names restored
 - **Personal Glossary** — every correction you make trains the next run, instantly
-- **Keyboard-driven NLE editor** — split, retime, drag cues, A/B loop review
+- **NLE-grade editor** — split, retime, drag cues, A/B loop review, find & replace
 - **Smart jump-cuts** — silences & bad takes detected via VAD, guard-railed so a jumpy boundary never clips a word
-- Import & export **SRT / VTT / ASS / FCPXML / Premiere XML / EDL / CSV / JSON**
+- Import **SRT / VTT / ASS / JSON** round-trips with word-level timings intact
 
 </td>
 <td width="50%">
 
 ### 🛡 Visual Privacy Shield
-- **License plates** — car & motorbike, blur/pixelate/mask via `wgpu`
+- **License plates** — car & motorbike, blur / pixelate / solid mask via `wgpu`
 - **Bystander face blur** with a **Creator Whitelist** — your face stays unblurred
 - **On-screen PII detection** — emails, API keys (`sk-…`, `ghp_…`, `AKIA…`), JWTs, QR codes, addresses
-- **Zero-leak tracking** — +10% box padding, ±3-frame temporal padding, occlusion recovery
+- **Zero-leak tracking** — +10% box padding, ±3-frame temporal padding, ~1 s occlusion recovery
 
 </td>
 </tr>
@@ -56,8 +73,8 @@ TinyCut is a **Rust-first, cross-platform creator utility** for YouTube, TikTok,
 <td>
 
 ### 🔊 Spoken PII Auto-Beep
-- Spoken emails, phone numbers, and API keys detected from the transcript and **auto-beeped** with zero-leak padding
-- Numbers dictated digit-by-digit (*"zero nine one two…"*) and emails read word-by-word (*"john dot doe at gmail dot com"*) are caught too
+- Spoken emails, phone numbers & API keys detected from the transcript and **auto-beeped** with zero-leak padding
+- Digit-by-digit dictation (*"zero nine one two…"*) and word-by-word emails (*"john dot doe at…"*) caught too
 - Audio-only files jump-cut straight to a censor-preserving **M4A**
 
 </td>
@@ -65,7 +82,7 @@ TinyCut is a **Rust-first, cross-platform creator utility** for YouTube, TikTok,
 
 ### ☁️ Optional Cloud Boost
 - Versioned, auditable **`/v1` HTTP/JSON protocol** — point `TINYCUT_API_BASE_URL` at any compatible server
-- OTA model manifests with SHA-256 pinning, resumable downloads
+- OTA model manifests with SHA-256 pinning & resumable downloads
 - Compile with `--no-default-features` for a **fully air-gapped build** — the network code is feature-gated and open for audit
 
 </td>
@@ -142,7 +159,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 # Feature-gate hygiene
 cargo check -p tinycut-core-domain --no-default-features
-cargo check -p tinycut-core-domain --features specta
+cargo check -p tinycut-core-domain --features spectro
 cargo check -p tinycut-sync-client --no-default-features
 ```
 
@@ -161,13 +178,27 @@ cargo tauri dev
 > - **`--locked` is required.** `tauri-cli` depends on `minisign = "0.10"`, but patch `0.10.1` changed `generate_encrypted_keypair` to take an extra `KeyAlgorithm` argument — a fresh resolution fails with `E0061`. `--locked` reuses the CLI's published lockfile, pinning the working `minisign 0.10.0`.
 > - **Run `cargo tauri dev` from `apps/ui-shell/src-tauri`, not the repo root.** The root workspace `exclude`s that crate, so it is its own workspace root and the only place `tauri.conf.json` is reachable from.
 
+## ⌨ Keyboard-First Editing
+
+Built for flow state — the whole timeline is operable without touching the mouse:
+
+| Key | Action | Key | Action |
+|-----|--------|-----|--------|
+| `S` | Split cue at playhead | `I` | Insert cue for missed phrases |
+| `[` `]` | Trim cue edge to playhead | `⌘/Ctrl F` | Find (add `⌥` for replace) |
+| `{` `}` | A/B loop review points | `R` | Loop whole timeline |
+| `Home` `End` | Jump to start / end | `0` | Fit timeline to view |
+| `Esc` | Deselect (sheets close first) | `⌘/Ctrl Z` | Named undo steps for every edit |
+
+Cue chips drag along the timeline to retime, with draggable in/out handles, magnetic frame-snap, and SMPTE ⇄ wall-clock timecode flip.
+
 ## 📤 One-Click Exports
 
 | Captions | NLE | Data |
 |----------|-----|------|
 | `SRT` · `WebVTT` · `ASS` | `FCPXML` · Premiere `XML` · DaVinci `EDL` | `TXT` · `MD` · `CSV` · `JSON` (word-level timings) |
 
-All caption exports run a readability pass (auto re-wrap + split of over-long cues); NLE formats are cut-aware — jump cuts remap keyframes onto the post-cut timeline. Audio-only media exports a censor-preserving **M4A/MP3/WAV** jump-cut.
+All caption exports run a readability pass (auto re-wrap + split of over-long cues); NLE formats are **cut-aware** — jump cuts remap keyframes onto the post-cut timeline. Audio-only media exports a censor-preserving **M4A / MP3 / WAV** jump-cut. Formula-injection-safe CSV, chronological renumbering, and zero-length-cue suppression are handled for you.
 
 ## 🛣 Roadmap
 
@@ -191,6 +222,14 @@ All caption exports run a readability pass (auto re-wrap + split of over-long cu
 | [**BASELINE.md**](./BASELINE.md) | Full product & technical specification and the public `/v1` API contract |
 | [**WORKFLOW.md**](./WORKFLOW.md) | Local creator runtime, Smart Proxy & privacy gate, engineering workflows |
 | [**AGENTS.md**](./AGENTS.md) | Contributing rules, verification checks, and repo boundary |
+
+## 🤝 Contributing
+
+Contributions are welcome! Before opening a PR:
+
+1. Read [AGENTS.md](./AGENTS.md) for the verification checklist and repo boundary rules.
+2. Make sure `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and the feature-gate checks pass.
+3. Keep `core-domain` WASM-clean (`default-features = false`) and `sync-client` auditable behind its feature gates.
 
 ## ⚖️ Open-Core & License
 
