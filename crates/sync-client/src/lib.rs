@@ -355,30 +355,38 @@ fn is_spoken_email_tld(token: &str) -> bool {
 /// the run. The trailing `dot <TLD>` group is mandatory and its TLD must be a known one, so
 /// ordinary sentences ("meet at the office", "dropped at five dot five dollars") never match.
 /// Tokens are matched delimiter-trimmed and case-insensitively.
+///
+/// A read past the last token is a non-match, never an abort: a dictation that ends on its own
+/// TLD ("reach me john dot doe at gmail dot com" — the most natural way to say an address)
+/// consumes every token and then loops one step past the end, so the scan must recognize the
+/// completed run instead of bailing out with `?` and letting the address ride through as prose.
+/// Mirrors the client-side mirror's `tokens[i] ?? ""` reads.
 fn scan_spoken_email_run(tokens: &[&str], start: usize) -> Option<usize> {
+    // Out-of-range reads behave like the empty token every predicate rejects.
+    let at = |i: usize| tokens.get(i).copied().unwrap_or("");
     let mut i = start;
-    if !is_spoken_email_local_part(tokens.get(i)?) {
+    if !is_spoken_email_local_part(at(i)) {
         return None;
     }
     i += 1;
-    while is_spoken_keyword(tokens.get(i)?, "dot") {
-        if is_spoken_email_local_part(tokens.get(i + 1)?) {
+    while is_spoken_keyword(at(i), "dot") {
+        if is_spoken_email_local_part(at(i + 1)) {
             i += 2;
         } else {
             break;
         }
     }
-    if !is_spoken_keyword(tokens.get(i)?, "at") {
+    if !is_spoken_keyword(at(i), "at") {
         return None;
     }
     i += 1;
-    if !is_spoken_email_domain_label(tokens.get(i)?) {
+    if !is_spoken_email_domain_label(at(i)) {
         return None;
     }
     i += 1;
     let mut tld_groups = 0usize;
-    while is_spoken_keyword(tokens.get(i)?, "dot") {
-        if is_spoken_email_tld(tokens.get(i + 1)?) {
+    while is_spoken_keyword(at(i), "dot") {
+        if is_spoken_email_tld(at(i + 1)) {
             i += 2;
             tld_groups += 1;
         } else {
@@ -2820,6 +2828,33 @@ mod tests {
         assert_eq!(
             scrub_pii("reach me john dot doe at gmail dot com please"),
             "reach me [REDACTED_EMAIL] please"
+        );
+
+        // A dictation that ENDS on its own TLD scrubs too (regression: the scan used to abort
+        // with `tokens.get(i)?` once it consumed the final token, so "… at gmail dot com" at the
+        // end of the text — the most natural way to say an address — rode through as prose
+        // while the client-side detector and the TypeScript mirror both flagged it).
+        assert_eq!(
+            scrub_pii("reach me john dot doe at gmail dot com"),
+            "reach me [REDACTED_EMAIL]"
+        );
+        assert_eq!(
+            scrub_pii("john dot doe at gmail dot com"),
+            "[REDACTED_EMAIL]"
+        );
+        assert_eq!(
+            scrub_pii("my address is john_doe_at_gmail_dot_com"),
+            "my address is [REDACTED_EMAIL]"
+        );
+        // Terminal punctuation after the TLD does not hide the run either: delimiters are
+        // trimmed off every token before matching.
+        assert_eq!(
+            scrub_pii("reach me john dot doe at gmail dot com."),
+            "reach me [REDACTED_EMAIL]"
+        );
+        assert_eq!(
+            scrub_pii("reach me john dot doe at gmail dot com, ok?"),
+            "reach me [REDACTED_EMAIL] ok?"
         );
 
         // Underscore-joined runs some ASR engines emit are split onto word boundaries first.
