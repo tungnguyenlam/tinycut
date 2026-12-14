@@ -1205,6 +1205,134 @@ pub fn validate_model_manifest(manifest: &ModelManifest) -> DomainResult<()> {
 /// Right-to-Erasure.
 pub const ANONYMOUS_CLIENT_ID_HEADER: &str = "x-tinycut-anonymous-client-id";
 
+/// Longest anonymous client id a compatible backend accepts, in characters.
+///
+/// The anonymous id is the *only* identity the open `/v1` contract carries: it keys every
+/// telemetry row, scopes `DELETE /v1/telemetry/me`, and owns a Cloud Boost job so erasure can
+/// cancel in-flight work. Any compatible backend therefore bounds the id's shape — and the bound
+/// is published here rather than kept private, because a bound a client cannot see is a bound the
+/// client only ever discovers by being refused, on **every** identity-carrying endpoint at once:
+/// an id one character over this limit — or carrying one character the published charset refuses
+/// — earns a non-retryable `validation_failed` that says nothing about which of the client's own
+/// calls, queues, or jobs it just poisoned.
+///
+/// The consequence of guessing the bound wrong lands hardest on the id's one unusual property:
+/// it is a credential the client must *persist*. An id corrupted locally — truncated in storage,
+/// re-encoded, hand-edited — would otherwise fail every sync cycle forever, with the refusal
+/// indistinguishable from a server fault. A published bound lets the client validate the id it is
+/// about to present ([`anonymous_client_id_violation`]) and explain, or regenerate, a corrupted
+/// one before any request leaves the device.
+///
+/// Counted in **characters**, after trimming surrounding whitespace — a compatible backend trims
+/// before it measures, so padding is removed, not refused — and judged before the charset, so an
+/// id breaking both rules is named for its length. The official control plane enforces exactly
+/// this number by re-exporting it, and `tinycut-cloud`'s parity tests fail if either side
+/// restates a private literal instead.
+pub const MAX_ANONYMOUS_CLIENT_ID_CHARS: usize = 128;
+
+/// Which published anonymous-client-id rule an identifier breaks.
+///
+/// [`anonymous_client_id_violation`] answers `Option` of this because most callers only need the
+/// boolean — `None` means the id obeys every published rule, so a compatible backend must accept
+/// it and a client may present it. The named variants serve the callers that need to know
+/// **which** rule broke: a client whose persisted id fails the check can tell its user the local
+/// identity is corrupted (and regenerate it) instead of surfacing an opaque `validation_failed`,
+/// and a backend can enforce the published rule and report it in the contract's own words rather
+/// than approximating it with a private predicate — an approximated rule fails in both directions
+/// at once, accepting ids every compatible client then mishandles, or refusing ids the contract
+/// plainly allows.
+///
+/// The wire form of a refusal is a `validation_failed` envelope whose `message` is the violation's
+/// own [`description`](Self::description); `golden::ERROR_ANONYMOUS_ID_TOO_LONG` and
+/// `golden::ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER` pin those bodies byte-for-byte. The one
+/// exception is [`Empty`](Self::Empty), which the wire answers with the distinct
+/// [`missing_anonymous_client_id`](crate::ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID) code rather
+/// than a validation failure — "present no identity at all" is a different client fault from
+/// "present one the contract refuses".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnonymousClientIdViolation {
+    /// Empty — or nothing but whitespace, once trimmed. There is no identity to attribute
+    /// anything to, so the request is refused before its payload is even read.
+    Empty,
+    /// Longer than [`MAX_ANONYMOUS_CLIENT_ID_CHARS`] characters once trimmed.
+    TooLong,
+    /// Carries a character outside the published charset: ASCII letters, digits, and `'-'`,
+    /// `'_'`, `'.'`, `':'`. The charset exists so an id can never smuggle a separator, a quote,
+    /// or someone's e-mail address into a backend's logs, queries, and object keys — it is a
+    /// credential, not free text.
+    IllegalCharacter,
+}
+
+impl AnonymousClientIdViolation {
+    /// Every variant, in the order [`anonymous_client_id_violation`] tests them.
+    pub const ALL: [Self; 3] = [Self::Empty, Self::TooLong, Self::IllegalCharacter];
+
+    /// The stable identifier this violation is reported under — snake_case, unique across
+    /// everything the contract reports, so a backend, a client, and an issue tracker can all
+    /// point at the same thing without quoting prose that is free to improve.
+    ///
+    /// The official control plane answers these refusals with the prose `message` pinned by the
+    /// golden bodies and no `details.reason`; the identifiers are published so a backend that
+    /// *does* report a named reason, and any client reading one, branches on a machine-matchable
+    /// value instead of string-matching a sentence.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Empty => "anonymous_client_id_empty",
+            Self::TooLong => "anonymous_client_id_too_long",
+            Self::IllegalCharacter => "anonymous_client_id_illegal_character",
+        }
+    }
+
+    /// A short human-readable statement of the broken rule, for a refusal `message`.
+    ///
+    /// For [`TooLong`](Self::TooLong) and [`IllegalCharacter`](Self::IllegalCharacter) this is
+    /// exactly the `message` the official control plane's `validation_failed` envelope carries,
+    /// pinned byte-for-byte by `golden::ERROR_ANONYMOUS_ID_TOO_LONG` and
+    /// `golden::ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER`. [`Empty`](Self::Empty) has no wire
+    /// `message` of its own — the wire answers it with the `missing_anonymous_client_id` code
+    /// and its own sentence — so this variant's description is for a client explaining the fault
+    /// locally.
+    pub fn description(self) -> String {
+        match self {
+            Self::Empty => "anonymous client id must not be empty".to_string(),
+            Self::TooLong => {
+                format!("anonymous client id exceeds {MAX_ANONYMOUS_CLIENT_ID_CHARS} characters")
+            }
+            Self::IllegalCharacter => {
+                "anonymous client id may only contain letters, digits, '-', '_', '.', ':'".to_string()
+            }
+        }
+    }
+}
+
+/// The published anonymous-client-id rule, as a **named** violation.
+///
+/// `None` is the answer that matters: the id obeys every published rule, so a compatible backend
+/// must accept it. Otherwise the variant names the **first** published rule the id breaks, in the
+/// order [`AnonymousClientIdViolation::ALL`] declares — trim, emptiness, length, then charset —
+/// so a client, the official control plane, and this crate's tests can never disagree about which
+/// refusal an id earns.
+///
+/// Checks run on the id **after trimming** surrounding whitespace, and length counts
+/// **characters**, matching the rule every compatible backend enforces: a padded id is accepted
+/// with its padding removed, and a multi-byte id is judged by characters, not bytes.
+pub fn anonymous_client_id_violation(raw: &str) -> Option<AnonymousClientIdViolation> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(AnonymousClientIdViolation::Empty);
+    }
+    if trimmed.chars().count() > MAX_ANONYMOUS_CLIENT_ID_CHARS {
+        return Some(AnonymousClientIdViolation::TooLong);
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    {
+        return Some(AnonymousClientIdViolation::IllegalCharacter);
+    }
+    None
+}
+
 /// Response header a compatible backend uses to surface the `/v1` protocol version it speaks,
 /// e.g. `x-tinycut-protocol-version: v1`.
 ///
@@ -1382,6 +1510,103 @@ mod tests {
             ANONYMOUS_CLIENT_ID_HEADER, "x-tinycut-anonymous-client-id",
             "the header name is part of the published /v1 contract"
         );
+    }
+
+    /// The published identity bound is pinned: widening or narrowing it changes what every
+    /// compatible backend accepts, so it moves only as a deliberate contract change — and the
+    /// golden bodies that quote it (`golden::ERROR_ANONYMOUS_ID_TOO_LONG`) move with it, by the
+    /// drift test in `golden`.
+    #[test]
+    fn the_published_anonymous_id_bound_is_stable() {
+        assert_eq!(MAX_ANONYMOUS_CLIENT_ID_CHARS, 128);
+    }
+
+    #[test]
+    fn anonymous_id_violation_reasons_are_stable_and_distinct() {
+        let mut seen: Vec<&str> = Vec::new();
+        for violation in AnonymousClientIdViolation::ALL {
+            let reason = violation.reason();
+            assert!(
+                !reason.is_empty()
+                    && reason
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit()),
+                "unstable violation reason: {reason:?}"
+            );
+            assert!(
+                !seen.contains(&reason),
+                "violation reasons must be distinct: {reason:?}"
+            );
+            seen.push(reason);
+        }
+    }
+
+    /// The id shapes the contract accepts, and the ones it refuses by name. UUIDs first: the
+    /// anonymous id the Tauri shell persists (`Uuid::new_v4()`) must be legal under any backend
+    /// that honours this contract — a rule that refused the reference client's own id would be a
+    /// rule against itself.
+    #[test]
+    fn the_published_identity_rule_accepts_uuids_and_refuses_by_name() {
+        for legal in [
+            "5f2b1c9e-3a4d-4c8b-9f1a-2d7e6b5c4a3b",
+            "6f1e0d9c-8b7a-4c6d-9e5f-3a2b1c0d9e8f",
+            "anon-42",
+            "anon.client_1:prod",
+            "  anon-42  ", // trimmed before it is measured, never refused for its padding
+        ] {
+            assert_eq!(
+                anonymous_client_id_violation(legal),
+                None,
+                "{legal:?} must be legal under the published rule"
+            );
+        }
+
+        // The bound is inclusive: exactly MAX_ANONYMOUS_CLIENT_ID_CHARS characters fits, one more
+        // does not.
+        let exactly = "a".repeat(MAX_ANONYMOUS_CLIENT_ID_CHARS);
+        assert_eq!(anonymous_client_id_violation(&exactly), None);
+        assert_eq!(
+            anonymous_client_id_violation(&format!("{exactly}a")),
+            Some(AnonymousClientIdViolation::TooLong)
+        );
+
+        // Emptiness is judged after trimming, so whitespace-only is "no identity", not a charset
+        // violation.
+        assert_eq!(
+            anonymous_client_id_violation(""),
+            Some(AnonymousClientIdViolation::Empty)
+        );
+        assert_eq!(
+            anonymous_client_id_violation("   "),
+            Some(AnonymousClientIdViolation::Empty)
+        );
+
+        // Length is judged before charset, so an oversized id carrying an illegal character is
+        // named for its length — the order the enforced rule runs in, pinned so a backend, this
+        // crate, and tinycut-cloud can never disagree about which refusal an id earns.
+        let oversized_junk = "a".repeat(MAX_ANONYMOUS_CLIENT_ID_CHARS - 1) + "@a";
+        assert_eq!(
+            anonymous_client_id_violation(&oversized_junk),
+            Some(AnonymousClientIdViolation::TooLong)
+        );
+
+        // Separators, quotes, injection attempts, and PII carriers are refused outright.
+        for illegal in [
+            "anon id",
+            "user@example.com",
+            "anon/id",
+            "anon\\id",
+            "anon'; DROP TABLE jobs--",
+            "anon+plus",
+            "anon=eq",
+            "anon%pct",
+        ] {
+            assert_eq!(
+                anonymous_client_id_violation(illegal),
+                Some(AnonymousClientIdViolation::IllegalCharacter),
+                "{illegal:?} must be refused by the published charset"
+            );
+        }
     }
 
     #[test]

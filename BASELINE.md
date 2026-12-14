@@ -231,6 +231,19 @@ bare status. These details are worth pinning because they surprise:
   SSE stream closes with an `error` frame instead of a worker infering on a proxy that was just
   erased; a job created without the header keeps the historical capability-only behaviour and is
   left alone.
+- **The anonymous identity has a published shape.** `anonymous_client_id` is the *only* identity
+  the open contract carries — it keys telemetry, scopes `DELETE /v1/telemetry/me`, and owns a
+  Cloud Boost job — and a compatible backend bounds it: at most `MAX_ANONYMOUS_CLIENT_ID_CHARS`
+  (128) characters after trimming, and only ASCII letters, digits, `-`, `_`, `.` and `:`. The rule
+  is published because its consequence lands on the client: an id over the bound, or carrying one
+  character outside the charset, earns a non-retryable `validation_failed` on **every**
+  identity-carrying endpoint — `golden::ERROR_ANONYMOUS_ID_TOO_LONG` /
+  `golden::ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER` pin those bodies byte-for-byte — so a client
+  whose persisted id was corrupted locally must be able to tell that from a server fault and
+  regenerate the id, rather than failing every sync cycle forever against an opaque refusal.
+  `anonymous_client_id_violation` is the published check to run before presenting an id, and the
+  official control plane enforces exactly these numbers by re-exporting them, with
+  `tinycut-cloud`'s parity tests failing if either side restates a private literal instead.
 - **`/v1/jobs/{job_id}/stream` validates the id before looking it up.** A non-UUID `job_id` is
   `validation_failed` (`400`), not `job_not_found` (`404`); only a well-formed but unknown id is
   `404`.

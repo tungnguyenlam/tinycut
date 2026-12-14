@@ -131,6 +131,35 @@ pub const ERROR_FIELD_TOO_LONG: &str = r#"{"error":{"code":"validation_failed","
 pub const ERROR_USER_FINAL_EMPTY: &str =
     r#"{"error":{"code":"validation_failed","message":"user_final must be non-empty","details":{"field":"user_final","index":0}}}"#;
 
+/// A `validation_failed` refusal for an anonymous client id over the published length bound.
+///
+/// The body a compatible backend answers **any** identity-carrying request with when its
+/// `anonymous_client_id` — body field or [`crate::ANONYMOUS_CLIENT_ID_HEADER`] — exceeds
+/// [`crate::MAX_ANONYMOUS_CLIENT_ID_CHARS`] characters after trimming. It is the wire form of
+/// [`crate::AnonymousClientIdViolation::TooLong`]: the `message` is the violation's own
+/// [`description`](crate::AnonymousClientIdViolation::description), and the refusal carries no
+/// `details` because the fix is never "send less of it" — the client's persisted id is corrupted
+/// and must be regenerated, which no `details` key can do.
+///
+/// The `128` below is [`crate::MAX_ANONYMOUS_CLIENT_ID_CHARS`] written out, because a `const`
+/// cannot interpolate; `the_published_identity_bound_matches_its_golden_body` fails the moment
+/// the two drift. The refusal is **not retryable**: the same id presented again earns the same
+/// refusal, so a client must repair its identity, not hammer the endpoint with it.
+pub const ERROR_ANONYMOUS_ID_TOO_LONG: &str =
+    r#"{"error":{"code":"validation_failed","message":"anonymous client id exceeds 128 characters"}}"#;
+
+/// A `validation_failed` refusal for an anonymous client id carrying a character outside the
+/// published charset.
+///
+/// The body a compatible backend answers with when the id contains anything besides ASCII
+/// letters, digits, `'-'`, `'_'`, `'.'`, and `':'` — the charset
+/// [`crate::AnonymousClientIdViolation::IllegalCharacter`] publishes, and the reason an id can
+/// never smuggle a separator, a quote, or an e-mail address into a backend's logs, queries, and
+/// object keys. The wire form of that violation, with its `description` as the `message` and no
+/// `details`; **not retryable**, for the same reason as [`ERROR_ANONYMOUS_ID_TOO_LONG`].
+pub const ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER: &str =
+    r#"{"error":{"code":"validation_failed","message":"anonymous client id may only contain letters, digits, '-', '_', '.', ':'"}}"#;
+
 /// A `validation_failed` refusal for a [`crate::ShieldConfig`] whose temporal padding is over the
 /// published ceiling.
 ///
@@ -264,6 +293,8 @@ mod tests {
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
             ERROR_USER_FINAL_EMPTY,
+            ERROR_ANONYMOUS_ID_TOO_LONG,
+            ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER,
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
             ERROR_SHIELD_NO_DETECTOR,
             ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
@@ -336,6 +367,8 @@ mod tests {
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
             ERROR_USER_FINAL_EMPTY,
+            ERROR_ANONYMOUS_ID_TOO_LONG,
+            ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER,
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
             ERROR_SHIELD_NO_DETECTOR,
             ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
@@ -509,6 +542,65 @@ mod tests {
         assert!(!crate::telemetry_text_within_bound(
             &"x".repeat(crate::MAX_TELEMETRY_TEXT_CHARS + 1)
         ));
+    }
+
+    /// The cross-repo drift guard for the anonymous identity bound: the literal `128` inside
+    /// [`ERROR_ANONYMOUS_ID_TOO_LONG`] and the charset sentence inside
+    /// [`ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER`] are the published rule's own words, so they are
+    /// tied here to [`crate::MAX_ANONYMOUS_CLIENT_ID_CHARS`] and
+    /// [`crate::anonymous_client_id_violation`]. A violation's `description` must equal the golden
+    /// `message` byte-for-byte, and the ids the goldens describe must be the ones the predicate
+    /// refuses — so a backend that moved its ceiling, or a client that renamed the rule, fails
+    /// here and fails in `tinycut-cloud`'s parity suite at the same moment.
+    #[test]
+    fn the_published_identity_bound_matches_its_golden_body() {
+        let too_long: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_ANONYMOUS_ID_TOO_LONG).expect("decodes");
+        assert_eq!(too_long.error.code, crate::ERROR_CODE_VALIDATION_FAILED);
+        // Not retryable: the same id presented again earns the same refusal, so the only move is
+        // to repair the identity, never to hammer the endpoint with it.
+        assert!(!too_long.error.is_retryable());
+        assert_eq!(
+            too_long.error.message,
+            crate::AnonymousClientIdViolation::TooLong.description(),
+            "the golden refusal must be the published bound's own description"
+        );
+        // The message quotes the bound itself, so the prose cannot drift from the constant the
+        // client sizes against.
+        assert!(
+            too_long
+                .error
+                .message
+                .contains(&crate::MAX_ANONYMOUS_CLIENT_ID_CHARS.to_string()),
+            "the refusal message must quote the published bound: {}",
+            too_long.error.message
+        );
+
+        let charset: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER).expect("decodes");
+        assert_eq!(charset.error.code, crate::ERROR_CODE_VALIDATION_FAILED);
+        assert!(!charset.error.is_retryable());
+        assert_eq!(
+            charset.error.message,
+            crate::AnonymousClientIdViolation::IllegalCharacter.description()
+        );
+
+        // And the rule the goldens describe is the rule the predicate enforces: the ids the two
+        // refusals name are refused by exactly that name, and the id shape the reference client
+        // persists stays accepted.
+        let oversized = "a".repeat(crate::MAX_ANONYMOUS_CLIENT_ID_CHARS + 1);
+        assert_eq!(
+            crate::anonymous_client_id_violation(&oversized),
+            Some(crate::AnonymousClientIdViolation::TooLong)
+        );
+        assert_eq!(
+            crate::anonymous_client_id_violation("user@example.com"),
+            Some(crate::AnonymousClientIdViolation::IllegalCharacter)
+        );
+        assert_eq!(
+            crate::anonymous_client_id_violation("5f2b1c9e-3a4d-4c8b-9f1a-2d7e6b5c4a3b"),
+            None
+        );
     }
 
     /// The cross-repo drift guard for the `shield_config` padding ceiling — the last Cloud Boost
