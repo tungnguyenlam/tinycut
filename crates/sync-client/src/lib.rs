@@ -46,6 +46,14 @@ pub use tinycut_core_domain::MAX_HARD_NEGATIVE_CROP_PX;
 // and a caller sizing an offline queue against `QuarantineReason` needs the numbers the reasons
 // come from without taking its own dependency on `tinycut-core-domain`.
 pub use tinycut_core_domain::{CLOCK_SKEW_TOLERANCE_SECS, MAX_TELEMETRY_TEXT_CHARS};
+// Re-exported alongside it: the anonymous identity bound is the same kind of published contract
+// property. The control plane enforces exactly `anonymous_client_id_violation`, and a caller
+// holding a locally-persisted id needs the rule — and the stable violation identifiers — to
+// explain or regenerate a corrupted id before presenting it, without taking its own dependency
+// on `tinycut-core-domain`.
+pub use tinycut_core_domain::{
+    AnonymousClientIdViolation, MAX_ANONYMOUS_CLIENT_ID_CHARS, anonymous_client_id_violation,
+};
 
 /// On-device PII scrubber run BEFORE any opt-in text diff leaves the device.
 /// Redacts emails, URLs, credential-bearing connection strings (`scheme://user:pass@host`),
@@ -1417,6 +1425,10 @@ impl TelemetryClient {
         &self,
         batch: &TextDiffTelemetryBatch,
     ) -> DomainResult<Option<TelemetryIngestReceipt>> {
+        // The published identity rule runs before anything else: a corrupted local id would earn
+        // a non-retryable `validation_failed` on this and every other identity-carrying call, and
+        // an empty batch would otherwise swallow that fault silently.
+        check_anonymous_client_id_bound(&batch.anonymous_client_id)?;
         if batch.corrections.is_empty() {
             return Ok(None);
         }
@@ -1455,6 +1467,9 @@ impl TelemetryClient {
         &self,
         batch: &LabelCorrectionTelemetryBatch,
     ) -> DomainResult<Option<TelemetryIngestReceipt>> {
+        // The published identity rule, same as the text-diff submit: a corrupted local id is a
+        // local fault to name here, not a `validation_failed` to meet on the wire.
+        check_anonymous_client_id_bound(&batch.anonymous_client_id)?;
         if batch.corrections.is_empty() {
             return Ok(None);
         }
@@ -1494,6 +1509,9 @@ impl TelemetryClient {
                 "vision hard-negative telemetry requires explicit user opt-in".into(),
             ));
         }
+        // The published identity rule: a corrupted local id is refused here, not by the endpoint's
+        // `validation_failed`, so the fault is named before any request leaves the device.
+        check_anonymous_client_id_bound(&req.anonymous_client_id)?;
         if req.crop_width == 0
             || req.crop_height == 0
             || req.crop_width > MAX_HARD_NEGATIVE_CROP_PX
@@ -1574,12 +1592,12 @@ impl TelemetryClient {
         &self,
         anonymous_client_id: &str,
     ) -> DomainResult<Option<TelemetryErasureResponse>> {
+        // The published identity rule, not an ad-hoc emptiness check: an erasure presented with a
+        // corrupted id would earn the same non-retryable `validation_failed` as any other
+        // endpoint, and the user asking to be forgotten must not be told "empty" when the real
+        // fault is a length or charset violation.
+        check_anonymous_client_id_bound(anonymous_client_id)?;
         let trimmed = anonymous_client_id.trim();
-        if trimmed.is_empty() {
-            return Err(DomainError::Inference(
-                "anonymous_client_id must be non-empty for erasure".into(),
-            ));
-        }
         let url = self.endpoint.endpoint("/v1/telemetry/me");
         let resp = with_optional_auth(
             self.client
@@ -1785,6 +1803,31 @@ fn check_shield_config_bound(cfg: &ShieldConfig, task: CloudBoostTaskKind) -> Do
         ));
     }
     Ok(())
+}
+
+/// Refuses a locally-persisted anonymous client id that breaks the published identity rule.
+///
+/// The rule is published (`tinycut_core_domain::anonymous_client_id_violation`) precisely so a
+/// client can tell a corrupted local identity — truncated in storage, re-encoded, hand-edited —
+/// from a server fault: every identity-carrying endpoint would answer such an id with a
+/// non-retryable `validation_failed` that says nothing about which queue, batch, or job the
+/// corruption has poisoned. Running the rule before the request leaves the device turns that
+/// opaque refusal into an actionable "regenerate your local identity", and spares a Cloud Boost
+/// job's minutes-long smart-proxy build for work the control plane was always going to reject.
+///
+/// The refusal names the violation's stable [`reason`](AnonymousClientIdViolation::reason) and
+/// carries its published [`description`](AnonymousClientIdViolation::description), so a caller
+/// can branch on a machine-matchable identifier and still show the user the contract's own words.
+#[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+fn check_anonymous_client_id_bound(raw: &str) -> DomainResult<()> {
+    match anonymous_client_id_violation(raw) {
+        None => Ok(()),
+        Some(violation) => Err(DomainError::Inference(format!(
+            "refusing to present a corrupted anonymous client id ({}: {}); regenerate the local identity before presenting it",
+            violation.reason(),
+            violation.description(),
+        ))),
+    }
 }
 
 /// Outcome of one `/v1/jobs/{id}/stream` connection attempt.
@@ -2092,7 +2135,8 @@ impl CloudBoostBackend {
     {
         // Published-bound gate *before* the proxy encode: an over-long job or an over-bound
         // glossary is refused by the server with certainty, so the minutes-long ffmpeg build is
-        // never spent to discover it.
+        // never spent to discover it. A corrupted local identity is refused by the same rule.
+        self.check_anonymous_identity()?;
         check_media_duration_bound(media.duration_ms)?;
         check_glossary_bound(glossary)?;
         let proxy_bytes =
@@ -2121,6 +2165,7 @@ impl CloudBoostBackend {
     where
         F: FnMut(JobProgressEvent),
     {
+        self.check_anonymous_identity()?;
         let payload = serde_json::to_vec(raw)
             .map_err(|e| DomainError::Inference(format!("failed serializing transcript: {e}")))?;
         let duration_ms = raw.segments.iter().map(|s| s.end_ms).max().unwrap_or(0);
@@ -2153,6 +2198,7 @@ impl CloudBoostBackend {
     {
         // The same pre-encode gate as transcription (the vision request carries no glossary),
         // plus the one bound only this task can break.
+        self.check_anonymous_identity()?;
         check_media_duration_bound(media.duration_ms)?;
         check_shield_config_bound(cfg, CloudBoostTaskKind::DetectPrivacy)?;
         let proxy_bytes = FfmpegMediaExtractor::default()
@@ -2168,6 +2214,18 @@ impl CloudBoostBackend {
         };
         self.run_job_with_progress(&req, proxy_bytes, on_progress)
             .await
+    }
+
+    /// Refuses to present a locally-persisted anonymous identity that breaks the published rule.
+    ///
+    /// Absent or blank keeps the historical capability-only behaviour (the identity header is
+    /// only attached for a non-blank id); a *corrupted* non-blank id is a local fault the user
+    /// must fix before any request — and any minutes-long proxy encode — leaves the device.
+    fn check_anonymous_identity(&self) -> DomainResult<()> {
+        match self.anonymous_client_id.as_deref() {
+            Some(id) if !id.trim().is_empty() => check_anonymous_client_id_bound(id),
+            _ => Ok(()),
+        }
     }
 
     /// Executes the 3-step open `v1` Smart Proxy Offloading protocol:
@@ -2191,6 +2249,7 @@ impl CloudBoostBackend {
         check_media_duration_bound(req.media_duration_ms)?;
         check_glossary_bound(&req.glossary_terms)?;
         check_proxy_size_bound(req.proxy_size_bytes)?;
+        self.check_anonymous_identity()?;
         if let Some(cfg) = &req.shield_config {
             check_shield_config_bound(cfg, req.task)?;
         }
@@ -4227,6 +4286,103 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// The client-side gate and the published rule can never disagree: an id the rule accepts,
+    /// the gate accepts; an id the rule refuses by name, the gate refuses naming that same
+    /// violation — so a corrupted local id is always explained in the contract's own words.
+    #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
+    #[test]
+    fn identity_gate_agrees_with_the_published_rule() {
+        for raw in [
+            "anon-42",
+            "anon.client_1:prod",
+            &"a".repeat(MAX_ANONYMOUS_CLIENT_ID_CHARS),
+        ] {
+            assert!(
+                check_anonymous_client_id_bound(raw).is_ok(),
+                "{raw} must pass the gate"
+            );
+        }
+        for (raw, reason) in [
+            ("", "anonymous_client_id_empty"),
+            ("   ", "anonymous_client_id_empty"),
+            ("anon id", "anonymous_client_id_illegal_character"),
+            ("user@example.com", "anonymous_client_id_illegal_character"),
+            (
+                &"a".repeat(MAX_ANONYMOUS_CLIENT_ID_CHARS + 1),
+                "anonymous_client_id_too_long",
+            ),
+        ] {
+            let err = check_anonymous_client_id_bound(raw)
+                .expect_err(&format!("{raw} must be refused"));
+            assert!(
+                err.to_string().contains(reason),
+                "{raw} must be named {reason}: {err}"
+            );
+        }
+    }
+
+    /// The published identity rule runs client-side *before* any request leaves the device: a
+    /// corrupted local id — truncated in storage, re-encoded, hand-edited — is refused with the
+    /// violation's stable identifier, so the user is told to regenerate their identity instead of
+    /// meeting the endpoint's opaque, non-retryable `validation_failed` on every sync cycle.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn telemetry_identity_gate_refuses_a_corrupted_local_id_before_the_wire() {
+        // Port 1 listens to nothing: if the gate ever let a corrupted id through, the error would
+        // be a connection refusal, not the identity refusal asserted below.
+        let client = TelemetryClient::new(ApiEndpointConfig::new("http://127.0.0.1:1", None));
+        let open_proj = sample_project(false);
+        let diff = EditDiff {
+            raw_asr: "hello".into(),
+            llm_draft: None,
+            user_final: "hello".into(),
+            edit_type: EditType::WordFix,
+            audio_clip_ref: None,
+        };
+
+        // An oversized id is refused locally, named by the rule's stable identifier.
+        let too_long = "a".repeat(MAX_ANONYMOUS_CLIENT_ID_CHARS + 1);
+        let batch = build_scrubbed_text_diff_batch(
+            true, &open_proj, too_long, "0.1.0", "m", None, std::slice::from_ref(&diff),
+        )
+        .unwrap();
+        let err = client.submit_text_diff_batch(&batch).await.unwrap_err();
+        assert!(
+            err.to_string().contains("anonymous_client_id_too_long"),
+            "unexpected error: {err}"
+        );
+
+        // An id carrying a character outside the published charset is refused the same way.
+        let batch = build_scrubbed_text_diff_batch(
+            true, &open_proj, "user@example.com", "0.1.0", "m", None, std::slice::from_ref(&diff),
+        )
+        .unwrap();
+        let err = client.submit_text_diff_batch(&batch).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("anonymous_client_id_illegal_character"),
+            "unexpected error: {err}"
+        );
+
+        // Erasure refuses a corrupted id with the same named rule, not an ad-hoc emptiness check.
+        let err = client.erase_my_telemetry("anon id").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("anonymous_client_id_illegal_character"),
+            "unexpected error: {err}"
+        );
+
+        // A legal id passes the gate: the failure is the dead endpoint, not the identity rule.
+        let batch =
+            build_scrubbed_text_diff_batch(true, &open_proj, "anon-42", "0.1.0", "m", None, &[diff])
+                .unwrap();
+        let err = client.submit_text_diff_batch(&batch).await.unwrap_err();
+        assert!(
+            !err.to_string().contains("corrupted anonymous client id"),
+            "a legal id must pass the gate: {err}"
+        );
+    }
+
     /// Drives `DELETE /v1/telemetry/me` against a stub server answering with one exact raw
     /// response and returns what the client made of it.
     #[cfg(feature = "telemetry")]
@@ -4434,6 +4590,62 @@ mod tests {
         assert!(
             err.to_string().contains("glossary term #0"),
             "the refusal must name the offending term: {err}"
+        );
+    }
+
+    /// The Cloud Boost identity gate refuses a corrupted local id before any request — and before
+    /// any minutes-long proxy encode — while preserving the documented capability-only behaviour
+    /// for a backend configured with no identity at all.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cloud_boost_identity_gate_refuses_a_corrupted_local_id() {
+        // Port 1 listens to nothing: a gate that let the id through would fail on the connection,
+        // not on the identity rule.
+        let corrupted = CloudBoostBackend::new("http://127.0.0.1:1", None)
+            .with_anonymous_client_id("user@example.com");
+        let err = corrupted
+            .run_job_with_progress::<Transcript, _>(
+                &sample_create_job_request(),
+                vec![0u8; 8],
+                |_| {},
+            )
+            .await
+            .expect_err("a corrupted identity must be refused");
+        assert!(
+            err.to_string()
+                .contains("anonymous_client_id_illegal_character"),
+            "unexpected error: {err}"
+        );
+
+        // A legal id passes the gate: the failure is the dead endpoint, not the identity rule.
+        let legal = CloudBoostBackend::new("http://127.0.0.1:1", None)
+            .with_anonymous_client_id("anon-42");
+        let err = legal
+            .run_job_with_progress::<Transcript, _>(
+                &sample_create_job_request(),
+                vec![0u8; 8],
+                |_| {},
+            )
+            .await
+            .expect_err("the dead endpoint must still fail the job");
+        assert!(
+            !err.to_string().contains("corrupted anonymous client id"),
+            "a legal id must pass the gate: {err}"
+        );
+
+        // No identity at all keeps the historical capability-only behaviour: the gate stays quiet.
+        let anonymous = CloudBoostBackend::new("http://127.0.0.1:1", None);
+        let err = anonymous
+            .run_job_with_progress::<Transcript, _>(
+                &sample_create_job_request(),
+                vec![0u8; 8],
+                |_| {},
+            )
+            .await
+            .expect_err("the dead endpoint must still fail the job");
+        assert!(
+            !err.to_string().contains("corrupted anonymous client id"),
+            "no identity must pass the gate: {err}"
         );
     }
 
