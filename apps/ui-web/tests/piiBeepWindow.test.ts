@@ -61,6 +61,48 @@ test("a spoken digit dictation span covers exactly the dictated tokens", () => {
   assert.equal(matched, "zero nine one two triple four five six seven eight nine");
 });
 
+test("two spoken dictations in one cue each get their own span", () => {
+  // The censor-window pipeline beeps whatever spans come back: keeping only
+  // the longest run (the label authority's job) would leak the shorter number
+  // into the export unbeeped.
+  const text =
+    "call me zero nine one two triple four five six seven eight nine " +
+    "or two two two three three three four four four five five five six six six";
+  const spans = detectSpokenPiiSpans(text);
+  const first = text.indexOf("zero nine one two");
+  const second = text.indexOf("two two two three");
+  assert.ok(spans.length >= 2);
+  assert.ok(
+    spans.some(
+      (s) => s.charStart === first && slice(text, s).startsWith("zero nine one two")
+    ),
+    `first dictation span missing: ${JSON.stringify(spans)}`
+  );
+  assert.ok(
+    spans.some(
+      (s) =>
+        s.charStart === second &&
+        slice(text, s).startsWith("two two two three") &&
+        slice(text, s).endsWith("six six six")
+    ),
+    `second dictation span missing: ${JSON.stringify(spans)}`
+  );
+});
+
+test("a disabled category skips only its own spoken dictation run", () => {
+  // First run is a phone shape (09…), second is a plain 15-digit ID run.
+  // A non-digit word between the runs keeps them separate dictations.
+  const text =
+    "zero nine one two three four five six seven eight nine " +
+    "or two two two three three three four four four five five five six six six";
+  const phoneOnly = detectSpokenPiiSpans(text, { phone: false });
+  assert.equal(phoneOnly.length, 1);
+  assert.equal(slice(text, phoneOnly[0] as SpokenPiiSpan).slice(0, 3), "two");
+  const idOnly = detectSpokenPiiSpans(text, { idNumber: false });
+  assert.equal(idOnly.length, 1);
+  assert.equal(slice(text, idOnly[0] as SpokenPiiSpan).slice(0, 4), "zero");
+});
+
 test("a written email address is spanned as Email", () => {
   const text = "reach me at tung at example dot com no wait tung@example.com ok";
   const spans = detectSpokenPiiSpans(text);
@@ -202,6 +244,24 @@ test("multiple spans union into one window", () => {
   assert.ok(window !== null);
   assert.equal(window.start_ms, 1_000); // "0912"
   assert.equal(window.end_ms, 7_000 + 800); // "321"
+});
+
+test("two spoken dictations narrow to a window covering both numbers", () => {
+  const text =
+    "call zero nine one two three four five six seven eight nine " +
+    "then two two two three three three four four four five five five six six six bye";
+  const times: Array<[number, number]> = text
+    .split(/\s+/)
+    .map((_, i) => [i * 500, i * 500 + 400]);
+  const s = seg(text, times);
+  const spans = detectSpokenPiiSpans(text);
+  assert.ok(spans.length >= 2, JSON.stringify(spans));
+  const window = narrowBeepWindowToPiiWords(s, spans);
+  assert.ok(window !== null);
+  // Token 1 ("zero") through token 27 (the final "six"); "call" and "bye"
+  // stay outside, so the shorter dictation is beeped too.
+  assert.equal(window.start_ms, 500);
+  assert.equal(window.end_ms, 27 * 500 + 400);
 });
 
 test("no word timings falls back to the whole cue (null)", () => {

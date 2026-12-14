@@ -3719,32 +3719,30 @@ export function detectSpokenPiiSpans(
     // Spoken digit dictation ("zero nine one two …"): the run's tokens map
     // one-to-one onto /[a-z0-9]+/ matches in the original text, because the
     // detector's `_+` → space normalisation only replaces separator
-    // characters that are not alphanumeric anyway.
+    // characters that are not alphanumeric anyway. Every dictation run in the
+    // text gets a span — the censor-window pipeline beeps whatever spans come
+    // back, and keeping only the longest run (as `detectSpokenPii`'s single
+    // label may) would let a second spoken number in the same cue leak into
+    // the export unbeeped.
     const runTokens = [...text.matchAll(/[a-z0-9]+/gi)];
     const runWords = runTokens.map((m) => m[0]);
-    let best: { start: number; end: number; digits: string; international: boolean } | null = null;
     let i = 0;
     while (i < runTokens.length) {
       const run = scanSpokenDigitRun(runWords, i);
       if (run !== null) {
-        if (best === null || run.digits.length > best.digits.length) {
-          best = { start: i, end: run.end, digits: run.digits, international: run.international };
+        const first = runTokens[i];
+        const last = runTokens[run.end - 1];
+        const label = labelSpokenNumber(run.digits, run.international, options);
+        if (label !== null && first !== undefined && last !== undefined) {
+          spans.push({
+            kind: label,
+            charStart: first.index,
+            charEnd: last.index + last[0].length,
+          });
         }
         i = run.end;
       } else {
         i += 1;
-      }
-    }
-    if (best !== null) {
-      const first = runTokens[best.start];
-      const last = runTokens[best.end - 1];
-      const label = labelSpokenNumber(best.digits, best.international, options);
-      if (label !== null && first !== undefined && last !== undefined) {
-        spans.push({
-          kind: label,
-          charStart: first.index,
-          charEnd: last.index + last[0].length,
-        });
       }
     }
   }
