@@ -40,7 +40,7 @@ function makeWorkspace(projectId: string): ProjectWorkspaceState {
     llm_model_version: "qwen-3b",
     segments: [
       {
-        id: "seg-1",
+        id: "aaaaaaaa-1111-4111-8111-111111111111",
         start_ms: 0,
         end_ms: 2_000,
         raw_asr: "hello world",
@@ -105,6 +105,7 @@ test("a project with its workspace round-trips through the transfer file", () =>
   assert.equal(ws.project_id, imported.id);
   assert.equal(ws.transcript.segments.length, 1);
   assert.equal(ws.transcript.segments[0].text, "Hello world.");
+  assert.equal(ws.transcript.segments[0].id, "aaaaaaaa-1111-4111-8111-111111111111");
   assert.equal(ws.transcript.llm_model_version, "qwen-3b");
   assert.deepEqual(ws.beeped_segment_ids, ["seg-1"]);
   assert.deepEqual(ws.cut_spans, workspace.cut_spans);
@@ -240,13 +241,163 @@ test("untrusted fields are sanitized instead of failing the import", () => {
   const ws = plan.workspace!;
   assert.ok(ws);
   assert.equal(ws.transcript.locale, "en-US");
-  assert.equal(ws.transcript.segments.length, 1);
-  assert.ok(plan.notes.some((n) => /Dropped 2 malformed transcript segments/.test(n)));
-  assert.equal(ws.tracks.length, 1);
+  // The one object segment has no UUID id and no `raw_asr`, so all three rows are malformed.
+  assert.equal(ws.transcript.segments.length, 0);
+  assert.ok(plan.notes.some((n) => /Dropped 3 malformed transcript segments/.test(n)));
+  // Neither track row carries a usable `kind`, so both are dropped.
+  assert.equal(ws.tracks.length, 0);
+  assert.ok(plan.notes.some((n) => /Dropped 2 unreadable redaction tracks/.test(n)));
   assert.equal(ws.shield_config.blur_style, "gaussian");
   assert.equal(ws.shield_config.temporal_padding_frames, 0);
   assert.deepEqual(ws.beeped_segment_ids, ["seg"]);
   assert.deepEqual(ws.manual_track_ids, [1]);
+});
+
+// ---------------------------------------------------------------------------
+// Schema-faithful sanitization: what survives must be something the Rust
+// workspace schema (strict serde) can still read back from the store.
+// ---------------------------------------------------------------------------
+
+test("transcript segments survive only with a UUID id and whole-millisecond timings", () => {
+  const good = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+  const raw = JSON.stringify({
+    format: PROJECT_TRANSFER_FORMAT,
+    version: 1,
+    project: makeProject("p1", "Schema"),
+    workspace: {
+      transcript: {
+        locale: "en-US",
+        asr_model_version: "whisper",
+        segments: [
+          // Good row: optional fields missing read as absent, one bad word row drops.
+          {
+            id: good,
+            start_ms: 0,
+            end_ms: 1_000,
+            raw_asr: "hello",
+            text: "Hello.",
+            words: [
+              { word: "hello", start_ms: 0, end_ms: 500, confidence: 0.9 },
+              { word: 42, start_ms: 0, end_ms: 1 },
+            ],
+          },
+          // Non-UUID id: Rust `Uuid` would refuse the whole workspace save.
+          { id: "seg-1", start_ms: 0, end_ms: 1, raw_asr: "a", text: "a" },
+          // Negative timing: Rust `u64` refuses it.
+          { id: "bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb", start_ms: -5, end_ms: 1, raw_asr: "b", text: "b" },
+          // Fractional milliseconds: serde refuses a float for `u64`.
+          { id: "cccccccc-1111-4111-8111-cccccccccccc", start_ms: 1.5, end_ms: 2, raw_asr: "c", text: "c" },
+          // Missing raw_asr text: not decodable.
+          { id: "dddddddd-1111-4111-8111-dddddddddddd", start_ms: 0, end_ms: 1, text: "d" },
+          // Wrong-typed optional fields read as absent instead of dropping the row.
+          { id: good, start_ms: 0, end_ms: 2, raw_asr: "e", text: "e", llm_draft: 7, speaker: {}, words: "nope" },
+        ],
+      },
+    },
+  });
+  const plan = planProjectTransferImport(raw, "fresh-id");
+  assert.equal(plan.ok, true);
+  const ws = plan.workspace!;
+  assert.equal(ws.transcript.segments.length, 2);
+  const kept = ws.transcript.segments[0];
+  assert.equal(kept.id, good);
+  assert.equal(kept.llm_draft, null);
+  assert.equal(kept.speaker, null);
+  assert.equal(kept.words.length, 1);
+  assert.deepEqual(kept.words[0], { word: "hello", start_ms: 0, end_ms: 500, confidence: 0.9 });
+  assert.equal(ws.transcript.segments[1].llm_draft, null);
+  assert.deepEqual(ws.transcript.segments[1].words, []);
+  assert.ok(plan.notes.some((n) => /Dropped 4 malformed transcript segments/.test(n)));
+});
+
+test("redaction tracks keep only schema-intact rows and usable keyframes", () => {
+  const raw = JSON.stringify({
+    format: PROJECT_TRANSFER_FORMAT,
+    version: 1,
+    project: makeProject("p1", "Tracks"),
+    workspace: {
+      tracks: [
+        {
+          track_id: 4,
+          kind: "face",
+          enabled: true,
+          whitelisted: "yes",
+          keyframes: [
+            { frame_index: 0, bbox: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 }, confidence: 0.8 },
+            // Fractional frame index: Rust `u64` refuses it.
+            { frame_index: 1.5, bbox: { x: 0, y: 0, w: 1, h: 1 }, confidence: 0.5 },
+            // Missing bbox coordinate.
+            { frame_index: 2, bbox: { x: 0, y: 0, w: 1 }, confidence: 0.5 },
+            { frame_index: 3, bbox: { x: 0, y: 0, w: 1, h: 1 }, confidence: "high" },
+          ],
+        },
+        // Unknown kind: Rust enum decode would fail the whole save.
+        { track_id: 5, kind: "person", keyframes: [] },
+        // Negative track id.
+        { track_id: -1, kind: "face", keyframes: [] },
+      ],
+    },
+  });
+  const plan = planProjectTransferImport(raw, "fresh-id");
+  assert.equal(plan.ok, true);
+  const ws = plan.workspace!;
+  assert.equal(ws.tracks.length, 1);
+  const track = ws.tracks[0];
+  assert.equal(track.track_id, 4);
+  assert.equal(track.kind, "face");
+  assert.equal(track.enabled, true);
+  // "yes" is not `true`: the flag reads as false rather than poisoning the row.
+  assert.equal(track.whitelisted, false);
+  assert.equal(track.keyframes.length, 1);
+  assert.equal(track.keyframes[0].frame_index, 0);
+  assert.ok(plan.notes.some((n) => /Dropped 2 unreadable redaction tracks/.test(n)));
+  assert.ok(plan.notes.some((n) => /Dropped 3 redaction keyframes/.test(n)));
+});
+
+test("cut spans keep whole-millisecond timings and a known reason", () => {
+  const raw = JSON.stringify({
+    format: PROJECT_TRANSFER_FORMAT,
+    version: 1,
+    project: makeProject("p1", "Cuts"),
+    workspace: {
+      cut_spans: [
+        { start_ms: 100, end_ms: 200, reason: "quantum", enabled: "yes" },
+        { start_ms: -1, end_ms: 200, reason: "silence", enabled: true },
+        { start_ms: 300.5, end_ms: 400, reason: "silence", enabled: true },
+        "not a span",
+        { start_ms: 500, end_ms: 600, reason: "repeated_take", enabled: true },
+      ],
+    },
+  });
+  const plan = planProjectTransferImport(raw, "fresh-id");
+  assert.equal(plan.ok, true);
+  const ws = plan.workspace!;
+  assert.equal(ws.cut_spans.length, 2);
+  // Unknown reason reads as `manual`; a non-boolean `enabled` reads as false.
+  assert.equal(ws.cut_spans[0].reason, "manual");
+  assert.equal(ws.cut_spans[0].enabled, false);
+  assert.equal(ws.cut_spans[1].reason, "repeated_take");
+  assert.equal(ws.cut_spans[1].enabled, true);
+  assert.ok(plan.notes.some((n) => /Dropped 3 malformed cut spans/.test(n)));
+});
+
+test("numeric id lists keep only whole non-negative ids, and a foreign media id is replaced", () => {
+  const newId = "99999999-1111-4111-8111-999999999999";
+  const raw = JSON.stringify({
+    format: PROJECT_TRANSFER_FORMAT,
+    version: 1,
+    project: {
+      ...makeProject("p1", "Ids"),
+      media: { ...makeProject("p1", "Ids").media, id: "media-1" },
+    },
+    workspace: { manual_track_ids: [1, -2, 3.5, "x", 7] },
+  });
+  const plan = planProjectTransferImport(raw, newId);
+  assert.equal(plan.ok, true);
+  // A media id Rust `Uuid` cannot read becomes the fresh project id instead of
+  // failing the save.
+  assert.equal(plan.project!.media.id, newId);
+  assert.deepEqual(plan.workspace!.manual_track_ids, [1, 7]);
 });
 
 test("a malformed workspace section drops the edits but keeps the project", () => {

@@ -7,6 +7,8 @@ import type {
   MediaRef,
   NormalizedBox,
   ProjectWorkspaceState,
+  RedactionKeyframe,
+  RedactionKind,
   RedactionTrack,
   ShieldConfig,
   SpokenPiiOverride,
@@ -7427,6 +7429,38 @@ function nonEmptyString(raw: unknown): string | null {
   return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** True when `value` is a canonical UUID string (Rust `Uuid` accepts no other shape). */
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_RE.test(value);
+}
+
+/**
+ * A non-negative integer, the exact set of numbers a Rust `u64` field accepts
+ * (serde refuses negatives and fractional floats), or `null`.
+ */
+function nonNegativeInt(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : null;
+}
+
+function finiteNumberOrNull(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
+/** Rust `Option<String>`: a string stays, anything else reads as `None`. */
+function nullableString(raw: unknown): string | null {
+  return typeof raw === "string" ? raw : null;
+}
+
+const CUT_REASONS: readonly CutReason[] = ["silence", "repeated_take", "manual"];
+const REDACTION_KINDS: readonly RedactionKind[] = [
+  "license_plate",
+  "face",
+  "screen_pii",
+  "qr_code",
+];
+
 /** Derives a safe `<slug>.tinycut-project.json` filename from a project title. */
 export function projectTransferFilename(title: string): string {
   const slug = normalizeProjectTitle(title, "project")
@@ -7461,14 +7495,61 @@ export function buildProjectTransfer(
   )}\n`;
 }
 
-/** Rebuilds a transcript from untrusted JSON, dropping malformed segments with a note. */
+/**
+ * Rebuilds word timings from untrusted JSON: only well-formed `WordTiming`
+ * entries survive (Rust rejects a segment whose `words` row has a missing or
+ * wrongly-typed field, so one bad row must never take the whole segment down).
+ */
+function sanitizeWordTimings(raw: unknown): WordTiming[] {
+  if (!Array.isArray(raw)) return [];
+  const words: WordTiming[] = [];
+  for (const w of raw) {
+    if (!isPlainObject(w)) continue;
+    const start = nonNegativeInt(w.start_ms);
+    const end = nonNegativeInt(w.end_ms);
+    const confidence = finiteNumberOrNull(w.confidence);
+    if (typeof w.word !== "string" || start === null || end === null || confidence === null) {
+      continue;
+    }
+    words.push({ word: w.word, start_ms: start, end_ms: end, confidence });
+  }
+  return words;
+}
+
+/**
+ * Rebuilds a transcript from untrusted JSON, dropping malformed segments with a
+ * note. A segment survives only when every field Rust serde requires is usable:
+ * a UUID `id`, non-negative whole-millisecond timings, string `raw_asr`/`text`;
+ * optional fields (`llm_draft`, `speaker`) read as absent rather than failing
+ * the row.
+ */
 function sanitizeTranscript(raw: unknown, notes: string[]): Transcript {
   const obj = isPlainObject(raw) ? raw : {};
   const rawSegments = Array.isArray(obj.segments) ? obj.segments : [];
-  const segments = rawSegments.filter(
-    (s): s is TranscriptSegment => isPlainObject(s)
-  );
-  const dropped = rawSegments.length - segments.length;
+  const segments: TranscriptSegment[] = [];
+  let dropped = 0;
+  for (const s of rawSegments) {
+    if (!isPlainObject(s) || !isUuid(s.id)) {
+      dropped++;
+      continue;
+    }
+    const start = nonNegativeInt(s.start_ms);
+    const end = nonNegativeInt(s.end_ms);
+    if (start === null || end === null || typeof s.raw_asr !== "string" || typeof s.text !== "string") {
+      dropped++;
+      continue;
+    }
+    segments.push({
+      id: s.id,
+      start_ms: start,
+      end_ms: end,
+      raw_asr: s.raw_asr,
+      llm_draft: nullableString(s.llm_draft),
+      text: s.text,
+      speaker: nullableString(s.speaker),
+      words: sanitizeWordTimings(s.words),
+    });
+  }
   if (dropped > 0) {
     notes.push(
       `Dropped ${dropped} malformed transcript segment${dropped === 1 ? "" : "s"}.`
@@ -7482,16 +7563,107 @@ function sanitizeTranscript(raw: unknown, notes: string[]): Transcript {
   };
 }
 
-/** Keeps only plausible redaction tracks from untrusted JSON. */
-function sanitizeTracks(raw: unknown): RedactionTrack[] {
+/** One keyframe, or `null` when the file's row cannot describe a frame at all. */
+function sanitizeKeyframe(raw: unknown): RedactionKeyframe | null {
+  if (!isPlainObject(raw)) return null;
+  const frameIndex = nonNegativeInt(raw.frame_index);
+  const bbox = isPlainObject(raw.bbox) ? raw.bbox : null;
+  const x = bbox ? finiteNumberOrNull(bbox.x) : null;
+  const y = bbox ? finiteNumberOrNull(bbox.y) : null;
+  const w = bbox ? finiteNumberOrNull(bbox.w) : null;
+  const h = bbox ? finiteNumberOrNull(bbox.h) : null;
+  const confidence = finiteNumberOrNull(raw.confidence);
+  if (frameIndex === null || x === null || y === null || w === null || h === null || confidence === null) {
+    return null;
+  }
+  return { frame_index: frameIndex, bbox: { x, y, w, h }, confidence };
+}
+
+/**
+ * Keeps only redaction tracks whose persisted schema is intact: a `u64`
+ * track id, a known `kind`, and a keyframe list holding only rows Rust can
+ * decode. Tracks and keyframes that fail are dropped (and counted in `notes`)
+ * instead of poisoning the whole workspace save.
+ */
+function sanitizeTracks(raw: unknown, notes: string[]): RedactionTrack[] {
   if (!Array.isArray(raw)) return [];
-  return raw.filter(
-    (t): t is RedactionTrack =>
-      isPlainObject(t) &&
-      typeof t.track_id === "number" &&
-      Number.isFinite(t.track_id) &&
-      Array.isArray(t.keyframes)
-  );
+  const tracks: RedactionTrack[] = [];
+  let droppedTracks = 0;
+  let droppedKeyframes = 0;
+  for (const t of raw) {
+    if (!isPlainObject(t)) {
+      droppedTracks++;
+      continue;
+    }
+    const trackId = nonNegativeInt(t.track_id);
+    if (trackId === null || !REDACTION_KINDS.includes(t.kind as RedactionKind)) {
+      droppedTracks++;
+      continue;
+    }
+    const keyframes: RedactionKeyframe[] = [];
+    if (Array.isArray(t.keyframes)) {
+      for (const kf of t.keyframes) {
+        const clean = sanitizeKeyframe(kf);
+        if (clean) {
+          keyframes.push(clean);
+        } else {
+          droppedKeyframes++;
+        }
+      }
+    }
+    tracks.push({
+      track_id: trackId,
+      kind: t.kind as RedactionKind,
+      enabled: t.enabled === true,
+      whitelisted: t.whitelisted === true,
+      keyframes,
+    });
+  }
+  if (droppedTracks > 0) {
+    notes.push(
+      `Dropped ${droppedTracks} unreadable redaction track${droppedTracks === 1 ? "" : "s"}.`
+    );
+  }
+  if (droppedKeyframes > 0) {
+    notes.push(
+      `Dropped ${droppedKeyframes} redaction keyframe${droppedKeyframes === 1 ? "" : "s"} that could not describe a frame.`
+    );
+  }
+  return tracks;
+}
+
+/**
+ * Rebuilds cut spans from untrusted JSON: timings must be non-negative whole
+ * milliseconds (Rust `u64`), an unknown `reason` reads as `manual` rather than
+ * failing the row, and spans with unusable timings are dropped with a note.
+ */
+function sanitizeCutSpans(raw: unknown, notes: string[]): CutSpan[] {
+  if (!Array.isArray(raw)) return [];
+  const spans: CutSpan[] = [];
+  let dropped = 0;
+  for (const c of raw) {
+    if (!isPlainObject(c)) {
+      dropped++;
+      continue;
+    }
+    const start = nonNegativeInt(c.start_ms);
+    const end = nonNegativeInt(c.end_ms);
+    if (start === null || end === null) {
+      dropped++;
+      continue;
+    }
+    spans.push({
+      ...(c as unknown as CutSpan),
+      start_ms: start,
+      end_ms: end,
+      reason: CUT_REASONS.includes(c.reason as CutReason) ? (c.reason as CutReason) : "manual",
+      enabled: c.enabled === true,
+    });
+  }
+  if (dropped > 0) {
+    notes.push(`Dropped ${dropped} malformed cut span${dropped === 1 ? "" : "s"}.`);
+  }
+  return spans;
 }
 
 /** Rebuilds shield settings from untrusted JSON, falling back to the app defaults. */
@@ -7595,7 +7767,7 @@ export function planProjectTransferImport(
       "Imported project"
     ),
     media: {
-      id: nonEmptyString(mediaRaw.id) ?? newId,
+      id: isUuid(mediaRaw.id) ? mediaRaw.id : newId,
       path: mediaPath,
       duration_ms: Math.max(0, Math.round(finiteNumber(mediaRaw.duration_ms, 0))),
       width: Math.max(0, Math.round(finiteNumber(mediaRaw.width, 0))),
@@ -7625,16 +7797,14 @@ export function planProjectTransferImport(
       workspace = {
         project_id: newId,
         transcript: sanitizeTranscript(w.transcript, notes),
-        tracks: sanitizeTracks(w.tracks),
+        tracks: sanitizeTracks(w.tracks, notes),
         shield_config: shieldConfig,
         beeped_segment_ids: Array.isArray(w.beeped_segment_ids)
           ? w.beeped_segment_ids.filter(
               (s): s is string => typeof s === "string" && s.length > 0
             )
           : [],
-        cut_spans: Array.isArray(w.cut_spans)
-          ? (w.cut_spans.filter(isPlainObject) as CutSpan[])
-          : [],
+        cut_spans: sanitizeCutSpans(w.cut_spans, notes),
         spoken_pii_overrides: Array.isArray(w.spoken_pii_overrides)
           ? (w.spoken_pii_overrides.filter(
               (o): o is SpokenPiiOverride =>
@@ -7645,7 +7815,7 @@ export function planProjectTransferImport(
           : [],
         manual_track_ids: Array.isArray(w.manual_track_ids)
           ? w.manual_track_ids.filter(
-              (n): n is number => typeof n === "number" && Number.isFinite(n)
+              (n): n is number => nonNegativeInt(n) !== null
             )
           : [],
       };
