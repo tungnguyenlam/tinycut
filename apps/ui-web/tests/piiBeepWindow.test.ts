@@ -454,6 +454,55 @@ test("non-finite or inverted word timings never narrow", () => {
   assert.equal(narrowBeepWindowToPiiWords(s, spans), null);
 });
 
+test("an untrusted PII word mid-span voids narrowing instead of narrowing around it", () => {
+  const text = "my number is 0912 345 678 thanks";
+  // The written number spans tokens 3-5 ("0912 345 678"). Token 3's timing
+  // is non-finite (a restored/edited workspace JSON, or a degenerate ASR
+  // word): skipping just that word would beep "345 678" while exporting
+  // "0912" un-beeped, so the untrusted word must void the whole map and
+  // fall back to the whole cue.
+  const times: Array<[number, number]> = text
+    .split(/\s+/)
+    .map((_, i) => [i * 400, i * 400 + 300]);
+  times[3] = [Number.NaN, Number.NaN];
+  const s = seg(text, times);
+  const spans = detectSpokenPiiSpans(text);
+  assert.ok(spans.length >= 1);
+  assert.equal(narrowBeepWindowToPiiWords(s, spans), null);
+});
+
+test("a zero-length PII word timing voids narrowing (spoken dictation)", () => {
+  const text = "call me zero nine one two three four five six seven now";
+  // Same leak in the spoken-dictation shape: "zero" (the first PII word) has
+  // end_ms == start_ms, so a window built around the remaining dictation
+  // words would start after "zero"'s actual audio and never beep it.
+  const times: Array<[number, number]> = text
+    .split(/\s+/)
+    .map((_, i) => [1_000 + i * 500, 1_000 + i * 500 + 400]);
+  times[2] = [2_000, 2_000]; // "zero": end_ms == start_ms
+  const s = seg(text, times);
+  const spans = detectSpokenPiiSpans(text);
+  assert.ok(spans.length >= 1);
+  assert.equal(narrowBeepWindowToPiiWords(s, spans), null);
+});
+
+test("untrusted timings on non-PII words still narrow safely", () => {
+  const text = "my number is 0912 345 678 thanks";
+  // Token 1 ("number") sits OUTSIDE every span, so its untrusted timing
+  // cannot leak PII audio: narrowing to the number's own words is still
+  // exact and must be kept.
+  const times: Array<[number, number]> = text
+    .split(/\s+/)
+    .map((_, i) => [i * 400, i * 400 + 300]);
+  times[1] = [400, 400];
+  const s = seg(text, times);
+  const spans = detectSpokenPiiSpans(text);
+  const window = narrowBeepWindowToPiiWords(s, spans);
+  assert.ok(window !== null);
+  assert.equal(window.start_ms, 3 * 400); // "0912"
+  assert.equal(window.end_ms, 5 * 400 + 300); // "678"
+});
+
 test("the narrowed window never escapes the cue bounds", () => {
   const text = "0912 345 678";
   // Timings that spill past the (artificially narrow) cue end.

@@ -3944,10 +3944,14 @@ export interface NarrowedBeepWindow {
  * Returns `null` — the caller must fall back to the whole cue — when there is
  * nothing to narrow to or no trustworthy timing map: no spans, no word
  * timings, a token count that disagrees with the word count (an LLM rewrap or
- * manual retype), non-finite timings, or a window that collapses to zero
- * length. The `±150 ms` zero-leak padding still grows whatever window comes
- * back at the FFmpeg choke point, so a narrowed window never leaks a leading
- * or trailing phoneme either.
+ * manual retype), or a window that collapses to zero length. A word that a
+ * span touches whose own timing cannot be trusted (missing, non-finite, or
+ * zero/negative length — a degenerate ASR word or an edited/restored
+ * workspace JSON) also voids the map: skipping just that word would narrow
+ * the beep window *around* the sensitive word and export its audio un-beeped,
+ * so the whole cue is beeped instead. The `±150 ms` zero-leak padding still
+ * grows whatever window comes back at the FFmpeg choke point, so a narrowed
+ * window never leaks a leading or trailing phoneme either.
  */
 export function narrowBeepWindowToPiiWords(
   seg: Pick<TranscriptSegment, "start_ms" | "end_ms" | "text" | "words">,
@@ -3984,7 +3988,11 @@ export function narrowBeepWindowToPiiWords(
         !Number.isFinite(w.end_ms) ||
         w.end_ms <= w.start_ms
       ) {
-        continue;
+        // This word is part of a PII span, so its audio must be beeped — but
+        // its timing cannot say *where* that audio is. Skipping the word
+        // would narrow the window around the sensitive word and export its
+        // audio un-beeped; the zero-leak bias voids the whole map instead.
+        return null;
       }
       if (startMs === null || w.start_ms < startMs) startMs = w.start_ms;
       if (endMs === null || w.end_ms > endMs) endMs = w.end_ms;
