@@ -51,9 +51,8 @@ pub use tinycut_core_domain::{CLOCK_SKEW_TOLERANCE_SECS, MAX_TELEMETRY_TEXT_CHAR
 // holding a locally-persisted id needs the rule — and the stable violation identifiers — to
 // explain or regenerate a corrupted id before presenting it, without taking its own dependency
 // on `tinycut-core-domain`.
-pub use tinycut_core_domain::{
-    AnonymousClientIdViolation, MAX_ANONYMOUS_CLIENT_ID_CHARS, anonymous_client_id_violation,
-};
+pub use tinycut_core_domain::anonymous_client_id_violation;
+pub use tinycut_core_domain::{AnonymousClientIdViolation, MAX_ANONYMOUS_CLIENT_ID_CHARS};
 
 /// On-device PII scrubber run BEFORE any opt-in text diff leaves the device.
 /// Redacts emails, URLs, credential-bearing connection strings (`scheme://user:pass@host`),
