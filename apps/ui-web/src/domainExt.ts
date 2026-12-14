@@ -3237,9 +3237,50 @@ const SPOKEN_EMAIL_RE = new RegExp(
  * `user@domain` form is already covered by the plain-email regex; this fills
  * the spoken gap so a read-aloud address is still offered for beeping.
  */
+/**
+ * Offset-preserving split of `_+(at|dot)_+` runs: every underscore becomes a
+ * space of the same length around the keyword, so a match found in the result
+ * still addresses the same characters of the source text and converts to a
+ * span directly. (The scrubber's ` word ` normalizer is not
+ * length-preserving — its padding shifts every later offset.)
+ */
+function normalizeSpokenEmailOffsets(input: string): string {
+  return input.replace(
+    /(_+)(at|dot)(_+)/gi,
+    (_match, lead: string, word: string, trail: string) =>
+      " ".repeat(lead.length) + word + " ".repeat(trail.length)
+  );
+}
+
 function detectSpokenEmail(text: string): boolean {
-  const normalized = text.replace(/_+(at|dot)_+/gi, (_match, word) => ` ${word} `);
-  return SPOKEN_EMAIL_RE.test(normalized);
+  return SPOKEN_EMAIL_RE.test(normalizeSpokenEmailOffsets(text));
+}
+
+/**
+ * Every spoken email in `text` as a character span. Sweeps both the raw text
+ * and the offset-preserving underscore split — the same input
+ * [`detectSpokenEmail`], the label authority, tests — so every address the
+ * authority can label is also spanned and word-level beep narrowing can
+ * never beep around a detected match. Duplicate and overlapping spans are
+ * harmless: narrowing takes the union of span timings.
+ */
+function findSpokenEmailSpans(
+  text: string
+): Array<{ charStart: number; charEnd: number }> {
+  const spans: Array<{ charStart: number; charEnd: number }> = [];
+  const seen = new Set<string>();
+  for (const source of [normalizeSpokenEmailOffsets(text), text]) {
+    const re = new RegExp(SPOKEN_EMAIL_RE.source, "gi");
+    for (const m of source.matchAll(re)) {
+      const charStart = m.index ?? 0;
+      const charEnd = charStart + m[0].length;
+      const key = `${charStart}:${charEnd}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      spans.push({ charStart, charEnd });
+    }
+  }
+  return spans;
 }
 
 /**
@@ -3658,10 +3699,10 @@ export interface SpokenPiiSpan {
 /**
  * Collects every PII match in `text` as a character span, honouring the same
  * per-category disable options and detection priority as `detectSpokenPii`
- * (API keys and secret leaks first, then written email, then written numeric
- * spans, then spoken digit dictation). Spoken word-by-word emails are not
- * spanned — a cue whose only match is one falls back to a whole-cue window,
- * which is the safe side of this narrowing.
+ * (API keys and secret leaks first, then email, then written numeric spans,
+ * then spoken digit dictation). Spoken word-by-word emails are spanned too,
+ * from the same regex the label authority runs, so narrowing can never beep
+ * around a match `detectSpokenPii` would have labelled.
  *
  * Returns spans in detection-priority order (numeric spans in text order
  * within their category). An empty array means "nothing spannable found",
@@ -3689,16 +3730,22 @@ export function detectSpokenPiiSpans(
     spans.push(...detectSecretLeakSpans(text));
   }
 
-  if (
-    options?.email !== false &&
-    /\S+@\S+\.\S+/.test(text)
-  ) {
+  if (options?.email !== false) {
+    // Written `user@domain` tokens, then spoken word-by-word addresses
+    // ("john dot doe at gmail dot com", including underscore-joined runs).
+    // The label authority matches the same regexes over the same text, so a
+    // mixed cue ("ping me at john at tinycut dot dev or dial 4155550132")
+    // beeps the address *and* the number instead of narrowing the window
+    // away from the one match kind that used to have no spans.
     for (const m of text.matchAll(/\S+@\S+\.\S+/g)) {
       spans.push({
         kind: "Email",
         charStart: m.index,
         charEnd: m.index + m[0].length,
       });
+    }
+    for (const { charStart, charEnd } of findSpokenEmailSpans(text)) {
+      spans.push({ kind: "Email", charStart, charEnd });
     }
   }
 
@@ -3772,6 +3819,10 @@ export function detectSpokenPiiSpans(
  * in `text` with its character range — JWTs (`API Key`), PEM private-key
  * blocks, plaintext credential assignments, and connection strings with
  * `user:pass@` userinfo (`Sensitive`). Same detection rules, positions kept.
+ * Unlike [`detectSecretLeak`], which returns the first kind it finds, every
+ * matching shape gets a span: beep narrowing takes the union of spans, so a
+ * secret shape without one (`password=…` trailing a pasted JWT) would leak
+ * into the export next to a spanned match.
  */
 function detectSecretLeakSpans(text: string): SpokenPiiSpan[] {
   const spans: SpokenPiiSpan[] = [];
@@ -3791,9 +3842,6 @@ function detectSecretLeakSpans(text: string): SpokenPiiSpan[] {
       });
     }
   }
-  if (spans.length > 0) {
-    return spans;
-  }
 
   // PEM private-key block: span from the `-----BEGIN` marker to its closing
   // `-----` (or the text end for a clipped paste), mirroring the shape scan.
@@ -3806,7 +3854,6 @@ function detectSecretLeakSpans(text: string): SpokenPiiSpan[] {
     if (label.includes("private")) {
       const end = closeRel < 0 ? text.length : closeRel + ARMOR_MARK.length;
       spans.push({ kind: "Sensitive", charStart: beginRel, charEnd: end });
-      return spans;
     }
   }
 

@@ -103,12 +103,77 @@ test("a disabled category skips only its own spoken dictation run", () => {
   assert.equal(slice(text, idOnly[0] as SpokenPiiSpan).slice(0, 4), "zero");
 });
 
-test("a written email address is spanned as Email", () => {
+test("a written and a spoken email in one cue are both spanned as Email", () => {
   const text = "reach me at tung at example dot com no wait tung@example.com ok";
   const spans = detectSpokenPiiSpans(text);
   const emails = spans.filter((s) => s.kind === "Email");
+  // Both the spoken run (which the label authority has always flagged) and
+  // the written token get spans: narrowing beeps both, never just one.
+  assert.equal(emails.length, 2);
+  const slices = emails.map((s) => slice(text, s)).sort();
+  assert.deepEqual(slices, ["tung at example dot com", "tung@example.com"]);
+});
+
+test("a spoken word-by-word email is spanned without any written form", () => {
+  const text = "please reach me john dot doe at tinycut dot dev thanks";
+  const spans = detectSpokenPiiSpans(text);
+  const emails = spans.filter((s) => s.kind === "Email");
   assert.equal(emails.length, 1);
-  assert.equal(slice(text, emails[0] as SpokenPiiSpan), "tung@example.com");
+  assert.equal(
+    slice(text, emails[0] as SpokenPiiSpan),
+    "john dot doe at tinycut dot dev"
+  );
+  assert.equal(detectSpokenPii(text), "Email");
+});
+
+test("an underscore-joined spoken email is spanned at its source offsets", () => {
+  // Some ASR engines emit the whole run joined by underscores; the label
+  // authority splits `_at_` / `_dot_` runs with an offset-preserving
+  // normalizer, and the span must land on the same characters.
+  const text = "ping a_at_tinycut_dot_com now please";
+  const spans = detectSpokenPiiSpans(text);
+  const emails = spans.filter((s) => s.kind === "Email");
+  assert.equal(emails.length, 1);
+  const s = emails[0] as SpokenPiiSpan;
+  assert.ok(slice(text, s).startsWith("a_at_tinycut_dot_com"));
+});
+
+test("a spoken email sharing a cue with a number keeps both spans", () => {
+  // The leak this guards: the number alone is spannable, so a span map that
+  // missed the spoken email would narrow the beep window to the number and
+  // export the read-aloud address with audio intact.
+  const text = "reach me john at tinycut dot dev or dial 0912 345 678";
+  assert.equal(detectSpokenPii(text), "Email");
+  const spans = detectSpokenPiiSpans(text);
+  const emails = spans.filter((s) => s.kind === "Email");
+  const phones = spans.filter((s) => s.kind === "Phone #");
+  assert.equal(emails.length, 1, JSON.stringify(spans));
+  assert.equal(phones.length, 1, JSON.stringify(spans));
+  assert.equal(slice(text, emails[0] as SpokenPiiSpan), "john at tinycut dot dev");
+  assert.equal(slice(text, phones[0] as SpokenPiiSpan), "0912 345 678");
+
+  // End to end through the narrowing helper: the window must cover the
+  // spoken email's first word through the number's last word.
+  const tokens = text.split(/\s+/);
+  const times: Array<[number, number]> = tokens.map((_, i) => [i * 400, i * 400 + 350]);
+  const s = seg(text, times);
+  const window = narrowBeepWindowToPiiWords(s, spans);
+  assert.ok(window !== null);
+  assert.equal(window.start_ms, tokens.indexOf("john") * 400);
+  assert.equal(window.end_ms, (tokens.length - 1) * 400 + 350);
+});
+
+test("a spoken email narrows to its own words instead of the whole cue", () => {
+  const text = "okay so contact john at tinycut dot dev okay great";
+  const tokens = text.split(/\s+/);
+  const times: Array<[number, number]> = tokens.map((_, i) => [i * 500, i * 500 + 400]);
+  const s = seg(text, times);
+  const spans = detectSpokenPiiSpans(text);
+  assert.ok(spans.length >= 1);
+  const window = narrowBeepWindowToPiiWords(s, spans);
+  assert.ok(window !== null);
+  assert.equal(window.start_ms, 3 * 500); // "john"
+  assert.equal(window.end_ms, 7 * 500 + 400); // "com"
 });
 
 test("an API key token is spanned whole", () => {
@@ -141,6 +206,38 @@ test("a spaced credential pair spans the key token and the secret token", () => 
   const secrets = spans.filter((s) => s.kind === "Sensitive");
   assert.equal(secrets.length, 1);
   assert.equal(slice(text, secrets[0] as SpokenPiiSpan), "password: hunter2");
+});
+
+test("a pasted JWT does not hide a trailing credential leak", () => {
+  // `detectSecretLeak` labels on the first shape it finds, but the span map
+  // feeds the beep-window union: every secret shape in the cue needs a span,
+  // or the later one exports unbeeped next to the spanned JWT.
+  const jwt =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+      .concat(".SflKxwRJSMeKKF2QT4fwpMkJ5tGqQr8vL9nM3xEyZBu0A");
+  const text = `token ${jwt} and also password=hunter2 oops`;
+  const spans = detectSpokenPiiSpans(text);
+  const keys = spans.filter((s) => s.kind === "API Key");
+  const secrets = spans.filter((s) => s.kind === "Sensitive");
+  assert.equal(keys.length, 1, JSON.stringify(spans));
+  assert.equal(secrets.length, 1, JSON.stringify(spans));
+  assert.equal(slice(text, keys[0] as SpokenPiiSpan), jwt);
+  assert.equal(slice(text, secrets[0] as SpokenPiiSpan), "password=hunter2");
+});
+
+test("a PEM block does not hide a later connection-string leak", () => {
+  const text =
+    "-----BEGIN PRIVATE KEY----- MIIBVADANBgkqhkiG9w0BAQEFAAOCAQ8 " +
+    "-----END PRIVATE KEY----- then postgres://admin:hunter2@db.internal/app";
+  const spans = detectSpokenPiiSpans(text);
+  const secrets = spans.filter((s) => s.kind === "Sensitive");
+  assert.ok(
+    secrets.length >= 2,
+    `PEM and connection string both need spans: ${JSON.stringify(spans)}`
+  );
+  assert.ok(
+    secrets.some((s) => slice(text, s).includes("postgres://admin:hunter2@"))
+  );
 });
 
 test("clean text produces no spans and no false positives", () => {
