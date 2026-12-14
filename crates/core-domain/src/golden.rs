@@ -135,6 +135,48 @@ pub const ERROR_FIELD_TOO_LONG: &str = r#"{"error":{"code":"validation_failed","
 /// [`crate::SHIELD_DETAIL_NO_DETECTOR`]` instead.
 pub const ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING: &str = r#"{"error":{"code":"validation_failed","message":"temporal_padding_frames exceeds the published frame ceiling","details":{"field":"shield_config.temporal_padding_frames","limit":30,"value":31}}}"#;
 
+/// A `validation_failed` refusal for a [`ShieldConfig`](crate::ShieldConfig) that switches every
+/// detector off on a [`CloudBoostTaskKind::DetectPrivacy`](crate::CloudBoostTaskKind::DetectPrivacy)
+/// job.
+///
+/// The body a compatible backend answers a `detect_privacy` job whose `shield_config` turns every
+/// detector off. It is the wire form of
+/// [`ShieldConfigViolation::NoDetectorEnabled`](crate::ShieldConfigViolation::NoDetectorEnabled):
+/// `details` carries the published `field` path and `reason` =
+/// [`SHIELD_DETAIL_NO_DETECTOR`](crate::SHIELD_DETAIL_NO_DETECTOR) rather than a padding bound, so a
+/// client branches on a machine-matchable reason instead of prose. The client pre-flights this with
+/// [`shield_config_detects_nothing`](crate::shield_config_detects_nothing) before it uploads, so a
+/// well-behaved client never sends the request that earns this body; the server still refuses it, and
+/// this is the byte it refuses with.
+///
+/// The refusal is whole-request and **not retryable**: a `detect_privacy` job with nothing switched on
+/// is refused rather than answered with an empty track list, because a caller that cannot tell "no
+/// faces" from "nobody looked" ships an unredacted clip. The `field` and `reason` keys are published
+/// under the same dotted convention as every other shield refusal, so a backend and a client cannot
+/// drift apart on the name alone.
+pub const ERROR_SHIELD_NO_DETECTOR: &str =
+    r#"{"error":{"code":"validation_failed","message":"a detect_privacy job with every detector switched off has nothing to detect","details":{"field":"shield_config.detectors","reason":"no_detector_enabled"}}}"#;
+
+/// A `validation_failed` refusal for a [`ShieldConfig`](crate::ShieldConfig) whose spatial padding
+/// ratio is not finite, is negative, or is above the published ceiling
+/// ([`MAX_SPATIAL_PADDING_RATIO`](crate::MAX_SPATIAL_PADDING_RATIO)).
+///
+/// The body a compatible backend answers a `shield_config` carrying a spatial padding ratio the
+/// contract refuses. It is the wire form of
+/// [`ShieldConfigViolation::SpatialPaddingRatio`](crate::ShieldConfigViolation::SpatialPaddingRatio):
+/// `details` carries the dotted `field` path, the `limit` the published ceiling, and the offending
+/// `value`. The `1.0` and `-1.0` below are [`MAX_SPATIAL_PADDING_RATIO`](crate::MAX_SPATIAL_PADDING_RATIO)
+/// and a representative negative ratio written out, because a `const` cannot interpolate;
+/// `the_published_spatial_padding_refusal_matches_its_golden_body` fails the moment the two drift, and
+/// the cloud's parity suite pins the live refusal to these exact bytes.
+///
+/// Like the temporal-padding refusal this is whole-request, not clamped: the client sends the config
+/// it means to run, and a backend that quietly substituted the ceiling would answer a request nobody
+/// made. A `0.0` ratio is legal (no spatial padding) and only a non-finite, negative, or over-ceiling
+/// value is refused, so the absent floor is by design rather than by omission.
+pub const ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING: &str =
+    r#"{"error":{"code":"validation_failed","message":"spatial_padding_ratio must be finite and within 0.0 to the published ceiling","details":{"field":"shield_config.spatial_padding_ratio","limit":1.0,"value":-1.0}}}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +202,8 @@ mod tests {
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
+            ERROR_SHIELD_NO_DETECTOR,
+            ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
         ] {
             let value: serde_json::Value = serde_json::from_str(body)
                 .unwrap_or_else(|error| panic!("golden body is not valid JSON ({error}): {body}"));
@@ -224,6 +268,8 @@ mod tests {
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
+            ERROR_SHIELD_NO_DETECTOR,
+            ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
         ] {
             let decoded: ApiErrorEnvelope = serde_json::from_str(golden).expect("decodes");
             assert_eq!(
@@ -426,5 +472,138 @@ mod tests {
             crate::SHIELD_FIELD_DETECTORS
         );
         assert_eq!(SHIELD_DETAIL_NO_DETECTOR, "no_detector_enabled");
+    }
+
+    /// The cross-repo drift guard for the `no_detector_enabled` refusal — the privacy-critical case
+    /// where a `detect_privacy` job switches every detector off. It is pinned byte-for-byte here and,
+    /// after the next `cargo update`, in `tinycut-cloud`'s parity suite, so a re-worded message, a
+    /// renamed `field`, or a changed `reason` breaks both repos at the same moment instead of
+    /// drifting silently behind two locally-agreeing literals.
+    #[test]
+    fn the_published_no_detector_refusal_matches_its_golden_body() {
+        use crate::ShieldConfig;
+
+        let envelope: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_SHIELD_NO_DETECTOR).expect("decodes");
+        assert_eq!(envelope.error.code, crate::ERROR_CODE_VALIDATION_FAILED);
+        // Not retryable: resubmitting the same all-off config gets the same refusal.
+        assert!(!envelope.error.is_retryable());
+        assert_eq!(
+            envelope
+                .error
+                .detail("field")
+                .and_then(serde_json::Value::as_str),
+            Some(crate::SHIELD_FIELD_DETECTORS),
+            "the refusal must name the field under the published wire path"
+        );
+        assert_eq!(
+            envelope
+                .error
+                .detail("reason")
+                .and_then(serde_json::Value::as_str),
+            Some(SHIELD_DETAIL_NO_DETECTOR),
+            "the refusal must carry the published reason a client branches on"
+        );
+        // A padding bound has no place here: the all-off refusal names a reason, not a limit, which
+        // is exactly what separates it from the two padding goldens.
+        assert!(envelope.error.detail("limit").is_none());
+        // The message is the violation's own description, so a client reading a refusal and a client
+        // refusing locally say the same thing about the same config.
+        assert_eq!(
+            envelope.error.message,
+            crate::ShieldConfigViolation::NoDetectorEnabled.description()
+        );
+
+        // The all-off config is the one the client's pre-flight refuses, and it is refused on the
+        // detector ground alone: it trips no padding bound, which is why it needs its own golden body
+        // rather than riding one of the padding refusals.
+        let all_off = ShieldConfig {
+            detect_plates: false,
+            detect_faces: false,
+            detect_screen_pii: false,
+            detect_qr: false,
+            ..ShieldConfig::default()
+        };
+        assert!(crate::shield_config_detects_nothing(&all_off));
+        assert!(
+            crate::shield_config_violation(&all_off).is_none(),
+            "the all-off config must not be a padding-bound violation; the refusal is the detector ground"
+        );
+        // Switching any one detector back on clears the refusal ground.
+        let one_on = ShieldConfig {
+            detect_faces: true,
+            ..ShieldConfig::default()
+        };
+        assert!(!crate::shield_config_detects_nothing(&one_on));
+    }
+
+    /// The cross-repo drift guard for the spatial-padding refusal — the third `shield_config` bound,
+    /// and the only one whose `details` carry a float. Pinned byte-for-byte here and, after the next
+    /// `cargo update`, in `tinycut-cloud`'s parity suite, so the `limit`/`value` floats, the `field`
+    /// path, and the message cannot drift apart between the two repos.
+    #[test]
+    fn the_published_spatial_padding_refusal_matches_its_golden_body() {
+        use crate::{ShieldConfig, ShieldConfigViolation};
+
+        let envelope: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING).expect("decodes");
+        assert_eq!(envelope.error.code, crate::ERROR_CODE_VALIDATION_FAILED);
+        assert!(!envelope.error.is_retryable());
+        assert_eq!(
+            envelope
+                .error
+                .detail("field")
+                .and_then(serde_json::Value::as_str),
+            Some(SHIELD_FIELD_SPATIAL_PADDING_RATIO),
+            "the refusal must name the field under the published wire path"
+        );
+        // The `limit` is the published ceiling exactly, and the `value` is the offending ratio. Both
+        // are floats on the wire, so they are read back as f64 and compared to the published bound.
+        assert_eq!(
+            envelope.error.detail("limit").and_then(serde_json::Value::as_f64),
+            Some(f64::from(crate::MAX_SPATIAL_PADDING_RATIO)),
+            "the golden body's `limit` must be MAX_SPATIAL_PADDING_RATIO exactly"
+        );
+        assert!(
+            envelope
+                .error
+                .detail("value")
+                .and_then(serde_json::Value::as_f64)
+                .is_some(),
+            "the refusal must carry the offending `value` beside the `limit`"
+        );
+        assert_eq!(
+            envelope.error.message,
+            ShieldConfigViolation::SpatialPaddingRatio.description()
+        );
+
+        // The refused config is the one the published rule refuses, for exactly this violation.
+        let negative = ShieldConfig {
+            spatial_padding_ratio: -1.0,
+            ..ShieldConfig::default()
+        };
+        assert_eq!(
+            crate::shield_config_violation(&negative),
+            Some(ShieldConfigViolation::SpatialPaddingRatio)
+        );
+        assert!(!crate::shield_config_within_bound(&negative));
+        // A ratio just over the ceiling is refused too.
+        let over = ShieldConfig {
+            spatial_padding_ratio: crate::MAX_SPATIAL_PADDING_RATIO * 1.5,
+            ..ShieldConfig::default()
+        };
+        assert!(!crate::shield_config_within_bound(&over));
+        // A deliberate zero is legal — the bound is a ceiling, never a floor — so the absent floor in
+        // the golden is by design, and a non-finite ratio is refused.
+        let zero = ShieldConfig {
+            spatial_padding_ratio: 0.0,
+            ..ShieldConfig::default()
+        };
+        assert!(crate::shield_config_within_bound(&zero));
+        let nan = ShieldConfig {
+            spatial_padding_ratio: f32::NAN,
+            ..ShieldConfig::default()
+        };
+        assert!(!crate::shield_config_within_bound(&nan));
     }
 }
