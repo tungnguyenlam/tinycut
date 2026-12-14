@@ -10,10 +10,10 @@ use tinycut_ai_audio::{
 use tinycut_core_domain::{
     AudioRedactRange, CutSpan, EditDiff, GlossaryApplyHit, GlossaryEntry, InferenceMode,
     JobProgressUpdate, LabelCorrectionFeedback, LabelCorrectionTelemetryBatch, MediaRef,
-    ModelIntegrityReport, ModelInstallStatus, ModelManifest, ModelType, Project,
-    ProjectWorkspaceState, RedactionTrack, ServerErasureOutcome, ShieldConfig, SubtitleStyle,
-    TelemetryErasureReceipt, TelemetryStatus, TextDiffTelemetryBatch, Transcript,
-    WhitelistedFaceInfo, default_model_spec,
+    ModelIntegrityReport, ModelInstallStatus, ModelManifest, ModelType, NormalizedBox, Project,
+    ProjectWorkspaceState, RedactionKind, RedactionTrack, ServerErasureOutcome, ShieldConfig,
+    SubtitleStyle, TelemetryErasureReceipt, TelemetryStatus, TextDiffTelemetryBatch, Transcript,
+    VisionHardNegativeRequest, WhitelistedFaceInfo, default_model_spec,
 };
 use tinycut_export_engine::{
     export_ass_with_style, export_cut_edl, export_cut_fcpxml, export_edl, export_fcpxml,
@@ -37,6 +37,9 @@ use tinycut_sync_client::{
 };
 use tinycut_vision_shield::{
     LocalVisionEngine, apply_zero_leak_padding, interpolate_boxes_for_frame,
+};
+use tinycut_vision_shield::image_ops::{
+    cap_hard_negative_dims, crop_rgba, encode_png_rgba, resize_rgba_bilinear,
 };
 use uuid::Uuid;
 
@@ -1857,6 +1860,150 @@ fn clear_telemetry_queue(state: State<'_, AppState>) -> Result<u32, String> {
     Ok(text_cleared.saturating_add(label_cleared))
 }
 
+/// Extra context a hard-negative crop carries around the detector's own box, so a
+/// reviewer sees what the shield actually redacted rather than a tight, ambiguous sliver.
+const HARD_NEGATIVE_CROP_MARGIN: f32 = 0.1;
+
+/// Chooses the crop for a user-confirmed false positive: the track's most confident
+/// keyframe, padded by [`HARD_NEGATIVE_CROP_MARGIN`] on every side and clamped into the
+/// frame. `None` only when the track carries no keyframes at all.
+fn hard_negative_crop_plan(track: &RedactionTrack) -> Option<(u64, NormalizedBox)> {
+    let best = track
+        .keyframes
+        .iter()
+        .max_by(|a, b| a.confidence.total_cmp(&b.confidence))?;
+    Some((best.frame_index, best.bbox.expand(HARD_NEGATIVE_CROP_MARGIN)))
+}
+
+/// The model version reported with a hard negative, matching the detector that produced
+/// the track (`rqrr` is built into the client, so it reports a stable built-in tag).
+fn hard_negative_model_version(kind: RedactionKind) -> String {
+    let task = match kind {
+        RedactionKind::LicensePlate => ModelType::PlateDetector,
+        RedactionKind::Face => ModelType::FaceDetector,
+        RedactionKind::ScreenPii => ModelType::ScreenOcrDet,
+        RedactionKind::QrCode => return "rqrr-builtin".into(),
+    };
+    default_model_spec(task)
+        .map(|spec| spec.id)
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// The wire label for a track kind — the same snake_case vocabulary the rest of the
+/// telemetry contract uses.
+fn hard_negative_rejected_label(kind: RedactionKind) -> &'static str {
+    match kind {
+        RedactionKind::LicensePlate => "license_plate",
+        RedactionKind::Face => "face",
+        RedactionKind::ScreenPii => "screen_pii",
+        RedactionKind::QrCode => "qr_code",
+    }
+}
+
+/// Extracts, pads, caps and PNG-encodes the false-positive crop for a track, off the
+/// async runtime. Pure media work: no network, no store, so it is unit-testable with a
+/// generated clip.
+fn build_hard_negative_png(
+    extractor: &FfmpegMediaExtractor,
+    media: &MediaRef,
+    track: &RedactionTrack,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let (frame_index, crop_box) =
+        hard_negative_crop_plan(track).ok_or_else(|| {
+            format!("Track #{} carries no keyframes to crop", track.track_id)
+        })?;
+    let frame = extractor
+        .extract_single_frame_rgba(media, frame_index, 0)
+        .map_err(|e| e.to_string())?;
+    let (cw, ch, crop) = crop_rgba(&frame.rgba, frame.width, frame.height, crop_box);
+    if cw == 0 || ch == 0 || crop.is_empty() {
+        return Err(format!(
+            "frame #{frame_index} of the project media could not be cropped"
+        ));
+    }
+    // The published contract refuses crops above `MAX_HARD_NEGATIVE_CROP_PX`, so the
+    // ceiling is applied locally (aspect-preserving) before the bytes ever leave.
+    let (dw, dh) = cap_hard_negative_dims(cw, ch);
+    let (final_w, final_h, pixels) = if (dw, dh) == (cw, ch) {
+        (cw, ch, crop)
+    } else {
+        (dw, dh, resize_rgba_bilinear(&crop, cw, ch, dw, dh))
+    };
+    encode_png_rgba(&pixels, final_w, final_h)
+        .ok_or_else(|| "the cropped frame could not be PNG-encoded".to_string())
+        .map(|png| (png, final_w, final_h))
+}
+
+/// User-confirmed visual false positive ("hard negative") report: crops the padded box of
+/// the flagged track's most confident keyframe out of the original media, caps it to the
+/// contract's edge bound, PNG-encodes it, and uploads it through the presigned slot.
+/// Every gate is local and checked before any byte leaves the machine: the persisted
+/// telemetry opt-in, a configured API endpoint, and the project's NDA privacy lock.
+#[tauri::command]
+#[specta::specta]
+async fn report_shield_false_positive(
+    state: State<'_, AppState>,
+    project: Project,
+    track: RedactionTrack,
+    media: MediaRef,
+) -> Result<String, String> {
+    let endpoint = ApiEndpointConfig::from_env(std::env::var("TINYCUT_API_TOKEN").ok());
+    let extractor = state.media.clone();
+    report_shield_false_positive_impl(
+        &state.store,
+        &extractor,
+        endpoint,
+        &project,
+        &track,
+        &media,
+    )
+    .await
+}
+
+async fn report_shield_false_positive_impl(
+    store: &SqliteStore,
+    extractor: &FfmpegMediaExtractor,
+    endpoint: Option<ApiEndpointConfig>,
+    project: &Project,
+    track: &RedactionTrack,
+    media: &MediaRef,
+) -> Result<String, String> {
+    if !store.get_telemetry_opt_in().map_err(|e| e.to_string())? {
+        return Err(
+            "model-improvement telemetry is off — enable opt-in in Settings before reporting a false positive".into(),
+        );
+    }
+    // Enforce the NDA lock here as well as inside the client, so an NDA project can never
+    // ship even a crop of its own frames — and does so before any other setup work.
+    project.allow_cloud_or_telemetry().map_err(|e| e.to_string())?;
+    let Some(endpoint) = endpoint else {
+        return Err(
+            "no API base URL configured — set TINYCUT_API_BASE_URL to report false positives".into(),
+        );
+    };
+    let (png, crop_width, crop_height) = tokio::task::spawn_blocking({
+        let extractor = extractor.clone();
+        let media = media.clone();
+        let track = track.clone();
+        move || build_hard_negative_png(&extractor, &media, &track)
+    })
+    .await
+    .map_err(|e| format!("false-positive crop worker failed: {e}"))??;
+    let req = VisionHardNegativeRequest {
+        anonymous_client_id: anonymous_client_id(store)?,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        model_version: hard_negative_model_version(track.kind),
+        rejected_label: hard_negative_rejected_label(track.kind).to_string(),
+        crop_width,
+        crop_height,
+    };
+    let response = TelemetryClient::new(endpoint)
+        .upload_vision_hard_negative(true, project, &req, &png, "image/png")
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(response.upload_id.to_string())
+}
+
 #[tauri::command]
 #[specta::specta]
 fn scrub_text_preview(text: String) -> String {
@@ -1942,6 +2089,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             erase_my_telemetry,
             pending_telemetry_count,
             clear_telemetry_queue,
+            report_shield_false_positive,
             scrub_text_preview,
             get_studio_settings,
             save_studio_settings,
@@ -2004,6 +2152,7 @@ mod tests {
         assert!(content.contains("recordLabelCorrection") || content.contains("record_label_correction"));
         assert!(content.contains("setTelemetryOptIn") || content.contains("set_telemetry_opt_in"));
         assert!(content.contains("eraseMyTelemetry") || content.contains("erase_my_telemetry"));
+        assert!(content.contains("reportShieldFalsePositive") || content.contains("report_shield_false_positive"));
         assert!(content.contains("getStudioSettings") || content.contains("get_studio_settings"));
         assert!(content.contains("saveStudioSettings") || content.contains("save_studio_settings"));
         assert!(content.contains("previewCacheUsage") || content.contains("preview_cache_usage"));
@@ -2810,6 +2959,291 @@ mod tests {
             temps.is_empty(),
             "a failed export must remove its temp file: {temps:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---------------------------------------------------------------------
+    // Opt-in vision false-positive (hard negative) reports
+    // ---------------------------------------------------------------------
+
+    fn make_shield_track(kind: tinycut_core_domain::RedactionKind) -> RedactionTrack {
+        use tinycut_core_domain::RedactionKeyframe;
+        RedactionTrack {
+            track_id: 7,
+            kind,
+            enabled: true,
+            whitelisted: false,
+            keyframes: vec![
+                RedactionKeyframe {
+                    frame_index: 5,
+                    bbox: NormalizedBox { x: 0.5, y: 0.5, w: 0.2, h: 0.2 },
+                    confidence: 0.42,
+                },
+                RedactionKeyframe {
+                    frame_index: 20,
+                    bbox: NormalizedBox { x: 0.1, y: 0.2, w: 0.3, h: 0.1 },
+                    confidence: 0.91,
+                },
+            ],
+        }
+    }
+
+    fn make_hard_negative_project(media_path: &str) -> Project {
+        Project {
+            id: Uuid::new_v4(),
+            title: "Test".into(),
+            media: MediaRef {
+                id: Uuid::new_v4(),
+                path: media_path.into(),
+                duration_ms: 1_000,
+                width: 640,
+                height: 480,
+                fps: 30.0,
+            },
+            is_nda_private: false,
+            inference_mode: InferenceMode::Local,
+            locale: "en-US".into(),
+            content_domain: None,
+        }
+    }
+
+    #[test]
+    fn hard_negative_crop_plan_prefers_the_most_confident_padded_keyframe() {
+        let track = make_shield_track(tinycut_core_domain::RedactionKind::LicensePlate);
+        let (frame_index, bbox) = hard_negative_crop_plan(&track).expect("plan must exist");
+        // The 0.91-confidence keyframe wins over the 0.42 one, padded 10% per side:
+        // x 0.1 - 0.015 = 0.085, w 0.3 + 0.03 = 0.33.
+        assert_eq!(frame_index, 20);
+        assert!((bbox.x - 0.085).abs() < 1e-6, "unexpected x: {}", bbox.x);
+        assert!((bbox.y - 0.195).abs() < 1e-6, "unexpected y: {}", bbox.y);
+        assert!((bbox.w - 0.33).abs() < 1e-6, "unexpected w: {}", bbox.w);
+        assert!((bbox.h - 0.11).abs() < 1e-6, "unexpected h: {}", bbox.h);
+
+        let mut empty = make_shield_track(tinycut_core_domain::RedactionKind::Face);
+        empty.keyframes.clear();
+        assert!(hard_negative_crop_plan(&empty).is_none());
+    }
+
+    #[test]
+    fn hard_negative_reports_carry_the_wire_model_versions_and_labels() {
+        use tinycut_core_domain::RedactionKind;
+        assert_eq!(
+            hard_negative_model_version(RedactionKind::LicensePlate),
+            "rtdetrv2-r18-plate"
+        );
+        assert_eq!(
+            hard_negative_model_version(RedactionKind::Face),
+            "yunet-2023mar"
+        );
+        assert_eq!(
+            hard_negative_model_version(RedactionKind::ScreenPii),
+            "ppocrv4-mobile-det"
+        );
+        // rqrr ships inside the client, so a QR false positive reports the built-in tag.
+        assert_eq!(
+            hard_negative_model_version(RedactionKind::QrCode),
+            "rqrr-builtin"
+        );
+        assert_eq!(
+            hard_negative_rejected_label(RedactionKind::LicensePlate),
+            "license_plate"
+        );
+        assert_eq!(hard_negative_rejected_label(RedactionKind::Face), "face");
+        assert_eq!(
+            hard_negative_rejected_label(RedactionKind::ScreenPii),
+            "screen_pii"
+        );
+        assert_eq!(
+            hard_negative_rejected_label(RedactionKind::QrCode),
+            "qr_code"
+        );
+    }
+
+    #[tokio::test]
+    async fn report_false_positive_refuses_without_opt_in_endpoint_or_on_nda_projects() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let project = make_hard_negative_project("/tmp/does-not-matter.mp4");
+        let track = make_shield_track(tinycut_core_domain::RedactionKind::LicensePlate);
+        let media = project.media.clone();
+
+        // Opt-in off: nothing is decoded and nothing leaves the machine.
+        let err = report_shield_false_positive_impl(&store, &FfmpegMediaExtractor::default(), None, &project, &track, &media)
+            .await
+            .unwrap_err();
+        assert!(err.contains("opt-in"), "unexpected error: {err}");
+
+        // Opted in but no configured endpoint: still refused before any work.
+        store.set_telemetry_opt_in(true).unwrap();
+        let err = report_shield_false_positive_impl(&store, &FfmpegMediaExtractor::default(), None, &project, &track, &media)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("TINYCUT_API_BASE_URL"),
+            "unexpected error: {err}"
+        );
+
+        // NDA-locked project: the crop never exists, let alone uploads.
+        let mut nda = project.clone();
+        nda.is_nda_private = true;
+        let err = report_shield_false_positive_impl(&store, &FfmpegMediaExtractor::default(), None, &nda, &track, &media)
+            .await
+            .unwrap_err();
+        assert!(err.contains("NDA"), "unexpected error: {err}");
+    }
+
+    /// Generates a small solid-pattern clip so the crop path runs against real decoded
+    /// pixels rather than a fixture.
+    fn generate_hard_negative_clip(path: &Path) {
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=640x480:rate=30",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg must be installed to generate the test clip");
+        assert!(status.success(), "ffmpeg test clip generation failed");
+    }
+
+    /// Loopback control plane + object store: answers the slot `POST` with a presigned
+    /// URL pointing back at itself, then records the crop `PUT` byte-for-byte.
+    async fn spawn_hard_negative_server() -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<(String, String, String, Vec<u8>)>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // 1. Slot request.
+            let (mut sock, _) = listener.accept().await.expect("slot request");
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                match sock.read(&mut byte).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => buf.push(byte[0]),
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let content_length = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                .and_then(|l| l.split(':').nth(1))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; content_length];
+            let _ = sock.read_exact(&mut body).await;
+            let post_head = head.replace("\r\n", "\n");
+            let post_body = String::from_utf8_lossy(&body).to_string();
+            let slot = serde_json::json!({
+                "upload_id": "11111111-2222-3333-4444-555555555555",
+                "upload_url": format!("http://{addr}/crop.png"),
+                "expires_in_secs": 300u64,
+            });
+            let slot_bytes = serde_json::to_vec(&slot).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slot_bytes.len()
+            );
+            let _ = sock.write_all(response.as_bytes()).await;
+            let _ = sock.write_all(&slot_bytes).await;
+            let _ = sock.shutdown().await;
+
+            // 2. Presigned crop PUT.
+            let (mut sock, _) = listener.accept().await.expect("crop PUT");
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match sock.read(&mut byte).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => head.push(byte[0]),
+                }
+            }
+            let head_str = String::from_utf8_lossy(&head).to_string();
+            let content_length = head_str
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                .and_then(|l| l.split(':').nth(1))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut crop = vec![0u8; content_length];
+            let _ = sock.read_exact(&mut crop).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = sock.shutdown().await;
+            (post_head, post_body, head_str.replace("\r\n", "\n"), crop)
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn report_false_positive_uploads_a_capped_png_crop_of_the_best_keyframe() {
+        let root = std::env::temp_dir().join(format!("tinycut-hardneg-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let clip = root.join("clip.mp4");
+        generate_hard_negative_clip(&clip);
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_telemetry_opt_in(true).unwrap();
+        let project = make_hard_negative_project(clip.to_str().unwrap());
+        // A near-full-frame box forces the local cap: the raw crop is ~630px wide,
+        // so the uploaded PNG must come back at exactly the 256px contract ceiling.
+        let mut track = make_shield_track(tinycut_core_domain::RedactionKind::LicensePlate);
+        track.keyframes[1].bbox = NormalizedBox { x: 0.05, y: 0.05, w: 0.9, h: 0.9 };
+
+        let (addr, server) = spawn_hard_negative_server().await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let upload_id = report_shield_false_positive_impl(
+            &store,
+            &FfmpegMediaExtractor::default(),
+            Some(endpoint),
+            &project,
+            &track,
+            &project.media.clone(),
+        )
+        .await
+        .expect("the opt-in false-positive report must succeed");
+        assert_eq!(upload_id, "11111111-2222-3333-4444-555555555555");
+
+        let (put_head, crop) = {
+            let (post_head, post_body, put_head, crop) = server.await.unwrap();
+            // The slot request declares the capped dimensions and the wire identity.
+            assert!(
+                post_head.starts_with("POST /v1/telemetry/vision-negatives"),
+                "unexpected: {post_head}"
+            );
+            let client_id = anonymous_client_id(&store).unwrap();
+            assert!(post_body.contains(&client_id), "slot body: {post_body}");
+            assert!(post_body.contains("\"rejected_label\":\"license_plate\""));
+            assert!(post_body.contains("\"model_version\":\"rtdetrv2-r18-plate\""));
+            assert!(post_body.contains("\"crop_width\":256"));
+            (put_head, crop)
+        };
+        assert!(put_head.starts_with("PUT /crop.png"), "unexpected: {put_head}");
+        assert!(
+            put_head.to_ascii_lowercase().contains("content-type: image/png"),
+            "the crop must be labelled as PNG: {put_head}"
+        );
+        assert_eq!(&crop[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        // IHDR carries the true pixel size: capped at the contract ceiling, and equal
+        // to the dimensions the slot request declared.
+        assert_eq!(&crop[12..16], b"IHDR");
+        let png_w = u32::from_be_bytes(crop[16..20].try_into().unwrap());
+        let png_h = u32::from_be_bytes(crop[20..24].try_into().unwrap());
+        assert_eq!(png_w, 256, "the long edge must be capped at 256px");
+        assert!(png_h > 0 && png_h <= 256);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

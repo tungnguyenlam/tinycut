@@ -97,6 +97,14 @@ export const commands = {
 	eraseMyTelemetry: (options?: InvokeOptions) => __TAURI_INVOKE<TelemetryErasureReceipt>("erase_my_telemetry", undefined, options),
 	pendingTelemetryCount: (options?: InvokeOptions) => __TAURI_INVOKE<number>("pending_telemetry_count", undefined, options),
 	clearTelemetryQueue: (options?: InvokeOptions) => __TAURI_INVOKE<number>("clear_telemetry_queue", undefined, options),
+	/**
+	 *  User-confirmed visual false positive ("hard negative") report: crops the padded box of
+	 *  the flagged track's most confident keyframe out of the original media, caps it to the
+	 *  contract's edge bound, PNG-encodes it, and uploads it through the presigned slot.
+	 *  Every gate is local and checked before any byte leaves the machine: the persisted
+	 *  telemetry opt-in, a configured API endpoint, and the project's NDA privacy lock.
+	 */
+	reportShieldFalsePositive: (project: Project, track: RedactionTrack, media: MediaRef, options?: InvokeOptions) => __TAURI_INVOKE<string>("report_shield_false_positive", { project, track, media }, options),
 	scrubTextPreview: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("scrub_text_preview", { text }, options),
 	getStudioSettings: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_studio_settings", undefined, options),
 	saveStudioSettings: (settingsJson: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_studio_settings", { settingsJson }, options),

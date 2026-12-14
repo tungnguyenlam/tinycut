@@ -556,3 +556,268 @@ pub fn is_screen_pii_text(text: &str) -> bool {
 
     false
 }
+
+// The hard-negative crop ceiling is the published wire contract's privacy bound; like the
+// sync-client and the control plane, source it from `tinycut-core-domain` so the number
+// cannot drift apart between the layers that enforce it.
+use tinycut_core_domain::MAX_HARD_NEGATIVE_CROP_PX;
+
+/// Caps a crop so both edges fit the hard-negative ceiling, returning the target
+/// `(width, height)`. A crop already within the ceiling is returned unchanged; a
+/// single-pixel floor keeps degenerate crops decodable.
+pub fn cap_hard_negative_dims(width: u32, height: u32) -> (u32, u32) {
+    let long = width.max(height).max(1);
+    if long <= MAX_HARD_NEGATIVE_CROP_PX {
+        return (width, height);
+    }
+    let scale = MAX_HARD_NEGATIVE_CROP_PX as f32 / long as f32;
+    (
+        (width as f32 * scale).round().max(1.0) as u32,
+        (height as f32 * scale).round().max(1.0) as u32,
+    )
+}
+
+fn crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let table = crc32_table();
+    let mut crc = 0xffff_ffffu32;
+    for b in bytes {
+        crc = table[((crc ^ *b as u32) & 0xff) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xffff_ffff
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in bytes {
+        a = (a + *byte as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 12);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(kind);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    out
+}
+
+/// Encodes an RGBA8 crop as a valid PNG (8-bit, color type 6, no interlace) using
+/// stored (uncompressed) deflate blocks — the tiny, dependency-free encoder for the
+/// opt-in vision hard-negative upload, where a decoder on the far side must always
+/// recognize the bytes. Pixel rows get the PNG filter byte `0` (none). Returns
+/// `None` when the buffer does not describe exactly `width * height` RGBA pixels or
+/// either edge is zero.
+pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+
+    // Raw scanlines: one filter byte (`0`, none) + RGBA row.
+    let row_len = 1 + (width as usize) * 4;
+    let raw_len = row_len.checked_mul(height as usize)?;
+    let mut raw = Vec::with_capacity(raw_len);
+    for y in 0..height as usize {
+        raw.push(0u8);
+        let row = &rgba[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
+        raw.extend_from_slice(row);
+    }
+
+    // zlib wrapper (stored deflate blocks of at most 65_535 bytes, each introduced
+    // by a 5-byte header) around the raw stream plus its Adler-32 trailer.
+    let mut deflate =
+        Vec::with_capacity(2 + raw_len + ((raw_len / 65_535) + 1) * 5 + 4);
+    deflate.push(0x78); // zlib: deflate, 32K window
+    deflate.push(0x01); // fastest check bits
+    let mut offset = 0usize;
+    while offset < raw_len {
+        let block_len = (raw_len - offset).min(65_535);
+        let last = offset + block_len >= raw_len;
+        deflate.push(if last { 0x01 } else { 0x00 }); // BFINAL + BTYPE=00 (stored)
+        deflate.extend_from_slice(&(block_len as u16).to_le_bytes());
+        deflate.extend_from_slice(&(!(block_len as u16)).to_le_bytes());
+        deflate.extend_from_slice(&raw[offset..offset + block_len]);
+        offset += block_len;
+    }
+    deflate.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png =
+        Vec::with_capacity(8 + 25 + 12 + deflate.len() + 12 + 12);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // color type: RGBA
+    ihdr.push(0); // deflate
+    ihdr.push(0); // filter none
+    ihdr.push(0); // no interlace
+    png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    png.extend_from_slice(&png_chunk(b"IDAT", &deflate));
+    png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    Some(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Walks a PNG's chunks, validating the signature and every CRC.
+    fn parse_png(png: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+        let mut pos = 8usize;
+        let mut chunks = Vec::new();
+        while pos + 8 <= png.len() {
+            let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = png[pos + 4..pos + 8].try_into().unwrap();
+            let data = png[pos + 8..pos + 8 + len].to_vec();
+            let crc = u32::from_be_bytes(
+                png[pos + 8 + len..pos + 12 + len].try_into().unwrap(),
+            );
+            let mut crc_input = Vec::with_capacity(4 + len);
+            crc_input.extend_from_slice(&kind);
+            crc_input.extend_from_slice(&data);
+            assert_eq!(crc, crc32(&crc_input), "chunk {kind:?} CRC mismatch");
+            chunks.push((kind, data));
+            pos += 12 + len;
+        }
+        assert_eq!(pos, png.len(), "PNG must end on a chunk boundary");
+        chunks
+    }
+
+    /// Inflates the stored-deflate IDAT back to its filtered scanline bytes, proving
+    /// the zlib framing is well-formed.
+    fn inflate_stored_idat(idat: &[u8], expect_raw_len: usize) -> Vec<u8> {
+        assert_eq!(&idat[..2], &[0x78, 0x01]);
+        let body_end = idat.len() - 4; // trailing Adler-32
+        let mut pos = 2usize;
+        let mut blocks = Vec::new();
+        let mut final_seen = false;
+        while !final_seen {
+            assert!(pos + 5 <= body_end, "stored block header truncated");
+            let header = idat[pos];
+            final_seen = header & 0x01 != 0;
+            assert_eq!(header & 0x06, 0x00, "block must be a stored block");
+            let len = u16::from_le_bytes(idat[pos + 1..pos + 3].try_into().unwrap())
+                as usize;
+            let nlen = u16::from_le_bytes(idat[pos + 3..pos + 5].try_into().unwrap());
+            assert_eq!(len as u16, !nlen, "NLEN must invert LEN");
+            assert!(pos + 5 + len <= body_end, "stored block data truncated");
+            blocks.extend_from_slice(&idat[pos + 5..pos + 5 + len]);
+            pos += 5 + len;
+        }
+        assert_eq!(pos, body_end, "last stored block must end the stream");
+        assert_eq!(blocks.len(), expect_raw_len);
+        blocks
+    }
+
+    fn stored_block_count(raw_len: usize) -> usize {
+        raw_len.div_ceil(65_535).max(1)
+    }
+
+    #[test]
+    fn encodes_rgba_crop_as_well_framed_png() {
+        // 3x2 checkerboard RGBA crop with a distinctive alpha.
+        let mut rgba = vec![0u8; 3 * 2 * 4];
+        for y in 0..2u32 {
+            for x in 0..3u32 {
+                let i = ((y * 3 + x) * 4) as usize;
+                let on = (x + y) % 2 == 0;
+                rgba[i..i + 4].copy_from_slice(&[
+                    if on { 255 } else { 10 },
+                    if on { 0 } else { 200 },
+                    if on { 90 } else { 30 },
+                    255,
+                ]);
+            }
+        }
+        let png = encode_png_rgba(&rgba, 3, 2).expect("3x2 RGBA crop must encode");
+        let chunks = parse_png(&png);
+        assert_eq!(chunks[0].0, *b"IHDR");
+        assert_eq!(&chunks[0].1[..4], &3u32.to_be_bytes());
+        assert_eq!(&chunks[0].1[4..8], &2u32.to_be_bytes());
+        assert_eq!(chunks[0].1[8..], [8, 6, 0, 0, 0]);
+        assert_eq!(chunks[1].0, *b"IDAT");
+        assert_eq!(chunks.last().unwrap().0, *b"IEND");
+        assert_eq!(chunks.len(), 3);
+
+        let raw = inflate_stored_idat(&chunks[1].1, 2 * (1 + 3 * 4));
+        for y in 0..2usize {
+            assert_eq!(raw[y * (1 + 3 * 4)], 0, "filter byte must be none");
+            assert_eq!(
+                &raw[y * (1 + 3 * 4) + 1..(y + 1) * (1 + 3 * 4)],
+                &rgba[y * 3 * 4..(y + 1) * 3 * 4]
+            );
+        }
+    }
+
+    #[test]
+    fn stored_blocks_split_at_the_deflate_limit_and_checksum_covers_pixels() {
+        // A wide crop pushes the raw stream past one 65_535-byte stored block.
+        let width = 16_384u32;
+        let height = 1u32;
+        let rgba = vec![7u8; (width as usize) * (height as usize) * 4];
+        let png = encode_png_rgba(&rgba, width, height).expect("wide crop must encode");
+        let chunks = parse_png(&png);
+        let idat = &chunks[1].1;
+        let raw_len = (height as usize) * (1 + (width as usize) * 4);
+        assert_eq!(stored_block_count(raw_len), 2, "test must span two blocks");
+        let raw = inflate_stored_idat(idat, raw_len);
+        assert!(raw.iter().all(|b| *b == 7 || *b == 0));
+        // The Adler-32 trailer must equal the checksum of the raw scanlines.
+        let trailer = u32::from_be_bytes(idat[idat.len() - 4..].try_into().unwrap());
+        assert_eq!(trailer, adler32(&raw));
+    }
+
+    #[test]
+    fn rejects_buffers_that_do_not_describe_the_full_crop() {
+        assert!(encode_png_rgba(&[], 1, 1).is_none());
+        assert!(encode_png_rgba(&[0u8; 3], 1, 1).is_none());
+        assert!(encode_png_rgba(&[0u8; 8], 2, 2).is_none());
+        assert!(encode_png_rgba(&[], 0, 1).is_none());
+        assert!(encode_png_rgba(&[], 1, 0).is_none());
+    }
+
+    #[test]
+    fn caps_hard_negative_crops_at_the_server_ceiling() {
+        // Already inside the ceiling: untouched.
+        assert_eq!(cap_hard_negative_dims(120, 60), (120, 60));
+        assert_eq!(
+            cap_hard_negative_dims(MAX_HARD_NEGATIVE_CROP_PX, MAX_HARD_NEGATIVE_CROP_PX),
+            (MAX_HARD_NEGATIVE_CROP_PX, MAX_HARD_NEGATIVE_CROP_PX)
+        );
+        // 512x128 (the oversized shape the wire contract refuses) scales to 256x64,
+        // preserving the 4:1 aspect within rounding.
+        assert_eq!(cap_hard_negative_dims(512, 128), (256, 64));
+        // A tall sliver keeps both edges inside the ceiling with a pixel floor.
+        assert_eq!(cap_hard_negative_dims(1, 1_024), (1, 256));
+        assert_eq!(cap_hard_negative_dims(0, 0).0.max(1), 1);
+    }
+}

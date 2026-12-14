@@ -803,6 +803,18 @@ export const ShieldInspector: Component = () => {
                         </button>
 
                         <button
+                          class="tc-btn tc-btn--ghost tc-btn--sm"
+                          disabled={track.keyframes.length === 0}
+                          title="Report this detection as a false positive: uploads a small cropped image of the flagged region (capped at 256px) to improve the detector. Requires opt-in model-improvement telemetry and a configured backend; NDA-private projects are always blocked."
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void state.reportTrackFalsePositive(tid);
+                          }}
+                        >
+                          Report FP
+                        </button>
+
+                        <button
                           class="tc-btn tc-btn--ghost tc-btn--sm tc-btn--icon"
                           title={`Delete Track #${tid}`}
                           onClick={(e) => {

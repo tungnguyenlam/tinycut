@@ -2179,6 +2179,39 @@ export function createStudioState() {
   }
 
   /**
+   * Reports a shield track the user believes was wrongly flagged: crops the padded box of
+   * the track's most confident keyframe out of the original media, caps it to the 256px
+   * contract bound, and uploads it as an opt-in vision hard negative for model improvement.
+   * Every gate is enforced in the desktop shell before any byte leaves the machine — the
+   * persisted telemetry opt-in, a configured backend, and the project's NDA privacy lock —
+   * so this action never changes local redaction state; "Not PII" stays the local dismissal.
+   */
+  async function reportTrackFalsePositive(trackId: number): Promise<void> {
+    const target = tracks().find((t) => t.track_id === trackId);
+    if (!target) return;
+    if (!isTauriRuntime()) {
+      notify(
+        "info",
+        "False-positive reports need the desktop app with a configured TinyCut backend"
+      );
+      return;
+    }
+    try {
+      const uploadId = await commands.reportShieldFalsePositive(
+        project(),
+        target,
+        project().media
+      );
+      notify(
+        "success",
+        `Reported Track #${trackId} as a false positive (upload ${uploadId.slice(0, 8)}…) — thank you!`
+      );
+    } catch (err) {
+      notify("error", `Could not report the false positive: ${String(err)}`);
+    }
+  }
+
+  /**
    * Switches the blur back on for every privacy-flagged shield track that is
    * not currently blurred — the one-click "Blur all" chip and the command
    * palette. Tracks dismissed as Not PII and faces on the Creator Whitelist
@@ -3021,6 +3054,7 @@ export function createStudioState() {
     recordLabelCorrection,
     visionModelVersionForKind,
     markTrackNotPii,
+    reportTrackFalsePositive,
     blurAllShieldTracks,
     disarmAllShieldTracks,
 
