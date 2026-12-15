@@ -266,6 +266,22 @@ bare status. These details are worth pinning because they surprise:
   refusal names the field as `shield_config.spatial_padding_ratio` / `shield_config.temporal_padding_frames`
   in `details.field`, and `ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING` is the golden body a
   compatible backend answers it with.
+- **The Cloud Boost job has published parameters.** Three fields of the create handshake describe
+  *what the caller wants done* rather than what the proxy is — `locale`, `glossary_terms` and
+  `shield_config` — and until now the contract said nothing about what a backend owed them. They now
+  have a name and a shape: `CloudBoostJobParameters` (wire keys pinned by
+  `CLOUD_BOOST_JOB_PARAMETERS_WIRE_FIELDS`, golden bodies `golden::CLOUD_BOOST_JOB_PARAMETERS` and
+  `golden::CLOUD_BOOST_JOB_PARAMETERS_MINIMAL`), built from a request by
+  `CloudBoostJobParameters::from_create_request`. A backend that cannot serve a locale, a glossary,
+  or a shield must refuse the job at create time; silently accepting a parameter and inferring with
+  its own default is a contract violation, because the transcript's `locale` is what the client
+  displays and what the next local run compares against. `locale` is always carried; the other two
+  are `#[serde(default)]`, so an older client's body still reads.
+
+  The parameters are **caller data, not routing metadata** — `glossary_terms` holds the user's own
+  words verbatim — so a backend delivers them to the worker holding a lease and nowhere else. A
+  replicated dispatch queue entry, a progress frame, and the `GET /v1/jobs/{id}` snapshot all stay
+  free of them; only the authenticated claim channel carries the envelope.
 - **A queue flush isolates groups.** The Studio flushes queued rows as one batch per
   (locale, content-domain) group, and each group is attempted independently: a group the server
   rejects keeps its rows queued and is named in `TelemetryStatus::last_flush_failures` (surfaced

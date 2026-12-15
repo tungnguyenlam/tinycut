@@ -1327,6 +1327,99 @@ pub struct CreateCloudBoostJobRequest {
     pub shield_config: Option<ShieldConfig>,
 }
 
+/// The wire field names of [`CloudBoostJobParameters`], in order.
+///
+/// Pinned as a constant for the same reason the telemetry field arrays are: a rename on either side
+/// changes the wire silently, and "the backend ignored my language setting" is invisible until a
+/// user notices their transcript came back in the wrong language.
+pub const CLOUD_BOOST_JOB_PARAMETERS_WIRE_FIELDS: &[&str] =
+    &["locale", "glossary_terms", "shield_config"];
+
+/// The caller-configured, non-media parameters of one Cloud Boost job.
+///
+/// `POST /v1/jobs/cloud-boost` carries three fields that describe *what the caller wants done* —
+/// [`CreateCloudBoostJobRequest::locale`], [`CreateCloudBoostJobRequest::glossary_terms`] and
+/// [`CreateCloudBoostJobRequest::shield_config`] — rather than what the proxy is. Until now nothing
+/// published what a compatible backend was supposed to do with them, and a private control plane
+/// that validated all three and then dropped them was, by the published contract, *correct*. The
+/// consequence was invisible from either repository: a job asked for in French was inferred in the
+/// backend's own configured language, a personal glossary was silently ignored, and a shield the
+/// user tightened in settings did not change what the detector ran.
+///
+/// This type names the trio as one thing — the job's **parameters**, as opposed to its media — so
+/// the seam has a name on both sides. The remaining three request fields are deliberately *not*
+/// members: `task` is already the discriminant the worker routes on, and `proxy_content_type` /
+/// `proxy_size_bytes` / `media_duration_ms` describe the upload, which the control plane acts on
+/// while minting the slot.
+///
+/// # Where these may travel
+///
+/// **The parameters are caller data, and one of them is user text.** [`Self::glossary_terms`] holds
+/// the caller's personal glossary verbatim, so this envelope must never be copied onto a channel
+/// that is replicated, logged, or readable by an unauthenticated party — a dispatch queue entry or
+/// a status snapshot is exactly that. A backend delivers the parameters to the worker that holds a
+/// lease over the job and nowhere else, and keeps the queue entry free of them.
+///
+/// # Absence is not refusal
+///
+/// Every field except `locale` is optional on the wire. A job created without a shield runs with the
+/// backend's own defaults rather than being refused, and an empty `glossary_terms` means "no
+/// glossary", never "no glossary field" — which is why `shield_config` is `Option` and the glossary
+/// is `#[serde(default)]` rather than required. `locale` is the one field the contract always carries,
+/// because it is the one whose absence would make a transcript lie about the language it is in.
+// Deliberately without `PartialEq`, for the same reason `CreateCloudBoostJobRequest` is: it embeds
+// `ShieldConfig`, whose padding ratio is an `f32`, and a struct equality that compares a float is a
+// trap. Two envelopes are compared by their rendered wire form, which is what travels anyway.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct CloudBoostJobParameters {
+    /// The locale the caller asked the job to run in (BCP-47, e.g. `vi`, `en-US`).
+    ///
+    /// A backend that cannot serve it answers `validation_failed` at create time rather than
+    /// substituting its own default: the transcript's `locale` field is what the client displays and
+    /// what a later local run compares against, so stamping it with the backend's configured language
+    /// reports work the caller never asked for.
+    pub locale: String,
+    /// The caller's personal glossary, verbatim, in the order they configured it.
+    ///
+    /// At most [`MAX_GLOSSARY_TERMS`] entries, each within [`MAX_TELEMETRY_LABEL_CHARS`]; a batch
+    /// over either is `validation_failed`. A backend that cannot carry them to its worker must say so
+    /// at create time instead of accepting them and ignoring them.
+    #[serde(default)]
+    pub glossary_terms: Vec<String>,
+    /// The privacy-detection configuration the caller wants, when they set one.
+    ///
+    /// Only `detect_privacy` reads it; the other task kinds ignore it rather than refusing it, so a
+    /// client may keep one configured shield and send it with every job. Bounds are the published
+    /// [`ShieldConfig`] ones.
+    #[serde(default)]
+    pub shield_config: Option<ShieldConfig>,
+}
+
+impl CloudBoostJobParameters {
+    /// Builds the parameters a [`CreateCloudBoostJobRequest`] describes, dropping the fields that
+    /// describe the upload instead of the caller's intent.
+    ///
+    /// This is the one conversion both sides need: a control plane reads the parameters off the
+    /// request it just validated, and a client building a job the other way round gets the same
+    /// envelope back out of a request it rendered by hand.
+    pub fn from_create_request(request: &CreateCloudBoostJobRequest) -> Self {
+        Self {
+            locale: request.locale.clone(),
+            glossary_terms: request.glossary_terms.clone(),
+            shield_config: request.shield_config.clone(),
+        }
+    }
+
+    /// `true` when the caller configured nothing beyond the locale the handshake always carries.
+    ///
+    /// A backend uses this to tell "this job asked for no glossary and no shield" from "this job
+    /// predated the parameters" without a sentinel value.
+    pub fn is_default(&self) -> bool {
+        self.glossary_terms.is_empty() && self.shield_config.is_none()
+    }
+}
+
 /// Response payload from `POST /v1/jobs/cloud-boost` containing an ephemeral
 /// upload URL for the smart proxy and the SSE progress stream path.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

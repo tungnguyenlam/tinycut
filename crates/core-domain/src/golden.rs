@@ -61,6 +61,22 @@ pub const TELEMETRY_ERASURE_RECEIPT: &str =
 pub const TELEMETRY_ERASURE_RECEIPT_NOTHING: &str =
     r#"{"erased":false,"records_deleted":0,"objects_purged":0}"#;
 
+/// The full [`crate::CloudBoostJobParameters`] envelope: every parameter a caller can set.
+///
+/// This is the envelope a control plane hands the GPU worker that holds a lease on the job, and it
+/// is published as bytes because the two halves of the seam are a long way apart: a field renamed
+/// between `POST /v1/jobs/cloud-boost` and the worker claim would otherwise show up only as a
+/// transcript in the wrong language, with no test anywhere able to see it. Decodes into
+/// [`crate::CloudBoostJobParameters`].
+pub const CLOUD_BOOST_JOB_PARAMETERS: &str = r#"{"locale":"vi-VN","glossary_terms":["TinyCut"],"shield_config":{"detect_plates":true,"detect_faces":true,"detect_screen_pii":false,"detect_qr":true,"blur_style":"pixelate","spatial_padding_ratio":0.15,"temporal_padding_frames":5}}"#;
+
+/// [`crate::CloudBoostJobParameters`] for a job that configured nothing beyond the locale.
+///
+/// The two optional keys are absent rather than present-and-empty, which is the shape a job created
+/// by an older client has and the shape a `transcribe` job with no glossary and no shield renders.
+/// A backend must read both spellings of "no glossary" alike; only `locale` is always present.
+pub const CLOUD_BOOST_JOB_PARAMETERS_MINIMAL: &str = r#"{"locale":"en-US"}"#;
+
 /// A `validation_failed` refusal that carries no structured `details`.
 ///
 /// The failure envelope omits `details` entirely when the server has none to offer (never an
@@ -414,12 +430,13 @@ pub const ERROR_JOB_CANCEL_IDENTITY_REQUIRED: &str = r#"{"error":{"code":"missin
 mod tests {
     use super::*;
     use crate::{
-        ApiErrorEnvelope, ERROR_CODE_ANONYMOUS_ID_MISMATCH, ERROR_CODE_CONFLICT,
+        ApiErrorEnvelope, CLOUD_BOOST_JOB_PARAMETERS_WIRE_FIELDS, CloudBoostJobParameters,
+        CreateCloudBoostJobRequest, ERROR_CODE_ANONYMOUS_ID_MISMATCH, ERROR_CODE_CONFLICT,
         ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID,
         ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_VALIDATION_FAILED, MODEL_FIELD_DOWNLOAD_URL,
         PROTOCOL_VERSION, SHIELD_DETAIL_NO_DETECTOR, SHIELD_FIELD_SPATIAL_PADDING_RATIO,
         SHIELD_FIELD_TEMPORAL_PADDING_FRAMES, ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE,
-        TelemetryErasureResponse, TelemetryIngestReceipt,
+        TelemetryErasureResponse, TelemetryIngestReceipt, serde_wire_field_names,
     };
 
     /// Every published golden body must be parseable JSON, so a typo in a constant fails here
@@ -431,6 +448,8 @@ mod tests {
             TELEMETRY_INGEST_RECEIPT,
             TELEMETRY_ERASURE_RECEIPT,
             TELEMETRY_ERASURE_RECEIPT_NOTHING,
+            CLOUD_BOOST_JOB_PARAMETERS,
+            CLOUD_BOOST_JOB_PARAMETERS_MINIMAL,
             ERROR_VALIDATION_NO_DETAILS,
             ERROR_BATCH_TOO_LARGE,
             ERROR_SERVICE_UNAVAILABLE,
@@ -500,7 +519,7 @@ mod tests {
             assert_eq!(
                 serde_json::to_string(&decoded).expect("encodes"),
                 golden,
-                "the published erasure receipt must equal TelemetryErasureResponse's canonical encoding"
+                "the erasure receipt must equal TelemetryErasureResponse's canonical encoding"
             );
         }
 
@@ -511,6 +530,90 @@ mod tests {
         let repeated: TelemetryErasureResponse =
             serde_json::from_str(TELEMETRY_ERASURE_RECEIPT_NOTHING).expect("decodes");
         assert!(!repeated.erased && repeated.records_deleted == 0 && repeated.objects_purged == 0);
+    }
+
+    /// The full parameter envelope is byte-stable in both directions, so the claim surface a
+    /// control plane renders for its worker is the same shape this crate publishes.
+    #[test]
+    fn cloud_boost_job_parameters_are_exactly_what_the_dto_writes() {
+        let decoded: CloudBoostJobParameters =
+            serde_json::from_str(CLOUD_BOOST_JOB_PARAMETERS).expect("decodes");
+        assert_eq!(decoded.locale, "vi-VN");
+        assert_eq!(decoded.glossary_terms, vec!["TinyCut".to_string()]);
+        let shield = decoded
+            .shield_config
+            .as_ref()
+            .expect("a full envelope carries a shield");
+        assert!(shield.detect_plates && shield.detect_faces && shield.detect_qr);
+        assert!(!shield.detect_screen_pii);
+        assert_eq!(shield.temporal_padding_frames, 5);
+        assert!(!decoded.is_default());
+
+        assert_eq!(
+            serde_json::to_string(&decoded).expect("encodes"),
+            CLOUD_BOOST_JOB_PARAMETERS,
+            "the parameter envelope must equal CloudBoostJobParameters' canonical encoding"
+        );
+
+        // The published key set is the constant, not whatever the struct happens to hold today.
+        let fields = serde_wire_field_names(&decoded);
+        let expected: std::collections::BTreeSet<String> = CLOUD_BOOST_JOB_PARAMETERS_WIRE_FIELDS
+            .iter()
+            .map(|f| (*f).to_string())
+            .collect();
+        assert_eq!(fields, expected, "the envelope's wire keys drifted");
+    }
+
+    /// An envelope that omits the optional keys still decodes — and re-encodes **filled in**, not
+    /// omitted. That asymmetry is the contract: absent means "no glossary, no shield", while the
+    /// canonical encoding of that answer is the empty list and an explicit `null`. A backend that
+    /// echoes what it was given instead of what it parsed is still compatible, so this pins the
+    /// tolerant read and the one strict write without demanding both spellings on the wire.
+    #[test]
+    fn a_minimal_parameter_envelope_reads_absent_parameters_as_their_defaults() {
+        let decoded: CloudBoostJobParameters =
+            serde_json::from_str(CLOUD_BOOST_JOB_PARAMETERS_MINIMAL).expect("decodes");
+        assert_eq!(decoded.locale, "en-US");
+        assert!(
+            decoded.is_default(),
+            "locale alone is the whole caller configuration"
+        );
+        assert_eq!(
+            serde_json::to_string(&decoded).expect("encodes"),
+            r#"{"locale":"en-US","glossary_terms":[],"shield_config":null}"#
+        );
+    }
+
+    /// The envelope is *derived* from the create handshake, never hand-written beside it: the two
+    /// must agree term for term, and the upload-description fields must stay out of it.
+    #[test]
+    fn the_parameter_envelope_is_what_the_create_request_describes() {
+        let request: CreateCloudBoostJobRequest = serde_json::from_str(
+            r#"{"task":"detect_privacy","locale":"vi-VN","media_duration_ms":12000,"proxy_content_type":"video/mp4","proxy_size_bytes":84000000,"glossary_terms":["TinyCut"],"shield_config":{"detect_plates":true,"detect_faces":true,"detect_screen_pii":false,"detect_qr":true,"blur_style":"pixelate","spatial_padding_ratio":0.15,"temporal_padding_frames":5}}"#,
+        )
+        .expect("the create request decodes");
+
+        assert_eq!(
+            serde_json::to_string(&CloudBoostJobParameters::from_create_request(&request))
+                .expect("encodes"),
+            CLOUD_BOOST_JOB_PARAMETERS,
+            "the handshake's parameters must be exactly the published envelope"
+        );
+
+        // `locale` is the one field that always survives; the upload description never does.
+        for (field, value) in [
+            ("task", request.task.as_str()),
+            ("media_duration_ms", "12000"),
+            ("proxy_content_type", request.proxy_content_type.as_str()),
+            ("proxy_size_bytes", "84000000"),
+        ] {
+            assert!(
+                !serde_wire_field_names(&CloudBoostJobParameters::from_create_request(&request))
+                    .contains(field),
+                "{field} describes the upload, not the caller's intent"
+            );
+            assert!(!value.is_empty());
+        }
     }
 
     #[test]
