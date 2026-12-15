@@ -407,6 +407,51 @@ test("remapTranscriptForCuts keeps sub-threshold words clamped inside the remapp
   }
 });
 
+test("remapTranscriptForCuts drops words whose surviving sliver cannot fit the segment window", () => {
+  // Mirrors Rust `remap_transcript_for_cuts`: the straddler word stays under the 80%
+  // coverage drop threshold (106/134 ms = 79.1%) but extends past the segment end, so the
+  // segment's compressed window [3159, 3255] ends exactly where the word's remapped start
+  // clamps to. Both sides must drop it instead of emitting a zero-length [3255, 3255] timing.
+  const transcript = {
+    locale: "en-US",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: [
+      {
+        id: "seg-1",
+        start_ms: 3159,
+        end_ms: 3327,
+        raw_asr: "seg text",
+        llm_draft: null,
+        text: "seg text",
+        speaker: null,
+        words: [
+          { word: "kept", start_ms: 3162, end_ms: 3184, confidence: 0.9 },
+          { word: "straddler", start_ms: 3260, end_ms: 3394, confidence: 0.9 },
+        ],
+      },
+    ],
+  };
+  const cuts = [
+    { start_ms: 3255, end_ms: 3366, reason: "manual" as const, enabled: true },
+  ];
+
+  const remapped = remapTranscriptForCuts(transcript, cuts);
+  assert.equal(remapped.segments.length, 1);
+  const seg = remapped.segments[0];
+  assert.equal(seg.start_ms, 3159);
+  assert.equal(seg.end_ms, 3255);
+  assert.deepEqual(
+    seg.words.map((w) => w.word),
+    ["kept"]
+  );
+  for (const w of seg.words) {
+    assert.ok(w.end_ms > w.start_ms);
+    assert.ok(w.start_ms >= seg.start_ms);
+    assert.ok(w.end_ms <= seg.end_ms);
+  }
+});
+
 test("computeThreeWayDiff extracts Vietnamese/English glossary candidates", () => {
   const { tokens, candidates } = computeThreeWayDiff(
     "ờ, hôm nay mình dùng cơ sơ trên mác búc",

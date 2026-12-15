@@ -1831,7 +1831,9 @@ fn cut_overlap_ms(start_ms: u64, end_ms: u64, merged_cuts: &[(u64, u64)]) -> u64
 ///
 /// Segments that are at least 80% covered by enabled cuts are dropped. Surviving segments and
 /// all of their [`WordTiming`]s are shifted by preceding removed duration while guaranteeing
-/// `end_ms > start_ms`.
+/// `end_ms > start_ms`; a word whose compressed sliver cannot fit inside its segment's remapped
+/// window (a cut-straddling word past the segment's surviving content) is dropped with the rest
+/// of the removed time rather than resurfacing as a degenerate zero-length timing.
 pub fn remap_transcript_for_cuts(transcript: &Transcript, cuts: &[CutSpan]) -> Transcript {
     let merged_cuts = normalize_enabled_cuts(cuts, None);
     if merged_cuts.is_empty() {
@@ -1876,7 +1878,13 @@ pub fn remap_transcript_for_cuts(transcript: &Transcript, cuts: &[CutSpan]) -> T
                 let w_end = remap_timestamp(w.end_ms, &merged_cuts)
                     .max(w_start.saturating_add(1))
                     .min(new_end);
-                let w_start = w_start.min(w_end);
+                if w_end <= w_start {
+                    // The word's surviving sliver does not fit inside the segment's compressed
+                    // window (e.g. a sub-80%-covered word that extends past the segment end):
+                    // it only exists on removed frames, so it must not resurface as a
+                    // zero-length `start_ms == end_ms` timing that breaks the word invariant.
+                    return None;
+                }
                 Some(WordTiming {
                     word: w.word.clone(),
                     start_ms: w_start,
@@ -2737,6 +2745,60 @@ mod tests {
         assert_eq!(remapped.segments[1].words[0].start_ms, 3_000);
         assert_eq!(remapped.segments[1].words[0].end_ms, 4_600);
         assert!(remapped.segments[1].words[0].end_ms <= remapped.segments[1].end_ms);
+    }
+
+    #[test]
+    fn remap_drops_words_whose_surviving_sliver_cannot_fit_the_segment_window() {
+        // A word straddling a cut stays under the 80% coverage drop threshold (106/134 = 79.1%)
+        // but extends past the segment end, so the segment's compressed window [3159, 3255] ends
+        // exactly where the word's remapped start clamps to. The old clamp chain emitted a
+        // zero-length [3255, 3255] timing; it must be dropped instead so every surviving word
+        // keeps `end_ms > start_ms`.
+        let transcript = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "whisper-base-q5_1".into(),
+            llm_model_version: None,
+            segments: vec![TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 3_159,
+                end_ms: 3_327,
+                raw_asr: "seg text".into(),
+                llm_draft: None,
+                text: "seg text".into(),
+                speaker: None,
+                words: vec![
+                    WordTiming {
+                        word: "kept".into(),
+                        start_ms: 3_162,
+                        end_ms: 3_184,
+                        confidence: 0.9,
+                    },
+                    WordTiming {
+                        word: "straddler".into(),
+                        start_ms: 3_260,
+                        end_ms: 3_394,
+                        confidence: 0.9,
+                    },
+                ],
+            }],
+        };
+        let cuts = vec![CutSpan {
+            start_ms: 3_255,
+            end_ms: 3_366,
+            reason: CutReason::Manual,
+            enabled: true,
+        }];
+
+        let remapped = remap_transcript_for_cuts(&transcript, &cuts);
+        assert_eq!(remapped.segments.len(), 1);
+        let seg = &remapped.segments[0];
+        assert_eq!((seg.start_ms, seg.end_ms), (3_159, 3_255));
+        assert_eq!(seg.words.len(), 1, "degenerate word must be dropped: {:?}", seg.words);
+        assert_eq!(seg.words[0].word, "kept");
+        for w in &seg.words {
+            assert!(w.end_ms > w.start_ms);
+            assert!(w.start_ms >= seg.start_ms && w.end_ms <= seg.end_ms);
+        }
     }
 
     #[test]

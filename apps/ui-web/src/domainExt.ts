@@ -880,7 +880,8 @@ function cutOverlapMs(
  * dropped, and so are their words — a word whose span is at least 80% inside removed time (or
  * a zero-length word sitting inside a cut) exists only on deleted frames and never resurfaces
  * in the preview. Surviving words are shifted by the removed time before them and clamped into
- * their segment's remapped `[start_ms, end_ms]`, with `end_ms > start_ms` guaranteed.
+ * their segment's remapped `[start_ms, end_ms]`, with `end_ms > start_ms` guaranteed; a word
+ * whose compressed sliver cannot fit that window is dropped with the removed frames.
  */
 export function remapTranscriptForCuts(
   transcript: Transcript,
@@ -915,9 +916,14 @@ export function remapTranscriptForCuts(
         continue;
       }
       const remappedStart = Math.max(0, w.start_ms - cutTimeBefore(w.start_ms, merged));
-      let ws = Math.max(newStart, Math.min(newEnd, remappedStart));
-      let we = Math.min(newEnd, Math.max(ws + 1, w.end_ms - cutTimeBefore(w.end_ms, merged)));
-      ws = Math.min(ws, we);
+      const ws = Math.max(newStart, Math.min(newEnd, remappedStart));
+      const we = Math.min(newEnd, Math.max(ws + 1, w.end_ms - cutTimeBefore(w.end_ms, merged)));
+      if (we <= ws) {
+        // The word's surviving sliver does not fit inside the segment's compressed window
+        // (a cut-straddling word past the segment's surviving content): it only exists on
+        // removed frames, so it is dropped instead of resurfacing as a zero-length timing.
+        continue;
+      }
       words.push({ ...w, start_ms: ws, end_ms: we });
     }
 
