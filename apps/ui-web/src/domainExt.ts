@@ -1974,6 +1974,13 @@ export interface ResolveOverlapsResult {
   trimmedIds: string[];
   /** How many overlapping cue pairs were detected (badge count). */
   overlapCount: number;
+  /**
+   * How many detected pairs share the same start time and therefore cannot be
+   * separated by trimming — collapsing one cue onto the other would create a
+   * zero-length flash cue, so both are left untouched for a manual retime.
+   * `overlapCount - unresolvedCount` pairs were auto-trimmed.
+   */
+  unresolvedCount: number;
 }
 
 /**
@@ -2013,8 +2020,13 @@ export function countOverlappingSubtitles(
 /**
  * Resolves overlapping subtitle timings in one undoable step: every earlier
  * cue that spills into a later cue gets its `end_ms` trimmed flush to the
- * later cue's start, so the transcript becomes strictly non-overlapping and
- * every player/renderer agrees on what is on screen. Later cues, text, and
+ * later cue's start, so the transcript becomes non-overlapping wherever
+ * trimming can fix it and every player/renderer agrees on what is on screen.
+ * A trim always leaves the earlier cue strictly longer than t=0 — a pair whose
+ * two cues share the same start time can only be separated by collapsing one
+ * cue to zero length (an invisible flash cue that exporters pad to 1 ms and
+ * the too-short cleanup can never rescue), so such pairs are left untouched
+ * and counted in `unresolvedCount` for a manual retime. Later cues, text, and
  * ids are never touched, the input array is not mutated, and segments come
  * back in their original input order.
  */
@@ -2026,13 +2038,20 @@ export function resolveOverlappingSubtitles(
   );
   const trimmedEnds = new Map<string, number>();
   let overlapCount = 0;
+  let unresolvedCount = 0;
   for (let i = 0; i + 1 < ordered.length; i++) {
     const cur = ordered[i];
     const next = ordered[i + 1];
     if (!cur || !next || next.start_ms >= cur.end_ms) continue;
     overlapCount++;
-    const currentEnd = trimmedEnds.get(cur.id) ?? cur.end_ms;
+    // Identical starts: trimming flush would zero the earlier cue's length,
+    // so leave both cues alone and report the pair as unresolved.
+    if (next.start_ms <= cur.start_ms) {
+      unresolvedCount++;
+      continue;
+    }
     // Trim flush to the next cue's start so no overlap can survive.
+    const currentEnd = trimmedEnds.get(cur.id) ?? cur.end_ms;
     trimmedEnds.set(cur.id, Math.min(currentEnd, next.start_ms));
   }
   const result: TranscriptSegment[] = [];
@@ -2046,7 +2065,7 @@ export function resolveOverlappingSubtitles(
       result.push(seg);
     }
   }
-  return { segments: result, trimmedIds, overlapCount };
+  return { segments: result, trimmedIds, overlapCount, unresolvedCount };
 }
 
 // ============================================================================

@@ -1565,9 +1565,10 @@ export function createStudioState() {
    * Trims subtitle cues that overlap in time in a single undoable step — the
    * inspector's "Overlaps" button and the command palette. Each earlier cue
    * that spills into the next one gets its end pulled back to the next cue's
-   * start (keeping a short readable floor when room allows), so every player
-   * and export renderer agrees on what is on screen. Later cues, text, and
-   * selection are untouched.
+   * start, so every player and export renderer agrees on what is on screen.
+   * Pairs whose two cues share the same start time cannot be trimmed without
+   * collapsing a cue to zero length, so they are left for a manual retime and
+   * the toast says so. Later cues, text, and selection are untouched.
    */
   function resolveSubtitleOverlaps(): void {
     const result = resolveOverlappingSubtitles(transcript().segments);
@@ -1575,12 +1576,26 @@ export function createStudioState() {
       notify("info", "No overlapping subtitle timings found");
       return;
     }
+    const trimmed = result.trimmedIds.length;
+    if (trimmed === 0) {
+      // Every overlapping pair shares its start time — nothing can be trimmed
+      // without creating a zero-length flash cue, so no undo step is pushed.
+      const u = result.unresolvedCount;
+      notify(
+        "info",
+        `${u} overlapping subtitle pair${u === 1 ? "" : "s"} ${u === 1 ? "shares" : "share"} the same start time — retime one line by hand`
+      );
+      return;
+    }
     pushUndo("Trim overlapping subtitle cues");
     setTranscript((tr) => ({ ...tr, segments: result.segments }));
-    const n = result.overlapCount;
+    const unresolvedNote =
+      result.unresolvedCount > 0
+        ? ` — ${result.unresolvedCount} pair${result.unresolvedCount === 1 ? "" : "s"} still share${result.unresolvedCount === 1 ? "s" : ""} a start time (retime by hand)`
+        : "";
     notify(
       "success",
-      `Trimmed ${n} overlapping subtitle cue${n === 1 ? "" : "s"} — Ctrl/⌘+Z to undo`
+      `Trimmed ${trimmed} overlapping subtitle cue${trimmed === 1 ? "" : "s"} — Ctrl/⌘+Z to undo${unresolvedNote}`
     );
   }
 

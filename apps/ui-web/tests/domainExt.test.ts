@@ -3146,6 +3146,7 @@ test("overlap detection and resolveOverlappingSubtitles trim earlier cues withou
 
   const result = resolveOverlappingSubtitles(segments);
   assert.equal(result.overlapCount, 1);
+  assert.equal(result.unresolvedCount, 0);
   assert.deepEqual(result.trimmedIds, ["a"]);
   // a's end trimmed to b's start; b and c untouched; input order preserved.
   assert.deepEqual(
@@ -3184,17 +3185,46 @@ test("overlap detection and resolveOverlappingSubtitles trim earlier cues withou
     seg("c3", 5500, 7000),
   ]);
   assert.equal(chain.overlapCount, 2);
+  assert.equal(chain.unresolvedCount, 0);
   assert.deepEqual(chain.trimmedIds, ["c1", "c2"]);
   assert.equal(countOverlappingSubtitles(chain.segments), 0);
 
-  // Identical start times: the later-listed cue collapses onto the first one's
-  // start instead of disappearing, and nothing overlaps afterwards.
-  const tie = resolveOverlappingSubtitles([
+  // Identical start times: trimming can only separate the pair by collapsing a
+  // cue to zero length (an invisible flash cue the exporters pad to 1 ms and
+  // the too-short cleanup can never rescue), so both cues are left untouched
+  // and the pair is reported as unresolved instead.
+  const tieInput = [
     seg("t1", 1000, 2000),
     seg("t2", 1000, 1800),
-  ]);
+  ];
+  const tie = resolveOverlappingSubtitles(tieInput);
   assert.equal(tie.overlapCount, 1);
-  assert.equal(countOverlappingSubtitles(tie.segments), 0);
+  assert.equal(tie.unresolvedCount, 1);
+  assert.deepEqual(tie.trimmedIds, []);
+  assert.deepEqual(
+    tie.segments.map((s) => [s.id, s.start_ms, s.end_ms]),
+    [
+      ["t1", 1000, 2000],
+      ["t2", 1000, 1800],
+    ]
+  );
+  // Untouched cues keep their object identity — no zero-length cue anywhere.
+  assert.equal(tie.segments[0], tieInput[0]);
+  assert.equal(tie.segments[1], tieInput[1]);
+  assert.ok(tie.segments.every((s) => s.end_ms > s.start_ms));
+
+  // Mixed transcript: the trimmable pair is fixed while the same-start pair
+  // stays flagged for a manual retime, and the badge keeps counting it.
+  const mixed = resolveOverlappingSubtitles([
+    seg("m1", 0, 3000),
+    seg("m2", 1000, 1500),
+    seg("m3", 1000, 4000),
+  ]);
+  assert.equal(mixed.overlapCount, 2);
+  assert.equal(mixed.unresolvedCount, 1);
+  assert.deepEqual(mixed.trimmedIds, ["m1"]);
+  assert.equal(mixed.segments[0]?.end_ms, 1000);
+  assert.equal(countOverlappingSubtitles(mixed.segments), 1);
 
   // Clean transcripts and empty input are safe no-ops.
   const clean = resolveOverlappingSubtitles([
