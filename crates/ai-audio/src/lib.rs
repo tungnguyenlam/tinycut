@@ -231,19 +231,15 @@ pub fn apply_glossary_and_cleanup(
         apply_glossary_single_pass(trimmed, &ordered_entries);
 
     if strip_fillers {
-        // Word-boundary-guarded, so `"er, "` never eats the tail of `"super, "`.
-        // Mirrors the web client's `FILLER_WORDS` pack (uh / um / er + Vietnamese).
-        for filler in [
-            "ờ, ",
-            "à, ",
-            "ừm, ",
-            "ừ, ",
-            "kiểu như ",
-            "uh, ",
-            "um, ",
-            "er, ",
-        ] {
-            result = replace_case_insensitive_unicode(&result, filler, "", true);
+        // Punctuation-tolerant token pass mirroring the web client's `stripFillersText`
+        // (`FILLER_WORDS` / `FILLER_PHRASES`): `Um.`, `(uh)`, `ừm…` and a trailing `um`
+        // all count as fillers, the `kiểu như` / `thì là` phrase pack is removed with the
+        // web remover's whitespace/end lookahead, and a trailing filler hands its sentence
+        // punctuation back. A cue made only of fillers keeps its text so it can never
+        // vanish from the timeline.
+        let stripped = strip_fillers_unicode(&result);
+        if !stripped.trim().is_empty() {
+            result = stripped;
         }
     }
 
@@ -263,6 +259,118 @@ pub fn apply_glossary_and_cleanup(
         None => String::new(),
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
     }
+}
+
+/// Single-word spoken fillers the deterministic fixer strips, mirroring the web client's
+/// `FILLER_WORDS` (`apps/ui-web/src/domainExt.ts`). Matching is punctuation-tolerant via
+/// [`filler_token_core`], so bare entries are enough: `Um.`, `(uh)` and `ừm…` all reduce
+/// to their filler word.
+const FILLER_WORDS: &[&str] = &["ờ", "à", "ừm", "ừ", "uh", "um", "er"];
+
+/// Multi-word spoken filler phrases removed verbatim, mirroring the web client's
+/// `FILLER_PHRASES`. A phrase is only removed when a whitespace character or the end of the
+/// text follows it, so `"…kiểu như."` (punctuation glued to the phrase) is never
+/// half-removed.
+const FILLER_PHRASES: &[&str] = &["kiểu như", "thì là"];
+
+/// Core of a whitespace-delimited token for filler matching: the leading/trailing characters
+/// that are neither letters nor digits are dropped and the rest is lowercased, mirroring the
+/// web client's `normalizeWord` + `isFillerToken`.
+fn filler_token_core(tok: &str) -> Option<String> {
+    let core = tok.trim_matches(|c: char| !(c.is_alphabetic() || c.is_numeric()));
+    if core.is_empty() {
+        return None;
+    }
+    Some(core.to_lowercase())
+}
+
+/// `true` when `tok` is a spoken filler word, ignoring the punctuation wrapped around it so
+/// `Um.`, `(uh)` and `ừm…` all count — the exact rule the web client's `isFillerToken` uses.
+fn is_filler_token(tok: &str) -> bool {
+    filler_token_core(tok).is_some_and(|core| FILLER_WORDS.contains(&core.as_str()))
+}
+
+/// Removes every [`FILLER_PHRASES`] occurrence anchored by the web remover's lookahead (a
+/// whitespace character or the end of the text must follow), collapsing each removal to a
+/// single space the token pass re-joins. Case-insensitive and Unicode-aware: comparison
+/// lowercases each character on both sides, so multi-char lowercase expansions in the
+/// haystack never match a phrase character.
+fn strip_filler_phrases(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let phrases: Vec<Vec<char>> = FILLER_PHRASES
+        .iter()
+        .map(|p| p.chars().flat_map(|c| c.to_lowercase()).collect())
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let mut matched_phrase = false;
+        for phrase in &phrases {
+            let plen = phrase.len();
+            if i + plen > chars.len() {
+                continue;
+            }
+            let matches =
+                (0..plen).all(|k| chars[i + k].to_lowercase().eq(phrase[k].to_lowercase()));
+            let boundary_ok = i + plen == chars.len() || chars[i + plen].is_whitespace();
+            if matches && boundary_ok {
+                out.push(' ');
+                i += plen;
+                matched_phrase = true;
+                break;
+            }
+        }
+        if !matched_phrase {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Removes every filler word and phrase from one line, mirroring the web client's
+/// `stripFillersText`: multi-word [`FILLER_PHRASES`] first, then every whitespace-delimited
+/// token whose [`filler_token_core`] is a [`FILLER_WORDS`] entry. A trailing filler hands its
+/// sentence-ending punctuation (`.`, `!`, `?`, `…`) back to the line, and the comma that
+/// dangles in front of it is dropped (`"We shipped it, um."` → `"We shipped it."`).
+///
+/// Returns an empty string when nothing but fillers remained — the caller then keeps the cue's
+/// text so a line made only of fillers never vanishes from the timeline, exactly like the web
+/// client's `planFillerCleanup`.
+fn strip_fillers_unicode(text: &str) -> String {
+    let phrase_free = strip_filler_phrases(text);
+    let raw_tokens: Vec<&str> = phrase_free.split_whitespace().collect();
+    let kept: Vec<&str> = raw_tokens
+        .iter()
+        .copied()
+        .filter(|tok| !is_filler_token(tok))
+        .collect();
+    if kept.is_empty() {
+        return String::new();
+    }
+    // A cue ending in a filler ("We shipped it, um.") would lose the full stop that rode
+    // along on the removed token, so hand it back to the line.
+    let last = raw_tokens[raw_tokens.len() - 1];
+    let tail: String = if is_filler_token(last) {
+        last.chars()
+            .rev()
+            .take_while(|c| matches!(c, '.' | '!' | '?' | '…'))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    } else {
+        String::new()
+    };
+    let mut body = kept.join(" ");
+    if !tail.is_empty() {
+        // Drop the comma/semicolon/colon dangling in front of the handed-back tail.
+        while body.ends_with(',') || body.ends_with(';') || body.ends_with(':') {
+            body.pop();
+        }
+        body.push_str(&tail);
+    }
+    body
 }
 
 /// Orders glossary entries the way [`apply_glossary_and_cleanup`] applies them:
@@ -455,85 +563,6 @@ fn apply_glossary_single_pass(
     }
     out.push_str(&haystack[last_byte..]);
     (out, starts_with_glossary, counts)
-}
-
-/// Unicode-safe case-insensitive replacement that preserves original byte spans even when
-/// `char::to_lowercase()` expands to a different byte or char length, and optionally enforces
-/// Unicode word boundaries (including NFD combining marks) when the needle starts or ends with a word char.
-fn replace_case_insensitive_unicode(
-    haystack: &str,
-    needle: &str,
-    replacement: &str,
-    respect_word_boundaries: bool,
-) -> String {
-    let needle_lower: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
-    if needle_lower.is_empty() {
-        return haystack.to_string();
-    }
-
-    // Map each lowercased character back to the original character's byte range in `haystack`.
-    let mut folded: Vec<(char, usize, usize)> = Vec::with_capacity(haystack.len());
-    for (byte_start, ch) in haystack.char_indices() {
-        let byte_end = byte_start + ch.len_utf8();
-        for lc in ch.to_lowercase() {
-            folded.push((lc, byte_start, byte_end));
-        }
-    }
-
-    let nlen = needle_lower.len();
-    if folded.len() < nlen {
-        return haystack.to_string();
-    }
-
-    let check_leading_boundary =
-        respect_word_boundaries && needle.chars().next().is_some_and(is_word_char);
-    let check_trailing_boundary =
-        respect_word_boundaries && needle.chars().last().is_some_and(is_word_char);
-
-    let mut out = String::with_capacity(haystack.len());
-    let mut last_byte = 0_usize;
-    let mut idx = 0_usize;
-
-    while idx + nlen <= folded.len() {
-        let matches = (0..nlen).all(|k| folded[idx + k].0 == needle_lower[k]);
-        if !matches {
-            idx += 1;
-            continue;
-        }
-
-        let match_start = folded[idx].1;
-        let match_end = folded[idx + nlen - 1].2;
-
-        // Avoid splitting a multi-char lowercase expansion in the middle of a single source char.
-        let starts_at_char_boundary = idx == 0 || folded[idx - 1].2 <= match_start;
-        let ends_at_char_boundary = idx + nlen == folded.len() || folded[idx + nlen].1 >= match_end;
-
-        let leading_ok = !check_leading_boundary
-            || haystack[..match_start]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !is_word_char(c));
-        let trailing_ok = !check_trailing_boundary
-            || haystack[match_end..]
-                .chars()
-                .next()
-                .is_none_or(|c| !is_word_char(c));
-
-        if starts_at_char_boundary && ends_at_char_boundary && leading_ok && trailing_ok {
-            out.push_str(&haystack[last_byte..match_start]);
-            out.push_str(replacement);
-            last_byte = match_end;
-            idx += nlen;
-        } else {
-            idx += 1;
-        }
-    }
-
-    if last_byte == 0 {
-        return haystack.to_string();
-    }
-    out.push_str(&haystack[last_byte..]);
-    out
 }
 
 /// Builds the Qwen2.5 ChatML prompt for English-first & multilingual subtitle cleanup.
@@ -2005,6 +2034,53 @@ mod tests {
 
         let keep = apply_glossary_and_cleanup("Er, we shipped it. Super, right?", &[], false);
         assert_eq!(keep, "Er, we shipped it. Super, right?");
+    }
+
+    #[test]
+    fn filler_cleanup_is_punctuation_tolerant_like_the_web_client() {
+        // `Um.` / `(uh)` / `ừm…` / a trailing `um` all count, exactly like the web
+        // client's `stripFillersText` — the old comma-anchored pass only caught `um, `.
+        let cleaned = apply_glossary_and_cleanup("Um. Hello there.", &[], true);
+        assert_eq!(cleaned, "Hello there.");
+        let cleaned = apply_glossary_and_cleanup("(uh) start recording", &[], true);
+        assert_eq!(cleaned, "Start recording");
+        let cleaned = apply_glossary_and_cleanup("ừm… next step", &[], true);
+        assert_eq!(cleaned, "Next step");
+        // A trailing filler hands its full stop back, and the dangling comma goes with it.
+        let cleaned = apply_glossary_and_cleanup("We shipped it, um.", &[], true);
+        assert_eq!(cleaned, "We shipped it.");
+        // Mid-sentence, punctuation-free fillers are stripped too.
+        let cleaned = apply_glossary_and_cleanup("we um shipped it", &[], true);
+        assert_eq!(cleaned, "We shipped it");
+    }
+
+    #[test]
+    fn filler_cleanup_removes_the_thi_la_phrase_but_never_half_a_phrase() {
+        // `thì là` joins `kiểu như` in the web client's phrase pack; the deterministic
+        // fixer used to leave it on the line.
+        let cleaned = apply_glossary_and_cleanup("nó thì là ngon", &[], true);
+        assert_eq!(cleaned, "Nó ngon");
+        // The web remover's lookahead: punctuation glued to a phrase (`kiểu như.`) is
+        // not whitespace, so the phrase is never half-removed.
+        let cleaned = apply_glossary_and_cleanup("anh ấy kiểu như.", &[], true);
+        assert_eq!(cleaned, "Anh ấy kiểu như.");
+        // A phrase removal collapses to one space; the remaining words re-join cleanly.
+        let cleaned = apply_glossary_and_cleanup("một cái kiểu như là ổn", &[], true);
+        assert_eq!(cleaned, "Một cái là ổn");
+    }
+
+    #[test]
+    fn a_cue_made_only_of_fillers_keeps_its_text() {
+        // Mirrors `planFillerCleanup`: a cue whose only words are fillers is left intact
+        // rather than emptied, so it never vanishes from the timeline. The fixer's own
+        // normalisation (trim + capitalisation) still applies to the kept text.
+        let cleaned = apply_glossary_and_cleanup("Um.", &[], true);
+        assert_eq!(cleaned, "Um.");
+        let cleaned = apply_glossary_and_cleanup("ờ, à, ", &[], true);
+        assert_eq!(cleaned, "Ờ, à,");
+        // ... but a cue with real words next to the filler is cleaned normally.
+        let cleaned = apply_glossary_and_cleanup("Um. Real line.", &[], true);
+        assert_eq!(cleaned, "Real line.");
     }
 
     #[test]
