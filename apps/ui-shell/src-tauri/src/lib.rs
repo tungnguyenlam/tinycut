@@ -1125,7 +1125,17 @@ async fn export_redacted_video(
         "Preparing GPU compositor & FFmpeg encoder…",
     );
     tokio::task::spawn_blocking(move || {
-        let fps = safe_export_fps(media.fps);
+        // The stream is opened **first** because it owns the frame-rate decision: it CFR-
+        // normalizes the decode at the media ref's fps, a fresh container probe, or the
+        // shared 30 fps fallback — in that order — and reports the rate it settled on.
+        // Encoding at `safe_export_fps(media.fps)` instead meant an unprobed ref (`fps: 0`,
+        // an older workspace build) decoded frames at the source's native pace while the
+        // writer stamped them 30 fps: a 25 fps source exported 1.2× long, keep-span
+        // decisions ran against the wrong clock, and the ms-trimmed audio desynced.
+        let stream = extractor
+            .stream_all_frames_rgba(&media)
+            .map_err(|e| e.to_string())?;
+        let fps = stream.effective_fps();
         let total_frames = ((media.duration_ms as f64 / 1000.0) * fps as f64)
             .round()
             .max(1.0) as u64;
@@ -1146,9 +1156,6 @@ async fn export_redacted_video(
             Vec::new()
         };
 
-        let stream = extractor
-            .stream_all_frames_rgba(&media)
-            .map_err(|e| e.to_string())?;
         let width = stream.width();
         let height = stream.height();
         let out_path = PathBuf::from(&trimmed);

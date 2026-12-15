@@ -58,7 +58,15 @@ pub struct SampledFrameStream {
     frame_step: f64,
     yielded_count: u64,
     finished: bool,
+    /// The frame rate the stream's frames are timestamped at, see
+    /// [`Self::effective_fps`].
+    effective_fps: f32,
 }
+
+/// The frame rate assumed when neither the media ref nor a fresh container probe can
+/// name one. Mirrors the `safe_export_fps` fallback every UI export path already uses, so a
+/// CFR-normalized stream and the writer downstream of it always agree on the same rate.
+pub const UNPROBED_FPS_FALLBACK: f32 = 30.0;
 
 impl SampledFrameStream {
     pub fn width(&self) -> u32 {
@@ -67,6 +75,19 @@ impl SampledFrameStream {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// The frame rate the yielded frames' `frame_index` values count at.
+    ///
+    /// For [`FfmpegMediaExtractor::stream_all_frames_rgba`] this is always the rate the frames
+    /// were CFR-normalized to — the media ref's own fps, a fresh container probe of it, or
+    /// [`UNPROBED_FPS_FALLBACK`] — never `0`, so an encoder downstream can stamp frames at
+    /// exactly the rate `frame_index` implies. For
+    /// [`FfmpegMediaExtractor::stream_sampled_frames_rgba`] it is the media ref's fps when
+    /// that is a usable number and `0.0` when it is not (the sampled stream indexes decoded
+    /// frames, so an unknown rate changes nothing there).
+    pub fn effective_fps(&self) -> f32 {
+        self.effective_fps
     }
 }
 
@@ -1592,20 +1613,82 @@ impl FfmpegMediaExtractor {
             frame_step,
             yielded_count: 0,
             finished: false,
+            effective_fps: if media.fps.is_finite() && media.fps > 0.0 {
+                media.fps
+            } else {
+                0.0
+            },
         })
     }
 
+    /// Best-effort probe of a file's average video frame rate: `avg_frame_rate` first, then
+    /// `r_frame_rate` (capped at 240 like [`MediaExtractor::probe_media`] caps it, so a
+    /// mis-tagged stream cannot make a CFR filter synthesize an unbounded frame count).
+    ///
+    /// `None` means *unknown* — a missing or broken `ffprobe`, an unreadable file, or a stream
+    /// that reports no usable rate (`0/0` on some variable-frame-rate captures) — never an
+    /// error: callers that already have a rate fallback ([`UNPROBED_FPS_FALLBACK`]) treat it
+    /// as "use the fallback", the same verdict a failed rate parse gets at ingest.
+    pub fn probe_video_stream_fps(&self, path: &Path) -> Option<f32> {
+        let path_str = path.to_str()?;
+        let out = detached_stdin(Command::new(&self.ffprobe_bin))
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=avg_frame_rate,r_frame_rate",
+                "-of",
+                "default=noprint_wrappers=1",
+                path_str,
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut avg = None;
+        let mut base = None;
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("avg_frame_rate=") {
+                avg = parse_fps(Some(v.trim()));
+            } else if let Some(v) = line.strip_prefix("r_frame_rate=") {
+                base = parse_fps(Some(v.trim())).filter(|&rate| rate <= 240.0);
+            }
+        }
+        avg.filter(|f| f.is_finite() && *f > 0.0)
+            .or(base)
+            .filter(|f| f.is_finite() && *f > 0.0)
+    }
+
     /// Streams full-resolution, CFR-normalized RGBA video frames one frame at a time for burn-in export.
+    ///
+    /// The `-vf fps=` normalization is **always** applied, at the media ref's fps when that is
+    /// a usable number, otherwise at a fresh [`Self::probe_video_stream_fps`] reading of the
+    /// container, otherwise at [`UNPROBED_FPS_FALLBACK`]. Leaving the filter off for an
+    /// unprobed rate let the decoded frames arrive at the source's native pace while the
+    /// burn-in writer stamped them at its own (fallback) rate — a 25 fps source exported
+    /// through an `fps: 0` workspace ref came out 1.2× long, with Smart Cut keep decisions
+    /// computed against the wrong clock and the audio track drifting further out of sync at
+    /// every cut. [`SampledFrameStream::effective_fps`] reports the rate actually applied so
+    /// the writer downstream encodes at exactly the rate `frame_index` counts.
     pub fn stream_all_frames_rgba(&self, media: &MediaRef) -> DomainResult<SampledFrameStream> {
         if media.width == 0 || media.height == 0 {
             return Err(DomainError::Media("media has no video dimensions".into()));
         }
 
+        let effective_fps = if media.fps.is_finite() && media.fps > 0.0 {
+            media.fps
+        } else {
+            self.probe_video_stream_fps(Path::new(&media.path))
+                .unwrap_or(UNPROBED_FPS_FALLBACK)
+        };
+
         let mut args: Vec<String> =
             vec!["-v".into(), "error".into(), "-i".into(), media.path.clone()];
-        if media.fps.is_finite() && media.fps > 0.0 {
-            args.extend(["-vf".into(), format!("fps={:.6}", media.fps)]);
-        }
+        args.extend(["-vf".into(), format!("fps={effective_fps:.6}")]);
         args.extend([
             "-f".into(),
             "rawvideo".into(),
@@ -1636,6 +1719,7 @@ impl FfmpegMediaExtractor {
             frame_step: 1.0,
             yielded_count: 0,
             finished: false,
+            effective_fps,
         })
     }
 
@@ -2628,6 +2712,85 @@ mod tests {
             (8..=12).contains(&all_frames.len()),
             "expected ~10 full frames, got {}",
             all_frames.len()
+        );
+
+        let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    /// An unprobed media ref (`fps: 0`/NaN from an older workspace build) must not silently
+    /// decode at the source's native pace: `stream_all_frames_rgba` CFR-normalizes at the
+    /// container's probed rate and reports it, so the burn-in writer downstream stamps frames
+    /// at exactly the rate `frame_index` counts.
+    #[test]
+    fn stream_all_frames_rgba_cfr_normalizes_a_media_ref_with_unprobed_fps() {
+        let tmp_mp4 = std::env::temp_dir().join(format!("tinycut_unprobed_fps_{}.mp4", Uuid::new_v4()));
+        generate_test_video(&tmp_mp4, 160, 120, 10, 2);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let mut media = extractor
+            .probe_media(&tmp_mp4)
+            .expect("probe should succeed");
+        assert_eq!(extractor.probe_video_stream_fps(&tmp_mp4), Some(10.0));
+
+        for bad_fps in [0.0_f32, f32::NAN, -5.0] {
+            media.fps = bad_fps;
+            let stream = extractor
+                .stream_all_frames_rgba(&media)
+                .expect("stream should open even with an unprobed ref fps");
+            assert!(
+                (stream.effective_fps() - 10.0).abs() < 1e-3,
+                "expected the probed 10 fps, got {}",
+                stream.effective_fps()
+            );
+            let frames = stream
+                .collect::<DomainResult<Vec<_>>>()
+                .expect("frames should decode");
+            assert!(
+                (18..=22).contains(&frames.len()),
+                "expected ~20 CFR frames for a 2s/10fps source, got {}",
+                frames.len()
+            );
+            for (i, frame) in frames.iter().enumerate() {
+                assert_eq!(frame.frame_index, i as u64, "frame indices must stay contiguous");
+            }
+        }
+
+        let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    /// When the container rate cannot be probed either (broken ffprobe), the stream must still
+    /// CFR-normalize — at the shared 30 fps fallback — instead of emitting source-paced frames
+    /// the writer would stamp at a different rate.
+    #[test]
+    fn stream_all_frames_rgba_falls_back_to_shared_30fps_when_the_probe_cannot_run() {
+        let tmp_mp4 = std::env::temp_dir().join(format!("tinycut_no_probe_{}.mp4", Uuid::new_v4()));
+        generate_test_video(&tmp_mp4, 160, 120, 10, 1);
+
+        let extractor = FfmpegMediaExtractor::new("ffmpeg", "tinycut-definitely-not-ffprobe");
+        assert_eq!(
+            extractor.probe_video_stream_fps(&tmp_mp4),
+            None,
+            "a missing ffprobe must read as unknown, not an error"
+        );
+
+        let mut media = FfmpegMediaExtractor::default()
+            .probe_media(&tmp_mp4)
+            .expect("probe should succeed");
+        media.fps = 0.0;
+
+        // 1s of 10 fps source content must be resampled to ~30 CFR frames when the rate
+        // cannot be probed, so the writer's 30 fps timestamps stay truthful.
+        let stream = extractor
+            .stream_all_frames_rgba(&media)
+            .expect("stream should open with an unrunnable probe too");
+        assert_eq!(stream.effective_fps(), UNPROBED_FPS_FALLBACK);
+        let frames = stream
+            .collect::<DomainResult<Vec<_>>>()
+            .expect("frames should decode");
+        assert!(
+            (28..=32).contains(&frames.len()),
+            "expected ~30 CFR-normalized frames, got {}",
+            frames.len()
         );
 
         let _ = std::fs::remove_file(&tmp_mp4);
