@@ -132,8 +132,7 @@ pub const ERROR_FIELD_TOO_LONG: &str = r#"{"error":{"code":"validation_failed","
 /// `app_version` is quoted rather than a text field because it is the one an ordinary accident
 /// overruns — a CI build that writes its full commit description into it — and the details carry no
 /// `index` key at all rather than a null one, exactly as everywhere else in this contract.
-pub const ERROR_TELEMETRY_METADATA_TOO_LONG: &str =
-    r#"{"error":{"code":"validation_failed","message":"app_version exceeds 128 characters","details":{"field":"app_version","limit":128}}}"#;
+pub const ERROR_TELEMETRY_METADATA_TOO_LONG: &str = r#"{"error":{"code":"validation_failed","message":"app_version exceeds 128 characters","details":{"field":"app_version","limit":128}}}"#;
 
 /// A `validation_failed` refusal for a text-diff row whose `user_final` is empty.
 ///
@@ -149,8 +148,7 @@ pub const ERROR_TELEMETRY_METADATA_TOO_LONG: &str =
 /// group to one row it can never send. That is why [`text_diff_unsendable_rows`](crate::text_diff_unsendable_rows)
 /// holds such rows back before a drain sends them: the refusal below is the byte the server uses,
 /// and the pre-check is the client declining to earn it.
-pub const ERROR_USER_FINAL_EMPTY: &str =
-    r#"{"error":{"code":"validation_failed","message":"user_final must be non-empty","details":{"field":"user_final","index":0}}}"#;
+pub const ERROR_USER_FINAL_EMPTY: &str = r#"{"error":{"code":"validation_failed","message":"user_final must be non-empty","details":{"field":"user_final","index":0}}}"#;
 
 /// A `validation_failed` refusal for a text-diff row stamped further in the past than the
 /// published clock-skew window.
@@ -169,8 +167,7 @@ pub const ERROR_USER_FINAL_EMPTY: &str =
 /// An unstamped row ([`EditDiff::created_at_unix`](crate::EditDiff) of `0`) never earns this body:
 /// it is what a queue built before the stamp existed carries, and refusing it would break every
 /// already-deployed client's text-diff sync on upgrade.
-pub const ERROR_TEXT_DIFF_STAMP_TOO_OLD: &str =
-    r#"{"error":{"code":"validation_failed","message":"created_at_unix is older than the tolerated clock skew","details":{"field":"created_at_unix","index":0}}}"#;
+pub const ERROR_TEXT_DIFF_STAMP_TOO_OLD: &str = r#"{"error":{"code":"validation_failed","message":"created_at_unix is older than the tolerated clock skew","details":{"field":"created_at_unix","index":0}}}"#;
 
 /// A `validation_failed` refusal for a text-diff row stamped further in the future than the
 /// published clock-skew window.
@@ -180,8 +177,7 @@ pub const ERROR_TEXT_DIFF_STAMP_TOO_OLD: &str =
 /// today is stamped tomorrow by however much the clock is off. Same `code`, same
 /// `details.field` / `details.index` shape as [`ERROR_TEXT_DIFF_STAMP_TOO_OLD`], same non-retryable
 /// whole-batch consequence, and the same pre-check that keeps a client from earning it.
-pub const ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE: &str =
-    r#"{"error":{"code":"validation_failed","message":"created_at_unix is further in the future than the tolerated clock skew","details":{"field":"created_at_unix","index":0}}}"#;
+pub const ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE: &str = r#"{"error":{"code":"validation_failed","message":"created_at_unix is further in the future than the tolerated clock skew","details":{"field":"created_at_unix","index":0}}}"#;
 
 /// A `validation_failed` refusal for an anonymous client id over the published length bound.
 ///
@@ -197,8 +193,7 @@ pub const ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE: &str =
 /// cannot interpolate; `the_published_identity_bound_matches_its_golden_body` fails the moment
 /// the two drift. The refusal is **not retryable**: the same id presented again earns the same
 /// refusal, so a client must repair its identity, not hammer the endpoint with it.
-pub const ERROR_ANONYMOUS_ID_TOO_LONG: &str =
-    r#"{"error":{"code":"validation_failed","message":"anonymous client id exceeds 128 characters"}}"#;
+pub const ERROR_ANONYMOUS_ID_TOO_LONG: &str = r#"{"error":{"code":"validation_failed","message":"anonymous client id exceeds 128 characters"}}"#;
 
 /// A `validation_failed` refusal for an anonymous client id carrying a character outside the
 /// published charset.
@@ -209,8 +204,7 @@ pub const ERROR_ANONYMOUS_ID_TOO_LONG: &str =
 /// never smuggle a separator, a quote, or an e-mail address into a backend's logs, queries, and
 /// object keys. The wire form of that violation, with its `description` as the `message` and no
 /// `details`; **not retryable**, for the same reason as [`ERROR_ANONYMOUS_ID_TOO_LONG`].
-pub const ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER: &str =
-    r#"{"error":{"code":"validation_failed","message":"anonymous client id may only contain letters, digits, '-', '_', '.', ':'"}}"#;
+pub const ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER: &str = r#"{"error":{"code":"validation_failed","message":"anonymous client id may only contain letters, digits, '-', '_', '.', ':'"}}"#;
 
 /// A `validation_failed` refusal for a [`crate::ShieldConfig`] whose temporal padding is over the
 /// published ceiling.
@@ -331,8 +325,7 @@ pub const ERROR_JOB_NOT_FOUND: &str = r#"{"error":{"code":"job_not_found","messa
 ///
 /// Decodes into [`crate::ApiErrorEnvelope`]; the code is [`crate::ERROR_CODE_VALIDATION_FAILED`],
 /// which is **not** retryable. Matches [`crate::CloudBoostRequestViolation::BlankLocale`].
-pub const ERROR_CLOUD_BOOST_LOCALE_BLANK: &str =
-    r#"{"error":{"code":"validation_failed","message":"locale must be non-empty","details":{"field":"locale"}}}"#;
+pub const ERROR_CLOUD_BOOST_LOCALE_BLANK: &str = r#"{"error":{"code":"validation_failed","message":"locale must be non-empty","details":{"field":"locale"}}}"#;
 
 /// `POST /v1/jobs/cloud-boost` — a handshake describing a zero-length media.
 ///
@@ -342,8 +335,7 @@ pub const ERROR_CLOUD_BOOST_LOCALE_BLANK: &str =
 ///
 /// Decodes into [`crate::ApiErrorEnvelope`]; matches
 /// [`crate::CloudBoostRequestViolation::ZeroMediaDuration`].
-pub const ERROR_CLOUD_BOOST_MEDIA_DURATION_ZERO: &str =
-    r#"{"error":{"code":"validation_failed","message":"media_duration_ms must be greater than zero","details":{"field":"media_duration_ms"}}}"#;
+pub const ERROR_CLOUD_BOOST_MEDIA_DURATION_ZERO: &str = r#"{"error":{"code":"validation_failed","message":"media_duration_ms must be greater than zero","details":{"field":"media_duration_ms"}}}"#;
 
 /// `POST /v1/jobs/cloud-boost` — a handshake describing an empty smart proxy.
 ///
@@ -353,15 +345,13 @@ pub const ERROR_CLOUD_BOOST_MEDIA_DURATION_ZERO: &str =
 ///
 /// Decodes into [`crate::ApiErrorEnvelope`]; matches
 /// [`crate::CloudBoostRequestViolation::ZeroProxySize`].
-pub const ERROR_CLOUD_BOOST_PROXY_SIZE_ZERO: &str =
-    r#"{"error":{"code":"validation_failed","message":"proxy_size_bytes must be greater than zero","details":{"field":"proxy_size_bytes"}}}"#;
+pub const ERROR_CLOUD_BOOST_PROXY_SIZE_ZERO: &str = r#"{"error":{"code":"validation_failed","message":"proxy_size_bytes must be greater than zero","details":{"field":"proxy_size_bytes"}}}"#;
 
 /// `POST /v1/jobs/cloud-boost` — a handshake with no proxy MIME type.
 ///
 /// Decodes into [`crate::ApiErrorEnvelope`]; matches
 /// [`crate::CloudBoostRequestViolation::BlankProxyContentType`].
-pub const ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK: &str =
-    r#"{"error":{"code":"validation_failed","message":"proxy_content_type must be non-empty","details":{"field":"proxy_content_type"}}}"#;
+pub const ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK: &str = r#"{"error":{"code":"validation_failed","message":"proxy_content_type must be non-empty","details":{"field":"proxy_content_type"}}}"#;
 
 /// `POST /v1/jobs/cloud-boost` — a handshake whose glossary carries a blank term.
 ///
@@ -372,8 +362,7 @@ pub const ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK: &str =
 ///
 /// Decodes into [`crate::ApiErrorEnvelope`]; matches
 /// [`crate::CloudBoostRequestViolation::BlankGlossaryTerm`].
-pub const ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK: &str =
-    r#"{"error":{"code":"validation_failed","message":"glossary terms must be non-empty","details":{"field":"glossary_terms","index":1}}}"#;
+pub const ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK: &str = r#"{"error":{"code":"validation_failed","message":"glossary terms must be non-empty","details":{"field":"glossary_terms","index":1}}}"#;
 
 // The three published refusals of `DELETE /v1/jobs/{job_id}`. Cancelling is the destructive half of
 // the job lifecycle, so it is the one job verb with more than one way to be wrong, and every one of
@@ -394,8 +383,7 @@ pub const ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK: &str =
 /// Decodes into [`crate::ApiErrorEnvelope`]; the code is [`crate::ERROR_CODE_CONFLICT`], which is
 /// **not** retryable. The `9f1b0c2e-…` id and the `succeeded` status are a fixed example; the
 /// control plane's parity suite pins its live already-finished `409` to these exact bytes.
-pub const ERROR_JOB_CANCEL_ALREADY_FINISHED: &str =
-    r#"{"error":{"code":"conflict","message":"cloud boost job 9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e already succeeded; nothing to cancel","details":{"status":"succeeded"}}}"#;
+pub const ERROR_JOB_CANCEL_ALREADY_FINISHED: &str = r#"{"error":{"code":"conflict","message":"cloud boost job 9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e already succeeded; nothing to cancel","details":{"status":"succeeded"}}}"#;
 
 /// `DELETE /v1/jobs/{job_id}` — the caller presented an identity that does not own the job.
 ///
@@ -408,8 +396,7 @@ pub const ERROR_JOB_CANCEL_ALREADY_FINISHED: &str =
 /// Decodes into [`crate::ApiErrorEnvelope`]; the code is
 /// [`crate::ERROR_CODE_ANONYMOUS_ID_MISMATCH`] (`400`), which is **not** retryable: repeating the
 /// same identity earns the same refusal, so a client must not spin on it.
-pub const ERROR_JOB_CANCEL_NOT_OWNER: &str =
-    r#"{"error":{"code":"anonymous_client_id_mismatch","message":"x-tinycut-anonymous-client-id does not match the owner of this Cloud Boost job"}}"#;
+pub const ERROR_JOB_CANCEL_NOT_OWNER: &str = r#"{"error":{"code":"anonymous_client_id_mismatch","message":"x-tinycut-anonymous-client-id does not match the owner of this Cloud Boost job"}}"#;
 
 /// `DELETE /v1/jobs/{job_id}` — an owned job was presented with no identity at all.
 ///
@@ -421,8 +408,7 @@ pub const ERROR_JOB_CANCEL_NOT_OWNER: &str =
 ///
 /// Decodes into [`crate::ApiErrorEnvelope`]; the code is
 /// [`crate::ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID`] (`400`), not retryable.
-pub const ERROR_JOB_CANCEL_IDENTITY_REQUIRED: &str =
-    r#"{"error":{"code":"missing_anonymous_client_id","message":"x-tinycut-anonymous-client-id is required to cancel a Cloud Boost job this identity does not own"}}"#;
+pub const ERROR_JOB_CANCEL_IDENTITY_REQUIRED: &str = r#"{"error":{"code":"missing_anonymous_client_id","message":"x-tinycut-anonymous-client-id is required to cancel a Cloud Boost job this identity does not own"}}"#;
 
 #[cfg(test)]
 mod tests {
@@ -430,11 +416,10 @@ mod tests {
     use crate::{
         ApiErrorEnvelope, ERROR_CODE_ANONYMOUS_ID_MISMATCH, ERROR_CODE_CONFLICT,
         ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID,
-        ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_VALIDATION_FAILED,
-        MODEL_FIELD_DOWNLOAD_URL, PROTOCOL_VERSION, SHIELD_DETAIL_NO_DETECTOR,
-        SHIELD_FIELD_SPATIAL_PADDING_RATIO, SHIELD_FIELD_TEMPORAL_PADDING_FRAMES,
-        ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse,
-        TelemetryIngestReceipt,
+        ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_VALIDATION_FAILED, MODEL_FIELD_DOWNLOAD_URL,
+        PROTOCOL_VERSION, SHIELD_DETAIL_NO_DETECTOR, SHIELD_FIELD_SPATIAL_PADDING_RATIO,
+        SHIELD_FIELD_TEMPORAL_PADDING_FRAMES, ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE,
+        TelemetryErasureResponse, TelemetryIngestReceipt,
     };
 
     /// Every published golden body must be parseable JSON, so a typo in a constant fails here
@@ -586,7 +571,10 @@ mod tests {
             "the empty-final refusal must name the field it refuses"
         );
         assert_eq!(
-            empty_final.error.detail("index").and_then(serde_json::Value::as_u64),
+            empty_final
+                .error
+                .detail("index")
+                .and_then(serde_json::Value::as_u64),
             Some(0),
             "the empty-final refusal must name the offending row"
         );
@@ -617,8 +605,7 @@ mod tests {
         // processing answers `conflict` (a different code) and may succeed later. `details.job_id`
         // echoes the looked-up id, so a client logs which job it lost track of without parsing the
         // prose message.
-        let missing: ApiErrorEnvelope =
-            serde_json::from_str(ERROR_JOB_NOT_FOUND).expect("decodes");
+        let missing: ApiErrorEnvelope = serde_json::from_str(ERROR_JOB_NOT_FOUND).expect("decodes");
         assert_eq!(missing.error.code, ERROR_CODE_JOB_NOT_FOUND);
         assert!(!missing.error.is_retryable());
         // The cancel refusals are the three ways `DELETE /v1/jobs/{job_id}` can be wrong, and none
@@ -653,7 +640,8 @@ mod tests {
         let identity_required: ApiErrorEnvelope =
             serde_json::from_str(ERROR_JOB_CANCEL_IDENTITY_REQUIRED).expect("decodes");
         assert_eq!(
-            identity_required.error.code, ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID
+            identity_required.error.code,
+            ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID
         );
         assert!(!identity_required.error.is_retryable());
 
@@ -834,20 +822,24 @@ mod tests {
 
         // The label bound is published, quoted in no golden body yet, and enforced by the very same
         // predicate: inclusive at the bound, refused one character past it.
-        assert!(crate::telemetry_field_violation(
-            crate::TELEMETRY_FIELD_USER_LABEL,
-            crate::MAX_TELEMETRY_LABEL_CHARS,
-            &"l".repeat(crate::MAX_TELEMETRY_LABEL_CHARS),
-            Some(0)
-        )
-        .is_none());
-        assert!(crate::telemetry_field_violation(
-            crate::TELEMETRY_FIELD_USER_LABEL,
-            crate::MAX_TELEMETRY_LABEL_CHARS,
-            &"l".repeat(crate::MAX_TELEMETRY_LABEL_CHARS + 1),
-            Some(0)
-        )
-        .is_some());
+        assert!(
+            crate::telemetry_field_violation(
+                crate::TELEMETRY_FIELD_USER_LABEL,
+                crate::MAX_TELEMETRY_LABEL_CHARS,
+                &"l".repeat(crate::MAX_TELEMETRY_LABEL_CHARS),
+                Some(0)
+            )
+            .is_none()
+        );
+        assert!(
+            crate::telemetry_field_violation(
+                crate::TELEMETRY_FIELD_USER_LABEL,
+                crate::MAX_TELEMETRY_LABEL_CHARS,
+                &"l".repeat(crate::MAX_TELEMETRY_LABEL_CHARS + 1),
+                Some(0)
+            )
+            .is_some()
+        );
     }
 
     /// The cross-repo drift guard for the anonymous identity bound: the literal `128` inside
@@ -1139,7 +1131,9 @@ mod tests {
     /// failure — fails both repos at the same moment.
     #[test]
     fn the_published_model_url_refusal_matches_its_golden_body() {
-        use crate::{ModelArtifactUrlViolation, is_safe_model_download_url, model_artifact_url_violation};
+        use crate::{
+            ModelArtifactUrlViolation, is_safe_model_download_url, model_artifact_url_violation,
+        };
 
         let envelope: ApiErrorEnvelope =
             serde_json::from_str(ERROR_MODEL_DOWNLOAD_URL_UNSAFE).expect("decodes");
@@ -1294,8 +1288,7 @@ mod tests {
     #[test]
     fn cloud_boost_floor_refusals_are_exactly_what_the_published_rule_renders() {
         use crate::{
-            CloudBoostRequestViolation, ERROR_CODE_VALIDATION_FAILED,
-            cloud_boost_request_violation,
+            CloudBoostRequestViolation, ERROR_CODE_VALIDATION_FAILED, cloud_boost_request_violation,
         };
 
         let cases: [(
@@ -1372,7 +1365,10 @@ mod tests {
             );
             assert!(!envelope.error.is_retryable());
             assert_eq!(
-                envelope.error.detail("field").and_then(serde_json::Value::as_str),
+                envelope
+                    .error
+                    .detail("field")
+                    .and_then(serde_json::Value::as_str),
                 Some(expected.field()),
                 "{:?} must name its own wire field in details.field",
                 expected
@@ -1388,9 +1384,9 @@ mod tests {
     #[test]
     fn cloud_boost_floor_field_names_come_from_the_published_constants() {
         use crate::{
-            CloudBoostRequestViolation, CLOUD_BOOST_FIELD_GLOSSARY_TERMS,
-            CLOUD_BOOST_FIELD_LOCALE, CLOUD_BOOST_FIELD_MEDIA_DURATION_MS,
-            CLOUD_BOOST_FIELD_PROXY_CONTENT_TYPE, CLOUD_BOOST_FIELD_PROXY_SIZE_BYTES,
+            CLOUD_BOOST_FIELD_GLOSSARY_TERMS, CLOUD_BOOST_FIELD_LOCALE,
+            CLOUD_BOOST_FIELD_MEDIA_DURATION_MS, CLOUD_BOOST_FIELD_PROXY_CONTENT_TYPE,
+            CLOUD_BOOST_FIELD_PROXY_SIZE_BYTES, CloudBoostRequestViolation,
         };
 
         for (violation, field) in [
@@ -1430,10 +1426,12 @@ mod tests {
         // caller passed rather than a constant.
         let indexed = CloudBoostRequestViolation::BlankGlossaryTerm(4);
         assert_eq!(indexed.details().get("index"), Some(&serde_json::json!(4)));
-        assert!(CloudBoostRequestViolation::BlankLocale
-            .details()
-            .get("index")
-            .is_none());
+        assert!(
+            CloudBoostRequestViolation::BlankLocale
+                .details()
+                .get("index")
+                .is_none()
+        );
 
         // Every variant owns a distinct `reason`, so an alert rule can group on them.
         let reasons = [
@@ -1470,7 +1468,10 @@ mod tests {
         let at_the_ceilings = crate::CreateCloudBoostJobRequest {
             media_duration_ms: crate::MAX_MEDIA_DURATION_MS,
             proxy_size_bytes: crate::MAX_PROXY_BYTES,
-            glossary_terms: vec!["x".repeat(crate::MAX_GLOSSARY_TERM_CHARS); crate::MAX_GLOSSARY_TERMS],
+            glossary_terms: vec![
+                "x".repeat(crate::MAX_GLOSSARY_TERM_CHARS);
+                crate::MAX_GLOSSARY_TERMS
+            ],
             ..well_formed_cloud_boost_request()
         };
         assert_eq!(
@@ -1486,8 +1487,8 @@ mod tests {
     #[test]
     fn the_telemetry_stamp_rule_matches_its_golden_bodies() {
         use crate::{
-            TELEMETRY_FIELD_CREATED_AT_UNIX, ApiErrorBody, ApiErrorEnvelope,
-            ERROR_CODE_VALIDATION_FAILED, telemetry_stamp_violation,
+            ApiErrorBody, ApiErrorEnvelope, ERROR_CODE_VALIDATION_FAILED,
+            TELEMETRY_FIELD_CREATED_AT_UNIX, telemetry_stamp_violation,
         };
 
         let now = 1_700_000_000_u64;
@@ -1500,8 +1501,8 @@ mod tests {
             (too_old, ERROR_TEXT_DIFF_STAMP_TOO_OLD),
             (too_far, ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE),
         ] {
-            let violation =
-                violation.unwrap_or_else(|| panic!("a stamp outside the window must be a violation"));
+            let violation = violation
+                .unwrap_or_else(|| panic!("a stamp outside the window must be a violation"));
             let envelope = ApiErrorEnvelope {
                 error: ApiErrorBody {
                     code: ERROR_CODE_VALIDATION_FAILED.to_string(),
@@ -1511,7 +1512,8 @@ mod tests {
             };
             let rendered = serde_json::to_string(&envelope).expect("serializes");
             assert_eq!(
-                rendered, golden,
+                rendered,
+                golden,
                 "the published rule must render the published bytes for {}",
                 violation.reason()
             );
@@ -1520,14 +1522,23 @@ mod tests {
             // literal, so it must survive the round trip both sides read it in.
             let parsed: ApiErrorEnvelope =
                 serde_json::from_str(golden).expect("the golden body decodes");
-            assert!(!parsed.error.is_retryable(), "a wrong clock does not heal on retry");
+            assert!(
+                !parsed.error.is_retryable(),
+                "a wrong clock does not heal on retry"
+            );
             assert_eq!(
-                parsed.error.detail("field").and_then(serde_json::Value::as_str),
+                parsed
+                    .error
+                    .detail("field")
+                    .and_then(serde_json::Value::as_str),
                 Some(TELEMETRY_FIELD_CREATED_AT_UNIX),
                 "the refusal must name the field the published constant names"
             );
             assert_eq!(
-                parsed.error.detail("index").and_then(serde_json::Value::as_u64),
+                parsed
+                    .error
+                    .detail("index")
+                    .and_then(serde_json::Value::as_u64),
                 Some(0)
             );
         }
@@ -1563,7 +1574,10 @@ mod tests {
         );
         let per_row = TelemetryStampViolation::TooFarInFuture.details(Some(3));
         assert_eq!(per_row["index"], serde_json::json!(3));
-        assert_eq!(per_row["field"], serde_json::json!(TELEMETRY_FIELD_CREATED_AT_UNIX));
+        assert_eq!(
+            per_row["field"],
+            serde_json::json!(TELEMETRY_FIELD_CREATED_AT_UNIX)
+        );
     }
 
     /// A stamp of `0` means *unstamped*, not *wrong* — the one asymmetry between the two correction
@@ -1634,11 +1648,7 @@ mod tests {
 
         let now = 1_700_000_000_u64;
         let tolerance = crate::CLOCK_SKEW_TOLERANCE_SECS;
-        for stamp in [
-            now - tolerance,
-            now,
-            now + tolerance,
-        ] {
+        for stamp in [now - tolerance, now, now + tolerance] {
             assert_eq!(
                 telemetry_stamp_violation(stamp, now),
                 None,
@@ -1660,7 +1670,7 @@ mod tests {
     /// rows it decodes to stay legal under the rule the same backend now enforces.
     #[test]
     fn a_batch_without_the_stamp_key_still_decodes_and_stays_sendable() {
-        use crate::{EditDiff, text_diff_unsendable_rows, telemetry_stamp_violation};
+        use crate::{EditDiff, telemetry_stamp_violation, text_diff_unsendable_rows};
 
         // Exactly what a pre-stamp client posts: the five fields it knows about, no stamp.
         let legacy_body = r#"[

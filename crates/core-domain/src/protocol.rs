@@ -280,6 +280,116 @@ pub const TELEMETRY_FIELD_MACHINE_LABEL: &str = "machine_label";
 pub const TELEMETRY_FIELD_USER_LABEL: &str = "user_label";
 pub const TELEMETRY_FIELD_REJECTED_LABEL: &str = "rejected_label";
 
+/// The wire field names each of the three telemetry ingest contracts puts on the wire, in serde's
+/// own spellings and in declaration order.
+///
+/// The size bounds above say how *big* a field may get; these lists say which fields exist at all.
+/// Both halves matter to a backend for the same reason, and the second half is the one that gets
+/// missed: `POST /v1/telemetry/*` answers `202 {"accepted": n}`, which is a claim that *n* rows were
+/// kept. A row a backend accepts, counts, and then has nowhere to put is a training row the flywheel
+/// loses in silence — the client is told it landed, the creator is told their opt-in correction was
+/// recorded, and nothing anywhere is wrong in a way a test on either side alone would catch. Only
+/// the client knows which fields the contract carries and only the backend knows which columns it
+/// has, so the lists are published here and the backend binds its schema to them.
+///
+/// Two shapes are published per correction endpoint because the two land in different places: the
+/// **batch** fields are shared by every row of one upload and are copied onto each row at ingest,
+/// while the **row** fields are per-correction. [`VisionHardNegativeRequest`] has no batch
+/// envelope — the crop is its own request — so it is published as one list.
+///
+/// The lists are pinned to serde's own output by [`serde_wire_field_names`] on both sides of the
+/// wire: the client's tests compare them to a real serialization, and a backend's persistence tests
+/// read the columns off the same function, so a field added to a DTO breaks whichever side is not
+/// ready for it rather than quietly falling out of a hand-copied list.
+pub const TEXT_DIFF_BATCH_WIRE_FIELDS: &[&str] = &[
+    "anonymous_client_id",
+    TELEMETRY_FIELD_APP_VERSION,
+    TELEMETRY_FIELD_ASR_MODEL_VERSION,
+    TELEMETRY_FIELD_LLM_MODEL_VERSION,
+    "locale",
+    "content_domain",
+    "corrections",
+];
+
+/// Per-correction fields of [`EditDiff`], the row `POST /v1/telemetry/text-diffs` carries.
+pub const TEXT_DIFF_ROW_WIRE_FIELDS: &[&str] = &[
+    "raw_asr",
+    "llm_draft",
+    "user_final",
+    "edit_type",
+    TELEMETRY_FIELD_AUDIO_CLIP_REF,
+    TELEMETRY_FIELD_CREATED_AT_UNIX,
+];
+
+/// Batch-level fields of [`LabelCorrectionTelemetryBatch`].
+pub const LABEL_CORRECTION_BATCH_WIRE_FIELDS: &[&str] = &[
+    "anonymous_client_id",
+    TELEMETRY_FIELD_APP_VERSION,
+    "locale",
+    "content_domain",
+    "corrections",
+];
+
+/// Per-correction fields of [`LabelCorrectionFeedback`], the row
+/// `POST /v1/telemetry/label-corrections` carries.
+pub const LABEL_CORRECTION_ROW_WIRE_FIELDS: &[&str] = &[
+    "id",
+    "feature",
+    "correction",
+    TELEMETRY_FIELD_MACHINE_LABEL,
+    TELEMETRY_FIELD_USER_LABEL,
+    "machine_text",
+    "user_text",
+    "machine_bbox",
+    "user_bbox",
+    "machine_start_ms",
+    "machine_end_ms",
+    "user_start_ms",
+    "user_end_ms",
+    "model_version",
+    "machine_confidence",
+    "locale",
+    "content_domain",
+    TELEMETRY_FIELD_CREATED_AT_UNIX,
+];
+
+/// Every field [`VisionHardNegativeRequest`] carries. A crop is a request of its own, so there is
+/// no batch envelope to separate from the row.
+pub const VISION_HARD_NEGATIVE_WIRE_FIELDS: &[&str] = &[
+    "anonymous_client_id",
+    TELEMETRY_FIELD_APP_VERSION,
+    TELEMETRY_FIELD_MODEL_VERSION,
+    TELEMETRY_FIELD_REJECTED_LABEL,
+    "crop_width",
+    "crop_height",
+];
+
+/// The keys a serialized DTO actually puts on the wire, as a sorted set.
+///
+/// A DTO's published field-name list is only as good as its last edit, and the failure mode is
+/// quiet: add a field to a struct, update nothing else, and every consumer that read the list keeps
+/// compiling and keeps being wrong. This function removes the list from the loop for anyone who can
+/// build a value — serialize one and ask serde what it emitted, rather than asking the contract what
+/// it claims to send.
+///
+/// Only the **top level** is walked: a row's nested objects (`NormalizedBox`) and its `Vec` of rows
+/// are the row's own business, and a backend stores a nested object whole or not at all. That is the
+/// same depth the ingest contracts are bound at, which is why the lists above are flat.
+///
+/// Every DTO involved answers with `null` for an absent `Option`, because none of them
+/// `skip_serializing_if`: the key is on the wire either way, and a column that is allowed to be
+/// `NULL` is what makes that round-trip.
+pub fn serde_wire_field_names<T: Serialize>(value: &T) -> std::collections::BTreeSet<String> {
+    match serde_json::to_value(value) {
+        Ok(Value::Object(map)) => map.keys().cloned().collect(),
+        Ok(_) => std::collections::BTreeSet::new(),
+        // A DTO this crate defines always serializes; an `Err` means a caller passed something
+        // that is not a wire DTO at all, and an empty answer is the honest one rather than a panic
+        // in a dependency-injected validator.
+        Err(_) => std::collections::BTreeSet::new(),
+    }
+}
+
 /// One bounded string of a telemetry batch that breaks its published bound.
 ///
 /// A batch is refused **whole** over a single one of these, so a client that learns of the defect
@@ -603,7 +713,10 @@ impl TelemetryStampViolation {
 /// `now_unix` is the caller's current Unix time in seconds, passed in rather than read from a clock
 /// so the rule stays deterministic and `core-domain` stays free of a time source, exactly as
 /// [`telemetry_timestamp_within_bound`] does.
-pub fn telemetry_stamp_violation(created_at_unix: u64, now_unix: u64) -> Option<TelemetryStampViolation> {
+pub fn telemetry_stamp_violation(
+    created_at_unix: u64,
+    now_unix: u64,
+) -> Option<TelemetryStampViolation> {
     if created_at_unix == 0 {
         return None;
     }
@@ -1969,7 +2082,8 @@ impl AnonymousClientIdViolation {
                 format!("anonymous client id exceeds {MAX_ANONYMOUS_CLIENT_ID_CHARS} characters")
             }
             Self::IllegalCharacter => {
-                "anonymous client id may only contain letters, digits, '-', '_', '.', ':'".to_string()
+                "anonymous client id may only contain letters, digits, '-', '_', '.', ':'"
+                    .to_string()
             }
         }
     }
@@ -2114,7 +2228,10 @@ impl ApiErrorEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CorrectionKind, DeviceTier, FeatureArea, RedactionKind};
+    use crate::{
+        CorrectionKind, DeviceTier, EditDiff, EditType, FeatureArea, LabelCorrectionFeedback,
+        RedactionKind,
+    };
     use serde_json::json;
 
     /// The exact bodies `tinycut-cloud`'s control plane renders, transcribed as golden fixtures.
@@ -2228,7 +2345,10 @@ mod tests {
         assert_eq!(violation.limit(), MAX_TELEMETRY_METADATA_CHARS);
         assert_eq!(violation.chars(), MAX_TELEMETRY_METADATA_CHARS + 1);
         assert_eq!(violation.index(), Some(3));
-        assert_eq!(violation.description(), "app_version exceeds 128 characters");
+        assert_eq!(
+            violation.description(),
+            "app_version exceeds 128 characters"
+        );
         assert!(
             over.len() > over.chars().count(),
             "this test must use a multi-byte script"
@@ -2728,8 +2848,7 @@ mod tests {
     /// The exact bodies `tinycut-cloud`'s `DELETE /v1/jobs/{job_id}` handler renders, transcribed
     /// as golden fixtures. The first is the shape this change publishes; the second is what a
     /// backend that cannot yet report the purge answers, and must stay compatible.
-    const GOLDEN_JOB_CANCELLATION: &str =
-        r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","status":"failed","proxy_purged":true}"#;
+    const GOLDEN_JOB_CANCELLATION: &str = r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","status":"failed","proxy_purged":true}"#;
     const GOLDEN_JOB_CANCELLATION_NO_PURGE: &str =
         r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","status":"failed"}"#;
 
@@ -4326,7 +4445,9 @@ mod tests {
     /// differently, which is the mismatch that turns one bad field into two bug reports.
     #[test]
     fn the_published_floor_order_names_one_refusal_per_request() {
-        use crate::{CloudBoostTaskKind, CloudBoostRequestViolation, cloud_boost_request_violation};
+        use crate::{
+            CloudBoostRequestViolation, CloudBoostTaskKind, cloud_boost_request_violation,
+        };
 
         let request = || CreateCloudBoostJobRequest {
             task: CloudBoostTaskKind::Transcribe,
@@ -4399,5 +4520,143 @@ mod tests {
             "a handshake with no glossary terms is well formed"
         );
         assert!(cloud_boost_request_within_bound(&request()));
+    }
+
+    /// One fully populated row of every telemetry ingest DTO, so a published field-name list is
+    /// compared against serde's own output rather than against another hand-written copy of it. A
+    /// sparse fixture would prove nothing: the whole point of the lists is that an `Option` the
+    /// caller left `None` is still a key on the wire, and only a populated value says so.
+    fn populated_edit_diff() -> EditDiff {
+        EditDiff {
+            raw_asr: "hello world".to_string(),
+            llm_draft: Some("Hello, world.".to_string()),
+            user_final: "hello world".to_string(),
+            edit_type: EditType::WordFix,
+            audio_clip_ref: Some("clip://abc".to_string()),
+            created_at_unix: 1_700_000_000,
+        }
+    }
+
+    fn populated_label_correction() -> LabelCorrectionFeedback {
+        LabelCorrectionFeedback {
+            id: Uuid::nil(),
+            feature: FeatureArea::Subtitles,
+            correction: CorrectionKind::MissingLabel,
+            machine_label: Some("PERSON".to_string()),
+            user_label: None,
+            machine_text: Some("hello".to_string()),
+            user_text: Some("hallo".to_string()),
+            machine_bbox: None,
+            user_bbox: None,
+            machine_start_ms: Some(0),
+            machine_end_ms: Some(1_000),
+            user_start_ms: None,
+            user_end_ms: None,
+            model_version: Some("shield-1.0.0".to_string()),
+            machine_confidence: Some(0.5),
+            locale: "en-US".to_string(),
+            content_domain: None,
+            created_at_unix: 1_700_000_000,
+        }
+    }
+
+    fn populated_text_diff_batch() -> TextDiffTelemetryBatch {
+        TextDiffTelemetryBatch {
+            anonymous_client_id: "anon".to_string(),
+            app_version: "1.0.0".to_string(),
+            asr_model_version: "asr-1.0.0".to_string(),
+            llm_model_version: None,
+            locale: "en-US".to_string(),
+            content_domain: None,
+            corrections: vec![populated_edit_diff()],
+        }
+    }
+
+    fn populated_label_correction_batch() -> LabelCorrectionTelemetryBatch {
+        LabelCorrectionTelemetryBatch {
+            anonymous_client_id: "anon".to_string(),
+            app_version: "1.0.0".to_string(),
+            locale: "en-US".to_string(),
+            content_domain: None,
+            corrections: vec![populated_label_correction()],
+        }
+    }
+
+    fn populated_vision_hard_negative() -> VisionHardNegativeRequest {
+        VisionHardNegativeRequest {
+            anonymous_client_id: "anon".to_string(),
+            app_version: "1.0.0".to_string(),
+            model_version: "shield-1.0.0".to_string(),
+            rejected_label: "PERSON".to_string(),
+            crop_width: 256,
+            crop_height: 256,
+        }
+    }
+
+    fn sorted(names: &[&str]) -> std::collections::BTreeSet<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    /// Each published field-name list is exactly what serde emits for a populated DTO.
+    ///
+    /// This is the guard that keeps the lists alive. They exist so a backend can bind its schema to
+    /// the contract instead of guessing, which is only worth anything if adding a field to one of
+    /// these structs fails here — otherwise the list quietly stops describing the contract and every
+    /// backend bound to it is bound to a stale picture while both suites stay green.
+    #[test]
+    fn published_telemetry_wire_field_names_match_serde() {
+        assert_eq!(
+            sorted(TEXT_DIFF_BATCH_WIRE_FIELDS),
+            serde_wire_field_names(&populated_text_diff_batch()),
+            "the published text-diff batch field names are not the ones on the wire"
+        );
+        assert_eq!(
+            sorted(TEXT_DIFF_ROW_WIRE_FIELDS),
+            serde_wire_field_names(&populated_edit_diff()),
+            "the published text-diff row field names are not the ones on the wire"
+        );
+        assert_eq!(
+            sorted(LABEL_CORRECTION_BATCH_WIRE_FIELDS),
+            serde_wire_field_names(&populated_label_correction_batch()),
+            "the published label-correction batch field names are not the ones on the wire"
+        );
+        assert_eq!(
+            sorted(LABEL_CORRECTION_ROW_WIRE_FIELDS),
+            serde_wire_field_names(&populated_label_correction()),
+            "the published label-correction row field names are not the ones on the wire"
+        );
+        assert_eq!(
+            sorted(VISION_HARD_NEGATIVE_WIRE_FIELDS),
+            serde_wire_field_names(&populated_vision_hard_negative()),
+            "the published vision hard-negative field names are not the ones on the wire"
+        );
+    }
+
+    /// Every field a DTO declares reaches the wire even when the caller left it empty.
+    ///
+    /// The lists above are flat and a backend maps one name to one column, so an absent `Option`
+    /// has to still be a key: a DTO that `skip_serializing_if`'d its `None`s would put a hole in the
+    /// middle of the batch and leave a backend's `NOT NULL` column with nothing to write. None of the
+    /// five does today; this is the test that keeps it that way.
+    #[test]
+    fn absent_option_fields_are_still_keys_on_the_wire() {
+        let row = serde_json::to_value(populated_edit_diff()).expect("EditDiff serializes");
+        assert!(
+            row.get("llm_draft").is_some(),
+            "a `None` llm_draft must still serialize as null, not vanish"
+        );
+        assert!(
+            row.get("audio_clip_ref").is_some(),
+            "a `None` audio_clip_ref must still serialize as null, not vanish"
+        );
+
+        let correction = serde_json::to_value(populated_label_correction())
+            .expect("LabelCorrectionFeedback serializes");
+        for field in LABEL_CORRECTION_ROW_WIRE_FIELDS {
+            assert!(
+                correction.get(field).is_some(),
+                "{field} must be a key even when the caller left it `None`"
+            );
+        }
     }
 }

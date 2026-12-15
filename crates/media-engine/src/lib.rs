@@ -286,9 +286,9 @@ fn build_audio_redaction_filter_for(
 /// silently converts a video-with-audio into a silent export: the two states
 /// are indistinguishable at a `bool` call site, and only one of them is real.
 pub fn probe_audio_stream_presence(ffprobe_bin: &str, path: &Path) -> DomainResult<Option<String>> {
-    let path_str = path.to_str().ok_or_else(|| {
-        DomainError::Media(format!("non-UTF-8 media path: {}", path.display()))
-    })?;
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| DomainError::Media(format!("non-UTF-8 media path: {}", path.display())))?;
     let out = detached_stdin(Command::new(ffprobe_bin))
         .args([
             "-v",
@@ -1145,7 +1145,11 @@ fn compute_waveform_peaks(pcm: &[f32], num_buckets: usize) -> Vec<f32> {
     let ref_idx = (((num_buckets - 1) as f32) * WAVEFORM_NORMALIZE_PERCENTILE).round() as usize;
     let reference = sorted[ref_idx.min(num_buckets - 1)].max(0.0);
     // A reference of 0 (pathological) falls back to the global maximum, the historical scale.
-    let scale = if reference > 0.0 { reference } else { global_max };
+    let scale = if reference > 0.0 {
+        reference
+    } else {
+        global_max
+    };
     for p in &mut peaks {
         *p = (*p / scale).clamp(0.0, 1.0);
     }
@@ -2103,7 +2107,7 @@ impl FfmpegMediaExtractor {
             Ok(None) => {
                 return Err(DomainError::Media(
                     "export_smart_cut_audio requires a file with an audio stream".into(),
-                ))
+                ));
             }
             Err(e) => return Err(e),
         }
@@ -2635,7 +2639,13 @@ mod tests {
         // with one bucket carrying a full-scale click (mic pop / door slam).
         let mut pcm = Vec::new();
         for b in 0..64usize {
-            let amp = if b == 40 { 1.0 } else if b % 2 == 0 { 0.2 } else { 0.35 };
+            let amp = if b == 40 {
+                1.0
+            } else if b % 2 == 0 {
+                0.2
+            } else {
+                0.35
+            };
             for _ in 0..16 {
                 pcm.push(amp);
             }
@@ -2684,7 +2694,11 @@ mod tests {
 
         // Silence stays a flat zero lane.
         let silent = vec![0.0_f32; 640];
-        assert!(compute_waveform_peaks(&silent, 64).iter().all(|&p| p == 0.0));
+        assert!(
+            compute_waveform_peaks(&silent, 64)
+                .iter()
+                .all(|&p| p == 0.0)
+        );
 
         // More buckets than samples never panics: every bucket still gets a value.
         let sparse: Vec<f32> = (0..4).map(|i| i as f32 / 4.0).collect();
@@ -3956,8 +3970,7 @@ mod tests {
 
     #[test]
     fn audio_stream_presence_separates_confirmed_silence_from_probe_failure() {
-        let tmp_dir =
-            std::env::temp_dir().join(format!("tinycut_presence_{}", Uuid::new_v4()));
+        let tmp_dir = std::env::temp_dir().join(format!("tinycut_presence_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let src_mp4 = tmp_dir.join("with_audio.mp4");
         generate_test_video(&src_mp4, 64, 48, 10, 1);
@@ -4068,7 +4081,14 @@ mod tests {
         }
 
         let msg = expect_writer_err(
-            extractor.open_video_writer_with_audio_redactions(64, 48, 10.0, Some(src), &[], &out_mp4),
+            extractor.open_video_writer_with_audio_redactions(
+                64,
+                48,
+                10.0,
+                Some(src),
+                &[],
+                &out_mp4,
+            ),
             "a writer must not open when audio presence is unknown",
         );
         assert!(
@@ -4083,7 +4103,13 @@ mod tests {
 
         let msg = expect_writer_err(
             extractor.open_video_writer_with_audio_redactions_and_keep_ranges(
-                64, 48, 10.0, Some(src), &[], &[(0, 500)], &keep_mp4,
+                64,
+                48,
+                10.0,
+                Some(src),
+                &[],
+                &[(0, 500)],
+                &keep_mp4,
             ),
             "a keep-range writer must not open when audio presence is unknown",
         );
@@ -4099,7 +4125,12 @@ mod tests {
         let default_extractor = FfmpegMediaExtractor::default();
         let msg = expect_writer_err(
             default_extractor.open_video_writer_with_audio_redactions(
-                64, 48, 10.0, Some(&missing), &[], &out_mp4,
+                64,
+                48,
+                10.0,
+                Some(&missing),
+                &[],
+                &out_mp4,
             ),
             "an unreadable audio source must not read as confirmed silence",
         );

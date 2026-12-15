@@ -341,17 +341,14 @@ impl ByteTracker {
         if self.rejoin_window_frames == 0 {
             return None;
         }
-        (0..self.finished.len())
-            .rev()
-            .find(|&idx| {
-                let track = &self.finished[idx];
-                track.kind == det.kind
-                    && det.frame_index >= track.last_frame
-                    && det.frame_index.saturating_sub(track.last_frame)
-                        <= self.rejoin_window_frames
-                    && box_iou(track.last_bbox, det.bbox) >= self.iou_thresh
-                    && self.identity_compatible(track, det)
-            })
+        (0..self.finished.len()).rev().find(|&idx| {
+            let track = &self.finished[idx];
+            track.kind == det.kind
+                && det.frame_index >= track.last_frame
+                && det.frame_index.saturating_sub(track.last_frame) <= self.rejoin_window_frames
+                && box_iou(track.last_bbox, det.bbox) >= self.iou_thresh
+                && self.identity_compatible(track, det)
+        })
     }
 
     pub fn update_frame(&mut self, frame_index: u64, detections: &[FrameDetection]) {
@@ -1196,10 +1193,18 @@ mod tests {
         assert!(!image_ops::is_screen_pii_text("2026-11-30 14:22:09"));
         assert!(!image_ops::is_screen_pii_text("2026-11-30T14:22:09.123Z"));
         assert!(!image_ops::is_screen_pii_text("2026-11-30 14:22:09 +0700"));
-        assert!(!image_ops::is_screen_pii_text("2026/11/30 14:22 order shipped"));
-        assert!(image_ops::is_screen_pii_text("2026-11-30 14:22 4111111111111111"));
-        assert!(image_ops::is_screen_pii_text("2026-11-30 14:22:09 012345678901"));
-        assert!(image_ops::is_screen_pii_text("2026/11/30 14:22 order 4155550132"));
+        assert!(!image_ops::is_screen_pii_text(
+            "2026/11/30 14:22 order shipped"
+        ));
+        assert!(image_ops::is_screen_pii_text(
+            "2026-11-30 14:22 4111111111111111"
+        ));
+        assert!(image_ops::is_screen_pii_text(
+            "2026-11-30 14:22:09 012345678901"
+        ));
+        assert!(image_ops::is_screen_pii_text(
+            "2026/11/30 14:22 order 4155550132"
+        ));
         // The date itself without a time component keeps the old whole-string
         // behaviour: its digits are only exempt when nothing sensitive trails them.
         assert!(!image_ops::is_screen_pii_text("2026-11-30"));
@@ -1217,7 +1222,9 @@ mod tests {
         // them — the same stance the spoken finder takes (its matches end at a digit, so
         // adjacent hyphens are "just punctuation", which is why `SKU-9876543210123` flags
         // on both sides while `SKU9876543210123` never does).
-        assert!(image_ops::is_screen_pii_text("order SKU-9876543210123 shipped"));
+        assert!(image_ops::is_screen_pii_text(
+            "order SKU-9876543210123 shipped"
+        ));
         assert!(image_ops::is_screen_pii_text("order-4155550132-ref"));
         assert!(image_ops::is_screen_pii_text("call 4155550132 now"));
         assert!(image_ops::is_screen_pii_text("call (415) 555-0132."));
@@ -1229,17 +1236,29 @@ mod tests {
         // Stripe secret/restricted keys (the publishable `pk_live_` was already covered — the
         // *secret* half of the pair must not slip through), GitHub fine-grained & app tokens,
         // Slack non-bot tokens, and real-length Hugging Face tokens.
-        assert!(image_ops::is_screen_pii_text("sk_live_FIXTURE-not-a-real-key"));
+        assert!(image_ops::is_screen_pii_text(
+            "sk_live_FIXTURE-not-a-real-key"
+        ));
         assert!(image_ops::is_screen_pii_text("rk_live_Mrk9xQ2bB7"));
-        assert!(image_ops::is_screen_pii_text("github_pat_11ABCDEFG0someLongToken"));
-        assert!(image_ops::is_screen_pii_text("ghs_16C7e42F292c6912E7610c2f294c"));
+        assert!(image_ops::is_screen_pii_text(
+            "github_pat_11ABCDEFG0someLongToken"
+        ));
+        assert!(image_ops::is_screen_pii_text(
+            "ghs_16C7e42F292c6912E7610c2f294c"
+        ));
         assert!(image_ops::is_screen_pii_text("xoxp-user-token-here"));
         assert!(image_ops::is_screen_pii_text("xapp-1-A0SBHSD"));
-        assert!(image_ops::is_screen_pii_text("hf_qwRTyuiOPasdfGHjklZXcvbnnm1234567890"));
+        assert!(image_ops::is_screen_pii_text(
+            "hf_qwRTyuiOPasdfGHjklZXcvbnnm1234567890"
+        ));
         // Words that merely resemble a prefix — and the xoxo emoji — stay clean.
         assert!(!image_ops::is_screen_pii_text("xoxo friends"));
-        assert!(!image_ops::is_screen_pii_text("github pages and github actions"));
-        assert!(!image_ops::is_screen_pii_text("set hf_model_path before training"));
+        assert!(!image_ops::is_screen_pii_text(
+            "github pages and github actions"
+        ));
+        assert!(!image_ops::is_screen_pii_text(
+            "set hf_model_path before training"
+        ));
     }
 
     #[test]
@@ -1668,7 +1687,11 @@ mod tests {
         tracker.update_frame(20, &[]);
         tracker.update_frame(21, &[plate_det(21)]);
         let (tracks, _) = tracker.finish();
-        assert_eq!(tracks.len(), 2, "rejoin_window_frames = 0 disables the rejoin");
+        assert_eq!(
+            tracks.len(),
+            2,
+            "rejoin_window_frames = 0 disables the rejoin"
+        );
     }
 
     #[test]

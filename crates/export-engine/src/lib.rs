@@ -220,10 +220,11 @@ pub fn remap_redaction_tracks_for_cuts(
         // A track whose every keyframe falls inside removed spans is only ever visible on
         // frames the cut deletes — it does not exist on the post-cut timeline, so it is
         // dropped rather than pinned to a boundary it no longer belongs to.
-        let all_inside_cuts = !track.keyframes.is_empty() && track.keyframes.iter().all(|kf| {
-            let kf_ms = frame_to_ms(kf.frame_index, fps);
-            merged.iter().any(|&(s, e)| kf_ms >= s && kf_ms < e)
-        });
+        let all_inside_cuts = !track.keyframes.is_empty()
+            && track.keyframes.iter().all(|kf| {
+                let kf_ms = frame_to_ms(kf.frame_index, fps);
+                merged.iter().any(|&(s, e)| kf_ms >= s && kf_ms < e)
+            });
         if all_inside_cuts {
             continue;
         }
@@ -498,11 +499,7 @@ fn part_token_ranges(lines: &[WrappedLine], parts: &[Vec<usize>]) -> Vec<(usize,
         .iter()
         .map(|group| {
             let first = lines[group[0]].1;
-            let last = group
-                .iter()
-                .map(|&i| lines[i].2)
-                .max()
-                .unwrap_or(first);
+            let last = group.iter().map(|&i| lines[i].2).max().unwrap_or(first);
             (first, last)
         })
         .collect()
@@ -535,10 +532,7 @@ fn part_spans_from_words(
             }
         }
         let start = words[a].start_ms.clamp(seg_start, seg_end).max(prev_end);
-        let end = words[b - 1]
-            .end_ms
-            .clamp(seg_start, seg_end)
-            .max(start + 1);
+        let end = words[b - 1].end_ms.clamp(seg_start, seg_end).max(start + 1);
         spans.push((start, end));
         prev_end = end;
     }
@@ -550,9 +544,7 @@ fn part_spans_from_words(
 /// cue start). Callers must guarantee `duration >= n` so every part can hold
 /// at least 1 ms without overlapping its neighbour.
 fn proportional_boundaries(parts: &[Vec<String>], duration_ms: u64) -> Vec<u64> {
-    let weight = |p: &Vec<String>| -> u128 {
-        p.iter().map(|l| l.chars().count() as u128).sum()
-    };
+    let weight = |p: &Vec<String>| -> u128 { p.iter().map(|l| l.chars().count() as u128).sum() };
     let total: u128 = parts.iter().map(weight).sum();
     let duration = duration_ms as u128;
     let n = parts.len();
@@ -569,10 +561,7 @@ fn proportional_boundaries(parts: &[Vec<String>], duration_ms: u64) -> Vec<u64> 
     for i in (0..n).rev() {
         bounds[i] = bounds[i].min(bounds[i + 1] - 1);
     }
-    bounds
-        .into_iter()
-        .map(|b| b as u64)
-        .collect()
+    bounds.into_iter().map(|b| b as u64).collect()
 }
 
 /// The readability pass behind every caption-format export: cues that already
@@ -661,12 +650,17 @@ fn split_cues_for_readability(
                 .map(|w| (seg.start_ms + w[0], seg.start_ms + w[1]))
                 .collect()
         });
-        cues.extend(part_lines.into_iter().zip(spans).map(|(ls, (s, e))| ReadableCue {
-            start_ms: s,
-            end_ms: e,
-            lines: ls,
-            source_idx: seg_idx,
-        }));
+        cues.extend(
+            part_lines
+                .into_iter()
+                .zip(spans)
+                .map(|(ls, (s, e))| ReadableCue {
+                    start_ms: s,
+                    end_ms: e,
+                    lines: ls,
+                    source_idx: seg_idx,
+                }),
+        );
     }
     // `sort_by_key` is stable, so equal start times keep their original order.
     cues.sort_by_key(|c| (c.start_ms, c.end_ms));
@@ -1380,15 +1374,16 @@ pub fn export_redaction_fcpxml(
         merged_cuts
             .iter()
             .map(|&(start, end)| {
-                end.min(media.duration_ms).saturating_sub(start.min(media.duration_ms))
+                end.min(media.duration_ms)
+                    .saturating_sub(start.min(media.duration_ms))
             })
             .sum()
     } else {
         0
     };
     let effective_duration_ms = media.duration_ms.saturating_sub(removed_ms);
-    let max_frame_opt = (media.duration_ms > 0)
-        .then(|| ms_to_frames_f(effective_duration_ms, fps_f));
+    let max_frame_opt =
+        (media.duration_ms > 0).then(|| ms_to_frames_f(effective_duration_ms, fps_f));
 
     let remapped = remap_redaction_tracks_for_cuts(tracks, cuts, fps_f, media.duration_ms);
     let active_tracks: Vec<(&RedactionTrack, Vec<RedactionKeyframe>)> = remapped
@@ -1568,15 +1563,16 @@ pub fn export_redaction_premiere_xml(
         merged_cuts
             .iter()
             .map(|&(start, end)| {
-                end.min(media.duration_ms).saturating_sub(start.min(media.duration_ms))
+                end.min(media.duration_ms)
+                    .saturating_sub(start.min(media.duration_ms))
             })
             .sum()
     } else {
         0
     };
     let effective_duration_ms = media.duration_ms.saturating_sub(removed_ms);
-    let max_frame_opt = (media.duration_ms > 0)
-        .then(|| ms_to_frames_f(effective_duration_ms, fps_f));
+    let max_frame_opt =
+        (media.duration_ms > 0).then(|| ms_to_frames_f(effective_duration_ms, fps_f));
 
     let remapped = remap_redaction_tracks_for_cuts(tracks, cuts, fps_f, media.duration_ms);
     let active_tracks: Vec<(&RedactionTrack, Vec<RedactionKeyframe>)> = remapped
@@ -1960,8 +1956,7 @@ pub fn export_pii_censor_report_with_cuts(
                 .iter()
                 .map(|w| w.end_ms - w.start_ms)
                 .sum::<u64>()
-                .saturating_sub(total_ms)
-                as f64
+                .saturating_sub(total_ms) as f64
                 / 1000.0
         ));
     }
@@ -2213,7 +2208,13 @@ mod tests {
         assert_eq!(vtt.matches("-->").count(), 3);
     }
 
-    fn cue_seg(text: &str, start_ms: u64, end_ms: u64, speaker: Option<&str>, words: Vec<WordTiming>) -> TranscriptSegment {
+    fn cue_seg(
+        text: &str,
+        start_ms: u64,
+        end_ms: u64,
+        speaker: Option<&str>,
+        words: Vec<WordTiming>,
+    ) -> TranscriptSegment {
         TranscriptSegment {
             id: Uuid::new_v4(),
             start_ms,
@@ -2237,7 +2238,13 @@ mod tests {
             llm_model_version: None,
             segments: vec![
                 cue_seg("First line here\nSecond line", 0, 1_000, None, vec![]),
-                cue_seg("https://example.com/a/very/long/unbroken/url/path/segment", 1_000, 2_000, None, vec![]),
+                cue_seg(
+                    "https://example.com/a/very/long/unbroken/url/path/segment",
+                    1_000,
+                    2_000,
+                    None,
+                    vec![],
+                ),
             ],
         };
         let srt = export_srt(&tr);
@@ -2271,7 +2278,10 @@ mod tests {
             let body: Vec<&str> = lines.collect();
             assert!(body.len() <= 2, "cue {} has {} lines", i + 1, body.len());
             for line in &body {
-                assert!(line.chars().count() <= RECOMMENDED_MAX_CUE_LINE_CHARS, "line too long: {line}");
+                assert!(
+                    line.chars().count() <= RECOMMENDED_MAX_CUE_LINE_CHARS,
+                    "line too long: {line}"
+                );
             }
             // Contiguous, strictly forward coverage: each part starts where
             // the previous ended and never runs past the source cue's end.
@@ -2305,8 +2315,8 @@ mod tests {
         // 12 words, each 400 ms apart: the split parts must span exactly the
         // words they print, not a proportional guess.
         let words_text = [
-            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota",
-            "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma",
+            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+            "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma",
         ];
         let text = words_text.join(" ");
         let words: Vec<WordTiming> = words_text
@@ -2370,7 +2380,10 @@ mod tests {
         assert_eq!(cues.first().unwrap().start_ms, 1_000);
         assert_eq!(cues.last().unwrap().end_ms, 11_000);
         for w in cues.windows(2) {
-            assert!(w[1].start_ms > w[0].start_ms, "parts must advance monotonically");
+            assert!(
+                w[1].start_ms > w[0].start_ms,
+                "parts must advance monotonically"
+            );
             assert!(w[1].end_ms > w[1].start_ms);
         }
     }
@@ -2405,10 +2418,16 @@ mod tests {
         };
         let vtt = export_webvtt(&tr);
         let spans = vtt.matches("<v Host>").count();
-        assert!(spans >= 2, "every split part carries the voice span, got {spans}");
+        assert!(
+            spans >= 2,
+            "every split part carries the voice span, got {spans}"
+        );
         let ass = export_ass(&tr);
         let dialogues = ass.matches(",Default,Host,0,0,0,,").count();
-        assert!(dialogues >= 2, "every split part keeps the speaker name, got {dialogues}");
+        assert!(
+            dialogues >= 2,
+            "every split part keeps the speaker name, got {dialogues}"
+        );
     }
 
     #[test]
@@ -3026,7 +3045,11 @@ mod tests {
             locale: "en-US".into(),
             asr_model_version: "test".into(),
             llm_model_version: None,
-            segments: vec![seg(5_000, 6_000, "No speaker line."), blank_speaker, with_speaker],
+            segments: vec![
+                seg(5_000, 6_000, "No speaker line."),
+                blank_speaker,
+                with_speaker,
+            ],
         }
     }
 
@@ -3149,8 +3172,7 @@ mod tests {
             },
         ];
 
-        let remapped =
-            remap_redaction_tracks_for_cuts(&tracks, &[cut(1500, 2500)], 30.0, 10_000);
+        let remapped = remap_redaction_tracks_for_cuts(&tracks, &[cut(1500, 2500)], 30.0, 10_000);
 
         assert_eq!(remapped.len(), 2, "the fully-cut track must be dropped");
 
@@ -3180,7 +3202,11 @@ mod tests {
         }];
         let remapped = remap_redaction_tracks_for_cuts(&tracks, &[cut(0, 1000)], 30.0, 10_000);
         assert_eq!(remapped.len(), 1);
-        let frames: Vec<u64> = remapped[0].keyframes.iter().map(|k| k.frame_index).collect();
+        let frames: Vec<u64> = remapped[0]
+            .keyframes
+            .iter()
+            .map(|k| k.frame_index)
+            .collect();
         // 500 ms projects to 1000 ms post-cut -> frame 0 (the new timeline start);
         // 1100 ms shifts by the removed second -> 100 ms -> frame 3.
         assert_eq!(frames, vec![0, 3]);
@@ -3227,7 +3253,11 @@ mod tests {
         let remapped = remap_redaction_tracks_for_cuts(&tracks, &[cut(1500, 2500)], 30.0, 10_000);
         assert_eq!(remapped.len(), 1);
         assert_eq!(
-            remapped[0].keyframes.iter().map(|k| k.frame_index).collect::<Vec<_>>(),
+            remapped[0]
+                .keyframes
+                .iter()
+                .map(|k| k.frame_index)
+                .collect::<Vec<_>>(),
             vec![33, 45],
             "colliding projections collapse to one keyframe"
         );
@@ -3523,7 +3553,13 @@ mod tests {
         // without duplicate record timecodes: (2000, 3500) and (3000, 5000)
         // overlap and merge into one (2000, 5000) event; the empty (9000, 9000)
         // and reversed (8000, 7000) ranges drop.
-        let keep_ranges = vec![(6000, 8000), (2000, 3500), (9000, 9000), (3000, 5000), (8000, 7000)];
+        let keep_ranges = vec![
+            (6000, 8000),
+            (2000, 3500),
+            (9000, 9000),
+            (3000, 5000),
+            (8000, 7000),
+        ];
 
         let edl = export_cut_edl(&keep_ranges, 30.0);
         // Merged plan: (0? no) -> [(2000, 5000), (6000, 8000)]
@@ -4062,8 +4098,8 @@ mod tests {
                         removed.iter().find(|&&(s, e)| kf_ms >= s && kf_ms < e)
                     {
                         // `oracle_post_ms` already returns the post-cut RIGHT boundary
-                    // position for an instant inside a removed span; no +1 needed.
-                    let right = oracle_post_ms(ce.saturating_sub(1));
+                        // position for an instant inside a removed span; no +1 needed.
+                        let right = oracle_post_ms(ce.saturating_sub(1));
                         if cs == 0 {
                             right
                         } else {
@@ -4098,10 +4134,7 @@ mod tests {
                 out.iter().filter(|t| !t.keyframes.is_empty()).collect();
             assert_eq!(
                 out_non_empty.len(),
-                expected_tracks
-                    .iter()
-                    .filter(|kfs| !kfs.is_empty())
-                    .count(),
+                expected_tracks.iter().filter(|kfs| !kfs.is_empty()).count(),
                 "seed {seed}: track count {} vs expected {}",
                 out_non_empty.len(),
                 expected_tracks.iter().filter(|k| !k.is_empty()).count()
@@ -4136,5 +4169,4 @@ mod tests {
             }
         }
     }
-
 }

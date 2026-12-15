@@ -9,20 +9,20 @@ pub use uuid::Uuid;
 pub mod golden;
 pub mod protocol;
 pub use protocol::{
-    ANONYMOUS_CLIENT_ID_HEADER, AnonymousClientIdViolation, ApiErrorBody,
-    ApiErrorEnvelope, BackendConnectionReport, CLOCK_SKEW_TOLERANCE_SECS,
-    CloudBoostJobCancellation, CloudBoostJobResult,
-    CloudBoostJobState, CloudBoostJobStatus, CloudBoostRequestViolation, CloudBoostTaskKind,
-    CLOUD_BOOST_FIELD_GLOSSARY_TERMS, CLOUD_BOOST_FIELD_LOCALE, CLOUD_BOOST_FIELD_MEDIA_DURATION_MS,
+    ANONYMOUS_CLIENT_ID_HEADER, AnonymousClientIdViolation, ApiErrorBody, ApiErrorEnvelope,
+    BackendConnectionReport, CLOCK_SKEW_TOLERANCE_SECS, CLOUD_BOOST_FIELD_GLOSSARY_TERMS,
+    CLOUD_BOOST_FIELD_LOCALE, CLOUD_BOOST_FIELD_MEDIA_DURATION_MS,
     CLOUD_BOOST_FIELD_PROXY_CONTENT_TYPE, CLOUD_BOOST_FIELD_PROXY_SIZE_BYTES,
-    CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, ERROR_CODE_ANONYMOUS_ID_MISMATCH,
-    ERROR_CODE_CONFLICT, ERROR_CODE_INTERNAL, ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MALFORMED_JSON,
+    CloudBoostJobCancellation, CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus,
+    CloudBoostRequestViolation, CloudBoostTaskKind, CreateCloudBoostJobRequest,
+    CreateCloudBoostJobResponse, ERROR_CODE_ANONYMOUS_ID_MISMATCH, ERROR_CODE_CONFLICT,
+    ERROR_CODE_INTERNAL, ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MALFORMED_JSON,
     ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID, ERROR_CODE_NOT_FOUND, ERROR_CODE_PAYLOAD_TOO_LARGE,
     ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_UNAUTHORIZED, ERROR_CODE_UNSUPPORTED_MEDIA_TYPE,
-    ERROR_CODE_VALIDATION_FAILED, JobProgressEvent, LabelCorrectionTelemetryBatch,
-    MAX_ANONYMOUS_CLIENT_ID_CHARS, MAX_CORRECTIONS_PER_BATCH, MAX_GLOSSARY_TERM_CHARS,
-    MAX_GLOSSARY_TERMS,
-    MAX_AUDIO_CLIP_REF_CHARS, MAX_HARD_NEGATIVE_CROP_PX, MAX_MEDIA_DURATION_MS, MAX_PROXY_BYTES,
+    ERROR_CODE_VALIDATION_FAILED, JobProgressEvent, LABEL_CORRECTION_BATCH_WIRE_FIELDS,
+    LABEL_CORRECTION_ROW_WIRE_FIELDS, LabelCorrectionTelemetryBatch, MAX_ANONYMOUS_CLIENT_ID_CHARS,
+    MAX_AUDIO_CLIP_REF_CHARS, MAX_CORRECTIONS_PER_BATCH, MAX_GLOSSARY_TERM_CHARS,
+    MAX_GLOSSARY_TERMS, MAX_HARD_NEGATIVE_CROP_PX, MAX_MEDIA_DURATION_MS, MAX_PROXY_BYTES,
     MAX_REQUEST_BODY_BYTES, MAX_SPATIAL_PADDING_RATIO, MAX_TELEMETRY_LABEL_CHARS,
     MAX_TELEMETRY_METADATA_CHARS, MAX_TELEMETRY_TEXT_CHARS, MAX_TEMPORAL_PADDING_FRAMES,
     MODEL_FIELD_DOWNLOAD_URL, ModelArtifactUrlViolation, ModelManifestResponse, ModelReleaseTask,
@@ -32,17 +32,18 @@ pub use protocol::{
     TELEMETRY_DETAIL_BATCH_TOO_LARGE, TELEMETRY_FIELD_APP_VERSION,
     TELEMETRY_FIELD_ASR_MODEL_VERSION, TELEMETRY_FIELD_AUDIO_CLIP_REF,
     TELEMETRY_FIELD_CREATED_AT_UNIX, TELEMETRY_FIELD_LLM_MODEL_VERSION,
-    TELEMETRY_FIELD_MACHINE_LABEL, TELEMETRY_FIELD_MODEL_VERSION,
-    TELEMETRY_FIELD_REJECTED_LABEL, TELEMETRY_FIELD_USER_LABEL, TelemetryErasureResponse,
-    TelemetryFieldViolation, TelemetryIngestReceipt, TelemetryStampViolation,
-    TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
-    anonymous_client_id_violation, cloud_boost_request_violation, cloud_boost_request_within_bound,
-    cloud_boost_result_path, is_safe_model_download_url, label_correction_metadata_violations,
+    TELEMETRY_FIELD_MACHINE_LABEL, TELEMETRY_FIELD_MODEL_VERSION, TELEMETRY_FIELD_REJECTED_LABEL,
+    TELEMETRY_FIELD_USER_LABEL, TEXT_DIFF_BATCH_WIRE_FIELDS, TEXT_DIFF_ROW_WIRE_FIELDS,
+    TelemetryErasureResponse, TelemetryFieldViolation, TelemetryIngestReceipt,
+    TelemetryStampViolation, TextDiffTelemetryBatch, VISION_HARD_NEGATIVE_WIRE_FIELDS,
+    VisionHardNegativeRequest, VisionHardNegativeUploadResponse, anonymous_client_id_violation,
+    cloud_boost_request_violation, cloud_boost_request_within_bound, cloud_boost_result_path,
+    is_safe_model_download_url, label_correction_metadata_violations,
     label_correction_unsendable_rows, merge_model_releases, model_artifact_url_violation,
-    shield_config_detects_nothing, shield_config_violation, shield_config_within_bound,
-    telemetry_field_violation, telemetry_stamp_violation, telemetry_text_within_bound,
-    telemetry_timestamp_within_bound, text_diff_metadata_violations, text_diff_unsendable_rows,
-    validate_model_manifest, vision_hard_negative_metadata_violations,
+    serde_wire_field_names, shield_config_detects_nothing, shield_config_violation,
+    shield_config_within_bound, telemetry_field_violation, telemetry_stamp_violation,
+    telemetry_text_within_bound, telemetry_timestamp_within_bound, text_diff_metadata_violations,
+    text_diff_unsendable_rows, validate_model_manifest, vision_hard_negative_metadata_violations,
 };
 
 #[derive(Debug, Error)]
@@ -247,6 +248,44 @@ pub enum EditType {
     Rewrite,
 }
 
+impl EditType {
+    /// Every variant, in the order a test enumerates them.
+    pub const ALL: [Self; 4] = [
+        Self::WordFix,
+        Self::Punctuation,
+        Self::LineSplit,
+        Self::Rewrite,
+    ];
+
+    /// The wire spelling serde gives this variant — the value that rides on an [`EditDiff`] row and
+    /// the value a backend's `CHECK` constraint has to list.
+    ///
+    /// Published because the enum is `rename_all = "snake_case"`, so the spelling is a rule rather
+    /// than something the source states: a backend writing a SQL `CHECK` against a variant name it
+    /// guessed at stores rows the client can no longer read back, and does so only once the column
+    /// is already full. `as_str` and [`Self::from_wire`] are the two halves of that binding, and
+    /// the tests below pin both to serde's own output so the rule cannot drift from the derive.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WordFix => "word_fix",
+            Self::Punctuation => "punctuation",
+            Self::LineSplit => "line_split",
+            Self::Rewrite => "rewrite",
+        }
+    }
+
+    /// The variant a wire spelling names, or `None` for one this build has never heard of.
+    ///
+    /// A backend reading a stored row back meets exactly that case — a row written by a newer client
+    /// whose `edit_type` this build predates — and a `None` it can act on beats a deserialization
+    /// error that takes the whole read down with it.
+    pub fn from_wire(wire: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|variant| variant.as_str() == wire)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct EditDiff {
@@ -287,6 +326,36 @@ pub enum FeatureArea {
     Glossary,
 }
 
+impl FeatureArea {
+    /// Every variant, in the order a test enumerates them.
+    pub const ALL: [Self; 5] = [
+        Self::Subtitles,
+        Self::SpokenPii,
+        Self::VisionShield,
+        Self::AutoCut,
+        Self::Glossary,
+    ];
+
+    /// The wire spelling serde gives this variant, for the same reason and bound by the same tests
+    /// as [`EditType::as_str`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Subtitles => "subtitles",
+            Self::SpokenPii => "spoken_pii",
+            Self::VisionShield => "vision_shield",
+            Self::AutoCut => "auto_cut",
+            Self::Glossary => "glossary",
+        }
+    }
+
+    /// The variant a wire spelling names, or `None` for one this build has never heard of.
+    pub fn from_wire(wire: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|variant| variant.as_str() == wire)
+    }
+}
+
 /// Type of manual correction applied by the user to machine labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -302,6 +371,36 @@ pub enum CorrectionKind {
     AdjustedBounds,
     /// User corrected subtitle text, speaker, or glossary mapping.
     TextFix,
+}
+
+impl CorrectionKind {
+    /// Every variant, in the order a test enumerates them.
+    pub const ALL: [Self; 5] = [
+        Self::MissingLabel,
+        Self::FalseLabel,
+        Self::ReclassifiedLabel,
+        Self::AdjustedBounds,
+        Self::TextFix,
+    ];
+
+    /// The wire spelling serde gives this variant, for the same reason and bound by the same tests
+    /// as [`EditType::as_str`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingLabel => "missing_label",
+            Self::FalseLabel => "false_label",
+            Self::ReclassifiedLabel => "reclassified_label",
+            Self::AdjustedBounds => "adjusted_bounds",
+            Self::TextFix => "text_fix",
+        }
+    }
+
+    /// The variant a wire spelling names, or `None` for one this build has never heard of.
+    pub fn from_wire(wire: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|variant| variant.as_str() == wire)
+    }
 }
 
 /// Opt-in, PII-scrubbed manual label correction record used to improve future models.
@@ -997,5 +1096,62 @@ mod tests {
         for artifact in default_model_manifest(0).models {
             assert_eq!(artifact.sha256.len(), 64);
         }
+    }
+    /// Each telemetry enum's wire vocabulary is exactly what serde emits for it.
+    ///
+    /// `EditType`, `FeatureArea` and `CorrectionKind` are `rename_all = "snake_case"`, so their wire
+    /// spellings are a rule rather than something the source states — and a backend that writes a SQL
+    /// `CHECK` from a guessed spelling stores rows the client can no longer read back, only noticing
+    /// once the column is already full. `as_str` and `from_wire` are published so the vocabulary can
+    /// be bound instead of guessed; this test binds them to serde, which is the part that can
+    /// actually change.
+    #[test]
+    fn telemetry_enum_wire_vocabulary_matches_serde() {
+        for variant in EditType::ALL {
+            let serialized = serde_json::to_string(&variant).expect("EditType serializes");
+            assert_eq!(
+                serialized,
+                format!("\"{}\"", variant.as_str()),
+                "EditType::{variant:?} is spelled {} on the wire",
+                variant.as_str()
+            );
+            assert_eq!(EditType::from_wire(variant.as_str()), Some(variant));
+        }
+        for variant in FeatureArea::ALL {
+            let serialized = serde_json::to_string(&variant).expect("FeatureArea serializes");
+            assert_eq!(
+                serialized,
+                format!("\"{}\"", variant.as_str()),
+                "FeatureArea::{variant:?} is spelled {} on the wire",
+                variant.as_str()
+            );
+            assert_eq!(FeatureArea::from_wire(variant.as_str()), Some(variant));
+        }
+        for variant in CorrectionKind::ALL {
+            let serialized = serde_json::to_string(&variant).expect("CorrectionKind serializes");
+            assert_eq!(
+                serialized,
+                format!("\"{}\"", variant.as_str()),
+                "CorrectionKind::{variant:?} is spelled {} on the wire",
+                variant.as_str()
+            );
+            assert_eq!(CorrectionKind::from_wire(variant.as_str()), Some(variant));
+        }
+    }
+
+    /// A spelling no variant owns reads back as `None`, never as a different variant.
+    ///
+    /// This is the case a backend meets when it reads a stored row written by a newer client, so the
+    /// answer has to be actionable rather than a parse error that takes the whole read down.
+    #[test]
+    fn unknown_wire_spellings_do_not_resolve_to_a_variant() {
+        assert_eq!(EditType::from_wire("WordFix"), None);
+        assert_eq!(EditType::from_wire("wordfix"), None);
+        assert_eq!(EditType::from_wire(""), None);
+        assert_eq!(FeatureArea::from_wire("SpokenPii"), None);
+        assert_eq!(CorrectionKind::from_wire("textfix"), None);
+        assert_eq!(EditType::ALL.len(), 4);
+        assert_eq!(FeatureArea::ALL.len(), 5);
+        assert_eq!(CorrectionKind::ALL.len(), 5);
     }
 }

@@ -716,9 +716,7 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare("SELECT id, label, embedding_json FROM face_whitelist")
-            .map_err(|e| {
-                DomainError::Storage(format!("failed to query face whitelist: {e}"))
-            })?;
+            .map_err(|e| DomainError::Storage(format!("failed to query face whitelist: {e}")))?;
         let rows = stmt
             .query_map([], Self::face_from_row)
             .map_err(|e| DomainError::Storage(format!("failed to map face whitelist: {e}")))?;
@@ -743,11 +741,7 @@ impl SqliteStore {
         let label: String = row.get(1)?;
         let json: String = row.get(2)?;
         let embedding: Vec<f32> = serde_json::from_str(&json).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(
-                2,
-                rusqlite::types::Type::Text,
-                Box::new(e),
-            )
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
         })?;
         if embedding.is_empty() || !embedding.iter().all(|v| v.is_finite()) {
             return Err(rusqlite::Error::FromSqlConversionFailure(
@@ -756,7 +750,11 @@ impl SqliteStore {
                 "face whitelist embedding must be non-empty and finite".into(),
             ));
         }
-        Ok(WhitelistedFace { id, label, embedding })
+        Ok(WhitelistedFace {
+            id,
+            label,
+            embedding,
+        })
     }
 
     pub fn list_face_whitelist_info(&self) -> DomainResult<Vec<WhitelistedFaceInfo>> {
@@ -1526,10 +1524,12 @@ mod tests {
         assert_eq!(raw.as_deref(), Some(corrupt.as_str()));
         let duplicated = store.duplicate_project(project_a.id).unwrap();
         assert!(duplicated.is_some());
-        assert!(store
-            .load_workspace_state(duplicated.unwrap().id)
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .load_workspace_state(duplicated.unwrap().id)
+                .unwrap()
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

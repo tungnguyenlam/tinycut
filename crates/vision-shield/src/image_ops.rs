@@ -620,7 +620,11 @@ fn crc32_table() -> [u32; 256] {
         let mut c = i as u32;
         let mut k = 0;
         while k < 8 {
-            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
             k += 1;
         }
         table[i] = c;
@@ -688,8 +692,7 @@ pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> 
 
     // zlib wrapper (stored deflate blocks of at most 65_535 bytes, each introduced
     // by a 5-byte header) around the raw stream plus its Adler-32 trailer.
-    let mut deflate =
-        Vec::with_capacity(2 + raw_len + ((raw_len / 65_535) + 1) * 5 + 4);
+    let mut deflate = Vec::with_capacity(2 + raw_len + ((raw_len / 65_535) + 1) * 5 + 4);
     deflate.push(0x78); // zlib: deflate, 32K window
     deflate.push(0x01); // fastest check bits
     let mut offset = 0usize;
@@ -704,8 +707,7 @@ pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> 
     }
     deflate.extend_from_slice(&adler32(&raw).to_be_bytes());
 
-    let mut png =
-        Vec::with_capacity(8 + 25 + 12 + deflate.len() + 12 + 12);
+    let mut png = Vec::with_capacity(8 + 25 + 12 + deflate.len() + 12 + 12);
     png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
@@ -734,9 +736,7 @@ mod tests {
             let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
             let kind: [u8; 4] = png[pos + 4..pos + 8].try_into().unwrap();
             let data = png[pos + 8..pos + 8 + len].to_vec();
-            let crc = u32::from_be_bytes(
-                png[pos + 8 + len..pos + 12 + len].try_into().unwrap(),
-            );
+            let crc = u32::from_be_bytes(png[pos + 8 + len..pos + 12 + len].try_into().unwrap());
             let mut crc_input = Vec::with_capacity(4 + len);
             crc_input.extend_from_slice(&kind);
             crc_input.extend_from_slice(&data);
@@ -761,8 +761,7 @@ mod tests {
             let header = idat[pos];
             final_seen = header & 0x01 != 0;
             assert_eq!(header & 0x06, 0x00, "block must be a stored block");
-            let len = u16::from_le_bytes(idat[pos + 1..pos + 3].try_into().unwrap())
-                as usize;
+            let len = u16::from_le_bytes(idat[pos + 1..pos + 3].try_into().unwrap()) as usize;
             let nlen = u16::from_le_bytes(idat[pos + 3..pos + 5].try_into().unwrap());
             assert_eq!(len as u16, !nlen, "NLEN must invert LEN");
             assert!(pos + 5 + len <= body_end, "stored block data truncated");

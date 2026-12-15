@@ -215,6 +215,24 @@ bare status. These details are worth pinning because they surprise:
   healthy rows of the group, and reports the stuck rows by queue id, distinguishing "your clock is
   wrong" (a device problem; fix the clock, then sync), "a queued row has no final text" (a
   deleted-cue edit the server can never accept) from "a field is too long".
+- **The telemetry contracts publish their field names, so a backend binds its schema instead of
+  guessing.** The size bounds above say how *big* a field may get; `TEXT_DIFF_BATCH_WIRE_FIELDS` /
+  `TEXT_DIFF_ROW_WIRE_FIELDS`, `LABEL_CORRECTION_BATCH_WIRE_FIELDS` /
+  `LABEL_CORRECTION_ROW_WIRE_FIELDS`, and `VISION_HARD_NEGATIVE_WIRE_FIELDS` say which fields exist
+  at all, in serde's own spellings. Both halves matter for the same reason: `202 {"accepted": n}` is
+  a claim that *n* rows were kept, so a row a backend accepts, counts, and then has nowhere to put
+  is a training row the flywheel loses in silence — nothing is wrong in a way a test on either side
+  alone can see. Two lists per correction endpoint because the two land in different places: the
+  batch fields are shared by one upload and are copied onto every row at ingest, the row fields are
+  per-correction. `EditType`, `FeatureArea` and `CorrectionKind` publish `ALL` / `as_str` /
+  `from_wire` for the same reason — they are `rename_all = "snake_case"`, so their wire spellings
+  are a rule rather than something the source states, and a backend writing a SQL `CHECK` from a
+  guessed spelling stores rows the client can no longer read back. `serde_wire_field_names` walks a
+  real serialization and answers with the keys it emitted, so neither side has to trust a
+  hand-copied list: the client's tests pin every constant to serde's output, and a backend's
+  persistence tests read the columns it owes off the same function. Note also that an absent
+  `Option` is still a key — none of these DTOs `skip_serializing_if`, which is what lets a column
+  be `NULL` and the round-trip close.
 - **The Cloud Boost handshake publishes its bounds.** `MAX_PROXY_BYTES` (512 MiB),
   `MAX_MEDIA_DURATION_MS` (6 h), `MAX_GLOSSARY_TERMS` (64) and `MAX_GLOSSARY_TERM_CHARS` (64)
   are contract constants rather than one deployment's private. The client refuses a job over any

@@ -14,12 +14,11 @@ use tinycut_core_domain::ApiErrorEnvelope;
 #[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
     CloudBoostJobCancellation, CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus,
-    CloudBoostTaskKind, CreateCloudBoostJobRequest, CreateCloudBoostJobResponse,
-    InferenceBackend, JobProgressEvent,
-    MAX_GLOSSARY_TERM_CHARS, MAX_GLOSSARY_TERMS, MAX_MEDIA_DURATION_MS, MAX_PROXY_BYTES,
-    MAX_SPATIAL_PADDING_RATIO, MAX_TEMPORAL_PADDING_FRAMES, MediaRef, ModelManifestResponse,
-    RedactionTrack, ShieldConfig, ShieldConfigViolation, Transcript, Uuid, cloud_boost_result_path,
-    shield_config_detects_nothing, shield_config_violation,
+    CloudBoostTaskKind, CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, InferenceBackend,
+    JobProgressEvent, MAX_GLOSSARY_TERM_CHARS, MAX_GLOSSARY_TERMS, MAX_MEDIA_DURATION_MS,
+    MAX_PROXY_BYTES, MAX_SPATIAL_PADDING_RATIO, MAX_TEMPORAL_PADDING_FRAMES, MediaRef,
+    ModelManifestResponse, RedactionTrack, ShieldConfig, ShieldConfigViolation, Transcript, Uuid,
+    cloud_boost_result_path, shield_config_detects_nothing, shield_config_violation,
 };
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
@@ -675,11 +674,12 @@ fn scrub_token(token: &str) -> String {
     // them too — so the scrubber must redact them as well, or the very secret the classifier
     // would beep rides through opt-in telemetry as ordinary prose. The marker normalizes to
     // `key=[REDACTED_KEY]`, the same shape the multi-token `api_key: abc123` path emits.
-    if !is_url && !trimmed.contains("://") && let Some((lhs, rhs)) = trimmed.split_once(':') {
+    if !is_url
+        && !trimmed.contains("://")
+        && let Some((lhs, rhs)) = trimmed.split_once(':')
+    {
         let lhs_key = trim_token_delimiters(lhs).to_ascii_lowercase();
-        if CREDENTIAL_KEYS.contains(&lhs_key.as_str())
-            && is_plaintext_credential_value(rhs)
-        {
+        if CREDENTIAL_KEYS.contains(&lhs_key.as_str()) && is_plaintext_credential_value(rhs) {
             return format!("{lhs_key}=[REDACTED_KEY]");
         }
         // Mirror the `=` path for every other key: a glued value that is itself a
@@ -935,7 +935,8 @@ async fn read_json_body_capped(
     let mut stream = std::pin::pin!(resp.bytes_stream());
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| DomainError::Inference(format!("failed reading {what} body: {e}")))?;
+        let chunk = chunk
+            .map_err(|e| DomainError::Inference(format!("failed reading {what} body: {e}")))?;
         body.extend_from_slice(&chunk);
         if body.len() > max_bytes {
             return Err(DomainError::Inference(format!(
@@ -1323,41 +1324,40 @@ pub fn quarantine_text_diff_batch(
             .corrections
             .iter()
             .enumerate()
-            .filter(|(_, diff)| {
-                telemetry_stamp_violation(diff.created_at_unix, now_unix).is_some()
-            })
+            .filter(|(_, diff)| telemetry_stamp_violation(diff.created_at_unix, now_unix).is_some())
             .map(|(index, _)| index),
     );
     held_back.sort_unstable();
     held_back.dedup();
-    let reasons = if held_back.is_empty() {
-        Vec::new()
-    } else {
-        let mut reasons = Vec::new();
-        if batch.corrections.iter().enumerate().any(|(index, diff)| {
-            held_back.contains(&index) && diff.user_final.trim().is_empty()
-        }) {
-            reasons.push(QuarantineReason::EmptyRequiredField);
-        }
-        if batch.corrections.iter().enumerate().any(|(index, diff)| {
-            held_back.contains(&index)
-                && (!telemetry_text_within_bound(&diff.raw_asr)
-                    || diff
-                        .llm_draft
-                        .as_deref()
-                        .is_some_and(|draft| !telemetry_text_within_bound(draft))
-                    || !telemetry_text_within_bound(&diff.user_final))
-        }) {
-            reasons.push(QuarantineReason::TextTooLong);
-        }
-        if batch.corrections.iter().enumerate().any(|(index, diff)| {
-            held_back.contains(&index)
-                && telemetry_stamp_violation(diff.created_at_unix, now_unix).is_some()
-        }) {
-            reasons.push(QuarantineReason::ImplausibleTimestamp);
-        }
-        reasons
-    };
+    let reasons =
+        if held_back.is_empty() {
+            Vec::new()
+        } else {
+            let mut reasons = Vec::new();
+            if batch.corrections.iter().enumerate().any(|(index, diff)| {
+                held_back.contains(&index) && diff.user_final.trim().is_empty()
+            }) {
+                reasons.push(QuarantineReason::EmptyRequiredField);
+            }
+            if batch.corrections.iter().enumerate().any(|(index, diff)| {
+                held_back.contains(&index)
+                    && (!telemetry_text_within_bound(&diff.raw_asr)
+                        || diff
+                            .llm_draft
+                            .as_deref()
+                            .is_some_and(|draft| !telemetry_text_within_bound(draft))
+                        || !telemetry_text_within_bound(&diff.user_final))
+            }) {
+                reasons.push(QuarantineReason::TextTooLong);
+            }
+            if batch.corrections.iter().enumerate().any(|(index, diff)| {
+                held_back.contains(&index)
+                    && telemetry_stamp_violation(diff.created_at_unix, now_unix).is_some()
+            }) {
+                reasons.push(QuarantineReason::ImplausibleTimestamp);
+            }
+            reasons
+        };
     QuarantinedBatch {
         sendable: TextDiffTelemetryBatch {
             corrections: batch
@@ -1391,23 +1391,33 @@ pub fn quarantine_label_correction_batch(
         Vec::new()
     } else {
         let mut reasons = Vec::new();
-        if batch.corrections.iter().enumerate().any(|(index, correction)| {
-            held_back.contains(&index)
-                && !telemetry_timestamp_within_bound(correction.created_at_unix, now_unix)
-        }) {
+        if batch
+            .corrections
+            .iter()
+            .enumerate()
+            .any(|(index, correction)| {
+                held_back.contains(&index)
+                    && !telemetry_timestamp_within_bound(correction.created_at_unix, now_unix)
+            })
+        {
             reasons.push(QuarantineReason::ImplausibleTimestamp);
         }
-        if batch.corrections.iter().enumerate().any(|(index, correction)| {
-            held_back.contains(&index)
-                && (correction
-                    .machine_text
-                    .as_deref()
-                    .is_some_and(|text| !telemetry_text_within_bound(text))
-                    || correction
-                        .user_text
+        if batch
+            .corrections
+            .iter()
+            .enumerate()
+            .any(|(index, correction)| {
+                held_back.contains(&index)
+                    && (correction
+                        .machine_text
                         .as_deref()
-                        .is_some_and(|text| !telemetry_text_within_bound(text)))
-        }) {
+                        .is_some_and(|text| !telemetry_text_within_bound(text))
+                        || correction
+                            .user_text
+                            .as_deref()
+                            .is_some_and(|text| !telemetry_text_within_bound(text)))
+            })
+        {
             reasons.push(QuarantineReason::TextTooLong);
         }
         reasons
@@ -1872,7 +1882,10 @@ fn floor_remedy(violation: CloudBoostRequestViolation) -> String {
         }
         // 1-based: a user looking for "term #3" in the glossary editor counts from one.
         CloudBoostRequestViolation::BlankGlossaryTerm(index) => {
-            format!("glossary term #{} is empty; fill it in or remove it", index + 1)
+            format!(
+                "glossary term #{} is empty; fill it in or remove it",
+                index + 1
+            )
         }
     }
 }
@@ -2201,8 +2214,10 @@ impl CloudBoostBackend {
         job_id: Uuid,
     ) -> DomainResult<Option<CloudBoostJobCancellation>> {
         let url = self.endpoint.endpoint(&format!("/v1/jobs/{job_id}"));
-        let mut request =
-            with_optional_auth(self.client.delete(&url), self.endpoint.auth_token.as_deref());
+        let mut request = with_optional_auth(
+            self.client.delete(&url),
+            self.endpoint.auth_token.as_deref(),
+        );
         if let Some(id) = self
             .anonymous_client_id
             .as_deref()
@@ -2211,10 +2226,9 @@ impl CloudBoostBackend {
         {
             request = request.header(ANONYMOUS_CLIENT_ID_HEADER, id);
         }
-        let resp = request
-            .send()
-            .await
-            .map_err(|e| DomainError::Inference(format!("cloud boost cancel job {url} failed: {e}")))?;
+        let resp = request.send().await.map_err(|e| {
+            DomainError::Inference(format!("cloud boost cancel job {url} failed: {e}"))
+        })?;
 
         // The protocol gate before the body, as on every other job call: a `v2` backend that refuses
         // a cancel for a reason this client cannot phrase must not surface as a decode failure.
@@ -3357,7 +3371,10 @@ mod tests {
             scrub_pii("note:sk-proj-abcdefghijklmnop"),
             "note=[REDACTED_KEY]"
         );
-        assert_eq!(scrub_pii("profile:john.doe@example.com"), "profile=[REDACTED_EMAIL]");
+        assert_eq!(
+            scrub_pii("profile:john.doe@example.com"),
+            "profile=[REDACTED_EMAIL]"
+        );
         assert_eq!(scrub_pii("ref:123456789012"), "ref=[REDACTED_NUMBER]");
 
         // Ordinary colon prose, clock times, and short numeric labels stay untouched.
@@ -3365,7 +3382,10 @@ mod tests {
             scrub_pii("note:the meeting starts at noon"),
             "note:the meeting starts at noon"
         );
-        assert_eq!(scrub_pii("meeting 10:30:45 sharp"), "meeting 10:30:45 sharp");
+        assert_eq!(
+            scrub_pii("meeting 10:30:45 sharp"),
+            "meeting 10:30:45 sharp"
+        );
         assert_eq!(scrub_pii("ratio:5.5"), "ratio:5.5");
         assert_eq!(scrub_pii("db:host:5432"), "db:host:5432");
         // URLs keep their existing behavior: the scheme colon is never split.
@@ -3639,15 +3659,12 @@ mod tests {
                     .to_ascii_lowercase()
                     .contains("authorization: bearer test-token"),
             );
-            let identity_present = headers
-                .to_ascii_lowercase()
-                .contains(&format!(
-                    "{}: caller-anon-id",
-                    ANONYMOUS_CLIENT_ID_HEADER.to_ascii_lowercase()
-                ));
+            let identity_present = headers.to_ascii_lowercase().contains(&format!(
+                "{}: caller-anon-id",
+                ANONYMOUS_CLIENT_ID_HEADER.to_ascii_lowercase()
+            ));
             assert_eq!(
-                identity_present,
-                with_identity,
+                identity_present, with_identity,
                 "the identity header must ride the cancel exactly when the backend has one"
             );
             let resp = format!(
@@ -3840,7 +3857,8 @@ mod tests {
 
         let err = backend.cancel_job(job_id).await.unwrap_err();
         assert!(
-            err.to_string().contains("00000000-0000-0000-0000-000000000000"),
+            err.to_string()
+                .contains("00000000-0000-0000-0000-000000000000"),
             "the mismatch must name the job the backend answered for, got: {err}"
         );
 
@@ -3903,8 +3921,12 @@ mod tests {
                 written += chunk.len();
             }
         });
-        let backend2 = CloudBoostBackend::new(format!("http://{addr2}"), None).with_sse_limits(limits);
-        let err = backend2.fetch_job_result::<Transcript>(job_id).await.unwrap_err();
+        let backend2 =
+            CloudBoostBackend::new(format!("http://{addr2}"), None).with_sse_limits(limits);
+        let err = backend2
+            .fetch_job_result::<Transcript>(job_id)
+            .await
+            .unwrap_err();
         assert!(
             err.to_string().contains("byte cap"),
             "expected a mid-stream result refusal, got: {err}"
@@ -3957,7 +3979,10 @@ mod tests {
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
             });
-            (CloudBoostBackend::new(format!("http://{addr}"), None), server)
+            (
+                CloudBoostBackend::new(format!("http://{addr}"), None),
+                server,
+            )
         };
 
         // 1. A non-loopback HTTP download URL is refused at the door, quoting the rule.
@@ -4911,8 +4936,8 @@ mod tests {
                 "anonymous_client_id_too_long",
             ),
         ] {
-            let err = check_anonymous_client_id_bound(raw)
-                .expect_err(&format!("{raw} must be refused"));
+            let err =
+                check_anonymous_client_id_bound(raw).expect_err(&format!("{raw} must be refused"));
             assert!(
                 err.to_string().contains(reason),
                 "{raw} must be named {reason}: {err}"
@@ -4943,7 +4968,13 @@ mod tests {
         // An oversized id is refused locally, named by the rule's stable identifier.
         let too_long = "a".repeat(MAX_ANONYMOUS_CLIENT_ID_CHARS + 1);
         let batch = build_scrubbed_text_diff_batch(
-            true, &open_proj, too_long, "0.1.0", "m", None, std::slice::from_ref(&diff),
+            true,
+            &open_proj,
+            too_long,
+            "0.1.0",
+            "m",
+            None,
+            std::slice::from_ref(&diff),
         )
         .unwrap();
         let err = client.submit_text_diff_batch(&batch).await.unwrap_err();
@@ -4954,7 +4985,13 @@ mod tests {
 
         // An id carrying a character outside the published charset is refused the same way.
         let batch = build_scrubbed_text_diff_batch(
-            true, &open_proj, "user@example.com", "0.1.0", "m", None, std::slice::from_ref(&diff),
+            true,
+            &open_proj,
+            "user@example.com",
+            "0.1.0",
+            "m",
+            None,
+            std::slice::from_ref(&diff),
         )
         .unwrap();
         let err = client.submit_text_diff_batch(&batch).await.unwrap_err();
@@ -4973,9 +5010,16 @@ mod tests {
         );
 
         // A legal id passes the gate: the failure is the dead endpoint, not the identity rule.
-        let batch =
-            build_scrubbed_text_diff_batch(true, &open_proj, "anon-42", "0.1.0", "m", None, &[diff])
-                .unwrap();
+        let batch = build_scrubbed_text_diff_batch(
+            true,
+            &open_proj,
+            "anon-42",
+            "0.1.0",
+            "m",
+            None,
+            &[diff],
+        )
+        .unwrap();
         let err = client.submit_text_diff_batch(&batch).await.unwrap_err();
         assert!(
             !err.to_string().contains("corrupted anonymous client id"),
@@ -5050,10 +5094,18 @@ mod tests {
             content_domain: None,
             created_at_unix: 1_700_000_000,
         }];
-        let batch =
-            build_scrubbed_label_correction_batch(true, &open_proj, "anon-42", "1.0.0", &corrections)
-                .unwrap();
-        let err = client.submit_label_correction_batch(&batch).await.unwrap_err();
+        let batch = build_scrubbed_label_correction_batch(
+            true,
+            &open_proj,
+            "anon-42",
+            "1.0.0",
+            &corrections,
+        )
+        .unwrap();
+        let err = client
+            .submit_label_correction_batch(&batch)
+            .await
+            .unwrap_err();
         let message = err.to_string();
         assert!(
             message.contains("machine_label") && message.contains("row 0"),
@@ -5340,8 +5392,8 @@ mod tests {
         );
 
         // A legal id passes the gate: the failure is the dead endpoint, not the identity rule.
-        let legal = CloudBoostBackend::new("http://127.0.0.1:1", None)
-            .with_anonymous_client_id("anon-42");
+        let legal =
+            CloudBoostBackend::new("http://127.0.0.1:1", None).with_anonymous_client_id("anon-42");
         let err = legal
             .run_job_with_progress::<Transcript, _>(
                 &sample_create_job_request(),
@@ -7081,7 +7133,8 @@ mod tests {
         );
         // Attribution and order survive the cut, so the server stores what it is sent unchanged.
         assert_eq!(
-            quarantined.sendable.anonymous_client_id, batch.anonymous_client_id
+            quarantined.sendable.anonymous_client_id,
+            batch.anonymous_client_id
         );
         assert_eq!(quarantined.sendable.locale, batch.locale);
         assert_eq!(quarantined.sendable.content_domain, batch.content_domain);
@@ -7135,7 +7188,8 @@ mod tests {
         );
         // Attribution and order survive the cut, so the server stores what it is sent unchanged.
         assert_eq!(
-            quarantined.sendable.anonymous_client_id, batch.anonymous_client_id
+            quarantined.sendable.anonymous_client_id,
+            batch.anonymous_client_id
         );
         assert_eq!(quarantined.sendable.locale, batch.locale);
         assert_eq!(quarantined.sendable.content_domain, batch.content_domain);
@@ -7194,15 +7248,24 @@ mod tests {
 
         let mut diff = diff_at(0);
         diff.raw_asr = wide.clone();
-        assert_eq!(quarantine_text_diff_batch(&at(diff), FIXTURE_NOW_UNIX).held_back, vec![0]);
+        assert_eq!(
+            quarantine_text_diff_batch(&at(diff), FIXTURE_NOW_UNIX).held_back,
+            vec![0]
+        );
 
         diff = diff_at(0);
         diff.llm_draft = Some(wide.clone());
-        assert_eq!(quarantine_text_diff_batch(&at(diff), FIXTURE_NOW_UNIX).held_back, vec![0]);
+        assert_eq!(
+            quarantine_text_diff_batch(&at(diff), FIXTURE_NOW_UNIX).held_back,
+            vec![0]
+        );
 
         diff = diff_at(0);
         diff.user_final = wide;
-        assert_eq!(quarantine_text_diff_batch(&at(diff), FIXTURE_NOW_UNIX).held_back, vec![0]);
+        assert_eq!(
+            quarantine_text_diff_batch(&at(diff), FIXTURE_NOW_UNIX).held_back,
+            vec![0]
+        );
 
         // Exactly at the bound fits, and a byte-counting check would wrongly refuse this.
         diff = diff_at(0);
@@ -7441,7 +7504,11 @@ mod tests {
             &diffs,
         )
         .expect("an opted-in project with corrections builds a batch");
-        let kept: Vec<u64> = batch.corrections.iter().map(|d| d.created_at_unix).collect();
+        let kept: Vec<u64> = batch
+            .corrections
+            .iter()
+            .map(|d| d.created_at_unix)
+            .collect();
         assert_eq!(
             kept, stamps,
             "the scrub rewrites text, never time: a re-dated queue misreports every row"
@@ -7465,14 +7532,21 @@ mod tests {
         .len() as u64;
 
         let ceiling = 600u64;
-        let chunks = chunk_corrections(batch.corrections.len(), &costs, envelope, ceiling, |o, l| {
-            TextDiffTelemetryBatch {
+        let chunks = chunk_corrections(
+            batch.corrections.len(),
+            &costs,
+            envelope,
+            ceiling,
+            |o, l| TextDiffTelemetryBatch {
                 corrections: batch.corrections[o..o + l].to_vec(),
                 ..batch.clone()
-            }
-        });
+            },
+        );
 
-        assert!(chunks.len() > 1, "a 600-byte budget must force more than one window");
+        assert!(
+            chunks.len() > 1,
+            "a 600-byte budget must force more than one window"
+        );
         for chunk in &chunks {
             let bytes = serde_json::to_vec(chunk).unwrap().len() as u64;
             assert!(
@@ -7493,7 +7567,11 @@ mod tests {
                 ..batch.clone()
             },
         );
-        assert_eq!(one_shot.len(), 1, "a batch that fits the budget must not be split");
+        assert_eq!(
+            one_shot.len(),
+            1,
+            "a batch that fits the budget must not be split"
+        );
     }
 
     #[cfg(feature = "telemetry")]
@@ -7897,11 +7975,13 @@ mod cloud_boost_floor_preflight_tests {
             .is_ok()
         );
 
-        assert!(check_cloud_boost_request_floor(&CreateCloudBoostJobRequest {
-            locale: " ".to_string(),
-            proxy_size_bytes: PROXY_SIZE_UNBUILT,
-            ..request()
-        })
-        .is_err());
+        assert!(
+            check_cloud_boost_request_floor(&CreateCloudBoostJobRequest {
+                locale: " ".to_string(),
+                proxy_size_bytes: PROXY_SIZE_UNBUILT,
+                ..request()
+            })
+            .is_err()
+        );
     }
 }

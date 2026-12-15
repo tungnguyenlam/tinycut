@@ -307,9 +307,10 @@ pub fn glossary_apply_report(text: &str, entries: &[GlossaryEntry]) -> Vec<Gloss
             continue;
         }
         let spoken = entry.spoken_variant.trim().to_string();
-        match hits.iter_mut().find(|h| {
-            h.spoken_variant == spoken && h.preferred_term == entry.preferred_term
-        }) {
+        match hits
+            .iter_mut()
+            .find(|h| h.spoken_variant == spoken && h.preferred_term == entry.preferred_term)
+        {
             Some(existing) => existing.hits += count,
             None => hits.push(GlossaryApplyHit {
                 spoken_variant: spoken,
@@ -1509,7 +1510,9 @@ const INTERRUPT_MAX_TOKENS: usize = 2;
 
 fn speakers_conflict(a: Option<&String>, b: Option<&String>) -> bool {
     match (a, b) {
-        (Some(s1), Some(s2)) => !s1.trim().is_empty() && !s2.trim().is_empty() && s1.trim() != s2.trim(),
+        (Some(s1), Some(s2)) => {
+            !s1.trim().is_empty() && !s2.trim().is_empty() && s1.trim() != s2.trim()
+        }
         _ => false,
     }
 }
@@ -2152,7 +2155,11 @@ mod tests {
                     )
                 })
                 .sum();
-            assert!(applied >= 1, "{} claimed but never applied", hit.preferred_term);
+            assert!(
+                applied >= 1,
+                "{} claimed but never applied",
+                hit.preferred_term
+            );
         }
     }
 
@@ -2475,8 +2482,14 @@ mod tests {
             !source_frame_is_kept(3_000, &keep),
             "the span's end is exclusive, exactly like the encoder trim"
         );
-        assert!(source_frame_is_kept(6_000, &keep), "the next span starts kept");
-        assert!(!source_frame_is_kept(5_999, &keep), "cut frames never survive");
+        assert!(
+            source_frame_is_kept(6_000, &keep),
+            "the next span starts kept"
+        );
+        assert!(
+            !source_frame_is_kept(5_999, &keep),
+            "cut frames never survive"
+        );
         assert!(!source_frame_is_kept(9_000, &keep), "past the last span");
 
         assert!(
@@ -2793,7 +2806,12 @@ mod tests {
         assert_eq!(remapped.segments.len(), 1);
         let seg = &remapped.segments[0];
         assert_eq!((seg.start_ms, seg.end_ms), (3_159, 3_255));
-        assert_eq!(seg.words.len(), 1, "degenerate word must be dropped: {:?}", seg.words);
+        assert_eq!(
+            seg.words.len(),
+            1,
+            "degenerate word must be dropped: {:?}",
+            seg.words
+        );
         assert_eq!(seg.words[0].word, "kept");
         for w in &seg.words {
             assert!(w.end_ms > w.start_ms);
@@ -2923,8 +2941,14 @@ mod tests {
 
     #[test]
     fn no_take_hop_over_long_or_wordy_interruption() {
-        let take_a =
-            |start_ms: u64| seg(start_ms, start_ms + 2_500, "So today we are going to review the new MacBook Air camera.", None);
+        let take_a = |start_ms: u64| {
+            seg(
+                start_ms,
+                start_ms + 2_500,
+                "So today we are going to review the new MacBook Air camera.",
+                None,
+            )
+        };
         let mk = |interrupt: TranscriptSegment, retake: TranscriptSegment| Transcript {
             locale: "en-US".into(),
             asr_model_version: "test".into(),
@@ -2934,13 +2958,23 @@ mod tests {
         // Too long to be an interruption (1 400 ms > 900 ms) even though it is short-worded.
         let long_blip = mk(
             seg(2_600, 4_000, "Okay so", None),
-            seg(4_200, 6_700, "So today we are going to review the new MacBook Air camera.", None),
+            seg(
+                4_200,
+                6_700,
+                "So today we are going to review the new MacBook Air camera.",
+                None,
+            ),
         );
         assert!(detect_repeated_takes(&long_blip, 0.65).is_empty());
         // Short enough in time, but real content (4 words > 2): never hopped over.
         let wordy = mk(
             seg(2_600, 2_900, "okay so let us begin", None),
-            seg(3_100, 5_600, "So today we are going to review the new MacBook Air camera.", None),
+            seg(
+                3_100,
+                5_600,
+                "So today we are going to review the new MacBook Air camera.",
+                None,
+            ),
         );
         assert!(detect_repeated_takes(&wordy, 0.65).is_empty());
     }
@@ -3216,9 +3250,18 @@ mod tests {
     #[test]
     fn silence_coverage_measures_union_overlap() {
         let silences = [
-            SilenceSpan { start_ms: 100, end_ms: 300 },
-            SilenceSpan { start_ms: 200, end_ms: 500 }, // overlaps the first
-            SilenceSpan { start_ms: 800, end_ms: 900 },
+            SilenceSpan {
+                start_ms: 100,
+                end_ms: 300,
+            },
+            SilenceSpan {
+                start_ms: 200,
+                end_ms: 500,
+            }, // overlaps the first
+            SilenceSpan {
+                start_ms: 800,
+                end_ms: 900,
+            },
         ];
         assert!((silence_coverage(0, 1_000, &silences) - 0.5).abs() < 1e-9);
         assert!((silence_coverage(250, 450, &silences) - 1.0).abs() < 1e-9);
@@ -3229,7 +3272,10 @@ mod tests {
 
     #[test]
     fn hallucinated_segment_requires_phrase_and_quiet_region() {
-        let silences = [SilenceSpan { start_ms: 0, end_ms: 2_000 }];
+        let silences = [SilenceSpan {
+            start_ms: 0,
+            end_ms: 2_000,
+        }];
         // Boilerplate inside a quiet region (or a padded silent tail) is dropped.
         assert!(is_hallucinated_asr_segment(
             "Thank you for watching!",
@@ -3252,7 +3298,10 @@ mod tests {
             &silences
         ));
         // Half boilerplate, half speech is not dropped: coverage stays under the bound.
-        let half = [SilenceSpan { start_ms: 0, end_ms: 900 }];
+        let half = [SilenceSpan {
+            start_ms: 0,
+            end_ms: 900,
+        }];
         assert!(!is_hallucinated_asr_segment(
             "Thank you for watching!",
             0,
@@ -3386,7 +3435,10 @@ mod tests {
             let mut prev_start: Option<u64> = None;
             for (i, seg) in remapped.segments.iter().enumerate() {
                 let ctx = format!("seed {seed} segment {i}: {seg:?}");
-                assert!(seg.end_ms > seg.start_ms, "degenerate remapped span in {ctx}");
+                assert!(
+                    seg.end_ms > seg.start_ms,
+                    "degenerate remapped span in {ctx}"
+                );
                 assert!(
                     seg.end_ms <= kept_total_ms,
                     "remapped span past the post-cut timeline in {ctx} (kept total {kept_total_ms})"
@@ -3402,7 +3454,10 @@ mod tests {
                 let mut prev_word_start: Option<u64> = None;
                 for (j, word) in seg.words.iter().enumerate() {
                     let wctx = format!("{ctx} word {j}: {word:?}");
-                    assert!(word.end_ms > word.start_ms, "zero-length remapped word in {wctx}");
+                    assert!(
+                        word.end_ms > word.start_ms,
+                        "zero-length remapped word in {wctx}"
+                    );
                     assert!(
                         word.start_ms >= seg.start_ms && word.end_ms <= seg.end_ms,
                         "remapped word escapes its segment in {wctx}"
@@ -3410,7 +3465,10 @@ mod tests {
                     if let Some(prev) = prev_word_start {
                         // Non-decreasing: degenerate zero-length words can legitimately
                         // share a timestamp, and remap preserves the source order.
-                        assert!(word.start_ms >= prev, "remapped words out of order in {wctx}");
+                        assert!(
+                            word.start_ms >= prev,
+                            "remapped words out of order in {wctx}"
+                        );
                     }
                     prev_word_start = Some(word.start_ms);
                 }
@@ -3460,7 +3518,10 @@ mod tests {
                 "seed {seed}: kept {kept} + removed {removed_sum} != duration {}",
                 case.duration_ms
             );
-            assert_eq!(removed_sum, removed, "seed {seed}: oracle and total_cut_ms disagree");
+            assert_eq!(
+                removed_sum, removed,
+                "seed {seed}: oracle and total_cut_ms disagree"
+            );
 
             let mut spans = keep.clone();
             spans.extend(removed_spans.iter().copied());
@@ -3525,5 +3586,4 @@ mod tests {
             }
         }
     }
-
 }
