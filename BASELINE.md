@@ -193,6 +193,14 @@ bare status. These details are worth pinning because they surprise:
   `validation_failed` is certain — and the official control plane enforces exactly these numbers
   by re-exporting them, with `tinycut-cloud`'s parity tests failing if either side restates a
   private literal instead.
+- **The Cloud Boost handshake also publishes its floors.** `cloud_boost_request_violation` refuses
+  the five fields a compatible backend rejects when *absent* rather than too large: blank `locale`,
+  zero `media_duration_ms` (an unreadable probe), zero `proxy_size_bytes` (an empty proxy build),
+  blank `proxy_content_type`, and a blank `glossary_terms` entry (named by `details.index`). Each
+  refusal has a stable `reason`, a golden body (`golden::ERROR_CLOUD_BOOST_*`), and runs at the
+  same pre-encode gate as the ceilings — in the control plane's order, locale → duration → proxy
+  size → content type → glossary — so an empty-field refusal lands locally instead of after the
+  minutes-long encode and upload were paid for.
 - **The privacy config has a published envelope.** `CreateCloudBoostJobRequest.shield_config` was
   the last Cloud Boost input the contract carried with no bound at all, and the only one through
   which a client can ask a backend to protect a frame *less* carefully. It now has
