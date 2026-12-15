@@ -323,16 +323,6 @@ pub fn probe_audio_stream_presence(ffprobe_bin: &str, path: &Path) -> DomainResu
     Ok((!codec.is_empty()).then_some(codec))
 }
 
-/// Best-effort audio-codec probe: a probe that could not run reads as `None`,
-/// like a file without audio. Only for decisions where either answer is
-/// acceptable (e.g. choosing a copy codec); an export that includes or drops
-/// the audio track must use [`probe_audio_stream_presence`] instead.
-fn probe_audio_codec(ffprobe_bin: &str, path: &Path) -> Option<String> {
-    probe_audio_stream_presence(ffprobe_bin, path)
-        .ok()
-        .flatten()
-}
-
 fn is_mp4_copyable_audio_codec(codec: &str) -> bool {
     matches!(codec, "aac" | "mp3" | "ac3" | "eac3" | "alac")
 }
@@ -502,6 +492,11 @@ impl FrameVideoWriter {
     /// Opens a streaming MP4 writer that muxes audio from `audio_source`, optionally applying
     /// `audio_redactions` (in source timeline coordinates) and trimming/concatenating audio to
     /// `keep_ranges_ms` (for unified Privacy Shield + Smart Auto-Cut export).
+    ///
+    /// The audio presence decision rides the strict [`probe_audio_stream_presence`] check, the
+    /// same one every jump-cut export uses: a probe that could not run refuses the export with
+    /// an actionable error instead of silently muxing `-an`, so a burn-in export of a
+    /// video-with-audio can never quietly ship without its (redacted) audio track.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_audio_redactions_and_keep_ranges(
         ffmpeg_bin: &str,
@@ -514,8 +509,10 @@ impl FrameVideoWriter {
         output_path: &Path,
     ) -> DomainResult<Self> {
         let ffprobe_bin = derive_ffprobe_bin(ffmpeg_bin);
-        let audio_with_probe =
-            audio_source.map(|path| (path, probe_audio_codec(&ffprobe_bin, path)));
+        let audio_with_probe = match audio_source {
+            Some(path) => Some((path, probe_audio_stream_presence(&ffprobe_bin, path)?)),
+            None => None,
+        };
         Self::new_with_audio_redactions_inner(
             ffmpeg_bin,
             width,
@@ -1874,8 +1871,13 @@ impl FfmpegMediaExtractor {
         keep_ranges_ms: &[(u64, u64)],
         output_path: &Path,
     ) -> DomainResult<FrameVideoWriter> {
-        let audio_with_probe =
-            audio_source.map(|path| (path, probe_audio_codec(&self.ffprobe_bin, path)));
+        // Strict presence check (never a silent "no audio" for a failed probe): this writer
+        // decides whether the export includes or drops the audio track, exactly the case
+        // [`probe_audio_stream_presence`] documents must refuse rather than guess.
+        let audio_with_probe = match audio_source {
+            Some(path) => Some((path, probe_audio_stream_presence(&self.ffprobe_bin, path)?)),
+            None => None,
+        };
         FrameVideoWriter::new_with_audio_redactions_inner(
             &self.ffmpeg_bin,
             width,
@@ -4037,6 +4039,75 @@ mod tests {
 
         assert!(!out_mp4.exists(), "refused export must not create a file");
         assert!(!out_m4a.exists(), "refused export must not create a file");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn burn_in_video_writers_refuse_a_failed_audio_probe_instead_of_silent_export() {
+        // The burn-in/redacted `FrameVideoWriter` open paths decide whether the
+        // export includes or drops the audio track, so they ride the same strict
+        // presence rule as the jump-cut exports: an unrunnable probe must refuse
+        // the export with the actionable toolchain message, never read as "no
+        // audio" and quietly mux `-an` into a video-with-audio.
+        let extractor =
+            FfmpegMediaExtractor::new("tinycut-missing-ffmpeg", "tinycut-missing-ffprobe");
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_writer_refusal_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let out_mp4 = tmp_dir.join("burn_in.mp4");
+        let keep_mp4 = tmp_dir.join("burn_in_cut.mp4");
+        let src = Path::new("/tmp/tinycut-presence-check.mp4");
+
+        fn expect_writer_err(res: DomainResult<FrameVideoWriter>, ctx: &str) -> String {
+            match res {
+                Ok(_) => panic!("{ctx}"),
+                Err(err) => err.to_string(),
+            }
+        }
+
+        let msg = expect_writer_err(
+            extractor.open_video_writer_with_audio_redactions(64, 48, 10.0, Some(src), &[], &out_mp4),
+            "a writer must not open when audio presence is unknown",
+        );
+        assert!(
+            msg.contains(FFPROBE_BIN_ENV),
+            "probe failure must name the override: {msg}"
+        );
+        assert!(
+            !msg.contains("requires a file with an audio stream"),
+            "a failed probe must never be mislabeled as confirmed silence: {msg}"
+        );
+        assert!(!out_mp4.exists(), "refused writer must not create a file");
+
+        let msg = expect_writer_err(
+            extractor.open_video_writer_with_audio_redactions_and_keep_ranges(
+                64, 48, 10.0, Some(src), &[], &[(0, 500)], &keep_mp4,
+            ),
+            "a keep-range writer must not open when audio presence is unknown",
+        );
+        assert!(
+            msg.contains(FFPROBE_BIN_ENV),
+            "keep-range probe failure must name the override: {msg}"
+        );
+        assert!(!keep_mp4.exists(), "refused writer must not create a file");
+
+        // Even with a healthy toolchain, an audio source ffprobe cannot read is
+        // a probe failure, not confirmed silence: the writer must refuse.
+        let missing = tmp_dir.join("missing_audio_source.mp4");
+        let default_extractor = FfmpegMediaExtractor::default();
+        let msg = expect_writer_err(
+            default_extractor.open_video_writer_with_audio_redactions(
+                64, 48, 10.0, Some(&missing), &[], &out_mp4,
+            ),
+            "an unreadable audio source must not read as confirmed silence",
+        );
+        assert!(
+            msg.contains("could not probe"),
+            "unreadable audio source must surface the probe failure: {msg}"
+        );
+        assert!(!out_mp4.exists(), "refused writer must not create a file");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
