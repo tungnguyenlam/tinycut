@@ -26,8 +26,14 @@ use tinycut_core_domain::{
     TelemetryErasureResponse, TelemetryIngestReceipt, TextDiffTelemetryBatch,
     VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
     label_correction_unsendable_rows, telemetry_text_within_bound,
-    telemetry_timestamp_within_bound, text_diff_unsendable_rows, validate_model_manifest,
+    telemetry_timestamp_within_bound, text_diff_unsendable_rows,
 };
+// `fetch_model_manifest` (the OTA catalog fetch) lives in the cloud-boost-gated
+// `CloudBoostBackend` impl, so this import must stay available under that feature;
+// gating it on `telemetry` alone broke
+// `cargo check -p tinycut-sync-client --no-default-features --features cloud-boost`.
+#[cfg(feature = "cloud-boost")]
+use tinycut_core_domain::validate_model_manifest;
 use tinycut_core_domain::{LabelCorrectionFeedback, Project};
 #[cfg(any(feature = "cloud-boost", feature = "telemetry"))]
 use tinycut_core_domain::{PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ServerVersionInfo};
