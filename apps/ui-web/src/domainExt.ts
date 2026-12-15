@@ -4583,7 +4583,16 @@ export function scrubPiiLocal(input: string): string {
       lower.includes("](http://") ||
       lower.includes("](https://");
     const eqIdx = !isUrl ? trimmed.indexOf("=") : -1;
-    if (eqIdx > 0) {
+    // `eqIdx >= 0`, not `> 0`: Rust's `scrub_token` splits on the first `=` with
+    // `split_once('=')`, which matches even at index 0, and its value branch
+    // scrubs a secret-shaped right-hand side under *any* (including empty)
+    // label. A leading `=` survives delimiter trimming (`=` is not a trimmed
+    // delimiter), so a paste like `=sk-…` or `=eyJ…` reaches this path intact —
+    // and both the on-screen classifier (`has_secret_token` splits on `=`) and
+    // the beep detector (`\b` matches between `=` and the token) already flag
+    // it. Gating on `eqIdx > 0` let those very secrets ride through as prose,
+    // the exact disagreement the Rust scrubber's glued-`:` comment forbids.
+    if (eqIdx >= 0) {
       const lhs = trimmed.slice(0, eqIdx);
       const rhs = trimDelims(trimmed.slice(eqIdx + 1));
       const lhsKey = lowerAscii(trimDelims(lhs));

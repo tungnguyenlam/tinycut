@@ -121,3 +121,28 @@ test("scrubPiiLocal scrubs glued-colon secret values under any key", () => {
     "link:https://site.io/docs"
   );
 });
+
+test("scrubPiiLocal scrubs leading-`=` secret tokens like the Rust scrubber", () => {
+  // Rust's `scrub_token` splits on the first `=` with `split_once('=')`, which
+  // matches even at index 0 and scrubs a secret-shaped right-hand side under
+  // *any* (including empty) label. `=` is not a trimmed delimiter, so a paste
+  // like `=sk-…` reaches the token loop intact — and the on-screen classifier
+  // (`has_secret_token` splits on `=`) and the beep detector (`\b` matches
+  // between `=` and the token) already flag it, so the scrubber must too.
+  assert.equal(
+    scrubPiiLocal("=sk_live_FIXTURE-not-a-real-key"),
+    "=[REDACTED_KEY]"
+  );
+  assert.equal(scrubPiiLocal(`=${GLUED_JWT}`), "=[REDACTED_TOKEN]");
+  assert.equal(scrubPiiLocal("=john.doe@example.com"), "=[REDACTED_EMAIL]");
+  assert.equal(scrubPiiLocal("=12345678901"), "=[REDACTED_NUMBER]");
+  // Two-token form: the value token begins with `=`.
+  assert.equal(
+    scrubPiiLocal("key =sk_live_FIXTURE-not-a-real-key"),
+    "key =[REDACTED_KEY]"
+  );
+  // Benign leading-`=` tokens (no secret shape on the right) stay untouched,
+  // matching the Rust scrubber's fall-through.
+  assert.equal(scrubPiiLocal("= the answer"), "= the answer");
+  assert.equal(scrubPiiLocal("=hunter2"), "=hunter2");
+});

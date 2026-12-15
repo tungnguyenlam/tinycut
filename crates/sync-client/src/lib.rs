@@ -3198,6 +3198,26 @@ mod tests {
     }
 
     #[test]
+    fn scrub_pii_leading_equals_secret_tokens_under_no_label() {
+        // `split_once('=')` matches at index 0, so a leading-`=` token (`=sk-…`,
+        // `=eyJ…` — a paste artifact or a spreadsheet formula fragment) scrubs the
+        // secret-shaped right-hand side under an empty label. The on-screen
+        // classifier splits on `=` and flags these tokens regardless, so this is
+        // the contract the TypeScript scrubber mirrors (`eqIdx >= 0`, not `> 0`).
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.SflKxwRJSMeKKF2QT4fwpM";
+        assert_eq!(
+            scrub_pii("=sk_live_FIXTURE-not-a-real-key"),
+            "=[REDACTED_KEY]"
+        );
+        assert_eq!(scrub_pii(&format!("={jwt}")), "=[REDACTED_TOKEN]");
+        assert_eq!(scrub_pii("=john.doe@example.com"), "=[REDACTED_EMAIL]");
+        assert_eq!(scrub_pii("=12345678901"), "=[REDACTED_NUMBER]");
+        // Benign leading-`=` tokens with no secret shape stay untouched.
+        assert_eq!(scrub_pii("= the answer"), "= the answer");
+        assert_eq!(scrub_pii("=hunter2"), "=hunter2");
+    }
+
+    #[test]
     fn scrub_pii_covers_modern_provider_token_shapes() {
         // Stripe secret/restricted keys, GitHub fine-grained + app tokens, Slack non-bot
         // tokens, and Hugging Face tokens are as live as the classic `sk-`/`ghp_` shapes.
