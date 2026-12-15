@@ -45,6 +45,21 @@ export const commands = {
 	upsertGlossaryTerm: (spokenVariant: string, preferredTerm: string, options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("upsert_glossary_term", { spokenVariant, preferredTerm }, options),
 	deleteGlossaryTerm: (spokenVariant: string, options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("delete_glossary_term", { spokenVariant }, options),
 	listGlossary: (options?: InvokeOptions) => __TAURI_INVOKE<GlossaryEntry[]>("list_glossary", undefined, options),
+	/**
+	 *  The one frame-rate rule every export path shares lives in
+	 *  [`tinycut_media_engine::FfmpegMediaExtractor::resolve_export_fps`]: a media ref whose `fps`
+	 *  was never probed (a hand-edited workspace JSON, an audio-only probe result carried into a
+	 *  video flow, or a poisoned value) falls back to a fresh container probe, then to 30 fps —
+	 *  never to `1.0`, and never to a bare 30 fps while the burn-in stream resolves the container's
+	 *  real rate. Subtitle timecodes, the burn-in redacted video and its matching alpha-mask matte
+	 *  must all be written at the *same* rate, or the overlay drifts across every clip; a 25 fps
+	 *  source through an `fps: 0` ref must not matte at 30 fps beside a 25 fps burn-in.
+	 * 
+	 *  `safe_export_fps` used to be that rule locally — ref fps or 30 — which was correct until the
+	 *  burn-in stream learned to probe the container itself: the two paths then disagreed on every
+	 *  unprobed ref, and the alpha mask drifted 20% against its video. All callers now resolve
+	 *  through the media engine so the answer cannot fork again.
+	 */
 	exportSubtitles: (transcript: Transcript, media: MediaRef, format: string, cutSpans: CutSpan[] | null, subtitleStyle: SubtitleStyle | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_subtitles", { transcript, media, format, cutSpans, subtitleStyle }, options),
 	exportRedactionXml: (tracks: RedactionTrack[], media: MediaRef, config: ShieldConfig, format: string, cutSpans: CutSpan[] | null, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redaction_xml", { tracks, media, config, format, cutSpans }, options),
 	/**

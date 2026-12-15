@@ -64,8 +64,9 @@ pub struct SampledFrameStream {
 }
 
 /// The frame rate assumed when neither the media ref nor a fresh container probe can
-/// name one. Mirrors the `safe_export_fps` fallback every UI export path already uses, so a
-/// CFR-normalized stream and the writer downstream of it always agree on the same rate.
+/// name one. Mirrors the [`FfmpegMediaExtractor::resolve_export_fps`] fallback every UI export
+/// path already uses, so a CFR-normalized stream and the writer downstream of it always agree on
+/// the same rate.
 pub const UNPROBED_FPS_FALLBACK: f32 = 30.0;
 
 impl SampledFrameStream {
@@ -1665,26 +1666,37 @@ impl FfmpegMediaExtractor {
 
     /// Streams full-resolution, CFR-normalized RGBA video frames one frame at a time for burn-in export.
     ///
-    /// The `-vf fps=` normalization is **always** applied, at the media ref's fps when that is
-    /// a usable number, otherwise at a fresh [`Self::probe_video_stream_fps`] reading of the
-    /// container, otherwise at [`UNPROBED_FPS_FALLBACK`]. Leaving the filter off for an
-    /// unprobed rate let the decoded frames arrive at the source's native pace while the
-    /// burn-in writer stamped them at its own (fallback) rate — a 25 fps source exported
-    /// through an `fps: 0` workspace ref came out 1.2× long, with Smart Cut keep decisions
-    /// computed against the wrong clock and the audio track drifting further out of sync at
-    /// every cut. [`SampledFrameStream::effective_fps`] reports the rate actually applied so
-    /// the writer downstream encodes at exactly the rate `frame_index` counts.
+    /// The one frame-rate rule shared by every export path that stamps frames by index: the
+    /// media ref's own `fps` when that is a usable number, otherwise a fresh
+    /// [`Self::probe_video_stream_fps`] reading of the container, otherwise
+    /// [`UNPROBED_FPS_FALLBACK`]. Never `0` and never the source's native pace: a 25 fps
+    /// source exported through an `fps: 0` workspace ref must still CFR-normalize at a rate
+    /// the writer downstream encodes at, or keep-span decisions run against the wrong clock
+    /// and the audio track drifts further out of sync at every cut.
+    ///
+    /// Every frame-index consumer — the burn-in decode stream ([`Self::stream_all_frames_rgba`]),
+    /// the alpha-mask matte export, and the cut-EDL timecodes — must resolve the rate through
+    /// this one function. Resolving it separately per path is how a mask once drifted 20%
+    /// against its burn-in video: the stream probed the container (25 fps) while the matte
+    /// caller fell back to a bare 30 fps for the same unprobed ref.
+    pub fn resolve_export_fps(&self, media: &MediaRef) -> f32 {
+        if media.fps.is_finite() && media.fps > 0.0 {
+            media.fps
+        } else {
+            self.probe_video_stream_fps(Path::new(&media.path))
+                .unwrap_or(UNPROBED_FPS_FALLBACK)
+        }
+    }
+
+    /// The `-vf fps=` normalization is **always** applied, at [`Self::resolve_export_fps`]'s
+    /// rate. [`SampledFrameStream::effective_fps`] reports the rate actually applied so the
+    /// writer downstream encodes at exactly the rate `frame_index` counts.
     pub fn stream_all_frames_rgba(&self, media: &MediaRef) -> DomainResult<SampledFrameStream> {
         if media.width == 0 || media.height == 0 {
             return Err(DomainError::Media("media has no video dimensions".into()));
         }
 
-        let effective_fps = if media.fps.is_finite() && media.fps > 0.0 {
-            media.fps
-        } else {
-            self.probe_video_stream_fps(Path::new(&media.path))
-                .unwrap_or(UNPROBED_FPS_FALLBACK)
-        };
+        let effective_fps = self.resolve_export_fps(media);
 
         let mut args: Vec<String> =
             vec!["-v".into(), "error".into(), "-i".into(), media.path.clone()];
@@ -2791,6 +2803,60 @@ mod tests {
             (28..=32).contains(&frames.len()),
             "expected ~30 CFR-normalized frames, got {}",
             frames.len()
+        );
+
+        let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    /// [`Self::resolve_export_fps`] is the single frame-rate rule every frame-index export path
+    /// (burn-in decode, alpha-mask matte, cut-EDL timecodes) must share: the ref's own fps when
+    /// usable, else the container probe, else the shared fallback — the same verdict
+    /// `stream_all_frames_rgba` applies, so a matte can never be resolved at a different rate
+    /// than the video it mattes.
+    #[test]
+    fn resolve_export_fps_shares_one_rate_rule_across_every_frame_index_consumer() {
+        let tmp_mp4 = std::env::temp_dir().join(format!("tinycut_resolve_fps_{}.mp4", Uuid::new_v4()));
+        generate_test_video(&tmp_mp4, 160, 120, 10, 1);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let mut media = extractor
+            .probe_media(&tmp_mp4)
+            .expect("probe should succeed");
+
+        // A usable ref fps wins verbatim, probe never consulted.
+        for good_fps in [30.0_f32, 23.976, 0.5] {
+            media.fps = good_fps;
+            assert_eq!(
+                extractor.resolve_export_fps(&media),
+                good_fps,
+                "a usable ref fps must be preserved untouched"
+            );
+        }
+
+        // An unprobed ref reads the container: the matte resolves the same 10 fps the burn-in
+        // stream CFR-normalizes at, never the bare 30 fps fallback.
+        for bad_fps in [0.0_f32, f32::NAN, -5.0] {
+            media.fps = bad_fps;
+            assert_eq!(
+                extractor.resolve_export_fps(&media),
+                10.0,
+                "an unprobed ref must resolve the container's probed rate"
+            );
+        }
+
+        // Only when the probe itself cannot run does the shared fallback answer.
+        let blind = FfmpegMediaExtractor::new("ffmpeg", "tinycut-definitely-not-ffprobe");
+        media.fps = 0.0;
+        assert_eq!(
+            blind.resolve_export_fps(&media),
+            UNPROBED_FPS_FALLBACK,
+            "an unrunnable probe must fall back to the shared rate"
+        );
+        media.path = "/tmp/tinycut-definitely-missing.mp4".into();
+        assert_eq!(
+            extractor.resolve_export_fps(&media),
+            UNPROBED_FPS_FALLBACK,
+            "a missing file must read as unknown rate, not an error"
         );
 
         let _ = std::fs::remove_file(&tmp_mp4);

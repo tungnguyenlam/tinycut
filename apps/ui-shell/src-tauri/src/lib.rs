@@ -986,20 +986,19 @@ fn list_glossary(state: State<'_, AppState>) -> Result<Vec<GlossaryEntry>, Strin
     state.store.all_entries().map_err(|e| e.to_string())
 }
 
-/// The one frame-rate rule every export path shares: a media ref whose `fps` was never probed
-/// (a hand-edited workspace JSON, an audio-only probe result carried into a video flow, or a
-/// poisoned value) falls back to 30 fps — never to `1.0`. Subtitle timecodes, the burn-in
-/// redacted video and its matching alpha-mask matte must all be written at the *same* rate,
-/// or the overlay drifts across every clip: `media.fps.max(1.0)` used to render a 30 fps
-/// burn-in beside a 1 fps mask (30× too short) for exactly those refs. A real probed rate —
-/// including a sub-1 fps time-lapse — is preserved untouched.
-fn safe_export_fps(media_fps: f32) -> f32 {
-    if media_fps.is_finite() && media_fps > 0.0 {
-        media_fps
-    } else {
-        30.0
-    }
-}
+/// The one frame-rate rule every export path shares lives in
+/// [`tinycut_media_engine::FfmpegMediaExtractor::resolve_export_fps`]: a media ref whose `fps`
+/// was never probed (a hand-edited workspace JSON, an audio-only probe result carried into a
+/// video flow, or a poisoned value) falls back to a fresh container probe, then to 30 fps —
+/// never to `1.0`, and never to a bare 30 fps while the burn-in stream resolves the container's
+/// real rate. Subtitle timecodes, the burn-in redacted video and its matching alpha-mask matte
+/// must all be written at the *same* rate, or the overlay drifts across every clip; a 25 fps
+/// source through an `fps: 0` ref must not matte at 30 fps beside a 25 fps burn-in.
+///
+/// `safe_export_fps` used to be that rule locally — ref fps or 30 — which was correct until the
+/// burn-in stream learned to probe the container itself: the two paths then disagreed on every
+/// unprobed ref, and the alpha mask drifted 20% against its video. All callers now resolve
+/// through the media engine so the answer cannot fork again.
 
 #[tauri::command]
 #[specta::specta]
@@ -1012,7 +1011,7 @@ fn export_subtitles(
 ) -> Result<String, String> {
     let cuts = cut_spans.unwrap_or_default();
     let has_cuts = cuts.iter().any(|c| c.enabled && c.end_ms > c.start_ms);
-    let effective_fps = safe_export_fps(media.fps);
+    let effective_fps = FfmpegMediaExtractor::default().resolve_export_fps(&media);
 
     match format.as_str() {
         "cut_edl" => {
@@ -1126,12 +1125,13 @@ async fn export_redacted_video(
     );
     tokio::task::spawn_blocking(move || {
         // The stream is opened **first** because it owns the frame-rate decision: it CFR-
-        // normalizes the decode at the media ref's fps, a fresh container probe, or the
-        // shared 30 fps fallback — in that order — and reports the rate it settled on.
-        // Encoding at `safe_export_fps(media.fps)` instead meant an unprobed ref (`fps: 0`,
-        // an older workspace build) decoded frames at the source's native pace while the
-        // writer stamped them 30 fps: a 25 fps source exported 1.2× long, keep-span
-        // decisions ran against the wrong clock, and the ms-trimmed audio desynced.
+        // normalizes the decode at [`FfmpegMediaExtractor::resolve_export_fps`]'s rate — the
+        // media ref's fps, a fresh container probe, or the shared 30 fps fallback — in that
+        // order — and reports the rate it settled on. Resolving the rate locally (the old
+        // `safe_export_fps(media.fps)`) meant an unprobed ref (`fps: 0`, an older workspace
+        // build) decoded frames at the source's native pace while the writer stamped them
+        // 30 fps: a 25 fps source exported 1.2× long, keep-span decisions ran against the
+        // wrong clock, and the ms-trimmed audio desynced.
         let stream = extractor
             .stream_all_frames_rgba(&media)
             .map_err(|e| e.to_string())?;
@@ -1262,11 +1262,13 @@ async fn export_alpha_mask_video(
     tokio::task::spawn_blocking(move || {
         let width = media.width.max(2);
         let height = media.height.max(2);
-        // The same one frame-rate rule as the burn-in export (see [`safe_export_fps`]): the
-        // mask and the video it mattes must share a rate, so a ref with an unprobeable `fps`
-        // falls back to 30 fps here too — never to 1.0, which used to render the matte 30×
-        // too short and let the NLE overlay drift across the whole clip.
-        let fps = safe_export_fps(media.fps);
+        // The same one frame-rate rule as the burn-in export
+        // ([`FfmpegMediaExtractor::resolve_export_fps`]): the mask and the video it mattes
+        // must share a rate, so an unprobed ref resolves the container's real rate here too —
+        // never a bare 30 fps beside a 25 fps burn-in (20% matte drift), and never `1.0`,
+        // which used to render the matte 30× too short and let the NLE overlay drift across
+        // the whole clip.
+        let fps = extractor.resolve_export_fps(&media);
         let total_frames = ((media.duration_ms as f64 / 1000.0) * fps as f64)
             .round()
             .max(1.0) as u64;
@@ -2250,19 +2252,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn safe_export_fps_matches_burnin_and_alpha_mask_rates() {
-        // A real probed rate is preserved verbatim — including a sub-1 fps time-lapse, which
-        // the old alpha-mask `max(1.0)` rule used to silently double.
-        assert_eq!(safe_export_fps(30.0), 30.0);
-        assert_eq!(safe_export_fps(23.976), 23.976);
-        assert_eq!(safe_export_fps(0.5), 0.5);
-        // An unprobeable rate falls back to 30 fps — the same value every other export
-        // path already used — so the alpha matte can never be written 30× shorter than
-        // the burn-in video it mattes.
-        assert_eq!(safe_export_fps(0.0), 30.0);
-        assert_eq!(safe_export_fps(-5.0), 30.0);
-        assert_eq!(safe_export_fps(f32::NAN), 30.0);
-        assert_eq!(safe_export_fps(f32::INFINITY), 30.0);
+    fn alpha_mask_and_subtitle_rates_follow_the_burnin_resolver() {
+        // The alpha matte and the cut-EDL timecodes must resolve the burn-in stream's rate —
+        // ref fps, then the container probe, then the shared fallback — or the overlay drifts
+        // against the video it mattes. The old local `safe_export_fps` answered a bare 30 fps
+        // for every unprobed ref while the burn-in stream probed the container: a 10 fps
+        // source exported through an `fps: 0` ref matte-drifted 3×.
+        let tmp_mp4 =
+            std::env::temp_dir().join(format!("tinycut_mask_fps_{}.mp4", Uuid::new_v4()));
+        let src = "testsrc=duration=1:size=160x120:rate=10";
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error", "-f", "lavfi", "-i", src, "-c:v", "libx264",
+                "-pix_fmt", "yuv420p", tmp_mp4.to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg must be installed to generate the test video");
+        assert!(status.success(), "ffmpeg failed to generate the test video");
+
+        let extractor = FfmpegMediaExtractor::default();
+        let mut media = extractor
+            .probe_media(&tmp_mp4)
+            .expect("probe should succeed");
+
+        // A usable ref fps is preserved verbatim — including a sub-1 fps time-lapse.
+        media.fps = 23.976;
+        assert_eq!(extractor.resolve_export_fps(&media), 23.976);
+
+        // An unprobed ref resolves the container's real rate (10 fps here), not 30.
+        media.fps = 0.0;
+        assert_eq!(extractor.resolve_export_fps(&media), 10.0);
+
+        // Only an unrunnable probe falls back to the shared 30 fps the other paths use.
+        media.path = "/tmp/tinycut-definitely-missing.mp4".into();
+        assert_eq!(
+            extractor.resolve_export_fps(&media),
+            tinycut_media_engine::UNPROBED_FPS_FALLBACK
+        );
+
+        let _ = std::fs::remove_file(&tmp_mp4);
     }
 
     #[test]
