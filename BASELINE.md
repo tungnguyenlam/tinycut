@@ -180,7 +180,20 @@ bare status. These details are worth pinning because they surprise:
   must be non-empty — a correction with no final text is unusable training signal, and the backend
   refuses the **whole batch** over it with `validation_failed` (`golden::ERROR_USER_FINAL_EMPTY`),
   naming `details.field` / `details.index` (and `details.limit` for the length bound),
-  non-retryably. The client therefore quarantines before sending
+  non-retryably.
+- **The stamp is the row's own, and the clock rule is asymmetric on purpose.** Every correction row
+  carries its own `created_at_unix` in Unix seconds, taken where the edit happens — not where the
+  queue is flushed. Telemetry only leaves the device on an explicit *Sync now*, so a batch can hold
+  rows edited hours apart, and a backend that stamped at ingest would date training rows by the
+  moment somebody happened to sync; `text_corrections_quality_idx` orders "newest first" by that
+  column, so the difference is not cosmetic. Both correction kinds are judged by the one published
+  window through `telemetry_stamp_violation`, which returns a named
+  `TelemetryStampViolation::{TooOld, TooFarInFuture}` rather than a boolean, so a backend and a
+  client name the same defect the same way (`golden::ERROR_TEXT_DIFF_STAMP_TOO_OLD` /
+  `…_TOO_FAR_IN_FUTURE` pin the bytes). The asymmetry: a `LabelCorrectionFeedback` has always
+  carried a stamp, so `0` there is still `validation_failed`; a text diff stamped `0` is *unstamped*
+  — what a queue built before the field existed holds, decoded through `#[serde(default)]` — and
+  stays sendable so an already-deployed client's queue never stops syncing on upgrade. The client therefore quarantines before sending
   (`quarantine_text_diff_batch` / `quarantine_label_correction_batch` in `tinycut-sync-client`):
   a Studio flush holds unsendable rows in the queue — never deletes them — still uploads the
   healthy rows of the group, and reports the stuck rows by queue id, distinguishing "your clock is

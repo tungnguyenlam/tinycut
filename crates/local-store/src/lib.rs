@@ -1280,6 +1280,7 @@ mod tests {
                     user_final: "Cursor".into(),
                     edit_type: EditType::WordFix,
                     audio_clip_ref: None,
+                    created_at_unix: 1_700_000_000,
                 },
                 "vi-VN",
                 Some("tech_review"),
@@ -1783,6 +1784,7 @@ mod tests {
                         user_final: format!("fixed {i}"),
                         edit_type: EditType::WordFix,
                         audio_clip_ref: None,
+                        created_at_unix: 1_700_000_000 + i as u64,
                     },
                     "en-US",
                     None,
@@ -2054,6 +2056,7 @@ mod tests {
             user_final: format!("fixed {i}"),
             edit_type: EditType::WordFix,
             audio_clip_ref: None,
+            created_at_unix: 1_700_000_000 + i as u64,
         };
         store.enqueue_text_diff(&diff(0), "en-US", None).unwrap();
         for _ in 0..3 {
@@ -2106,14 +2109,11 @@ mod tests {
             conn.execute(
                 "INSERT INTO telemetry_queue (payload_json) VALUES (?1)",
                 params![
-                    serde_json::to_string(&EditDiff {
-                        raw_asr: "legacy raw".into(),
-                        llm_draft: None,
-                        user_final: "legacy final".into(),
-                        edit_type: EditType::WordFix,
-                        audio_clip_ref: None,
-                    })
-                    .unwrap()
+                    // Hand-written JSON with no `created_at_unix` key at all, which is what a
+                    // pre-stamp build actually wrote: the row must still decode, with the stamp
+                    // defaulting to the unstamped marker.
+                    r#"{"raw_asr":"legacy raw","llm_draft":null,"user_final":"legacy final","edit_type":"word_fix","audio_clip_ref":null}"#
+                    .to_string()
                 ],
             )
             .unwrap();
@@ -2137,6 +2137,7 @@ mod tests {
                     user_final: "new final".into(),
                     edit_type: EditType::WordFix,
                     audio_clip_ref: None,
+                    created_at_unix: 1_700_000_500,
                 },
                 "en-GB",
                 Some("podcast"),
@@ -2275,6 +2276,7 @@ mod tests {
             user_final: format!("fixed {i}"),
             edit_type: EditType::WordFix,
             audio_clip_ref: None,
+            created_at_unix: 1_700_000_000 + i as u64,
         };
         for i in 0..total {
             store.enqueue_text_diff(&diff(i), "en-US", None).unwrap();

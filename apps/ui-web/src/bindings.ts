@@ -195,6 +195,25 @@ export type EditDiff = {
 	user_final: string,
 	edit_type: EditType,
 	audio_clip_ref: string | null,
+	/**
+	 *  When the creator actually made this edit, in Unix **seconds**.
+	 * 
+	 *  The stamp rides the row rather than the batch because a queued row's dwell time is its own:
+	 *  telemetry only leaves the device on an explicit "Sync now", so a batch can carry rows edited
+	 *  hours or days apart, and a backend that stamped them all at ingest would date a training row
+	 *  by the moment somebody happened to sync rather than by when the correction was made.
+	 * 
+	 *  A compatible backend keeps a stamped row inside
+	 *  [`CLOCK_SKEW_TOLERANCE_SECS`](crate::CLOCK_SKEW_TOLERANCE_SECS) of its own clock and refuses
+	 *  the whole batch otherwise, through [`telemetry_stamp_violation`](crate::telemetry_stamp_violation)
+	 *  — the same published rule the label-correction rows are judged by. A stamp of `0` means
+	 *  *unstamped*: a row written by a build that predates this field, or one built without a clock
+	 *  reading, and it stays legal so an older client's queue keeps syncing instead of being refused
+	 *  wholesale by the upgrade. Check a row you are about to send with
+	 *  [`telemetry_stamp_violation`](crate::telemetry_stamp_violation) and quarantine it on a
+	 *  `Some`, exactly as `tinycut-sync-client`'s drain does.
+	 */
+	created_at_unix?: number,
 };
 
 export type EditType = "word_fix" | "punctuation" | "line_split" | "rewrite";

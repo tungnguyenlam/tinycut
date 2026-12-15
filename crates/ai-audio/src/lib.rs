@@ -559,6 +559,13 @@ pub fn build_subtitle_fixer_prompt(raw_text: &str, glossary_entries: &[GlossaryE
 }
 
 /// Computes an `EditDiff` when a creator edits a subtitle segment (for opt-in telemetry).
+///
+/// Stamps the row with the current Unix time, in seconds. The stamp is taken **here**, at the
+/// moment the edit is computed, because that is the instant the correction happened — and a row
+/// that sits in an offline queue keeps that stamp all the way to the server, so a backend can date
+/// the correction rather than the sync. Downstream callers must carry the stamp forward instead of
+/// rebuilding the row: a queue rebuilt at flush time with a fresh stamp would date every row by the
+/// moment of the flush, which is exactly the defect the field exists to remove.
 pub fn compute_edit_diff(segment: &TranscriptSegment, user_final: &str) -> Option<EditDiff> {
     let final_trimmed = user_final.trim();
     if final_trimmed == segment.raw_asr.trim() {
@@ -575,7 +582,21 @@ pub fn compute_edit_diff(segment: &TranscriptSegment, user_final: &str) -> Optio
         user_final: final_trimmed.to_string(),
         edit_type,
         audio_clip_ref: None,
+        created_at_unix: now_unix_secs(),
     })
+}
+
+/// The current Unix time in seconds, falling back to `0` on a device clock set before 1970.
+///
+/// A clock read must never turn an edit into a `panic`, and `0` is the contract's *unstamped*
+/// marker — a row the server dates at ingest rather than one it refuses. `tinycut-core-domain` stays
+/// free of a time source by design, so every producer reads the clock itself and hands the value
+/// over; this is that read.
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Pluggable subtitle cleanup backend.

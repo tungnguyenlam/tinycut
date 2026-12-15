@@ -184,15 +184,15 @@ pub const TELEMETRY_DETAIL_BATCH_TOO_LARGE: &str = "batch_too_large";
 /// `label_correction_unsendable_rows` apply it to a whole batch.
 pub const MAX_TELEMETRY_TEXT_CHARS: usize = 4_000;
 
-/// Clock drift a compatible backend tolerates on a [`LabelCorrectionFeedback::created_at_unix`],
-/// in seconds (5 minutes).
+/// Clock drift a compatible backend tolerates on a telemetry row's `created_at_unix`, in seconds
+/// (5 minutes).
 ///
-/// A correction stamped more than this far in the past, or further in the future than this, is
-/// refused with [`ERROR_CODE_VALIDATION_FAILED`] — and, as with every validation refusal here,
-/// **the whole batch** goes with it. The rule exists because a timestamp is what places a
-/// correction on the training timeline: a row stamped a decade ago or next year would silently
-/// corrupt every recency-weighted merge a model trainer performs, and a client whose clock is off
-/// cannot be trusted to stamp the rest correctly either.
+/// A row stamped more than this far in the past, or further in the future than this, is refused
+/// with [`ERROR_CODE_VALIDATION_FAILED`] — and, as with every validation refusal here, **the whole
+/// batch** goes with it. The rule exists because a timestamp is what places a correction on the
+/// training timeline: a row stamped a decade ago or next year would silently corrupt every
+/// recency-weighted merge a model trainer performs, and a client whose clock is off cannot be
+/// trusted to stamp the rest correctly either.
 ///
 /// It is published for the same reason [`MAX_TELEMETRY_TEXT_CHARS`] is, and it bites harder: the
 /// bound is not a property of the data but of the *device*, so it fails identically for every row
@@ -200,6 +200,12 @@ pub const MAX_TELEMETRY_TEXT_CHARS: usize = 4_000;
 /// not lose one correction — it loses its whole label-correction queue, non-retriably, with no
 /// way to tell from the refusal that the fix is a corrected clock rather than a smaller batch.
 /// `tinycut_core_domain::telemetry_timestamp_within_bound` is the check to run before sending.
+///
+/// Both correction rows carry a stamp and are judged by this one window: a
+/// [`LabelCorrectionFeedback::created_at_unix`] and an [`EditDiff::created_at_unix`]. The two
+/// differ on one point, and [`telemetry_stamp_violation`] is where the difference is written down:
+/// a label-correction row must **always** be stamped, while an unstamped ([`0`]) text diff stays
+/// legal so a queue built by a pre-stamp client keeps syncing after the upgrade.
 pub const CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
 
 /// `true` when `text` fits inside [`MAX_TELEMETRY_TEXT_CHARS`], counted in characters.
@@ -224,6 +230,106 @@ pub fn telemetry_timestamp_within_bound(created_at_unix: u64, now_unix: u64) -> 
         && created_at_unix <= now_unix.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
 }
 
+/// Wire name of a telemetry row's `created_at_unix` in a refusal's `details.field`.
+///
+/// Published for the same reason [`MODEL_FIELD_DOWNLOAD_URL`] is: a client that recovers from a
+/// refusal by reading `details` keys is guessing at the contract otherwise, and the two correction
+/// endpoints must name the defect the same way.
+pub const TELEMETRY_FIELD_CREATED_AT_UNIX: &str = "created_at_unix";
+
+/// Which published [`CLOCK_SKEW_TOLERANCE_SECS`] rule a telemetry stamp breaks.
+///
+/// The variants exist so a backend's validator and a client's pre-flight name the **same** broken
+/// stamp the same way, exactly as [`CloudBoostRequestViolation`] does for the Cloud Boost handshake
+/// floor. "your timestamp was rejected" leaves a creator whose device clock is an hour fast with
+/// nothing to act on; "two hours in the future" says to fix the clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryStampViolation {
+    /// The stamp is older than `now_unix - CLOCK_SKEW_TOLERANCE_SECS`.
+    TooOld,
+    /// The stamp is further in the future than `now_unix + CLOCK_SKEW_TOLERANCE_SECS`.
+    TooFarInFuture,
+}
+
+impl TelemetryStampViolation {
+    /// Every variant, in the order a test enumerates them.
+    pub const ALL: [Self; 2] = [Self::TooOld, Self::TooFarInFuture];
+
+    /// The dotted wire path this violation belongs to, for a refusal's `details.field`.
+    pub fn field(self) -> &'static str {
+        TELEMETRY_FIELD_CREATED_AT_UNIX
+    }
+
+    /// The stable identifier this violation is reported under — snake_case, unique across
+    /// everything the contract reports — for a backend that reports a named `details.reason`.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::TooOld => "created_at_too_old",
+            Self::TooFarInFuture => "created_at_too_far_in_future",
+        }
+    }
+
+    /// A short human-readable statement of the broken rule, for a refusal `message`.
+    ///
+    /// Each description is exactly the `message` the official control plane's `validation_failed`
+    /// envelope carries, pinned byte-for-byte by the golden bodies in [`crate::golden`], so a
+    /// backend rendering the published rule and a client explaining it locally never quote two
+    /// sentences for one defect.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::TooOld => "created_at_unix is older than the tolerated clock skew",
+            Self::TooFarInFuture => {
+                "created_at_unix is further in the future than the tolerated clock skew"
+            }
+        }
+    }
+
+    /// The structured `details` object a [`ERROR_CODE_VALIDATION_FAILED`] envelope carries.
+    ///
+    /// `index` names the offending row when the caller has one — every correction row does, and a
+    /// dotted path alone cannot point at one row of a list — and is omitted for `None`.
+    pub fn details(self, index: Option<usize>) -> Value {
+        match index {
+            Some(index) => serde_json::json!({
+                "field": self.field(),
+                "index": index,
+            }),
+            None => serde_json::json!({ "field": self.field() }),
+        }
+    }
+}
+
+/// The published [`CLOCK_SKEW_TOLERANCE_SECS`] rule for one telemetry stamp, as a **named**
+/// violation.
+///
+/// `None` is the answer that matters: the stamp is inside the window, or unstamped, so a backend
+/// may take the row. A `Some` says which side of the window it fell out of.
+///
+/// **`0` is unstamped, not wrong.** A stamp of `0` is what an [`EditDiff`] written by a build that
+/// predates the field carries — the key is absent on the wire and `#[serde(default)]` supplies it —
+/// and refusing it would break every already-deployed client's offline queue the moment a backend
+/// upgraded. So a backend treats a `0` text-diff stamp as "no stamp": the row is accepted and dated
+/// at ingest, which is what it did before the field existed. A [`LabelCorrectionFeedback`] is the
+/// opposite case — its stamp has always been required, and a `0` there is still
+/// `validation_failed` — so the two callers read this differently on purpose, and this is the one
+/// place that difference is written down rather than left to each validator.
+///
+/// `now_unix` is the caller's current Unix time in seconds, passed in rather than read from a clock
+/// so the rule stays deterministic and `core-domain` stays free of a time source, exactly as
+/// [`telemetry_timestamp_within_bound`] does.
+pub fn telemetry_stamp_violation(created_at_unix: u64, now_unix: u64) -> Option<TelemetryStampViolation> {
+    if created_at_unix == 0 {
+        return None;
+    }
+    if created_at_unix < now_unix.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS) {
+        return Some(TelemetryStampViolation::TooOld);
+    }
+    if created_at_unix > now_unix.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
+        return Some(TelemetryStampViolation::TooFarInFuture);
+    }
+    None
+}
+
 /// Indices of the corrections of a `POST /v1/telemetry/text-diffs` batch that a compatible backend
 /// would refuse on a **published** rule.
 ///
@@ -239,6 +345,14 @@ pub fn telemetry_timestamp_within_bound(created_at_unix: u64, now_unix: u64) -> 
 /// text is empty or whitespace-only is refused wholesale, so a drain holds it back rather than
 /// spending the whole flush group on a row the server can never accept. (The rule is reachable
 /// from a real gesture: a creator who deletes every word of a cue produces exactly that row.)
+///
+/// The third per-row rule — the [`CLOCK_SKEW_TOLERANCE_SECS`] window on
+/// [`EditDiff::created_at_unix`] — is **not** checked here and cannot be: this function takes no
+/// clock, and a stamp can only be judged against one the caller supplies. Run
+/// [`telemetry_stamp_violation`] per row alongside it, which is what
+/// `tinycut_sync_client::quarantine_text_diff_batch` does and why that one takes `now_unix` while
+/// this one does not.
+///
 /// A backend may still refuse a batch for reasons no client can pre-check — a semantic rule about
 /// a correction's shape, or a policy that changed server-side — and those still arrive as an
 /// [`ERROR_CODE_VALIDATION_FAILED`] envelope to be read through [`ApiErrorBody::detail`].
@@ -3331,6 +3445,9 @@ mod tests {
             user_final: user_final.to_string(),
             edit_type: crate::EditType::WordFix,
             audio_clip_ref: None,
+            // A fixed, in-window stamp: this helper exists to exercise the text-length and
+            // `user_final` rules, so the clock rule must not fire alongside them.
+            created_at_unix: 1_700_000_000,
         }
     }
 

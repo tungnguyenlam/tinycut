@@ -131,6 +131,37 @@ pub const ERROR_FIELD_TOO_LONG: &str = r#"{"error":{"code":"validation_failed","
 pub const ERROR_USER_FINAL_EMPTY: &str =
     r#"{"error":{"code":"validation_failed","message":"user_final must be non-empty","details":{"field":"user_final","index":0}}}"#;
 
+/// A `validation_failed` refusal for a text-diff row stamped further in the past than the
+/// published clock-skew window.
+///
+/// The wire form of [`crate::TelemetryStampViolation::TooOld`]: the `message` is the violation's own
+/// [`description`](crate::TelemetryStampViolation::description), `details.field` is
+/// [`crate::TELEMETRY_FIELD_CREATED_AT_UNIX`], and `details.index` names the row — the same
+/// `field` / `index` pair [`ERROR_FIELD_TOO_LONG`] and [`ERROR_USER_FINAL_EMPTY`] use, so one drain
+/// reads a whole-batch refusal from any of the three per-row rules the same way.
+///
+/// The refusal is **not retryable** and it is not per-row: a wrong device clock fails the batch for
+/// every row in it, so the fix is a corrected clock rather than a smaller batch. That is exactly
+/// why [`crate::telemetry_stamp_violation`] is published — a drain runs it first, holds the row
+/// back, and reports "your clock is wrong" instead of spending the flush group earning this body.
+///
+/// An unstamped row ([`EditDiff::created_at_unix`](crate::EditDiff) of `0`) never earns this body:
+/// it is what a queue built before the stamp existed carries, and refusing it would break every
+/// already-deployed client's text-diff sync on upgrade.
+pub const ERROR_TEXT_DIFF_STAMP_TOO_OLD: &str =
+    r#"{"error":{"code":"validation_failed","message":"created_at_unix is older than the tolerated clock skew","details":{"field":"created_at_unix","index":0}}}"#;
+
+/// A `validation_failed` refusal for a text-diff row stamped further in the future than the
+/// published clock-skew window.
+///
+/// The wire form of [`crate::TelemetryStampViolation::TooFarInFuture`], and the half of the rule a
+/// fast clock earns: a device that has not synced its time reads hours ahead, so a row it stamps
+/// today is stamped tomorrow by however much the clock is off. Same `code`, same
+/// `details.field` / `details.index` shape as [`ERROR_TEXT_DIFF_STAMP_TOO_OLD`], same non-retryable
+/// whole-batch consequence, and the same pre-check that keeps a client from earning it.
+pub const ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE: &str =
+    r#"{"error":{"code":"validation_failed","message":"created_at_unix is further in the future than the tolerated clock skew","details":{"field":"created_at_unix","index":0}}}"#;
+
 /// A `validation_failed` refusal for an anonymous client id over the published length bound.
 ///
 /// The body a compatible backend answers **any** identity-carrying request with when its
@@ -350,6 +381,8 @@ mod tests {
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
             ERROR_USER_FINAL_EMPTY,
+            ERROR_TEXT_DIFF_STAMP_TOO_OLD,
+            ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE,
             ERROR_ANONYMOUS_ID_TOO_LONG,
             ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER,
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
@@ -429,6 +462,8 @@ mod tests {
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
             ERROR_USER_FINAL_EMPTY,
+            ERROR_TEXT_DIFF_STAMP_TOO_OLD,
+            ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE,
             ERROR_ANONYMOUS_ID_TOO_LONG,
             ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER,
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
@@ -1239,5 +1274,285 @@ mod tests {
             None,
             "a request exactly at every ceiling is legal as far as the floor rule goes"
         );
+    }
+
+    /// Each half of the published stamp rule renders **exactly** its golden body, so a backend that
+    /// builds its `validation_failed` envelope out of [`TelemetryStampViolation`] reproduces the
+    /// published bytes without quoting a message of its own.
+    #[test]
+    fn the_telemetry_stamp_rule_matches_its_golden_bodies() {
+        use crate::{
+            TELEMETRY_FIELD_CREATED_AT_UNIX, ApiErrorBody, ApiErrorEnvelope,
+            ERROR_CODE_VALIDATION_FAILED, telemetry_stamp_violation,
+        };
+
+        let now = 1_700_000_000_u64;
+        // One second outside the window on each side. `0` is deliberately not among them: it is the
+        // unstamped marker, and `the_unstamped_stamp_is_not_a_stamp_violation` pins that.
+        let too_old = telemetry_stamp_violation(now - crate::CLOCK_SKEW_TOLERANCE_SECS - 1, now);
+        let too_far = telemetry_stamp_violation(now + crate::CLOCK_SKEW_TOLERANCE_SECS + 1, now);
+
+        for (violation, golden) in [
+            (too_old, ERROR_TEXT_DIFF_STAMP_TOO_OLD),
+            (too_far, ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE),
+        ] {
+            let violation =
+                violation.unwrap_or_else(|| panic!("a stamp outside the window must be a violation"));
+            let envelope = ApiErrorEnvelope {
+                error: ApiErrorBody {
+                    code: ERROR_CODE_VALIDATION_FAILED.to_string(),
+                    message: violation.description().to_string(),
+                    details: Some(violation.details(Some(0))),
+                },
+            };
+            let rendered = serde_json::to_string(&envelope).expect("serializes");
+            assert_eq!(
+                rendered, golden,
+                "the published rule must render the published bytes for {}",
+                violation.reason()
+            );
+
+            // Decoding the golden back gives the same rule: the constant is a contract, not just a
+            // literal, so it must survive the round trip both sides read it in.
+            let parsed: ApiErrorEnvelope =
+                serde_json::from_str(golden).expect("the golden body decodes");
+            assert!(!parsed.error.is_retryable(), "a wrong clock does not heal on retry");
+            assert_eq!(
+                parsed.error.detail("field").and_then(serde_json::Value::as_str),
+                Some(TELEMETRY_FIELD_CREATED_AT_UNIX),
+                "the refusal must name the field the published constant names"
+            );
+            assert_eq!(
+                parsed.error.detail("index").and_then(serde_json::Value::as_u64),
+                Some(0)
+            );
+        }
+    }
+
+    /// Every violation owns a distinct stable `reason`, and `details()` omits `index` when the
+    /// caller has no row to point at.
+    #[test]
+    fn telemetry_stamp_violations_are_named_and_addressable() {
+        use crate::{TELEMETRY_FIELD_CREATED_AT_UNIX, TelemetryStampViolation};
+
+        let reasons: Vec<&str> = TelemetryStampViolation::ALL
+            .iter()
+            .map(|v| v.reason())
+            .collect();
+        let unique: std::collections::HashSet<&&str> = reasons.iter().collect();
+        assert_eq!(
+            unique.len(),
+            reasons.len(),
+            "every stamp violation must own a distinct reason: {reasons:?}"
+        );
+        assert!(
+            TelemetryStampViolation::ALL
+                .iter()
+                .all(|v| v.field() == TELEMETRY_FIELD_CREATED_AT_UNIX),
+            "both halves of the rule are the same wire field"
+        );
+
+        let batch_wide = TelemetryStampViolation::TooOld.details(None);
+        assert!(
+            batch_wide.get("index").is_none(),
+            "a details object must not claim a row the caller never named: {batch_wide}"
+        );
+        let per_row = TelemetryStampViolation::TooFarInFuture.details(Some(3));
+        assert_eq!(per_row["index"], serde_json::json!(3));
+        assert_eq!(per_row["field"], serde_json::json!(TELEMETRY_FIELD_CREATED_AT_UNIX));
+    }
+
+    /// A stamp of `0` means *unstamped*, not *wrong* — the one asymmetry between the two correction
+    /// rows, and the whole reason the field is optional on the wire.
+    ///
+    /// If this ever starts returning a violation, every already-deployed client's text-diff queue
+    /// stops syncing the moment a backend upgrades: those rows carry no `created_at_unix` key at all
+    /// and decode to `0` by `#[serde(default)]`.
+    #[test]
+    fn the_unstamped_stamp_is_not_a_stamp_violation() {
+        use crate::{
+            Uuid, label_correction_unsendable_rows, telemetry_stamp_violation,
+            telemetry_timestamp_within_bound,
+        };
+
+        let now = 1_700_000_000_u64;
+        assert_eq!(
+            telemetry_stamp_violation(0, now),
+            None,
+            "an unstamped row is legal, so an old client's queue keeps draining"
+        );
+        // The boolean predicate stays the stricter of the two on purpose: `0` is *not* "inside the
+        // window", it is "no stamp", and only `telemetry_stamp_violation` gets to call it fine.
+        assert!(!telemetry_timestamp_within_bound(0, now));
+        assert!(telemetry_timestamp_within_bound(now, now));
+
+        // A `LabelCorrectionFeedback` has always been required to stamp, so its unsendable-row
+        // pre-check refuses `0` while a text diff's does not.
+        let unstamped_label = crate::LabelCorrectionFeedback {
+            id: Uuid::nil(),
+            feature: crate::FeatureArea::Subtitles,
+            correction: crate::CorrectionKind::TextFix,
+            machine_label: None,
+            user_label: None,
+            machine_text: Some("machine".into()),
+            user_text: Some("user".into()),
+            machine_bbox: None,
+            user_bbox: None,
+            machine_start_ms: None,
+            machine_end_ms: None,
+            user_start_ms: None,
+            user_end_ms: None,
+            model_version: None,
+            machine_confidence: None,
+            locale: "vi".into(),
+            content_domain: None,
+            created_at_unix: 0,
+        };
+        let batch = crate::LabelCorrectionTelemetryBatch {
+            anonymous_client_id: "anon".into(),
+            app_version: "0.1.0".into(),
+            locale: "vi".into(),
+            content_domain: None,
+            corrections: vec![unstamped_label],
+        };
+        assert_eq!(
+            label_correction_unsendable_rows(&batch, now),
+            vec![0],
+            "a label correction with no stamp is still refused"
+        );
+    }
+
+    /// The window's edges are inclusive, and the two sides of it are judged against the same
+    /// instant — a row can never be both `TooOld` and `TooFarInFuture`.
+    #[test]
+    fn the_stamp_window_edges_are_inclusive_and_exclusive_one_second_out() {
+        use crate::{TelemetryStampViolation, telemetry_stamp_violation};
+
+        let now = 1_700_000_000_u64;
+        let tolerance = crate::CLOCK_SKEW_TOLERANCE_SECS;
+        for stamp in [
+            now - tolerance,
+            now,
+            now + tolerance,
+        ] {
+            assert_eq!(
+                telemetry_stamp_violation(stamp, now),
+                None,
+                "a stamp exactly {tolerance}s from now is inside the window"
+            );
+        }
+        assert_eq!(
+            telemetry_stamp_violation(now - tolerance - 1, now),
+            Some(TelemetryStampViolation::TooOld)
+        );
+        assert_eq!(
+            telemetry_stamp_violation(now + tolerance + 1, now),
+            Some(TelemetryStampViolation::TooFarInFuture)
+        );
+    }
+
+    /// The backward-compatibility core of the change: a batch from an **already-deployed** client —
+    /// one whose JSON has no `created_at_unix` key anywhere — still decodes, still drains, and the
+    /// rows it decodes to stay legal under the rule the same backend now enforces.
+    #[test]
+    fn a_batch_without_the_stamp_key_still_decodes_and_stays_sendable() {
+        use crate::{EditDiff, text_diff_unsendable_rows, telemetry_stamp_violation};
+
+        // Exactly what a pre-stamp client posts: the five fields it knows about, no stamp.
+        let legacy_body = r#"[
+            {"raw_asr":"xin chào","llm_draft":"xin chào","user_final":"xin chào.","edit_type":"punctuation"}
+        ]"#;
+        let diffs: Vec<EditDiff> = serde_json::from_str(legacy_body).expect("an old batch decodes");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(
+            diffs[0].created_at_unix, 0,
+            "an absent key must default to the unstamped marker, not fail the batch"
+        );
+
+        let batch = crate::TextDiffTelemetryBatch {
+            anonymous_client_id: "anon".into(),
+            app_version: "0.1.0".into(),
+            asr_model_version: "asr-v1".into(),
+            llm_model_version: None,
+            locale: "vi".into(),
+            content_domain: None,
+            corrections: diffs.clone(),
+        };
+        let now = 1_700_000_000_u64;
+        assert!(
+            text_diff_unsendable_rows(&batch).is_empty(),
+            "an old client's queue must keep draining after the upgrade"
+        );
+        assert_eq!(
+            telemetry_stamp_violation(diffs[0].created_at_unix, now),
+            None,
+            "and the rule the backend enforces must agree with that"
+        );
+    }
+
+    /// A stamped row survives a wire round trip byte-for-byte, so the stamp a device took at edit
+    /// time is the stamp the backend stores rather than one it invented at ingest.
+    #[test]
+    fn an_edit_diff_stamp_survives_a_wire_round_trip() {
+        use crate::{EditDiff, EditType};
+
+        let diff = EditDiff {
+            raw_asr: "tôi về nhà".into(),
+            llm_draft: Some("tôi về nhà".into()),
+            user_final: "tôi về nhà.".into(),
+            edit_type: EditType::Punctuation,
+            audio_clip_ref: None,
+            created_at_unix: 1_700_000_000,
+        };
+        let wire = serde_json::to_value(&diff).expect("serializes");
+        assert_eq!(
+            wire["created_at_unix"],
+            serde_json::json!(1_700_000_000_u64),
+            "the stamp must be on the wire under the published field name"
+        );
+        assert_eq!(
+            serde_json::from_value::<EditDiff>(wire).expect("round trips"),
+            diff
+        );
+    }
+
+    /// The wire field set of an `EditDiff` row, pinned exactly: the five fields that were already
+    /// published plus the one this change adds. A rename or a removal breaks here rather than
+    /// quietly breaking every already-deployed client, which is the failure an "additive only"
+    /// promise has to be able to actually detect.
+    #[test]
+    fn the_edit_diff_wire_shape_is_additive() {
+        use crate::{EditDiff, EditType};
+
+        let diff = EditDiff {
+            raw_asr: "a".into(),
+            llm_draft: None,
+            user_final: "b".into(),
+            edit_type: EditType::WordFix,
+            audio_clip_ref: Some("r2://clips/1".into()),
+            created_at_unix: 1_700_000_000,
+        };
+        let wire = serde_json::to_value(&diff).expect("serializes");
+        let object = wire.as_object().expect("an object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "audio_clip_ref",
+                "created_at_unix",
+                "edit_type",
+                "llm_draft",
+                "raw_asr",
+                "user_final",
+            ],
+            "the published row is the five existing fields plus `created_at_unix`, and nothing else"
+        );
+        // Every pre-existing field keeps its spelling and its type, `llm_draft` included: an
+        // `Option` still serializes as `null` rather than vanishing, so a strict older reader sees
+        // exactly the shape it was written against.
+        assert_eq!(object["llm_draft"], serde_json::Value::Null);
+        assert_eq!(object["audio_clip_ref"], serde_json::json!("r2://clips/1"));
+        assert_eq!(object["edit_type"], serde_json::json!("word_fix"));
     }
 }

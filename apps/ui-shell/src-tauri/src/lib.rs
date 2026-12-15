@@ -189,6 +189,11 @@ async fn flush_telemetry_queue_impl(
         }
     }
     let mut failures: Vec<String> = Vec::new();
+    // One reading of the clock for the whole flush, so every group is quarantined against the
+    // same instant and the reported "your clock is off" verdict cannot differ between groups. Both
+    // queue kinds are judged against this one instant: a device whose clock is wrong is wrong for
+    // its text diffs and its label corrections alike.
+    let now = now_unix();
     for ((locale, content_domain), rows) in groups {
         let batch = TextDiffTelemetryBatch {
             anonymous_client_id: client_id.clone(),
@@ -207,10 +212,16 @@ async fn flush_telemetry_queue_impl(
                     user_final: scrub_pii(&diff.user_final),
                     edit_type: diff.edit_type,
                     audio_clip_ref: None,
+                    // Carry the row's own stamp. Re-stamping here would be the one mistake that
+                    // defeats the field: telemetry only leaves the device on an explicit "Sync now",
+                    // so a fresh stamp dates every queued row by the flush instead of by the edit.
+                    // A row genuinely too old for the skew window is quarantined below rather than
+                    // re-dated, which is the honest answer.
+                    created_at_unix: diff.created_at_unix,
                 })
                 .collect(),
         };
-        let quarantined = quarantine_text_diff_batch(&batch);
+        let quarantined = quarantine_text_diff_batch(&batch, now);
         let group_label = flush_group_label("text diffs", &locale, content_domain.as_deref());
         if !quarantined.nothing_held_back() {
             failures.push(held_back_failure(
@@ -218,7 +229,11 @@ async fn flush_telemetry_queue_impl(
                 &rows,
                 &group_label,
                 &quarantined.reasons,
-                false,
+                // Was hardcoded `false`, which made the clock cause unreachable for this queue: a
+                // device whose clock is off holds every row of its group, and the report said
+                // "exceed the 4000-character text bound" about rows whose text was fine. Same
+                // computation the label-correction group below has always made.
+                quarantined.held_back.len() == rows.len(),
             ));
         }
         // Every row of this group is unsendable: no request, and no ids to delete.
@@ -251,9 +266,6 @@ async fn flush_telemetry_queue_impl(
             None => label_groups.push((key, vec![(id, feedback)])),
         }
     }
-    // One reading of the clock for the whole flush, so every group is quarantined against the
-    // same instant and the reported "your clock is off" verdict cannot differ between groups.
-    let now = now_unix();
     for ((locale, content_domain), rows) in label_groups {
         let batch = LabelCorrectionTelemetryBatch {
             anonymous_client_id: client_id.clone(),
@@ -1915,6 +1927,16 @@ fn record_edit_diff(
         user_final: scrub_pii(&diff.user_final),
         edit_type: diff.edit_type,
         audio_clip_ref: None,
+        // This command is the trust boundary for the stamp: the row arrives from the front end, so
+        // an unstamped one (`0` — the `#[serde(default)]` of a caller that has not caught up with
+        // the field) is stamped here, on the device, rather than left for the server to date at
+        // ingest. A stamp already present is kept: the caller may be replaying a row it already
+        // holds, and the edit time belongs to the edit.
+        created_at_unix: if diff.created_at_unix == 0 {
+            now_unix()
+        } else {
+            diff.created_at_unix
+        },
     };
     state
         .store
@@ -2619,6 +2641,10 @@ mod tests {
             user_final: final_text.into(),
             edit_type: EditType::WordFix,
             audio_clip_ref: None,
+            // Stamped now, for the same reason the label-correction fixture is: a text diff is
+            // judged against the same published skew window, so a fixture frozen at some past epoch
+            // would describe rows no server would ever take.
+            created_at_unix: now_unix(),
         }
     }
 
@@ -2991,6 +3017,124 @@ mod tests {
         assert!(
             !report.contains(&addr.to_string()),
             "no request may name the endpoint in the report: {report}"
+        );
+    }
+
+    /// The text-diff half of the published clock-skew rule, end to end through a real flush: a
+    /// device whose clock is off no longer ships its queued corrections to a server that will
+    /// refuse the batch, and the report says "system clock" rather than a `validation_failed`.
+    ///
+    /// Before the stamp existed this was impossible for text diffs — `POST /v1/telemetry/text-diffs`
+    /// carried no `created_at_unix`, so the rule the contract publishes for label corrections simply
+    /// had nothing to judge, and a skewed device's text diffs went out with timestamps the trainer
+    /// would trust. `QuarantineReason::ImplausibleTimestamp` could never fire for a text diff.
+    #[tokio::test]
+    async fn flush_reports_a_wrong_device_clock_for_a_text_diff_too() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_telemetry_opt_in(true).unwrap();
+        // The wire state a device whose clock has not been re-synced leaves behind: the row carries
+        // a stamp an hour outside the published window, and the flush judges it against the device's
+        // own (still wrong) clock.
+        let mut stale = make_text_diff("raw us", "final us");
+        stale.created_at_unix =
+            now_unix().saturating_sub(tinycut_sync_client::CLOCK_SKEW_TOLERANCE_SECS + 3_600);
+        store.enqueue_text_diff(&stale, "en-US", Some("vlog")).unwrap();
+        let queued_stamp = store.list_pending_telemetry(10).unwrap()[0]
+            .diff
+            .created_at_unix;
+        assert!(
+            queued_stamp != 0,
+            "the row must be stamped when it is queued, not left for the server to date"
+        );
+
+        // Nothing listening, so "nothing was sent" is proved by the report rather than by waiting
+        // on a server handle: a flush that reached for the network would report a transport error.
+        let addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
+
+        assert_eq!(
+            store.pending_telemetry_count().unwrap(),
+            1,
+            "a clock problem must not delete the user's corrections"
+        );
+        assert_eq!(
+            status.last_flush_failures.len(),
+            1,
+            "exactly one failure — the quarantine — with no submission attempt behind it"
+        );
+        let report = &status.last_flush_failures[0];
+        assert!(
+            report.contains("system clock"),
+            "a clock problem must be reported as one for text diffs too, got: {report}"
+        );
+        assert!(
+            !report.contains(&addr.to_string()),
+            "no request may name the endpoint, because none may be made: {report}"
+        );
+
+        // And the stamp survived: the drain held the row back rather than re-dating it, so a
+        // corrected clock drains the *original* correction time.
+        let after = store.list_pending_telemetry(10).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[0].diff.created_at_unix, queued_stamp,
+            "a quarantined row must keep its own edit time, never pick up the flush time"
+        );
+    }
+
+    /// The stamp reaches the wire. A flush that scrubbed and re-packaged a row without carrying
+    /// `created_at_unix` through would send `0` for every queued correction — indistinguishable from
+    /// an unstamped row, and exactly the defect the field exists to remove.
+    #[tokio::test]
+    async fn a_flushed_text_diff_carries_its_own_stamp_on_the_wire() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_opt_in_telemetry(&store);
+        // Three groups: two text-diff locales and one label correction.
+        let (addr, server) = spawn_telemetry_server(&["202 Accepted"], 3).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
+        assert!(
+            status.last_flush_failures.is_empty(),
+            "a fresh fixture must flush cleanly: {:?}",
+            status.last_flush_failures
+        );
+        let requests = server.await.unwrap();
+
+        let body = requests
+            .iter()
+            .find(|(_, body)| body.contains("final a"))
+            .map(|(_, body)| body.clone())
+            .expect("a text-diff batch was submitted");
+        // Read the stamp straight out of the submitted JSON rather than through a helper, so the
+        // assertion is about the bytes that left the device.
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("the body is JSON");
+        let sent = parsed["corrections"]
+            .as_array()
+            .cloned()
+            .expect("a corrections array");
+        assert_eq!(sent.len(), 1, "one group, one row: {body}");
+        let stamp = sent[0]
+            .get("created_at_unix")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the wire body must carry the row's stamp under the published field name: {body}"
+                )
+            });
+        assert_ne!(stamp, 0, "a queued row must not go out unstamped");
+        assert!(
+            tinycut_core_domain::telemetry_timestamp_within_bound(stamp, now_unix()),
+            "and the stamp that left must be inside the published skew window"
+        );
+
+        assert_eq!(
+            store.pending_telemetry_count().unwrap(),
+            0,
+            "both queues drained"
         );
     }
 

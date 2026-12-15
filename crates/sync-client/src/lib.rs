@@ -25,8 +25,8 @@ use tinycut_core_domain::{
     EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, MAX_REQUEST_BODY_BYTES,
     TelemetryErasureResponse, TelemetryIngestReceipt, TextDiffTelemetryBatch,
     VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
-    label_correction_unsendable_rows, telemetry_text_within_bound,
-    telemetry_timestamp_within_bound, text_diff_unsendable_rows,
+    label_correction_unsendable_rows, telemetry_stamp_violation,
+    telemetry_text_within_bound, telemetry_timestamp_within_bound, text_diff_unsendable_rows,
 };
 // `fetch_model_manifest` (the OTA catalog fetch) lives in the cloud-boost-gated
 // `CloudBoostBackend` impl, so this import must stay available under that feature;
@@ -1022,6 +1022,9 @@ pub fn build_scrubbed_text_diff_batch(
             user_final: scrub_pii(&d.user_final),
             edit_type: d.edit_type,
             audio_clip_ref: None,
+            // The scrub rewrites text, never time: the caller's stamp is the stamp the correction
+            // was made at, and a rebuild that re-dated rows would misreport every queued one.
+            created_at_unix: d.created_at_unix,
         })
         .collect();
 
@@ -1273,27 +1276,52 @@ impl<T> QuarantinedBatch<T> {
 /// Cuts a text-diff batch down to the rows `POST /v1/telemetry/text-diffs` will accept, holding
 /// back every row a **published** rule would refuse.
 ///
-/// The batch-level bounds are [`split_text_diff_batch`]'s job; this is the per-row one. Two
+/// The batch-level bounds are [`split_text_diff_batch`]'s job; this is the per-row one. Three
 /// published rules refuse a row, and each refuses the **whole batch** non-retryably, so sending a
 /// batch that carries one costs every healthy row in the group with it:
 ///
 /// * a `raw_asr`, `llm_draft` or `user_final` over [`MAX_TELEMETRY_TEXT_CHARS`] characters;
 /// * an empty (or whitespace-only) `user_final` — a correction with no final text is unusable
 ///   training signal, and the refusal behind it is published as
-///   [`ERROR_USER_FINAL_EMPTY`](tinycut_core_domain::golden::ERROR_USER_FINAL_EMPTY).
+///   [`ERROR_USER_FINAL_EMPTY`](tinycut_core_domain::golden::ERROR_USER_FINAL_EMPTY);
+/// * a `created_at_unix` outside [`CLOCK_SKEW_TOLERANCE_SECS`] of `now_unix`, through
+///   [`telemetry_stamp_violation`] — the same rule the label-correction rows are judged by, and the
+///   only one of the three that needs a clock, which is why this function takes `now_unix` and
+///   [`text_diff_unsendable_rows`] does not.
 ///
 /// Because a queue drain resubmits what it could not send, one such row holds its group hostage
 /// permanently: quarantining it first is what lets the rest drain while the row stays queued and
 /// named instead of being silently dropped. `reasons` names which rule(s) actually fired, so the
-/// report can tell the user "a queued row has no final text" instead of blaming the length bound.
+/// report can tell the user "a queued row has no final text" instead of blaming the length bound,
+/// or "your clock is wrong" instead of either.
+///
+/// A row stamped `0` is **unstamped**, not wrong, and stays sendable: those are the rows a queue
+/// built by a pre-stamp build holds, and refusing them would stall every such install's text-diff
+/// sync on upgrade. See [`telemetry_stamp_violation`].
 ///
 /// Pair the two: quarantine first, then split what is left, so a drain neither poisons its group
 /// nor overshoots the wire bounds.
 #[cfg(feature = "telemetry")]
 pub fn quarantine_text_diff_batch(
     batch: &TextDiffTelemetryBatch,
+    now_unix: u64,
 ) -> QuarantinedBatch<TextDiffTelemetryBatch> {
-    let held_back = text_diff_unsendable_rows(batch);
+    // `text_diff_unsendable_rows` covers the two rules that need no clock; the stamp rule is run
+    // alongside it, per row, against the instant the caller supplies. One merged, ordered set, so
+    // a row that breaks two rules is still reported once.
+    let mut held_back = text_diff_unsendable_rows(batch);
+    held_back.extend(
+        batch
+            .corrections
+            .iter()
+            .enumerate()
+            .filter(|(_, diff)| {
+                telemetry_stamp_violation(diff.created_at_unix, now_unix).is_some()
+            })
+            .map(|(index, _)| index),
+    );
+    held_back.sort_unstable();
+    held_back.dedup();
     let reasons = if held_back.is_empty() {
         Vec::new()
     } else {
@@ -1313,6 +1341,12 @@ pub fn quarantine_text_diff_batch(
                     || !telemetry_text_within_bound(&diff.user_final))
         }) {
             reasons.push(QuarantineReason::TextTooLong);
+        }
+        if batch.corrections.iter().enumerate().any(|(index, diff)| {
+            held_back.contains(&index)
+                && telemetry_stamp_violation(diff.created_at_unix, now_unix).is_some()
+        }) {
+            reasons.push(QuarantineReason::ImplausibleTimestamp);
         }
         reasons
     };
@@ -3286,6 +3320,7 @@ mod tests {
             user_final: "Cursor test@example.com".into(),
             edit_type: EditType::WordFix,
             audio_clip_ref: Some("should-not-leak".into()),
+            created_at_unix: 1_700_000_000,
         };
 
         let nda_project = sample_project(true);
@@ -4426,6 +4461,7 @@ mod tests {
             user_final: "Cursor test@example.com".into(),
             edit_type: EditType::WordFix,
             audio_clip_ref: None,
+            created_at_unix: 1_700_000_000,
         };
         let batch = build_scrubbed_text_diff_batch(
             true,
@@ -4511,6 +4547,7 @@ mod tests {
             user_final: "hello".into(),
             edit_type: EditType::WordFix,
             audio_clip_ref: None,
+            created_at_unix: 1_700_000_000,
         };
 
         // An oversized id is refused locally, named by the rule's stable identifier.
@@ -6073,6 +6110,7 @@ mod tests {
             user_final: "Cursor".into(),
             edit_type: EditType::WordFix,
             audio_clip_ref: None,
+            created_at_unix: 1_700_000_000,
         };
         let batch = build_scrubbed_text_diff_batch(
             true,
@@ -6207,6 +6245,7 @@ mod tests {
                 user_final: "Cursor".into(),
                 edit_type: EditType::WordFix,
                 audio_clip_ref: None,
+                created_at_unix: 1_700_000_000,
             }],
         )
         .unwrap();
@@ -6236,6 +6275,13 @@ mod tests {
     // and they are transcribed into `tinycut-core-domain`'s `protocol.rs` tests as well — re-shaping
     // either side without the other fails a suite on both.
 
+    // The instant every text-diff fixture in this module is stamped at, and the "current" clock the
+    // quarantine is run against. One constant so a row built by `diff_at` is always comfortably
+    // inside `CLOCK_SKEW_TOLERANCE_SECS` of the clock it is judged by, and a test that wants a
+    // skewed stamp has to say so rather than inheriting one by accident.
+    #[cfg(feature = "telemetry")]
+    const FIXTURE_NOW_UNIX: u64 = 1_700_000_000;
+
     #[cfg(feature = "telemetry")]
     fn diff_at(index: usize) -> EditDiff {
         EditDiff {
@@ -6244,6 +6290,7 @@ mod tests {
             user_final: format!("final {index}"),
             edit_type: EditType::WordFix,
             audio_clip_ref: None,
+            created_at_unix: FIXTURE_NOW_UNIX,
         }
     }
 
@@ -6369,6 +6416,7 @@ mod tests {
                     // An opaque handle, not a URL: the only shape the endpoint accepts, and the
                     // one field of a text diff the server does not length-bound.
                     audio_clip_ref: Some(handle.clone()),
+                    created_at_unix: 1_700_000_000,
                 })
                 .collect(),
         }
@@ -6533,7 +6581,7 @@ mod tests {
     #[test]
     fn one_over_wide_text_diff_row_no_longer_blocks_its_group() {
         let batch = text_diffs_with_wide_rows(&[2]);
-        let quarantined = quarantine_text_diff_batch(&batch);
+        let quarantined = quarantine_text_diff_batch(&batch, FIXTURE_NOW_UNIX);
 
         assert!(!quarantined.nothing_held_back());
         assert_eq!(quarantined.held_back, vec![2]);
@@ -6587,7 +6635,7 @@ mod tests {
     #[test]
     fn one_empty_user_final_row_no_longer_blocks_its_group() {
         let batch = text_diffs_with_empty_final_rows(&[1]);
-        let quarantined = quarantine_text_diff_batch(&batch);
+        let quarantined = quarantine_text_diff_batch(&batch, FIXTURE_NOW_UNIX);
 
         assert!(!quarantined.nothing_held_back());
         assert_eq!(quarantined.held_back, vec![1]);
@@ -6621,7 +6669,7 @@ mod tests {
         let mut batch = text_diffs_with_empty_final_rows(&[1]);
         batch.corrections[3].user_final = "x".repeat(MAX_TELEMETRY_TEXT_CHARS + 1);
 
-        let quarantined = quarantine_text_diff_batch(&batch);
+        let quarantined = quarantine_text_diff_batch(&batch, FIXTURE_NOW_UNIX);
         assert_eq!(quarantined.held_back, vec![1, 3]);
         assert_eq!(
             quarantined.reasons,
@@ -6637,7 +6685,7 @@ mod tests {
     #[test]
     fn quarantining_a_clean_batch_changes_nothing() {
         let batch = text_diff_batch(3);
-        let quarantined = quarantine_text_diff_batch(&batch);
+        let quarantined = quarantine_text_diff_batch(&batch, FIXTURE_NOW_UNIX);
         assert!(quarantined.nothing_held_back());
         assert!(quarantined.held_back.is_empty());
         assert!(quarantined.reasons.is_empty());
@@ -6661,20 +6709,20 @@ mod tests {
 
         let mut diff = diff_at(0);
         diff.raw_asr = wide.clone();
-        assert_eq!(quarantine_text_diff_batch(&at(diff)).held_back, vec![0]);
+        assert_eq!(quarantine_text_diff_batch(&at(diff), FIXTURE_NOW_UNIX).held_back, vec![0]);
 
         diff = diff_at(0);
         diff.llm_draft = Some(wide.clone());
-        assert_eq!(quarantine_text_diff_batch(&at(diff)).held_back, vec![0]);
+        assert_eq!(quarantine_text_diff_batch(&at(diff), FIXTURE_NOW_UNIX).held_back, vec![0]);
 
         diff = diff_at(0);
         diff.user_final = wide;
-        assert_eq!(quarantine_text_diff_batch(&at(diff)).held_back, vec![0]);
+        assert_eq!(quarantine_text_diff_batch(&at(diff), FIXTURE_NOW_UNIX).held_back, vec![0]);
 
         // Exactly at the bound fits, and a byte-counting check would wrongly refuse this.
         diff = diff_at(0);
         diff.user_final = "ế".repeat(MAX_TELEMETRY_TEXT_CHARS);
-        assert!(quarantine_text_diff_batch(&at(diff)).nothing_held_back());
+        assert!(quarantine_text_diff_batch(&at(diff), FIXTURE_NOW_UNIX).nothing_held_back());
     }
 
     /// A wrong device clock condemns a label-correction queue whole, which is the reason the
@@ -6749,6 +6797,169 @@ mod tests {
                 QuarantineReason::TextTooLong
             ],
             "both causes are reported when a batch carries both"
+        );
+    }
+
+    /// The text-diff half of the published clock-skew rule: a device whose clock is wrong is held
+    /// back **before** it spends a flush group earning a `validation_failed` it cannot fix, and the
+    /// reason says "your clock is wrong" rather than blaming a text field.
+    ///
+    /// This is the behaviour the field bought: `POST /v1/telemetry/text-diffs` had no stamp at all,
+    /// so the one published rule with a device-level consequence covered only label corrections, and
+    /// a skewed device's text diffs were accepted with timestamps the trainer would trust.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn a_wrong_device_clock_holds_back_the_whole_text_diff_queue_with_a_reason() {
+        let now = 1_765_411_200;
+        // Too old, and too far in the future: both halves of the window, because a clock that is
+        // behind and one that is ahead are the same defect seen from opposite sides.
+        for (skew, expected) in [
+            (
+                now - CLOCK_SKEW_TOLERANCE_SECS - 1,
+                tinycut_core_domain::TelemetryStampViolation::TooOld,
+            ),
+            (
+                now + CLOCK_SKEW_TOLERANCE_SECS + 1,
+                tinycut_core_domain::TelemetryStampViolation::TooFarInFuture,
+            ),
+        ] {
+            let mut batch = text_diff_batch(4);
+            for diff in &mut batch.corrections {
+                diff.created_at_unix = skew;
+            }
+            let quarantined = quarantine_text_diff_batch(&batch, now);
+            assert_eq!(
+                quarantined.held_back.len(),
+                batch.corrections.len(),
+                "a wrong clock fails every row, so the whole group goes"
+            );
+            assert_eq!(
+                quarantined.sendable.corrections.len(),
+                0,
+                "an empty remainder is what tells the caller to send nothing at all"
+            );
+            assert_eq!(
+                quarantined.reasons,
+                vec![QuarantineReason::ImplausibleTimestamp],
+                "the report must name the clock, not the data, for {} ",
+                expected.reason()
+            );
+            // The drain holds the rows back; it does not re-date them. A corrected clock lets the
+            // *original* stamps drain, which is only true if the cut left them alone.
+            assert!(batch.corrections.iter().all(|d| d.created_at_unix == skew));
+        }
+
+        // The same rows, inside the window, are sendable: the rule is about the stamp, not the text.
+        let mut batch = text_diff_batch(4);
+        for diff in &mut batch.corrections {
+            diff.created_at_unix = now;
+        }
+        assert!(quarantine_text_diff_batch(&batch, now).nothing_held_back());
+    }
+
+    /// An **unstamped** text diff — `created_at_unix` of `0`, which is what a queue built by a
+    /// pre-stamp build holds — stays sendable. This is the whole backward-compatibility promise of
+    /// the additive field, stated where it can be broken.
+    ///
+    /// Note the deliberate asymmetry the next test pins: the same `0` on a
+    /// [`LabelCorrectionFeedback`](tinycut_core_domain::LabelCorrectionFeedback) is still refused,
+    /// because that row has always carried a stamp.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn an_unstamped_text_diff_stays_sendable_but_an_unstamped_label_correction_does_not() {
+        let now = FIXTURE_NOW_UNIX;
+
+        let mut unstamped = text_diff_batch(3);
+        for diff in &mut unstamped.corrections {
+            diff.created_at_unix = 0;
+        }
+        let quarantined = quarantine_text_diff_batch(&unstamped, now);
+        assert!(
+            quarantined.nothing_held_back(),
+            "a queue built before the stamp existed must keep draining after the upgrade"
+        );
+        assert_eq!(quarantined.sendable.corrections.len(), 3);
+
+        let mut unstamped_labels = label_batch(1);
+        unstamped_labels.corrections[0].created_at_unix = 0;
+        let quarantined = quarantine_label_correction_batch(&unstamped_labels, now);
+        assert_eq!(
+            quarantined.held_back,
+            vec![0],
+            "a label correction has always been required to stamp, so `0` is still refused"
+        );
+        assert_eq!(
+            quarantined.reasons,
+            vec![QuarantineReason::ImplausibleTimestamp]
+        );
+    }
+
+    /// A row can break more than one published rule, and each of the three must be reported
+    /// separately — plus a row that breaks two is listed once, in order, not twice.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn a_text_diff_breaking_two_rules_is_held_back_once_and_reported_twice() {
+        // The fixture clock, so rows 0 and 2 are inside the window and only row 1 is poisoned —
+        // otherwise every row is held back for its stamp and the test proves nothing about the
+        // two-rules-one-row case.
+        let now = FIXTURE_NOW_UNIX;
+        let wide = "x".repeat(MAX_TELEMETRY_TEXT_CHARS + 1);
+        let mut batch = text_diff_batch(3);
+        // Row 1: over-wide text **and** a stamp outside the window.
+        batch.corrections[1].user_final = wide;
+        batch.corrections[1].created_at_unix = now - CLOCK_SKEW_TOLERANCE_SECS - 1;
+
+        let quarantined = quarantine_text_diff_batch(&batch, now);
+        assert_eq!(
+            quarantined.held_back,
+            vec![1],
+            "one unsendable row is one held-back index, however many rules it broke"
+        );
+        assert_eq!(
+            quarantined.reasons,
+            vec![
+                QuarantineReason::TextTooLong,
+                QuarantineReason::ImplausibleTimestamp
+            ],
+            "both causes are reported when a batch carries both"
+        );
+        assert_eq!(quarantined.sendable.corrections.len(), 2);
+    }
+
+    /// The scrub rebuild keeps the stamp. A rebuild that re-dated rows would report every queued
+    /// correction as made at flush time, which is the defect the field exists to remove — so the
+    /// one place that could silently undo the change is pinned here.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn scrubbing_a_text_diff_keeps_the_row_stamps_rather_than_redating_them() {
+        let project = sample_project(false);
+        let stamps = [1_700_000_000_u64, 1_700_000_900, 1_700_001_800];
+        let diffs: Vec<EditDiff> = stamps
+            .iter()
+            .enumerate()
+            .map(|(index, stamp)| EditDiff {
+                raw_asr: format!("cơ sơ {index}"),
+                llm_draft: None,
+                user_final: format!("Cursor {index}"),
+                edit_type: EditType::WordFix,
+                audio_clip_ref: None,
+                created_at_unix: *stamp,
+            })
+            .collect();
+        let batch = build_scrubbed_text_diff_batch(
+            true,
+            &project,
+            "anon-stamp",
+            "0.1.0",
+            "whisper-base-q5_1",
+            None,
+            &diffs,
+        )
+        .expect("an opted-in project with corrections builds a batch");
+        let kept: Vec<u64> = batch.corrections.iter().map(|d| d.created_at_unix).collect();
+        assert_eq!(
+            kept, stamps,
+            "the scrub rewrites text, never time: a re-dated queue misreports every row"
         );
     }
 
