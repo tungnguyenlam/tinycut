@@ -974,6 +974,21 @@ fn list_glossary(state: State<'_, AppState>) -> Result<Vec<GlossaryEntry>, Strin
     state.store.all_entries().map_err(|e| e.to_string())
 }
 
+/// The one frame-rate rule every export path shares: a media ref whose `fps` was never probed
+/// (a hand-edited workspace JSON, an audio-only probe result carried into a video flow, or a
+/// poisoned value) falls back to 30 fps — never to `1.0`. Subtitle timecodes, the burn-in
+/// redacted video and its matching alpha-mask matte must all be written at the *same* rate,
+/// or the overlay drifts across every clip: `media.fps.max(1.0)` used to render a 30 fps
+/// burn-in beside a 1 fps mask (30× too short) for exactly those refs. A real probed rate —
+/// including a sub-1 fps time-lapse — is preserved untouched.
+fn safe_export_fps(media_fps: f32) -> f32 {
+    if media_fps.is_finite() && media_fps > 0.0 {
+        media_fps
+    } else {
+        30.0
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 fn export_subtitles(
@@ -985,11 +1000,7 @@ fn export_subtitles(
 ) -> Result<String, String> {
     let cuts = cut_spans.unwrap_or_default();
     let has_cuts = cuts.iter().any(|c| c.enabled && c.end_ms > c.start_ms);
-    let effective_fps = if media.fps.is_finite() && media.fps > 0.0 {
-        media.fps
-    } else {
-        30.0
-    };
+    let effective_fps = safe_export_fps(media.fps);
 
     match format.as_str() {
         "cut_edl" => {
@@ -1102,11 +1113,7 @@ async fn export_redacted_video(
         "Preparing GPU compositor & FFmpeg encoder…",
     );
     tokio::task::spawn_blocking(move || {
-        let fps = if media.fps.is_finite() && media.fps > 0.0 {
-            media.fps
-        } else {
-            30.0
-        };
+        let fps = safe_export_fps(media.fps);
         let total_frames = ((media.duration_ms as f64 / 1000.0) * fps as f64)
             .round()
             .max(1.0) as u64;
@@ -1236,7 +1243,11 @@ async fn export_alpha_mask_video(
     tokio::task::spawn_blocking(move || {
         let width = media.width.max(2);
         let height = media.height.max(2);
-        let fps = media.fps.max(1.0);
+        // The same one frame-rate rule as the burn-in export (see [`safe_export_fps`]): the
+        // mask and the video it mattes must share a rate, so a ref with an unprobeable `fps`
+        // falls back to 30 fps here too — never to 1.0, which used to render the matte 30×
+        // too short and let the NLE overlay drift across the whole clip.
+        let fps = safe_export_fps(media.fps);
         let total_frames = ((media.duration_ms as f64 / 1000.0) * fps as f64)
             .round()
             .max(1.0) as u64;
@@ -2208,6 +2219,22 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_export_fps_matches_burnin_and_alpha_mask_rates() {
+        // A real probed rate is preserved verbatim — including a sub-1 fps time-lapse, which
+        // the old alpha-mask `max(1.0)` rule used to silently double.
+        assert_eq!(safe_export_fps(30.0), 30.0);
+        assert_eq!(safe_export_fps(23.976), 23.976);
+        assert_eq!(safe_export_fps(0.5), 0.5);
+        // An unprobeable rate falls back to 30 fps — the same value every other export
+        // path already used — so the alpha matte can never be written 30× shorter than
+        // the burn-in video it mattes.
+        assert_eq!(safe_export_fps(0.0), 30.0);
+        assert_eq!(safe_export_fps(-5.0), 30.0);
+        assert_eq!(safe_export_fps(f32::NAN), 30.0);
+        assert_eq!(safe_export_fps(f32::INFINITY), 30.0);
+    }
 
     #[test]
     fn generates_valid_typescript_bindings() {
