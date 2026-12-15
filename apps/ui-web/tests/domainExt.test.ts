@@ -2088,7 +2088,9 @@ test("renderExportLocal edl events are chronological, numbered, never zero-lengt
     .filter((l) => /^\d{3}  AX/.test(l));
   assert.equal(events.length, 3);
   assert.ok(events[0].startsWith("001  AX       V     C        00:00:00:00 00:00:01:00"));
-  assert.ok(events[1].startsWith("002  AX       V     C        00:00:01:07 00:00:04:15"));
+  // The 1250 ms cue lands on 37.5 frames at 30 fps and rounds up to 38, the
+  // same nearest-frame rule Rust `ms_to_frames_f` applies on desktop.
+  assert.ok(events[1].startsWith("002  AX       V     C        00:00:01:08 00:00:04:15"));
   // Zero-length event held one frame (1/30 s) instead of repeating its IN.
   assert.ok(events[2].startsWith("003  AX       V     C        00:00:05:00 00:00:05:01"));
   assert.ok(edl.includes("* FROM CLIP NAME: Zero-length cue"));
@@ -2182,6 +2184,97 @@ test("renderExportLocal NLE exports fall back to 30 fps for a bogus frame rate",
   );
   assert.ok(fcpxml.includes("FFVideoFormat2160p30"));
   assert.ok(!fcpxml.includes("NaN"));
+});
+
+test("renderExportLocal NLE exports are NTSC-aware at 29.97 fps", () => {
+  // Parity with Rust `export_premiere_xml` / `export_fcpxml` / `export_edl`
+  // on pull-down media: the rate element declares NTSC, frame indices round
+  // at the exact 29.97 rate, and the FCPXML frame duration uses 1001
+  // semantics. Truncating at a rounded 30 fps used to drift markers by up to
+  // ~108 frames (3.6 s) per hour on real 29.97 footage.
+  const hourTranscript = {
+    segments: [
+      {
+        id: "a",
+        start_ms: 3_599_000,
+        end_ms: 3_600_000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Last words of the hour",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const prem = renderExportLocal(
+    hourTranscript as never,
+    nleMedia(29.97, 3_600_000) as never,
+    "premiere_xml"
+  );
+  assert.ok(prem.includes("<timebase>30</timebase><ntsc>TRUE</ntsc>"));
+  // 3 599 000 ms x 29.97 = 107 862.03 -> 107 862; 3 600 000 ms -> 107 892.
+  // A truncate-at-30 computation would have written 107 970 / 108 000.
+  assert.ok(prem.includes("<in>107862</in>"));
+  assert.ok(prem.includes("<out>107892</out>"));
+  assert.ok(prem.includes("<duration>107892</duration>"));
+
+  const fcp = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(29.97) as never,
+    "fcpxml"
+  );
+  assert.ok(fcp.includes('frameDuration="1001/30000s"'));
+  assert.ok(fcp.includes('name="FFVideoFormat2160p30"'));
+
+  // EDL frames round at 29.97 but the timecode stays labelled at the nominal
+  // 30: the 1250 ms cue is 37.46 frames -> 37 -> 00:00:01:07, and the 4500 ms
+  // cue is 134.87 -> 135 -> 00:00:04:15.
+  const edl = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(29.97) as never,
+    "edl"
+  );
+  assert.ok(edl.includes("002  AX       V     C        00:00:01:07 00:00:04:15"));
+});
+
+test("renderExportLocal NLE exports honor sub-24 fps media instead of clamping to 24", () => {
+  // A 15 fps screen recording is timecoded at its true rate everywhere, the
+  // way the desktop engine does: the web exports used to clamp to 24 fps and
+  // mislabel every timecode and format resource.
+  const edl = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(15) as never,
+    "edl"
+  );
+  // 1250 ms x 15 = 18.75 -> 19 frames -> 00:00:01:04 at the 15 fps label;
+  // 4500 ms -> 67.5 -> 68 -> 00:00:04:08.
+  assert.ok(edl.includes("002  AX       V     C        00:00:01:04 00:00:04:08"));
+  const prem = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(15) as never,
+    "premiere_xml"
+  );
+  assert.ok(prem.includes("<timebase>15</timebase><ntsc>FALSE</ntsc>"));
+  const fcp = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(15) as never,
+    "fcpxml"
+  );
+  assert.ok(fcp.includes('name="FFVideoFormat2160p15"'));
+  assert.ok(fcp.includes('frameDuration="1/15s"'));
+});
+
+test("renderExportLocal fcpxml keeps the media's own dimensions", () => {
+  // Parity with Rust `media_dims_and_fps`: a 1280x720 clip declares its own
+  // size — the export used to blow every sub-1080p clip up to 1920x1080.
+  const media = { ...nleMedia(30), width: 1280, height: 720 };
+  const fcp = renderExportLocal(
+    messyNleTranscript() as never,
+    media as never,
+    "fcpxml"
+  );
+  assert.ok(fcp.includes('width="1280" height="720"'));
+  assert.ok(fcp.includes('name="FFVideoFormat720p30"'));
 });
 
 test("renderExportLocal txt emits timecoded chronological lines and skips empty cues", () => {

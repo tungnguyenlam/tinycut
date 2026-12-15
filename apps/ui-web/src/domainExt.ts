@@ -214,6 +214,26 @@ export function msToFrame(ms: number, fps: number): number {
   return Math.floor((Math.max(0, ms) / 1000) * Math.max(1, fps));
 }
 
+/** NTSC pull-down rates, matching Rust `is_ntsc_fps` within ±0.05 fps. */
+const NTSC_EXPORT_RATES = [23.976, 29.97, 59.94] as const;
+
+/** `true` when `fps` is an NTSC pull-down rate that needs 1001-semantics. */
+function isNtscExportFps(fps: number): boolean {
+  return NTSC_EXPORT_RATES.some((rate) => Math.abs(fps - rate) < 0.05);
+}
+
+/**
+ * Milliseconds to the *nearest* frame at the exact media rate, mirroring Rust
+ * `ms_to_frames_f`: NLE exports round (never truncate) and use the true rate
+ * (29.97, not 30). Truncating at a rounded rate misplaces every marker on
+ * real NTSC footage by up to ~3.6 s/hour and puts any IN/OUT landing past a
+ * half-frame one frame earlier than the desktop export.
+ */
+function msToNearestExportFrame(ms: number, fps: number): number {
+  const exactFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  return Math.round((Math.max(0, ms) / 1000) * exactFps);
+}
+
 export function frameToMs(frame: number, fps: number): number {
   return Math.round((Math.max(0, frame) / Math.max(1, fps)) * 1000);
 }
@@ -5380,19 +5400,27 @@ export function renderExportLocal(
       return out;
     }
     case "fcpxml": {
-      const w = Math.max(media.width, 1920);
-      const h = Math.max(media.height, 1080);
-      const fps = Math.max(24, Math.round(safeExportFps(media.fps)));
+      // Dimensions are the media's own, falling back to 1080p only when
+      // unknown (parity with Rust `media_dims_and_fps`), and NTSC media get
+      // the 1001-based frame duration so Final Cut imports the true rate
+      // instead of one 0.1% too fast.
+      const w = media.width > 0 ? media.width : 1920;
+      const h = media.height > 0 ? media.height : 1080;
+      const fpsExact = safeExportFps(media.fps);
+      const fpsInt = Math.max(1, Math.round(fpsExact));
+      const frameDuration = isNtscExportFps(fpsExact)
+        ? `1001/${fpsInt * 1000}s`
+        : `1/${fpsInt}s`;
       // Parity with Rust `export_fcpxml`: titles are chronological and
       // renumbered, blank cues are skipped, and each title is held for at least
       // one whole frame so Final Cut never imports a sub-frame (invisible)
       // caption. The subtitle track also grows to cover a bumped title end.
       // A non-blank speaker rides the title name (`Sub N — Speaker`), never
       // the caption body.
-      const cues = orderedNleCues(transcript, fps);
+      const cues = orderedNleCues(transcript, fpsExact);
       const lastCueEnd = cues.reduce((acc, cue) => Math.max(acc, cue.end_ms), 0);
-      const dur = Math.max(media.duration_ms, 1000, lastCueEnd);
-      let out = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n<fcpxml version="1.10">\n  <resources>\n    <format id="r1" name="FFVideoFormat${h}p${fps}" frameDuration="1/${fps}s" width="${w}" height="${h}"/>\n  </resources>\n  <library>\n    <event name="TinyCut Export">\n      <project name="TinyCut Subtitles">\n        <sequence format="r1" duration="${dur}/1000s">\n          <spine>\n            <gap name="Subtitle Track" offset="0/1000s" duration="${dur}/1000s">\n`;
+      const dur = Math.max(media.duration_ms, lastCueEnd);
+      let out = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n<fcpxml version="1.10">\n  <resources>\n    <format id="r1" name="FFVideoFormat${h}p${fpsInt}" frameDuration="${frameDuration}" width="${w}" height="${h}"/>\n  </resources>\n  <library>\n    <event name="TinyCut Export">\n      <project name="TinyCut Subtitles">\n        <sequence format="r1" duration="${dur}/1000s">\n          <spine>\n            <gap name="Subtitle Track" offset="0/1000s" duration="${dur}/1000s">\n`;
       cues.forEach((cue, i) => {
         // Attribution rides the title name, never the caption body, so the
         // rendered line stays exactly what was said.
@@ -5407,27 +5435,37 @@ export function renderExportLocal(
       return out;
     }
     case "premiere_xml": {
-      const tb = Math.max(24, Math.round(safeExportFps(media.fps)));
-      // Parity with Rust `export_premiere_xml`: markers are chronological and
+      // Parity with Rust `export_premiere_xml`: the rate element carries the
+      // nominal whole-number timebase, declares NTSC for pull-down rates
+      // (23.976/29.97/59.94), and every frame index rounds at the exact media
+      // rate — truncating at the rounded rate drifted up to ~108 frames/hour
+      // on real 29.97 footage and printed `<ntsc>FALSE</ntsc>` against the
+      // desktop file's `<ntsc>TRUE</ntsc>`. Markers are chronological and
       // renumbered, blank cues are skipped, and a marker's `out` is always held
       // at least one frame past its `in` — Premiere rejects a marker whose out
       // point does not pass its in point. The sequence duration also covers the
       // last marker so nothing is cut off. A non-blank speaker prefixes the
       // marker comment (`Speaker: text`).
-      const markers = orderedNleCues(transcript, tb).map((cue) => {
-        const inFrame = msToFrame(cue.start_ms, tb);
+      const fpsExact = safeExportFps(media.fps);
+      const tb = Math.max(1, Math.round(fpsExact));
+      const ntscFlag = isNtscExportFps(fpsExact) ? "TRUE" : "FALSE";
+      const markers = orderedNleCues(transcript, fpsExact).map((cue) => {
+        const inFrame = msToNearestExportFrame(cue.start_ms, fpsExact);
         return {
           in: inFrame,
-          out: Math.max(msToFrame(cue.end_ms, tb), inFrame + 1),
+          out: Math.max(
+            msToNearestExportFrame(cue.end_ms, fpsExact),
+            inFrame + 1
+          ),
           text: withSpeakerLabel(cue.text, cue.speaker),
         };
       });
-      const mediaFrames = Math.round((media.duration_ms / 1000) * tb);
+      const mediaFrames = msToNearestExportFrame(media.duration_ms, fpsExact);
       const totalF = markers.reduce(
         (acc, marker) => Math.max(acc, marker.out),
         mediaFrames
       );
-      let out = `<?xml version="1.0" encoding="UTF-8"?>\n<xmeml version="5">\n  <sequence>\n    <name>TinyCut Subtitles</name>\n    <duration>${totalF}</duration>\n    <rate><timebase>${tb}</timebase><ntsc>FALSE</ntsc></rate>\n`;
+      let out = `<?xml version="1.0" encoding="UTF-8"?>\n<xmeml version="5">\n  <sequence>\n    <name>TinyCut Subtitles</name>\n    <duration>${totalF}</duration>\n    <rate><timebase>${tb}</timebase><ntsc>${ntscFlag}</ntsc></rate>\n`;
       markers.forEach((marker, i) => {
         out += `    <marker>\n      <name>Sub ${i + 1}</name>\n      <comment>${escapeXml(marker.text)}</comment>\n      <in>${marker.in}</in>\n      <out>${marker.out}</out>\n    </marker>\n`;
       });
@@ -5438,16 +5476,22 @@ export function renderExportLocal(
       // Parity with Rust `export_edl`: events are chronological and numbered
       // from 1 in that order, blank cues are skipped, and each OUT timecode is
       // held at least one frame past its IN so no conform sees a zero-length
-      // event. Source IN/OUT doubles as the record IN/OUT (a same-as-source
-      // conform of the subtitle track). A non-blank speaker prefixes the clip
-      // name (`Speaker: text`), like every other speaker-aware export.
+      // event. Frame indices round at the exact media rate (parity with Rust
+      // `ms_to_frames_f`) and the timecode is labelled with the nominal whole
+      // number, while Source IN/OUT doubles as the record IN/OUT (a
+      // same-as-source conform of the subtitle track). A non-blank speaker
+      // prefixes the clip name (`Speaker: text`), like every other
+      // speaker-aware export.
       let out = "TITLE: TinyCut Subtitles\nFCM: NON-DROP FRAME\n\n";
-      const fps = Math.max(24, safeExportFps(media.fps));
+      const fps = safeExportFps(media.fps);
       let eventIdx = 0;
       for (const cue of orderedNleCues(transcript, fps)) {
         eventIdx += 1;
-        const inFrame = msToFrame(cue.start_ms, fps);
-        const outFrame = Math.max(msToFrame(cue.end_ms, fps), inFrame + 1);
+        const inFrame = msToNearestExportFrame(cue.start_ms, fps);
+        const outFrame = Math.max(
+          msToNearestExportFrame(cue.end_ms, fps),
+          inFrame + 1
+        );
         const s = formatSmpteFromFrames(inFrame, fps);
         const e = formatSmpteFromFrames(outFrame, fps);
         const clipName = withSpeakerLabel(
