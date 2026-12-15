@@ -968,7 +968,11 @@ impl ModelManager {
     ///
     /// A body cut mid-stream is transient and keeps the bytes received so far for the
     /// next attempt to resume; a deterministic refusal (4xx, wrong digest, unreadable
-    /// file) removes the `.part` and gives up.
+    /// file) removes the `.part` and gives up. The one exception is `416 Range Not
+    /// Satisfiable`: it is the only answer *caused by our own Range header* — the adopted
+    /// `.part` starts at or past the end of the peer's current file — so the stale partial
+    /// is discarded and the attempt reported transient, letting the bounded retry loop
+    /// restart from zero instead of re-adopting the rejected file forever.
     async fn try_download_once<F>(
         &self,
         spec: &DefaultModelSpec,
@@ -1006,6 +1010,22 @@ impl ModelManager {
         })?;
 
         let status = response.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_part_len > 0 {
+            // The server is refusing the exact resume *we* asked for: the adopted `.part`
+            // begins at or past the end of the peer's current file (a run that crashed
+            // after the body completed but before the rename, or a server-side artifact
+            // replaced by a smaller one underneath a stale catalog size). 416 is not a
+            // verdict on the download — a request from byte zero succeeds where the resume
+            // cannot — so the partial is deleted and the attempt reported transient. Left
+            // as a generic fatal 4xx this deadlocked every later attempt instead: the stale
+            // part was re-adopted on each retry, re-sent the same unsatisfiable range, and
+            // failed the same way until the user found the hidden `.part` by hand.
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(DownloadFailure::Transient(format!(
+                "server rejected the resume range for {} (HTTP 416): the partial on disk no longer matches the file being served; discarding it and restarting from zero",
+                spec.id
+            )));
+        }
         if !status.is_success() {
             // A server saying "not now" (429) or "I broke" (5xx) is worth retrying; any
             // other 4xx is a deterministic refusal.
@@ -2141,6 +2161,96 @@ mod tests {
             std::fs::read(&installed).unwrap(),
             payload,
             "a 200 answer replaces the adopted part instead of appending to it"
+        );
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_restarts_cleanly_when_the_server_rejects_the_resume_with_416() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let payload = vec![0x9A_u8; 2048];
+        let payload_server = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let saw_unsatisfiable_range = std::sync::Arc::new(AtomicUsize::new(0));
+        let saw_plain_restart = std::sync::Arc::new(AtomicUsize::new(0));
+        let (range_server, restart_server) =
+            (saw_unsatisfiable_range.clone(), saw_plain_restart.clone());
+        let requests_server = requests.clone();
+
+        let server = tokio::spawn(async move {
+            // Answer 1: the client resumed the stale partial, and the peer says that range
+            // can never be satisfied (the file it serves ends at or before our offset).
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let request = read_request_headers(&mut sock).await;
+            requests_server.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                request.to_ascii_lowercase().contains("range: bytes=2048-"),
+                "the stale partial must be offered as a resume, got: {request}"
+            );
+            range_server.fetch_add(1, Ordering::SeqCst);
+            let header = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */2048\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(header.as_bytes()).await;
+
+            // Answer 2: with the rejected partial gone the retry must come back with a plain
+            // request from zero and receive the whole file.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let request = read_request_headers(&mut sock).await;
+            requests_server.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                !request.to_ascii_lowercase().contains("range:"),
+                "the restart must not carry a range, got: {request}"
+            );
+            restart_server.fetch_add(1, Ordering::SeqCst);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_server.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&payload_server).await.unwrap();
+        });
+
+        let dir = temp_dir("resume_416");
+        // A partial a crashed run left *after* its body completed but before the rename:
+        // unpinned size means the over-long guard cannot reclaim it, and quiet ≥30 s makes
+        // it adoptable — precisely the state whose resume the server can only answer 416.
+        let orphan = dir.join("loopback-test.onnx.999.0.part");
+        std::fs::write(&orphan, &payload).unwrap();
+        let quiet = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(120);
+        std::fs::File::open(&orphan)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(quiet))
+            .unwrap();
+
+        let mgr = ModelManager::with_dir(&dir);
+        let spec = loopback_spec(format!("http://{addr}/weights/test.onnx"));
+        let installed = mgr
+            .download_spec_with_progress(&spec, |_, _| {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(&installed).unwrap(),
+            payload,
+            "a 416-refused resume must fall back to a clean full download"
+        );
+        assert_eq!(saw_unsatisfiable_range.load(Ordering::SeqCst), 1);
+        assert_eq!(saw_plain_restart.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(
+            !orphan.exists(),
+            "the 416-refused partial must be discarded, not kept for the next run to re-adopt"
         );
 
         server.await.unwrap();
