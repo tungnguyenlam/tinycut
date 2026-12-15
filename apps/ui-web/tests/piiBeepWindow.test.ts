@@ -523,12 +523,17 @@ test("the narrowed window never escapes the cue bounds", () => {
   assert.ok(window.end_ms <= 900);
 });
 
-test("state.ts builds censor windows through the narrowing helper", () => {
+test("state.ts builds censor windows through the pure redaction-range builder", () => {
   const src = readSrc("state.ts");
   const body = src.slice(
     src.indexOf("function getAudioRedactionRanges"),
     src.indexOf("function tidyAutoCutSpans")
   );
-  assert.ok(body.includes("detectSpokenPiiSpans"));
-  assert.ok(body.includes("narrowBeepWindowToPiiWords"));
+  // The builder is the single seam: it applies the machine-span narrowing
+  // AND the manual-override whole-cue fallback (see
+  // audioRedactRanges.test.ts), so state.ts must route through it and hand
+  // it the live spoken-PII overrides.
+  assert.ok(body.includes("buildAudioRedactionRanges"));
+  assert.ok(body.includes("spokenPiiOverrides()"));
+  assert.ok(!body.includes("narrowBeepWindowToPiiWords"));
 });

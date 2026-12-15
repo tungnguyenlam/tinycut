@@ -1,4 +1,6 @@
 import type {
+  AudioRedactMode,
+  AudioRedactRange,
   CutReason,
   CutSpan,
   DefaultModelSpec,
@@ -4164,6 +4166,50 @@ export function collectArmedSpokenPii(
     pending.push(seg.id);
   }
   return pending;
+}
+
+/**
+ * Builds the FFmpeg censor windows for every armed subtitle line: armed cues
+ * whose effective Spoken PII label is purely machine-detected narrow to the
+ * words the matched spans actually occupy (via [`narrowBeepWindowToPiiWords`]),
+ * and every other armed cue keeps its whole-cue window. Cues with a manual
+ * override never narrow:
+ *
+ *  - **manual_added** — the words the user flagged are exactly the words
+ *    [`detectSpokenPiiSpans`] cannot know about (a name, an address), so a
+ *    narrowed machine-span window would beep the phone number while the
+ *    manually flagged word speaks on un-beeped — the Pillar-3 zero-leak
+ *    promise broken by the very label the user added;
+ *  - **manual_dismissed** — a deliberate manual beep on a line the user
+ *    considers non-PII has no trustworthy span set at all, so the safe
+ *    reading of "beep this line" is the whole cue.
+ *
+ * Segments without an arming marker, and zero-length cues (`end_ms <=
+ * start_ms`, which nothing can beep), are skipped; ranges come back sorted by
+ * start time. The ±150 ms zero-leak padding still grows every window at the
+ * export choke point either way.
+ */
+export function buildAudioRedactionRanges(
+  segments: readonly TranscriptSegment[],
+  beepedIds: readonly string[],
+  overrides: Record<string, string | null>,
+  mode: AudioRedactMode,
+  options?: SpokenPiiDetectOptions
+): AudioRedactRange[] {
+  const armed = new Set(beepedIds);
+  return segments
+    .filter((s) => armed.has(s.id) && s.end_ms > s.start_ms)
+    .map((s) => {
+      const source = resolveSpokenPii(s.id, s.text, overrides, options).source;
+      const narrowed =
+        source === "machine"
+          ? narrowBeepWindowToPiiWords(s, detectSpokenPiiSpans(s.text, options))
+          : null;
+      const start = narrowed ? narrowed.start_ms : s.start_ms;
+      const end = narrowed ? narrowed.end_ms : s.end_ms;
+      return { start_ms: start, end_ms: end, mode };
+    })
+    .sort((a, b) => a.start_ms - b.start_ms);
 }
 
 /**

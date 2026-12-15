@@ -32,6 +32,7 @@ import {
 } from "./demoAnnotations";
 import {
   defaultLightweightModels,
+  buildAudioRedactionRanges,
   capitalizeTranscriptSegments,
   carryPiiMarksOnSplit,
   collectUnarmedSpokenPii,
@@ -59,8 +60,6 @@ import {
   resolveLongSubtitleLines,
   resolveOverlappingSubtitles,
   resolveSpokenPii,
-  detectSpokenPiiSpans,
-  narrowBeepWindowToPiiWords,
   resolveAutosaveNotice,
   resolveSaveSettle,
   guardBlocksAutomaticWrite,
@@ -2430,22 +2429,19 @@ export function createStudioState() {
    * export choke point either way.
    */
   function getAudioRedactionRanges(): AudioRedactRange[] {
-    const armed = beepedSegments();
-    const redactMode = audioRedactMode();
-    if (armed.size === 0) return [];
-    const piiOptions = spokenPiiOptionsFromSettings(settings());
-    return transcript()
-      .segments.filter((s) => armed.has(s.id) && s.end_ms > s.start_ms)
-      .map((s) => {
-        const narrowed = narrowBeepWindowToPiiWords(
-          s,
-          detectSpokenPiiSpans(s.text, piiOptions)
-        );
-        const start = narrowed ? narrowed.start_ms : s.start_ms;
-        const end = narrowed ? narrowed.end_ms : s.end_ms;
-        return { start_ms: start, end_ms: end, mode: redactMode };
-      })
-      .sort((a, b) => a.start_ms - b.start_ms);
+    if (beepedSegments().size === 0) return [];
+    // Pure builder (unit-tested): machine-only cues narrow to their PII words,
+    // while any manual Spoken PII override (a flagged missed PII, or a manual
+    // beep on a dismissed line) keeps the whole-cue window — the machine span
+    // map cannot locate user-asserted PII, so narrowing there would export
+    // the flagged words un-beeped.
+    return buildAudioRedactionRanges(
+      transcript().segments,
+      Array.from(beepedSegments()),
+      spokenPiiOverrides(),
+      audioRedactMode(),
+      spokenPiiOptionsFromSettings(settings())
+    );
   }
 
   /**
