@@ -613,6 +613,192 @@ pub fn shield_config_detects_nothing(cfg: &ShieldConfig) -> bool {
     !cfg.detect_plates && !cfg.detect_faces && !cfg.detect_screen_pii && !cfg.detect_qr
 }
 
+// The published **floor** half of the `POST /v1/jobs/cloud-boost` envelope.
+//
+// Every bound published above is a *ceiling*: a number the client sizes against so it never builds
+// a proxy the backend would refuse. A compatible backend also refuses the opposite end of five
+// fields — a value that is absent rather than too large — and until this block existed those
+// refusals lived only inside the official control plane. That asymmetry is expensive rather than
+// tidy:
+//
+// * every one of them is a whole-request, **non-retryable** `validation_failed`, and the refusal
+//   lands only after the client has already spent minutes encoding the smart proxy, because the
+//   proxy build is what produces `proxy_size_bytes` in the first place;
+// * two of them are reachable from ordinary faults rather than hand-edited files. `media_duration_ms
+//   == 0` is what a media probe that could not read a duration yields, and `proxy_size_bytes == 0`
+//   is what a proxy build that wrote nothing yields (a full disk, an encoder that died on the first
+//   frame). Neither is a value a user typed; both arrive as "the pipeline produced an empty thing";
+// * a `glossary_terms` entry that is empty or nothing but whitespace earns the same refusal as an
+//   over-long one, and the glossary is user-entered text stored locally and re-read from a
+//   `tinycut-glossary` file on import.
+//
+// Publishing the rule lets the client run it at the same pre-encode gate as the ceilings, so the
+// refusal names the empty field locally instead of surfacing as an opaque rejection after the
+// upload was paid for. The wire form of each refusal is pinned by a golden body in
+// [`crate::golden`], and the official control plane renders these very variants rather than
+// restating a private literal.
+
+/// Wire name of [`CreateCloudBoostJobRequest::locale`] in a refusal's `details.field`.
+pub const CLOUD_BOOST_FIELD_LOCALE: &str = "locale";
+/// Wire name of [`CreateCloudBoostJobRequest::media_duration_ms`] in a refusal's `details.field`.
+pub const CLOUD_BOOST_FIELD_MEDIA_DURATION_MS: &str = "media_duration_ms";
+/// Wire name of [`CreateCloudBoostJobRequest::proxy_size_bytes`] in a refusal's `details.field`.
+pub const CLOUD_BOOST_FIELD_PROXY_SIZE_BYTES: &str = "proxy_size_bytes";
+/// Wire name of [`CreateCloudBoostJobRequest::proxy_content_type`] in a refusal's `details.field`.
+pub const CLOUD_BOOST_FIELD_PROXY_CONTENT_TYPE: &str = "proxy_content_type";
+/// Wire name of [`CreateCloudBoostJobRequest::glossary_terms`] in a refusal's `details.field`.
+///
+/// The offending entry is named beside it in `details.index`, the same way a per-row telemetry
+/// refusal does: a dotted path alone cannot point at one term of a list.
+pub const CLOUD_BOOST_FIELD_GLOSSARY_TERMS: &str = "glossary_terms";
+
+/// Which published [`CreateCloudBoostJobRequest`] floor rule a request breaks.
+///
+/// The variants exist so the client's pre-flight and a backend's validator name the **same** empty
+/// field the same way. A refusal is only actionable if it says which field arrived empty: "the
+/// request was invalid" leaves a creator whose proxy build wrote zero bytes with nothing to fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudBoostRequestViolation {
+    /// [`CreateCloudBoostJobRequest::locale`] is empty, or nothing but whitespace once trimmed.
+    /// The locale is what selects the ASR and subtitle-fix language, so a job without one cannot
+    /// be run at all.
+    BlankLocale,
+    /// [`CreateCloudBoostJobRequest::media_duration_ms`] is `0`.
+    ///
+    /// A zero-length job has no frames to infer on, and it is what a media probe that could not
+    /// read a duration produces rather than a deliberate request. Refused rather than dispatched,
+    /// because a worker given a zero duration burns a lease and returns an empty payload a client
+    /// cannot tell from "nothing was found".
+    ZeroMediaDuration,
+    /// [`CreateCloudBoostJobRequest::proxy_size_bytes`] is `0`.
+    ///
+    /// The same story on the other side of the proxy build: an empty upload is work the service
+    /// cannot honour, and the presigned slot it would be pointed at is real storage and real
+    /// egress spent on nothing.
+    ZeroProxySize,
+    /// [`CreateCloudBoostJobRequest::proxy_content_type`] is empty, or nothing but whitespace.
+    /// The backend needs the MIME type to pick a decoder before it can read the upload at all.
+    BlankProxyContentType,
+    /// One [`CreateCloudBoostJobRequest::glossary_terms`] entry is empty or nothing but
+    /// whitespace. The index names it, because a list of terms is only actionable when the caller
+    /// can find the blank one.
+    BlankGlossaryTerm(usize),
+}
+
+impl CloudBoostRequestViolation {
+    /// The dotted wire path this violation belongs to, for a refusal's `details.field`.
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::BlankLocale => CLOUD_BOOST_FIELD_LOCALE,
+            Self::ZeroMediaDuration => CLOUD_BOOST_FIELD_MEDIA_DURATION_MS,
+            Self::ZeroProxySize => CLOUD_BOOST_FIELD_PROXY_SIZE_BYTES,
+            Self::BlankProxyContentType => CLOUD_BOOST_FIELD_PROXY_CONTENT_TYPE,
+            Self::BlankGlossaryTerm(_) => CLOUD_BOOST_FIELD_GLOSSARY_TERMS,
+        }
+    }
+
+    /// A short human-readable statement of the broken rule, for a refusal `message`.
+    ///
+    /// Each description is exactly the `message` the official control plane's `validation_failed`
+    /// envelope carries, pinned byte-for-byte by the golden bodies in [`crate::golden`], so a
+    /// backend rendering the published rule and a client explaining it locally never quote two
+    /// sentences for one defect.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::BlankLocale => "locale must be non-empty",
+            Self::ZeroMediaDuration => "media_duration_ms must be greater than zero",
+            Self::ZeroProxySize => "proxy_size_bytes must be greater than zero",
+            Self::BlankProxyContentType => "proxy_content_type must be non-empty",
+            Self::BlankGlossaryTerm(_) => "glossary terms must be non-empty",
+        }
+    }
+
+    /// The stable identifier this violation is reported under — snake_case, unique across
+    /// everything the contract reports.
+    ///
+    /// The official control plane answers these refusals with the prose [`description`](Self::
+    /// description) and a `details.field`, and no `details.reason`; the identifiers are published
+    /// so a backend that *does* report a named reason — and any client reading one — can branch on
+    /// a machine-matchable value instead of string-matching a sentence, exactly as
+    /// [`AnonymousClientIdViolation::reason`] does for the identity rule.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::BlankLocale => "locale_blank",
+            Self::ZeroMediaDuration => "media_duration_zero",
+            Self::ZeroProxySize => "proxy_size_zero",
+            Self::BlankProxyContentType => "proxy_content_type_blank",
+            Self::BlankGlossaryTerm(_) => "glossary_term_blank",
+        }
+    }
+
+    /// The structured `details` object a `validation_failed` envelope carries for this violation.
+    ///
+    /// Always a JSON object with `field`, plus `index` for a glossary entry — the shape the
+    /// published golden bodies pin, so a backend rendering it and a client reading it through
+    /// [`ApiErrorBody::detail`] agree without either side guessing a key name.
+    pub fn details(self) -> Value {
+        match self {
+            Self::BlankGlossaryTerm(index) => serde_json::json!({
+                "field": self.field(),
+                "index": index,
+            }),
+            _ => serde_json::json!({ "field": self.field() }),
+        }
+    }
+}
+
+/// The published floor rule every compatible backend applies to a `POST /v1/jobs/cloud-boost`
+/// handshake, as a **named** violation.
+///
+/// `None` is the answer that matters: no field arrived empty, so a backend may take the request.
+/// A `Some` names the **first** floor the request breaks, in the order the official control plane
+/// tests them — locale, media duration, proxy size, proxy content type, then the glossary entries
+/// in list order — so a client's pre-flight and a backend's validator can never disagree about
+/// which refusal one request earns.
+///
+/// Only the *floor* half of the envelope is judged here. The ceilings
+/// ([`MAX_MEDIA_DURATION_MS`], [`MAX_PROXY_BYTES`], [`MAX_GLOSSARY_TERMS`],
+/// [`MAX_GLOSSARY_TERM_CHARS`]) and the [`ShieldConfig`] envelope are published separately and are
+/// the checks a client runs alongside this one; together the two halves are the whole published
+/// rule, and a backend is free to test them in whichever order it likes as long as each one it
+/// reports matches a variant here.
+///
+/// "Empty" means **empty after trimming** surrounding whitespace, matching the rule the official
+/// control plane enforces: a locale of `"  "` is as unusable as `""`, and a glossary term of `" \t
+/// "` injects nothing into an ASR prompt.
+pub fn cloud_boost_request_violation(
+    req: &CreateCloudBoostJobRequest,
+) -> Option<CloudBoostRequestViolation> {
+    if req.locale.trim().is_empty() {
+        return Some(CloudBoostRequestViolation::BlankLocale);
+    }
+    if req.media_duration_ms == 0 {
+        return Some(CloudBoostRequestViolation::ZeroMediaDuration);
+    }
+    if req.proxy_size_bytes == 0 {
+        return Some(CloudBoostRequestViolation::ZeroProxySize);
+    }
+    if req.proxy_content_type.trim().is_empty() {
+        return Some(CloudBoostRequestViolation::BlankProxyContentType);
+    }
+    if let Some(index) = req
+        .glossary_terms
+        .iter()
+        .position(|term| term.trim().is_empty())
+    {
+        return Some(CloudBoostRequestViolation::BlankGlossaryTerm(index));
+    }
+    None
+}
+
+/// `true` when [`cloud_boost_request_violation`] finds nothing to refuse.
+///
+/// The convenience a pre-flight reads: `cloud_boost_request_within_bound(&req)` rather than
+/// matching on an `Option` it has no use for.
+pub fn cloud_boost_request_within_bound(req: &CreateCloudBoostJobRequest) -> bool {
+    cloud_boost_request_violation(req).is_none()
+}
+
 /// Request payload for `POST /v1/jobs/cloud-boost`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -3418,5 +3604,88 @@ mod tests {
             &"x".repeat(limit as usize + 1),
         )]);
         assert_eq!(text_diff_unsendable_rows(&batch), vec![0]);
+    }
+
+    /// A request that breaks several floors earns the **first** one the published order tests, so a
+    /// client's pre-flight and a backend's validator report the same refusal for the same request.
+    ///
+    /// Order is the whole contract here: with five independent faults a request can hold at once, a
+    /// predicate and a validator that disagree about precedence both "work" and still refuse
+    /// differently, which is the mismatch that turns one bad field into two bug reports.
+    #[test]
+    fn the_published_floor_order_names_one_refusal_per_request() {
+        use crate::{CloudBoostTaskKind, CloudBoostRequestViolation, cloud_boost_request_violation};
+
+        let request = || CreateCloudBoostJobRequest {
+            task: CloudBoostTaskKind::Transcribe,
+            locale: "en-US".to_string(),
+            media_duration_ms: 600_000,
+            proxy_content_type: "audio/ogg".to_string(),
+            proxy_size_bytes: 3_600_000,
+            glossary_terms: vec![],
+            shield_config: None,
+        };
+
+        // The official control plane tests locale before duration, duration before proxy size, and
+        // proxy size before content type, so a request carrying every fault is reported as the
+        // blank locale — not as whichever field a match happens to arm first.
+        let everything_wrong = CreateCloudBoostJobRequest {
+            locale: "  ".to_string(),
+            media_duration_ms: 0,
+            proxy_size_bytes: 0,
+            proxy_content_type: "  ".to_string(),
+            glossary_terms: vec!["TinyCut".to_string(), "".to_string()],
+            ..request()
+        };
+        assert_eq!(
+            cloud_boost_request_violation(&everything_wrong),
+            Some(CloudBoostRequestViolation::BlankLocale)
+        );
+
+        // Drop the locale and the next floor in line answers, and keep dropping to the last.
+        assert_eq!(
+            cloud_boost_request_violation(&CreateCloudBoostJobRequest {
+                media_duration_ms: 0,
+                proxy_size_bytes: 0,
+                proxy_content_type: "".to_string(),
+                glossary_terms: vec!["".to_string()],
+                ..request()
+            }),
+            Some(CloudBoostRequestViolation::ZeroMediaDuration)
+        );
+        assert_eq!(
+            cloud_boost_request_violation(&CreateCloudBoostJobRequest {
+                proxy_size_bytes: 0,
+                proxy_content_type: "".to_string(),
+                glossary_terms: vec!["".to_string()],
+                ..request()
+            }),
+            Some(CloudBoostRequestViolation::ZeroProxySize)
+        );
+        assert_eq!(
+            cloud_boost_request_violation(&CreateCloudBoostJobRequest {
+                proxy_content_type: "".to_string(),
+                glossary_terms: vec!["".to_string()],
+                ..request()
+            }),
+            Some(CloudBoostRequestViolation::BlankProxyContentType)
+        );
+        assert_eq!(
+            cloud_boost_request_violation(&CreateCloudBoostJobRequest {
+                glossary_terms: vec!["ok".to_string(), "".to_string(), " ".to_string()],
+                ..request()
+            }),
+            Some(CloudBoostRequestViolation::BlankGlossaryTerm(1)),
+            "the first blank entry is the one named, not every blank entry"
+        );
+
+        // An empty glossary is not a floor violation: `glossary_terms` is a list of optional hints,
+        // and only an entry *inside* it that arrived blank is refused.
+        assert_eq!(
+            cloud_boost_request_violation(&request()),
+            None,
+            "a handshake with no glossary terms is well formed"
+        );
+        assert!(cloud_boost_request_within_bound(&request()));
     }
 }

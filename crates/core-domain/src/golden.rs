@@ -266,6 +266,63 @@ pub const ERROR_MODEL_DOWNLOAD_URL_UNSAFE: &str = r#"{"error":{"code":"validatio
 /// fails both suites at once instead of two locally-agreeing literals drifting from the contract.
 pub const ERROR_JOB_NOT_FOUND: &str = r#"{"error":{"code":"job_not_found","message":"unknown or expired Cloud Boost job","details":{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"}}}"#;
 
+// The five published floor refusals of `POST /v1/jobs/cloud-boost`, one per
+// [`crate::CloudBoostRequestViolation`] variant, in the order
+// [`crate::cloud_boost_request_violation`] tests them.
+//
+// They are pinned together because the rule is one rule with five fields, and a backend that
+// reproduces four of them is as broken as one that reproduces none: a client pre-flighting against
+// the published predicate would wave through a request this backend then refuses wholesale, after
+// the smart proxy was already encoded and uploaded.
+
+/// `POST /v1/jobs/cloud-boost` — a handshake whose `locale` arrived empty or whitespace-only.
+///
+/// Decodes into [`crate::ApiErrorEnvelope`]; the code is [`crate::ERROR_CODE_VALIDATION_FAILED`],
+/// which is **not** retryable. Matches [`crate::CloudBoostRequestViolation::BlankLocale`].
+pub const ERROR_CLOUD_BOOST_LOCALE_BLANK: &str =
+    r#"{"error":{"code":"validation_failed","message":"locale must be non-empty","details":{"field":"locale"}}}"#;
+
+/// `POST /v1/jobs/cloud-boost` — a handshake describing a zero-length media.
+///
+/// The reachable case is a media probe that could not read a duration, which yields `0` rather than
+/// an error at this layer. Refused rather than dispatched: a zero-duration job burns a GPU lease and
+/// returns an empty payload a client cannot tell from "nothing was found".
+///
+/// Decodes into [`crate::ApiErrorEnvelope`]; matches
+/// [`crate::CloudBoostRequestViolation::ZeroMediaDuration`].
+pub const ERROR_CLOUD_BOOST_MEDIA_DURATION_ZERO: &str =
+    r#"{"error":{"code":"validation_failed","message":"media_duration_ms must be greater than zero","details":{"field":"media_duration_ms"}}}"#;
+
+/// `POST /v1/jobs/cloud-boost` — a handshake describing an empty smart proxy.
+///
+/// The reachable case is a proxy build that wrote nothing (a full disk, an encoder that died on the
+/// first frame): `proxy_size_bytes` is whatever the build produced, so an empty build reserves a
+/// slot, spends storage and egress on an upload, and then hands a worker zero bytes to decode.
+///
+/// Decodes into [`crate::ApiErrorEnvelope`]; matches
+/// [`crate::CloudBoostRequestViolation::ZeroProxySize`].
+pub const ERROR_CLOUD_BOOST_PROXY_SIZE_ZERO: &str =
+    r#"{"error":{"code":"validation_failed","message":"proxy_size_bytes must be greater than zero","details":{"field":"proxy_size_bytes"}}}"#;
+
+/// `POST /v1/jobs/cloud-boost` — a handshake with no proxy MIME type.
+///
+/// Decodes into [`crate::ApiErrorEnvelope`]; matches
+/// [`crate::CloudBoostRequestViolation::BlankProxyContentType`].
+pub const ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK: &str =
+    r#"{"error":{"code":"validation_failed","message":"proxy_content_type must be non-empty","details":{"field":"proxy_content_type"}}}"#;
+
+/// `POST /v1/jobs/cloud-boost` — a handshake whose glossary carries a blank term.
+///
+/// The one floor refusal that names a list position: `details.index` is the offset of the offending
+/// entry, because "your glossary has an empty term" is not actionable while "term #3 is empty" is.
+/// The body below pins index `1`, the second entry; a backend reporting a different blank entry
+/// differs only in that number.
+///
+/// Decodes into [`crate::ApiErrorEnvelope`]; matches
+/// [`crate::CloudBoostRequestViolation::BlankGlossaryTerm`].
+pub const ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK: &str =
+    r#"{"error":{"code":"validation_failed","message":"glossary terms must be non-empty","details":{"field":"glossary_terms","index":1}}}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +357,11 @@ mod tests {
             ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
             ERROR_MODEL_DOWNLOAD_URL_UNSAFE,
             ERROR_JOB_NOT_FOUND,
+            ERROR_CLOUD_BOOST_LOCALE_BLANK,
+            ERROR_CLOUD_BOOST_MEDIA_DURATION_ZERO,
+            ERROR_CLOUD_BOOST_PROXY_SIZE_ZERO,
+            ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK,
+            ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK,
         ] {
             let value: serde_json::Value = serde_json::from_str(body)
                 .unwrap_or_else(|error| panic!("golden body is not valid JSON ({error}): {body}"));
@@ -374,6 +436,11 @@ mod tests {
             ERROR_SHIELD_SPATIAL_PADDING_OVER_CEILING,
             ERROR_MODEL_DOWNLOAD_URL_UNSAFE,
             ERROR_JOB_NOT_FOUND,
+            ERROR_CLOUD_BOOST_LOCALE_BLANK,
+            ERROR_CLOUD_BOOST_MEDIA_DURATION_ZERO,
+            ERROR_CLOUD_BOOST_PROXY_SIZE_ZERO,
+            ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK,
+            ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK,
         ] {
             let decoded: ApiErrorEnvelope = serde_json::from_str(golden).expect("decodes");
             assert_eq!(
@@ -960,6 +1027,217 @@ mod tests {
             reasons.len(),
             crate::ModelArtifactUrlViolation::ALL.len(),
             "every variant must be enumerated"
+        );
+    }
+
+    /// Builds a handshake that breaks exactly one published floor rule, so each golden body below
+    /// can be produced by the published predicate rather than typed by hand.
+    fn well_formed_cloud_boost_request() -> crate::CreateCloudBoostJobRequest {
+        use crate::CloudBoostTaskKind;
+        crate::CreateCloudBoostJobRequest {
+            task: CloudBoostTaskKind::Transcribe,
+            locale: "en-US".to_string(),
+            media_duration_ms: 600_000,
+            proxy_content_type: "audio/ogg".to_string(),
+            proxy_size_bytes: 3_600_000,
+            glossary_terms: vec!["TinyCut".to_string()],
+            shield_config: None,
+        }
+    }
+
+    /// The published floor rule renders **exactly** the pinned body for every variant.
+    ///
+    /// This is the cross-repo guarantee the golden module exists for: `tinycut-cloud` asserts its
+    /// live `400` equals these constants byte-for-byte, and this test asserts the published
+    /// predicate's own `message` + `details` produce them. A backend that re-worded a message, a
+    /// renamed `details` key, or a new variant nobody pinned fails here *and* in the cloud's
+    /// parity suite at once.
+    #[test]
+    fn cloud_boost_floor_refusals_are_exactly_what_the_published_rule_renders() {
+        use crate::{
+            CloudBoostRequestViolation, ERROR_CODE_VALIDATION_FAILED,
+            cloud_boost_request_violation,
+        };
+
+        let cases: [(
+            crate::CreateCloudBoostJobRequest,
+            CloudBoostRequestViolation,
+            &str,
+        ); 5] = [
+            (
+                crate::CreateCloudBoostJobRequest {
+                    locale: "   ".to_string(),
+                    ..well_formed_cloud_boost_request()
+                },
+                CloudBoostRequestViolation::BlankLocale,
+                ERROR_CLOUD_BOOST_LOCALE_BLANK,
+            ),
+            (
+                crate::CreateCloudBoostJobRequest {
+                    media_duration_ms: 0,
+                    ..well_formed_cloud_boost_request()
+                },
+                CloudBoostRequestViolation::ZeroMediaDuration,
+                ERROR_CLOUD_BOOST_MEDIA_DURATION_ZERO,
+            ),
+            (
+                crate::CreateCloudBoostJobRequest {
+                    proxy_size_bytes: 0,
+                    ..well_formed_cloud_boost_request()
+                },
+                CloudBoostRequestViolation::ZeroProxySize,
+                ERROR_CLOUD_BOOST_PROXY_SIZE_ZERO,
+            ),
+            (
+                crate::CreateCloudBoostJobRequest {
+                    proxy_content_type: "\t".to_string(),
+                    ..well_formed_cloud_boost_request()
+                },
+                CloudBoostRequestViolation::BlankProxyContentType,
+                ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK,
+            ),
+            (
+                crate::CreateCloudBoostJobRequest {
+                    glossary_terms: vec!["TinyCut".to_string(), " ".to_string()],
+                    ..well_formed_cloud_boost_request()
+                },
+                CloudBoostRequestViolation::BlankGlossaryTerm(1),
+                ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK,
+            ),
+        ];
+
+        for (request, expected, golden) in cases {
+            use crate::ApiErrorBody;
+            // The predicate must reach the variant the golden body documents...
+            assert_eq!(
+                cloud_boost_request_violation(&request),
+                Some(expected),
+                "{} must be refused as {:?}",
+                request.locale,
+                expected
+            );
+            // ...and the variant must render the golden body byte-for-byte through the published
+            // envelope, which is the shape a client decodes and a backend is checked against.
+            let envelope = ApiErrorEnvelope {
+                error: ApiErrorBody {
+                    code: ERROR_CODE_VALIDATION_FAILED.to_string(),
+                    message: expected.description().to_string(),
+                    details: Some(expected.details()),
+                },
+            };
+            assert_eq!(
+                serde_json::to_string(&envelope).expect("encodes"),
+                golden,
+                "{:?} must render as the pinned golden body",
+                expected
+            );
+            assert!(!envelope.error.is_retryable());
+            assert_eq!(
+                envelope.error.detail("field").and_then(serde_json::Value::as_str),
+                Some(expected.field()),
+                "{:?} must name its own wire field in details.field",
+                expected
+            );
+        }
+    }
+
+    /// The wire field names the refusals quote are the published constants, not restated literals.
+    ///
+    /// A backend reporting `r2_download_url` beside a manifest path reporting
+    /// `models[].download_url` leaves an operator and a client pointing at two spellings of one
+    /// defect; the same trap applies to the five handshake fields.
+    #[test]
+    fn cloud_boost_floor_field_names_come_from_the_published_constants() {
+        use crate::{
+            CloudBoostRequestViolation, CLOUD_BOOST_FIELD_GLOSSARY_TERMS,
+            CLOUD_BOOST_FIELD_LOCALE, CLOUD_BOOST_FIELD_MEDIA_DURATION_MS,
+            CLOUD_BOOST_FIELD_PROXY_CONTENT_TYPE, CLOUD_BOOST_FIELD_PROXY_SIZE_BYTES,
+        };
+
+        for (violation, field) in [
+            (
+                CloudBoostRequestViolation::BlankLocale,
+                CLOUD_BOOST_FIELD_LOCALE,
+            ),
+            (
+                CloudBoostRequestViolation::ZeroMediaDuration,
+                CLOUD_BOOST_FIELD_MEDIA_DURATION_MS,
+            ),
+            (
+                CloudBoostRequestViolation::ZeroProxySize,
+                CLOUD_BOOST_FIELD_PROXY_SIZE_BYTES,
+            ),
+            (
+                CloudBoostRequestViolation::BlankProxyContentType,
+                CLOUD_BOOST_FIELD_PROXY_CONTENT_TYPE,
+            ),
+            (
+                CloudBoostRequestViolation::BlankGlossaryTerm(0),
+                CLOUD_BOOST_FIELD_GLOSSARY_TERMS,
+            ),
+        ] {
+            assert_eq!(violation.field(), field);
+            assert_eq!(
+                violation
+                    .details()
+                    .get("field")
+                    .and_then(serde_json::Value::as_str),
+                Some(field),
+                "{violation:?} must name {field} in its details"
+            );
+        }
+
+        // The indexed refusal is the only one that carries a position, and it carries the one the
+        // caller passed rather than a constant.
+        let indexed = CloudBoostRequestViolation::BlankGlossaryTerm(4);
+        assert_eq!(indexed.details().get("index"), Some(&serde_json::json!(4)));
+        assert!(CloudBoostRequestViolation::BlankLocale
+            .details()
+            .get("index")
+            .is_none());
+
+        // Every variant owns a distinct `reason`, so an alert rule can group on them.
+        let reasons = [
+            CloudBoostRequestViolation::BlankLocale,
+            CloudBoostRequestViolation::ZeroMediaDuration,
+            CloudBoostRequestViolation::ZeroProxySize,
+            CloudBoostRequestViolation::BlankProxyContentType,
+            CloudBoostRequestViolation::BlankGlossaryTerm(0),
+        ]
+        .iter()
+        .map(|violation| violation.reason())
+        .collect::<Vec<_>>();
+        let mut unique = reasons.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            reasons.len(),
+            "every floor violation must own a distinct reason: {reasons:?}"
+        );
+    }
+
+    /// A well-formed handshake breaks no published floor, so the pre-flight waves it through.
+    #[test]
+    fn a_well_formed_handshake_breaks_no_published_floor() {
+        use crate::{cloud_boost_request_violation, cloud_boost_request_within_bound};
+
+        let request = well_formed_cloud_boost_request();
+        assert_eq!(cloud_boost_request_violation(&request), None);
+        assert!(cloud_boost_request_within_bound(&request));
+
+        // The ceilings are a separate published half: this predicate must not start judging them,
+        // or a client would double-refuse and the two halves could disagree about which comes first.
+        let at_the_ceilings = crate::CreateCloudBoostJobRequest {
+            media_duration_ms: crate::MAX_MEDIA_DURATION_MS,
+            proxy_size_bytes: crate::MAX_PROXY_BYTES,
+            glossary_terms: vec!["x".repeat(crate::MAX_GLOSSARY_TERM_CHARS); crate::MAX_GLOSSARY_TERMS],
+            ..well_formed_cloud_boost_request()
+        };
+        assert_eq!(
+            cloud_boost_request_violation(&at_the_ceilings),
+            None,
+            "a request exactly at every ceiling is legal as far as the floor rule goes"
         );
     }
 }

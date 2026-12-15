@@ -53,6 +53,13 @@ pub use tinycut_core_domain::{CLOCK_SKEW_TOLERANCE_SECS, MAX_TELEMETRY_TEXT_CHAR
 // on `tinycut-core-domain`.
 pub use tinycut_core_domain::anonymous_client_id_violation;
 pub use tinycut_core_domain::{AnonymousClientIdViolation, MAX_ANONYMOUS_CLIENT_ID_CHARS};
+// Re-exported alongside it: the Cloud Boost handshake's published floor rule is the same kind of
+// property. A caller assembling a `CreateCloudBoostJobRequest` by hand — or replaying a stored one
+// from a queue — needs the rule, and the stable violation identifiers, to tell "this handshake has
+// an empty field" from "this backend is misbehaving" without taking its own dependency on
+// `tinycut-core-domain`.
+pub use tinycut_core_domain::cloud_boost_request_violation;
+pub use tinycut_core_domain::{CloudBoostRequestViolation, cloud_boost_request_within_bound};
 
 /// On-device PII scrubber run BEFORE any opt-in text diff leaves the device.
 /// Redacts emails, URLs, credential-bearing connection strings (`scheme://user:pass@host`),
@@ -1752,6 +1759,73 @@ fn check_glossary_bound(glossary_terms: &[String]) -> DomainResult<()> {
     Ok(())
 }
 
+/// Refuses a handshake whose payload carries an **empty** field, before any encode or upload work.
+///
+/// The complement of the ceiling checks around it: [`MAX_MEDIA_DURATION_MS`], [`MAX_PROXY_BYTES`],
+/// [`MAX_GLOSSARY_TERMS`] and friends judge a value that is too large, while
+/// [`cloud_boost_request_violation`] judges one that arrived absent. Both halves are published and
+/// the official control plane enforces both, so a client that pre-flights only the ceilings still
+/// runs the whole pipeline to earn a refusal it could have named locally.
+///
+/// Two of the five floors are reachable from ordinary faults rather than hand-edited files, which is
+/// what makes them worth gating on. `media_duration_ms == 0` is what a media probe that could not
+/// read a duration yields, and `proxy_size_bytes == 0` is what a proxy build that wrote nothing
+/// yields — a full disk, an encoder that died on the first frame. Neither is a number a creator
+/// typed; both arrive as "the pipeline produced an empty thing", and the server answers with the
+/// same non-retryable `validation_failed` it answers a hand-edited request with.
+///
+/// The refusal names the violation's stable [`reason`](CloudBoostRequestViolation::reason) and
+/// carries its published [`description`](CloudBoostRequestViolation::description) — the exact prose
+/// the official control plane's envelope uses — so a caller can branch on a machine-matchable
+/// identifier and still show the user the contract's own words.
+#[cfg(feature = "cloud-boost")]
+fn check_cloud_boost_request_floor(req: &CreateCloudBoostJobRequest) -> DomainResult<()> {
+    match cloud_boost_request_violation(req) {
+        None => Ok(()),
+        Some(violation) => Err(DomainError::Inference(format!(
+            "refusing to submit an incomplete Cloud Boost request ({}: {}); {}",
+            violation.reason(),
+            violation.description(),
+            floor_remedy(violation)
+        ))),
+    }
+}
+
+/// What a creator can actually do about one refused floor, in their own terms rather than the
+/// contract's.
+#[cfg(feature = "cloud-boost")]
+fn floor_remedy(violation: CloudBoostRequestViolation) -> String {
+    match violation {
+        CloudBoostRequestViolation::BlankLocale => {
+            "set the project locale so the job knows which language to infer".to_string()
+        }
+        CloudBoostRequestViolation::ZeroMediaDuration => {
+            "the media duration could not be measured, so this clip may be unreadable or corrupt"
+                .to_string()
+        }
+        CloudBoostRequestViolation::ZeroProxySize => {
+            "the smart proxy build produced no bytes, so the encode failed or the disk is full"
+                .to_string()
+        }
+        CloudBoostRequestViolation::BlankProxyContentType => {
+            "the proxy's MIME type is unknown, so the encoder must run locally".to_string()
+        }
+        // 1-based: a user looking for "term #3" in the glossary editor counts from one.
+        CloudBoostRequestViolation::BlankGlossaryTerm(index) => {
+            format!("glossary term #{} is empty; fill it in or remove it", index + 1)
+        }
+    }
+}
+
+/// Stand-in `proxy_size_bytes` for a floor check run **before** the smart proxy is encoded.
+///
+/// The rule this field answers is "greater than zero", and the real size does not exist yet, so any
+/// non-zero stands in and the check judges only the fields a pre-encode gate genuinely knows. The
+/// choke point in [`CloudBoostBackend::run_job_with_progress`] re-runs the whole rule against the
+/// built request, which is where a proxy that encoded to zero bytes is finally caught.
+#[cfg(feature = "cloud-boost")]
+const PROXY_SIZE_UNBUILT: u64 = 1;
+
 /// Refuses a smart proxy over the published [`MAX_PROXY_BYTES`] bound before the create
 /// handshake: the server would refuse the reservation anyway, and a proxy that large means the
 /// offload settings (or the source) are wrong in a way the user should hear about directly.
@@ -2144,10 +2218,21 @@ impl CloudBoostBackend {
     {
         // Published-bound gate *before* the proxy encode: an over-long job or an over-bound
         // glossary is refused by the server with certainty, so the minutes-long ffmpeg build is
-        // never spent to discover it. A corrupted local identity is refused by the same rule.
+        // never spent to discover it. A corrupted local identity is refused by the same rule, and so
+        // is a handshake carrying an empty field — a locale this client never set, or a media
+        // duration the probe could not read.
         self.check_anonymous_identity()?;
         check_media_duration_bound(media.duration_ms)?;
         check_glossary_bound(glossary)?;
+        check_cloud_boost_request_floor(&CreateCloudBoostJobRequest {
+            task: CloudBoostTaskKind::Transcribe,
+            locale: self.locale.clone(),
+            media_duration_ms: media.duration_ms,
+            proxy_content_type: "audio/ogg".into(),
+            proxy_size_bytes: PROXY_SIZE_UNBUILT,
+            glossary_terms: glossary.to_vec(),
+            shield_config: None,
+        })?;
         let proxy_bytes =
             FfmpegMediaExtractor::default().build_opus_proxy(media, &AudioProxySpec::default())?;
         let req = CreateCloudBoostJobRequest {
@@ -2210,6 +2295,15 @@ impl CloudBoostBackend {
         self.check_anonymous_identity()?;
         check_media_duration_bound(media.duration_ms)?;
         check_shield_config_bound(cfg, CloudBoostTaskKind::DetectPrivacy)?;
+        check_cloud_boost_request_floor(&CreateCloudBoostJobRequest {
+            task: CloudBoostTaskKind::DetectPrivacy,
+            locale: self.locale.clone(),
+            media_duration_ms: media.duration_ms,
+            proxy_content_type: "video/mp4".into(),
+            proxy_size_bytes: PROXY_SIZE_UNBUILT,
+            glossary_terms: Vec::new(),
+            shield_config: Some(cfg.clone()),
+        })?;
         let proxy_bytes = FfmpegMediaExtractor::default()
             .build_vision_proxy(media, &VideoProxySpec::default())?;
         let req = CreateCloudBoostJobRequest {
@@ -2254,7 +2348,10 @@ impl CloudBoostBackend {
         // The published-bound gate at the one choke point every flow passes through: a request
         // over any contract bound is refused before a byte goes on the wire, so the server's
         // `validation_failed` stays a backstop for misbehaving peers rather than the first
-        // answer a user ever sees.
+        // answer a user ever sees. The floor rule runs first because the server tests it first:
+        // a request carrying both an empty field and an over-bound one is reported as the empty
+        // field here, exactly as the control plane reports it.
+        check_cloud_boost_request_floor(req)?;
         check_media_duration_bound(req.media_duration_ms)?;
         check_glossary_bound(&req.glossary_terms)?;
         check_proxy_size_bound(req.proxy_size_bytes)?;
@@ -6925,5 +7022,162 @@ mod shield_preflight_tests {
             check_shield_config_bound(&nothing_on, CloudBoostTaskKind::Transcribe).is_ok(),
             "a task that never reads shield_config is not this pre-flight's business"
         );
+    }
+}
+
+#[cfg(all(test, feature = "cloud-boost"))]
+mod cloud_boost_floor_preflight_tests {
+    //! The published Cloud Boost handshake floor rule as the client enforces it, before a byte is
+    //! sent.
+    //!
+    //! The client half of a two-sided contract. `tinycut-cloud` renders each refusal from these very
+    //! variants and asserts its live `400` against `golden::ERROR_CLOUD_BOOST_*` byte-for-byte, so
+    //! what is pinned here is that the client *reads the published rule* and refuses early — naming
+    //! the same reason and the same prose — rather than merely that some refusal exists.
+
+    use super::*;
+    use tinycut_core_domain::CreateCloudBoostJobRequest;
+
+    /// A handshake that breaks no published floor, the shape every flow builds from.
+    fn request() -> CreateCloudBoostJobRequest {
+        CreateCloudBoostJobRequest {
+            task: CloudBoostTaskKind::Transcribe,
+            locale: "en-US".to_string(),
+            media_duration_ms: 600_000,
+            proxy_content_type: "audio/ogg".to_string(),
+            proxy_size_bytes: 3_600_000,
+            glossary_terms: vec!["TinyCut".to_string()],
+            shield_config: None,
+        }
+    }
+
+    /// The happy path must pass: a gate that refuses the shape the client itself builds is a gate
+    /// nobody should ship.
+    #[test]
+    fn a_complete_handshake_is_not_refused() {
+        assert!(check_cloud_boost_request_floor(&request()).is_ok());
+    }
+
+    /// Each floor is refused, and the refusal quotes the contract's own words.
+    ///
+    /// The prose comes from [`CloudBoostRequestViolation::description`], which is the exact
+    /// `message` the official control plane's envelope carries, so what the user is shown and what
+    /// the server would have said are one string rather than two opinions.
+    #[test]
+    fn each_empty_field_is_refused_in_the_contract_own_words() {
+        use tinycut_core_domain::golden::{
+            ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK, ERROR_CLOUD_BOOST_LOCALE_BLANK,
+            ERROR_CLOUD_BOOST_MEDIA_DURATION_ZERO, ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK,
+            ERROR_CLOUD_BOOST_PROXY_SIZE_ZERO,
+        };
+
+        let cases: [(CreateCloudBoostJobRequest, &str, &str); 5] = [
+            (
+                CreateCloudBoostJobRequest {
+                    locale: "  ".to_string(),
+                    ..request()
+                },
+                "locale_blank",
+                ERROR_CLOUD_BOOST_LOCALE_BLANK,
+            ),
+            (
+                CreateCloudBoostJobRequest {
+                    media_duration_ms: 0,
+                    ..request()
+                },
+                "media_duration_zero",
+                ERROR_CLOUD_BOOST_MEDIA_DURATION_ZERO,
+            ),
+            (
+                CreateCloudBoostJobRequest {
+                    proxy_size_bytes: 0,
+                    ..request()
+                },
+                "proxy_size_zero",
+                ERROR_CLOUD_BOOST_PROXY_SIZE_ZERO,
+            ),
+            (
+                CreateCloudBoostJobRequest {
+                    proxy_content_type: " ".to_string(),
+                    ..request()
+                },
+                "proxy_content_type_blank",
+                ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK,
+            ),
+            (
+                CreateCloudBoostJobRequest {
+                    glossary_terms: vec!["TinyCut".to_string(), "\t".to_string()],
+                    ..request()
+                },
+                "glossary_term_blank",
+                ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK,
+            ),
+        ];
+
+        for (req, reason, golden) in cases {
+            let err = check_cloud_boost_request_floor(&req).expect_err("an empty field is refused");
+            let shown = err.to_string();
+            // The stable identifier a caller branches on...
+            assert!(
+                shown.contains(reason),
+                "the refusal must quote the stable reason {reason}: {shown}"
+            );
+            // ...the contract's own sentence, taken from the golden body the server is pinned to...
+            let server_message = tinycut_core_domain::ApiErrorEnvelope::parse(golden.as_bytes())
+                .map(|envelope| envelope.error.message)
+                .expect("the golden body decodes");
+            assert!(
+                shown.contains(&server_message),
+                "the refusal must carry the server's own prose {server_message:?}: {shown}"
+            );
+            // ...and something a creator can act on, which is the whole point of running the rule
+            // before the pipeline rather than after it.
+            assert!(
+                shown.contains(';'),
+                "the refusal must name a remedy, not just the fault: {shown}"
+            );
+        }
+    }
+
+    /// A glossary term is reported where the user can find it, counted from one.
+    #[test]
+    fn a_blank_glossary_term_is_named_where_a_creator_will_look() {
+        let err = check_cloud_boost_request_floor(&CreateCloudBoostJobRequest {
+            glossary_terms: vec!["TinyCut".to_string(), "ok".to_string(), "".to_string()],
+            ..request()
+        })
+        .expect_err("a blank term is refused");
+        let shown = err.to_string();
+        assert!(shown.contains("glossary term #3"), "1-based index: {shown}");
+        assert!(
+            shown.contains("remove it"),
+            "the remedy is fill-in-or-remove, matching the editor: {shown}"
+        );
+    }
+
+    /// The pre-encode gate judges the fields it knows, and leaves the proxy size to the choke point.
+    ///
+    /// `PROXY_SIZE_UNBUILT` stands in for a size the encode has not produced yet, so a gate run
+    /// before `ffmpeg` still refuses a blank locale or an unmeasurable duration — the two faults a
+    /// creator can fix without re-running anything — without pretending to know a size it has not
+    /// measured. The choke point re-runs the whole rule against the built request, which is where a
+    /// proxy that encoded to zero bytes is finally caught.
+    #[test]
+    fn the_pre_encode_gate_stands_in_for_an_unbuilt_proxy() {
+        assert!(
+            check_cloud_boost_request_floor(&CreateCloudBoostJobRequest {
+                locale: "en-US".to_string(),
+                proxy_size_bytes: PROXY_SIZE_UNBUILT,
+                ..request()
+            })
+            .is_ok()
+        );
+
+        assert!(check_cloud_boost_request_floor(&CreateCloudBoostJobRequest {
+            locale: " ".to_string(),
+            proxy_size_bytes: PROXY_SIZE_UNBUILT,
+            ..request()
+        })
+        .is_err());
     }
 }

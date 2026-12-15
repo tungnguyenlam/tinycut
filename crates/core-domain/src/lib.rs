@@ -10,8 +10,10 @@ pub mod golden;
 pub mod protocol;
 pub use protocol::{
     ANONYMOUS_CLIENT_ID_HEADER, AnonymousClientIdViolation, ApiErrorBody,
-    ApiErrorEnvelope, BackendConnectionReport, CLOCK_SKEW_TOLERANCE_SECS,
-    CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind,
+    ApiErrorEnvelope, BackendConnectionReport, CLOCK_SKEW_TOLERANCE_SECS, CloudBoostJobResult,
+    CloudBoostJobState, CloudBoostJobStatus, CloudBoostRequestViolation, CloudBoostTaskKind,
+    CLOUD_BOOST_FIELD_GLOSSARY_TERMS, CLOUD_BOOST_FIELD_LOCALE, CLOUD_BOOST_FIELD_MEDIA_DURATION_MS,
+    CLOUD_BOOST_FIELD_PROXY_CONTENT_TYPE, CLOUD_BOOST_FIELD_PROXY_SIZE_BYTES,
     CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, ERROR_CODE_ANONYMOUS_ID_MISMATCH,
     ERROR_CODE_CONFLICT, ERROR_CODE_INTERNAL, ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MALFORMED_JSON,
     ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID, ERROR_CODE_NOT_FOUND, ERROR_CODE_PAYLOAD_TOO_LARGE,
@@ -27,8 +29,8 @@ pub use protocol::{
     SHIELD_FIELD_TEMPORAL_PADDING_FRAMES, ServerVersionInfo, ShieldConfigViolation,
     TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse, TelemetryIngestReceipt,
     TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
-    anonymous_client_id_violation, cloud_boost_result_path, is_safe_model_download_url,
-    label_correction_unsendable_rows,
+    anonymous_client_id_violation, cloud_boost_request_violation, cloud_boost_request_within_bound,
+    cloud_boost_result_path, is_safe_model_download_url, label_correction_unsendable_rows,
     merge_model_releases, model_artifact_url_violation, shield_config_detects_nothing,
     shield_config_violation, shield_config_within_bound, telemetry_text_within_bound,
     telemetry_timestamp_within_bound, text_diff_unsendable_rows, validate_model_manifest,
