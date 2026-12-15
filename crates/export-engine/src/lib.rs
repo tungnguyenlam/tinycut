@@ -771,8 +771,15 @@ pub fn export_webvtt(transcript: &Transcript) -> String {
         .map(|seg| safe_vtt_voice(seg.speaker.as_deref()))
         .collect();
 
-    let mut out = if is_safe_vtt_language(&transcript.locale) {
-        format!("WEBVTT\nlanguage:{}\n\n", transcript.locale)
+    // The locale is trimmed before the safety check so a whitespace-padded tag
+    // (`" en-US "` from a hand-edited project file) still earns its header line,
+    // and the trimmed tag is what gets emitted — mirroring `renderExportLocal`
+    // in `apps/ui-web`, which trims before both the check and the output. An
+    // untrimmed locale would otherwise make the desktop file disagree with the
+    // web previewer's header (`language:en` vs no language line at all).
+    let locale = transcript.locale.trim();
+    let mut out = if is_safe_vtt_language(locale) {
+        format!("WEBVTT\nlanguage:{locale}\n\n")
     } else {
         String::from("WEBVTT\n\n")
     };
@@ -2108,6 +2115,16 @@ mod tests {
         // Well-formed regional locales pass through.
         tr.locale = "pt-BR".into();
         assert!(export_webvtt(&tr).starts_with("WEBVTT\nlanguage:pt-BR\n\n"));
+        // A whitespace-padded locale is trimmed before the check and emitted
+        // trimmed, matching `renderExportLocal` in `apps/ui-web` so the desktop
+        // file and the web previewer never disagree on the header line.
+        tr.locale = " en-US ".into();
+        assert!(export_webvtt(&tr).starts_with("WEBVTT\nlanguage:en-US\n\n"));
+        tr.locale = "\tvi\r\n".into();
+        assert!(export_webvtt(&tr).starts_with("WEBVTT\nlanguage:vi\n\n"));
+        // Whitespace-only still falls back to the plain header.
+        tr.locale = "   ".into();
+        assert!(export_webvtt(&tr).starts_with("WEBVTT\n\n"));
     }
 
     #[test]

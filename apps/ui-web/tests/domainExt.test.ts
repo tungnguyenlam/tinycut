@@ -2388,6 +2388,12 @@ test("renderExportLocal vtt emits language header for safe BCP-47 locales only",
   assert.ok(render("e").startsWith("WEBVTT\n\n"));
   assert.ok(render("-US").startsWith("WEBVTT\n\n"));
   assert.ok(render("en\nINJECT: yes").startsWith("WEBVTT\n\n"));
+  // A whitespace-padded locale is trimmed before the check and emitted
+  // trimmed, mirroring Rust `export_webvtt` so the desktop file and this
+  // previewer never disagree on the header line.
+  assert.ok(render(" en-US ").startsWith("WEBVTT\nlanguage:en-US\n\n"));
+  assert.ok(render("\tvi\n").startsWith("WEBVTT\nlanguage:vi\n\n"));
+  assert.ok(render("   ").startsWith("WEBVTT\n\n"));
 });
 
 test("renderExportLocal vtt emits <v Speaker> voice spans for safe speakers only", () => {
