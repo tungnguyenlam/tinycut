@@ -39,6 +39,7 @@ import {
   findAdjacentSpokenPiiSegment,
   duplicateTranscriptSegment,
   findSearchMatches,
+  formatSmpte,
   formatTransportTimecode,
   hexToAssColor,
   insertSubtitleCueAtMs,
@@ -3067,6 +3068,30 @@ test("formatTransportTimecode flips the Stage readout between SMPTE and wall clo
   // Negatives clamp to zero in both styles.
   assert.equal(formatTransportTimecode(-500, 30, "smpte"), "00:00:00:00");
   assert.equal(formatTransportTimecode(-500, 30, "clock"), "00:00.000");
+});
+
+test("formatSmpte counts real frames at the exact NTSC rate, not the rounded one", () => {
+  // Regression: the SMPTE readout used to count frames at round(29.97)=30,
+  // drifting ~108 frames (~3.6 s) per hour away from the footage's real
+  // timecode and from the NTSC-aware NLE exports (parity with
+  // `msToNearestExportFrame`). 60 s of 29.97 footage is frame 1798, which
+  // labels at the nominal rate as 00:00:59:28 — the same frame count the
+  // exported EDL/FCPXML carry for the same instant.
+  assert.equal(formatSmpte(60_000, 29.97), "00:00:59:28");
+  assert.equal(formatSmpte(1_000, 29.97), "00:00:00:29");
+  assert.equal(formatSmpte(0, 29.97), "00:00:00:00");
+  // Playhead-floor semantics: 33.4 ms sits inside frame 1 at 29.97 fps
+  // (frame 1 spans 33.367..66.733 ms), never frame 2.
+  assert.equal(formatSmpte(33.4, 29.97), "00:00:00:01");
+  // 23.976 labels at nominal 24: one hour is frame 86313 = 00:59:56:09.
+  assert.equal(formatSmpte(3_600_000, 23.976), "00:59:56:09");
+  // Whole rates are unchanged by the exact-rate count.
+  assert.equal(formatSmpte(1_000, 30), "00:00:01:00");
+  assert.equal(formatSmpte(65_000, 25), "00:01:05:00");
+  // A broken rate falls back to 30 fps instead of printing NaN frames.
+  assert.equal(formatSmpte(1_000, Number.NaN), "00:00:01:00");
+  assert.equal(formatSmpte(1_000, 0), "00:00:01:00");
+  assert.equal(formatSmpte(1_000, -29.97), "00:00:01:00");
 });
 
 test("clampSeekMs and stepFrameSeek drive NLE arrow-key transport", () => {

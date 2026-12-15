@@ -31,9 +31,16 @@ function pad3(n: number): string {
 }
 
 /** Formats a whole frame number as SMPTE timecode `HH:MM:SS:FF` at `fps`. */
+/**
+ * Formats a frame index as SMPTE timecode `HH:MM:SS:FF`, labelling the frame
+ * count at the nominal integer rate (frame 30 at 29.97 fps reads `00:00:01:00`).
+ * A non-finite or non-positive rate falls back to a 30-per-second label so a
+ * media ref without probed metadata can never print `NaN` frames into the
+ * transport readout (parity with the Rust `safe_fps` fallback policy).
+ */
 function formatSmpteFromFrames(totalFrames: number, fps: number): string {
   const safeFrames = Math.max(0, Math.floor(totalFrames));
-  const fpsInt = Math.max(1, Math.round(fps));
+  const fpsInt = Number.isFinite(fps) && fps > 0 ? Math.max(1, Math.round(fps)) : 30;
   const frames = safeFrames % fpsInt;
   const totalSecs = Math.floor(safeFrames / fpsInt);
   const secs = totalSecs % 60;
@@ -42,10 +49,21 @@ function formatSmpteFromFrames(totalFrames: number, fps: number): string {
   return `${pad2(hours)}:${pad2(mins)}:${pad2(secs)}:${pad2(frames)}`;
 }
 
-/** Formats milliseconds as SMPTE timecode `HH:MM:SS:FF` for the NLE transport bar. */
+/**
+ * Formats milliseconds as SMPTE timecode `HH:MM:SS:FF` for the NLE transport bar.
+ *
+ * Counts real frames at the exact media rate (29.97, never 30) and floors to
+ * the frame the playhead is inside, then labels at the nominal integer rate —
+ * the same counting policy the NTSC-aware NLE exports use
+ * ([`msToNearestExportFrame`]). Counting at the rounded rate instead made the
+ * transport readout drift ~108 frames (~3.6 s) per hour on real NTSC footage,
+ * so the on-screen timecode no longer matched the footage's timecode in an NLE
+ * or in an exported EDL. A non-finite or non-positive rate falls back to
+ * 30 fps (parity with the Rust `safe_fps` helper).
+ */
 export function formatSmpte(ms: number, fps: number): string {
-  const fpsInt = Math.max(1, Math.round(fps));
-  const totalFrames = Math.floor((Math.max(0, ms) / 1000) * fpsInt);
+  const exactFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const totalFrames = Math.floor((Math.max(0, ms) / 1000) * exactFps);
   return formatSmpteFromFrames(totalFrames, fps);
 }
 
