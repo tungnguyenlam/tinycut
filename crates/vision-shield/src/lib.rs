@@ -1225,6 +1225,27 @@ mod tests {
     }
 
     #[test]
+    fn screen_pii_bearer_check_judges_every_occurrence_not_just_the_first() {
+        // A Bearer credential later on the same OCR line must still flag even when an
+        // earlier `bearer ` occurrence is mid-word (so its boundary check fails) or
+        // carries a value too short to be a token: the first-occurrence-only scan used
+        // to give up at the first candidate and leak the real token into the frame.
+        assert!(image_ops::is_screen_pii_text("bearer abcdefgh12345"));
+        assert!(image_ops::is_screen_pii_text(
+            "xbearer short1 bearer abcdefgh12345"
+        ));
+        assert!(image_ops::is_screen_pii_text(
+            "bearer short. Bearer abcdefgh12345"
+        ));
+        assert!(image_ops::is_screen_pii_text(
+            "auth: none - Bearer zX9#kQ2vT4pL"
+        ));
+        // Prose and mid-word fragments alone still never flag.
+        assert!(!image_ops::is_screen_pii_text("xbearer token"));
+        assert!(!image_ops::is_screen_pii_text("bearer short"));
+    }
+
+    #[test]
     fn screen_pii_classifier_flags_pem_keys_jwts_passwords_and_credential_urls() {
         // PEM private-key blocks (standard and lowercased OCR output).
         assert!(image_ops::is_screen_pii_text(

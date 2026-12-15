@@ -343,7 +343,14 @@ fn has_secret_token(trimmed: &str) -> bool {
         }
     }
     let lower_all = trimmed.to_ascii_lowercase();
-    if let Some(idx) = lower_all.find("bearer ") {
+    // Every `bearer ` occurrence is judged on its own — an earlier occurrence that sits
+    // mid-word (`xbearer`) or carries a too-short value must not mask a real
+    // `Bearer <token>` later on the same line, exactly like the credential-assignment
+    // and credential-URL checks scan all of their candidates.
+    let mut search_from = 0usize;
+    while let Some(rel) = lower_all[search_from..].find("bearer ") {
+        let idx = search_from + rel;
+        search_from = idx + 1;
         let before_ok = idx == 0 || !lower_all.as_bytes()[idx - 1].is_ascii_alphanumeric();
         let after = trimmed[idx + 7..].trim();
         if before_ok && after.len() >= 8 {
