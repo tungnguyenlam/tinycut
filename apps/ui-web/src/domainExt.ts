@@ -4874,14 +4874,37 @@ export function expandBox(
   };
 }
 
+/**
+ * The keyframes a track will be read with: normally the stored array itself, but a
+ * **sorted copy** when it arrives out of temporal order.
+ *
+ * Rust's export path tolerates unsorted keyframes (`interpolate_boxes_for_frame` clones
+ * and sorts), but the web readers binary-search the array and treat `kfs[0]`/`kfs.at(-1)`
+ * as the temporally first/last keyframe. A project file imported out of order (or any
+ * other hand-edited source) would otherwise draw its privacy boxes at the wrong frames —
+ * or not at all on the Stage, a preview-side zero-leak — while the export stayed correct.
+ * The scan is O(n) and only allocates when the array is genuinely disordered, so the
+ * per-frame Stage render path pays nothing for the guard.
+ */
+function orderedKeyframes(track: RedactionTrack): readonly RedactionKeyframe[] {
+  const kfs = track.keyframes;
+  for (let i = 1; i < kfs.length; i++) {
+    if (kfs[i].frame_index < kfs[i - 1].frame_index) {
+      return [...kfs].sort((a, b) => a.frame_index - b.frame_index);
+    }
+  }
+  return kfs;
+}
+
 export function trackFrameBounds(
   track: RedactionTrack,
   cfg: ShieldConfig,
   totalFrames: number
 ): [number, number, number, number] | null {
-  if (track.keyframes.length === 0) return null;
-  const first = track.keyframes[0].frame_index;
-  const last = track.keyframes[track.keyframes.length - 1].frame_index;
+  const kfs = orderedKeyframes(track);
+  if (kfs.length === 0) return null;
+  const first = kfs[0].frame_index;
+  const last = kfs[kfs.length - 1].frame_index;
   const pad = cfg.temporal_padding_frames;
   const padStart = Math.max(0, first - pad);
   const padEnd = Math.min(Math.max(totalFrames, last), last + pad);
@@ -4893,7 +4916,7 @@ export function interpolateTrackAt(
   frameIndex: number,
   cfg: ShieldConfig
 ): InterpolatedBox | null {
-  const kfs = track.keyframes;
+  const kfs = orderedKeyframes(track);
   if (kfs.length === 0) return null;
   const pad = cfg.temporal_padding_frames;
   const first = kfs[0];
@@ -8162,6 +8185,11 @@ function sanitizeTracks(raw: unknown, notes: string[]): RedactionTrack[] {
           droppedKeyframes++;
         }
       }
+      // Keyframes are a piecewise timeline: sort them into temporal order on import so a
+      // file whose keyframes were written out of order (hand-edited, or by another tool)
+      // drives the Stage/Timeline readers and the label-correction stamps exactly like the
+      // export path, which sorts defensively in Rust (`interpolate_boxes_for_frame`).
+      keyframes.sort((a, b) => a.frame_index - b.frame_index);
     }
     tracks.push({
       track_id: trackId,
