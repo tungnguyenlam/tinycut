@@ -5,7 +5,8 @@ use tinycut_core_domain::{
     TranscriptSegment, WordTiming,
 };
 use tinycut_media_engine::{
-    AUDIO_REDACT_ZERO_LEAK_PAD_MS, normalize_keep_ranges_ms, pad_audio_redaction_ranges,
+    AUDIO_REDACT_ZERO_LEAK_PAD_MS, FfmpegMediaExtractor, normalize_keep_ranges_ms,
+    pad_audio_redaction_ranges,
 };
 
 fn format_srt_timestamp(ms: u64) -> String {
@@ -114,9 +115,23 @@ fn path_to_file_uri(raw_path: &str) -> String {
 }
 
 fn media_dims_and_fps(media: &MediaRef) -> (u32, u32, f32, u64) {
+    media_dims_and_fps_with(&FfmpegMediaExtractor::default(), media)
+}
+
+/// The frame-rate half of [`media_dims_and_fps`], resolved through the *one* frame-rate rule
+/// every export path shares
+/// ([`FfmpegMediaExtractor::resolve_export_fps`]: ref fps → fresh container probe → the shared
+/// fallback). A bare `safe_fps(media.fps)` answered 30 fps for an unprobed ref (`fps: 0`) while
+/// the CFR burn-in stream, the alpha-mask matte and the cut EDL resolved the container's real
+/// rate — so redaction/subtitle timecodes written here drifted against the video they describe.
+/// The probe only runs for refs whose fps is not already a usable number.
+fn media_dims_and_fps_with(
+    extractor: &FfmpegMediaExtractor,
+    media: &MediaRef,
+) -> (u32, u32, f32, u64) {
     let width = if media.width > 0 { media.width } else { 1920 };
     let height = if media.height > 0 { media.height } else { 1080 };
-    let fps_f = safe_fps(media.fps);
+    let fps_f = extractor.resolve_export_fps(media);
     let fps_int = fps_int_of(fps_f);
     (width, height, fps_f, fps_int)
 }
@@ -4168,5 +4183,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Frame-timecode exports (redaction FCPXML/Premiere, subtitle FCPXML/Premiere, cut
+    /// FCPXML) resolved a bare `safe_fps(media.fps)` while the CFR burn-in stream, the
+    /// alpha-mask matte and the cut EDL resolved the shared rule — so an unprobed ref
+    /// (`fps: 0`) wrote 30 fps timecodes beside video exported at the container's real rate.
+    /// `media_dims_and_fps` now resolves through `FfmpegMediaExtractor::resolve_export_fps`.
+    #[cfg(unix)]
+    #[test]
+    fn media_dims_resolve_an_unprobed_ref_through_the_container_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tinycut_export_dims_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir for fake ffprobe");
+        let script = dir.join("fake-ffprobe.sh");
+        std::fs::write(&script, "#!/bin/sh\necho 'avg_frame_rate=25/1'\n").expect("write script");
+        let mut perms = std::fs::metadata(&script).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+        let extractor = FfmpegMediaExtractor::new("ffmpeg", script.to_str().unwrap());
+
+        let unprobed = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/tmp/tinycut-unprobed-export.mp4".into(),
+            duration_ms: 1_000,
+            width: 1920,
+            height: 1080,
+            fps: 0.0,
+        };
+        let (_, _, fps_f, fps_int) = media_dims_and_fps_with(&extractor, &unprobed);
+        assert_eq!(fps_f, 25.0, "the container's real rate drives the frame timecodes");
+        assert_eq!(fps_int, 25);
+
+        // A usable ref fps wins without any probe: a failing probe here would fall back to 30.
+        let broken = FfmpegMediaExtractor::new("ffmpeg", "/nonexistent-ffprobe");
+        let probed = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/tmp/tinycut-probed-export.mp4".into(),
+            duration_ms: 1_000,
+            width: 1920,
+            height: 1080,
+            fps: 24.0,
+        };
+        let (_, _, fps_f2, _) = media_dims_and_fps_with(&broken, &probed);
+        assert_eq!(fps_f2, 24.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

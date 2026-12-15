@@ -12,6 +12,26 @@ use tinycut_model_hub::ModelManager;
 
 pub use detectors::detect_qr_codes;
 
+/// The media ref the privacy scan actually decodes: same path and dimensions, but with `fps`
+/// replaced by the one frame-clock rule every export path shares
+/// ([`FfmpegMediaExtractor::resolve_export_fps`]: ref fps → fresh container probe → the shared
+/// fallback).
+///
+/// The sampled-frame stream counts `frame_index` at the *ref's own* clock
+/// (`media.fps / sample_fps` per decoded sample), so passing an unprobed ref (`fps: 0` — a
+/// hand-edited workspace JSON, or an audio-only probe result carried into a video flow) made the
+/// stream silently fall back to counting *sampled* frames: on a 30 fps source the keyframes
+/// landed at 1/5 of the true rate. Every downstream consumer — the CFR burn-in interpolation,
+/// the cut-aware redaction XML, the timeline frame→ms conversions — reads keyframes on the
+/// export clock, so such a scan redacted at the wrong timeline position: a privacy leak on
+/// every clip after the first second.
+pub fn resolve_scan_media_ref(extractor: &FfmpegMediaExtractor, media: &MediaRef) -> MediaRef {
+    MediaRef {
+        fps: extractor.resolve_export_fps(media),
+        ..media.clone()
+    }
+}
+
 /// Raw single-frame detection produced by a local detector (YuNet, RT-DETRv2, PP-OCRv4, or rqrr).
 #[derive(Debug, Clone)]
 pub struct FrameDetection {
@@ -678,17 +698,17 @@ impl LocalVisionEngine {
     where
         F: FnMut(u8, &str),
     {
-        let total_frames =
-            ((media.duration_ms as f64 / 1000.0) * media.fps.max(1.0) as f64).round() as u64;
+        let extractor = FfmpegMediaExtractor::default();
+        // One clock for the whole scan: every keyframe, the progress total and the tracker
+        // patience derive from the shared resolve rule, and the sampled stream decodes a ref
+        // stamped with that same resolved rate (see [`resolve_scan_media_ref`]) so its
+        // `frame_index` clock matches the export clock every downstream consumer assumes.
+        let fps = extractor.resolve_export_fps(media) as f64;
+        let total_frames = ((media.duration_ms as f64 / 1000.0) * fps.max(1.0)).round() as u64;
         let total_frames = total_frames.max(1);
 
         on_progress(5, "Loading detectors");
 
-        let fps = if media.fps.is_finite() && media.fps > 0.0 {
-            media.fps as f64
-        } else {
-            30.0
-        };
         let sample_fps = 6.0_f64;
         let frame_step = (fps / sample_fps).max(1.0);
         let lost_patience = fps.round().max((3.0 * frame_step).ceil()).max(15.0) as u64;
@@ -705,9 +725,11 @@ impl LocalVisionEngine {
         let mut last_pct: u8 = 10;
 
         if path.exists() && media.width > 0 && media.height > 0 {
-            let extractor = FfmpegMediaExtractor::default();
             let max_width = if cfg.detect_screen_pii { 1280 } else { 640 };
-            let frame_stream = extractor.stream_sampled_frames_rgba(media, 6.0, max_width)?;
+            // Decode through a ref stamped with the resolved export clock, never the raw
+            // ref: the sampled stream's frame_index arithmetic follows the ref's fps.
+            let scan_media = resolve_scan_media_ref(&extractor, media);
+            let frame_stream = extractor.stream_sampled_frames_rgba(&scan_media, 6.0, max_width)?;
 
             #[cfg(feature = "onnx")]
             {
@@ -828,8 +850,11 @@ impl LocalVisionEngine {
     where
         F: FnMut(u8, &str),
     {
-        let total_frames =
-            ((media.duration_ms as f64 / 1000.0) * media.fps.max(1.0) as f64).round() as u64;
+        // The zero-leak temporal clamp must count on the same clock the raw scan stamped its
+        // keyframes with (see [`detect_privacy_raw_with_progress`]): an unprobed ref resolved
+        // to a probed 25 fps rate would otherwise be clamped against a phantom 1-fps clock.
+        let fps = FfmpegMediaExtractor::default().resolve_export_fps(media);
+        let total_frames = ((media.duration_ms as f64 / 1000.0) * fps.max(1.0) as f64).round() as u64;
         let total_frames = total_frames.max(1);
 
         let mut scan = self.detect_privacy_raw_with_progress(
@@ -1876,5 +1901,122 @@ mod tests {
                 .unwrap();
         }
         let _ = dets;
+    }
+
+    /// Writes an executable fake `ffprobe` script that echoes a fixed body (mirrors the
+    /// media-engine test harness) so the scan-clock resolve rule can be exercised without a
+    /// real container file.
+    #[cfg(unix)]
+    fn write_fake_ffprobe(body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tinycut_shield_ffprobe_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir for fake ffprobe");
+        let script = dir.join("fake-ffprobe.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat <<'TINYCUT_EOF'\n{body}\nTINYCUT_EOF\n"))
+            .expect("write fake ffprobe");
+        let mut perms = std::fs::metadata(&script).expect("stat fake ffprobe").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod fake ffprobe");
+        (dir, script)
+    }
+
+    /// Writes an executable POSIX shell script standing in for `ffmpeg`, so the sampled-frame
+    /// stream can be driven without a real encode.
+    #[cfg(unix)]
+    fn write_fake_ffmpeg(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-ffmpeg.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake ffmpeg");
+        let mut perms = std::fs::metadata(&path)
+            .expect("stat fake ffmpeg")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod fake ffmpeg");
+        path
+    }
+
+    /// An unprobed ref (`fps: 0` — hand-edited workspace JSON, or an audio-only probe result
+    /// carried into a video flow) used to make the sampled stream count *sampled* frames:
+    /// keyframes landed at 1/6..1/5 of the true rate and every downstream consumer
+    /// (burn-in interpolation, cut-aware redaction XML, timeline ms) read them on the export
+    /// clock — redactions at the wrong timeline position, a privacy leak past the first
+    /// second of every clip. The scan must resolve the container's real rate and stamp it on
+    /// the ref it decodes, so indices land on the export clock.
+    #[cfg(unix)]
+    #[test]
+    fn unprobed_ref_scan_indices_land_on_the_resolved_container_clock() {
+        let (dir, ffprobe) = write_fake_ffprobe("avg_frame_rate=25/1\nr_frame_rate=25/1");
+        // An endless zero stream: the sampled stream reads raw RGBA frames until dropped.
+        let ffmpeg = write_fake_ffmpeg(&dir, "cat /dev/zero");
+        let extractor =
+            FfmpegMediaExtractor::new(ffmpeg.to_str().unwrap(), ffprobe.to_str().unwrap());
+        let media = MediaRef {
+            id: uuid::Uuid::new_v4(),
+            path: "/tmp/tinycut-unprobed-scan.mp4".into(),
+            duration_ms: 60_000,
+            width: 64,
+            height: 48,
+            fps: 0.0,
+        };
+
+        let scan_media = resolve_scan_media_ref(&extractor, &media);
+        assert_eq!(scan_media.fps, 25.0, "the scan clock is the probed container rate");
+        assert_eq!(scan_media.path, media.path);
+        assert_eq!((scan_media.width, scan_media.height), (64, 48));
+
+        let mut stream = extractor
+            .stream_sampled_frames_rgba(&scan_media, 6.0, 64)
+            .unwrap();
+        let f0 = stream.next().unwrap().unwrap();
+        let f1 = stream.next().unwrap().unwrap();
+        let f2 = stream.next().unwrap().unwrap();
+        assert_eq!(f0.frame_index, 0);
+        assert_eq!(
+            f1.frame_index, 4,
+            "the second 6 fps sample is source frame round(25/6) = 4, not sample 1"
+        );
+        assert_eq!(f2.frame_index, 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The raw ref (the bug's input) counts sampled frames — kept as an executable
+    /// documentation of the divergence the fix removes.
+    #[cfg(unix)]
+    #[test]
+    fn raw_unprobed_ref_counts_sampled_frames_which_is_what_the_fix_avoids() {
+        let dir = std::env::temp_dir().join(format!("tinycut_shield_raw_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ffmpeg = write_fake_ffmpeg(&dir, "cat /dev/zero");
+        let extractor = FfmpegMediaExtractor::new(ffmpeg.to_str().unwrap(), "/nonexistent-ffprobe");
+        let media = MediaRef {
+            id: uuid::Uuid::new_v4(),
+            path: "/tmp/tinycut-unprobed-raw.mp4".into(),
+            duration_ms: 60_000,
+            width: 64,
+            height: 48,
+            fps: 0.0,
+        };
+        let mut stream = extractor
+            .stream_sampled_frames_rgba(&media, 6.0, 64)
+            .unwrap();
+        assert_eq!(stream.next().unwrap().unwrap().frame_index, 0);
+        assert_eq!(stream.next().unwrap().unwrap().frame_index, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A ref with a usable fps is its own clock: the scan must never probe past it (a fresh
+    /// probe of a mistagged file must not override what the probe-once flow already recorded).
+    #[test]
+    fn scan_clock_prefers_a_usable_ref_fps_over_any_probe() {
+        let extractor = FfmpegMediaExtractor::new("ffmpeg", "/nonexistent-ffprobe");
+        let media = MediaRef {
+            id: uuid::Uuid::new_v4(),
+            path: "/tmp/tinycut-probed-ref.mp4".into(),
+            duration_ms: 60_000,
+            width: 1920,
+            height: 1080,
+            fps: 24.0,
+        };
+        assert_eq!(resolve_scan_media_ref(&extractor, &media).fps, 24.0);
     }
 }
