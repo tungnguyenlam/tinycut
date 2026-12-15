@@ -69,6 +69,17 @@ pub struct SampledFrameStream {
 /// the same rate.
 pub const UNPROBED_FPS_FALLBACK: f32 = 30.0;
 
+/// Ceiling on any frame rate read from container metadata — `avg_frame_rate` **and**
+/// `r_frame_rate`, both at ingest ([`FfmpegMediaExtractor::probe_media`]) and at export-probe
+/// time ([`FfmpegMediaExtractor::probe_video_stream_fps`]) — before the rate is allowed to
+/// drive the CFR `-vf fps=` resampler. No real capture or edit workflow exceeds 240 fps, but a
+/// mistagged timebase or VFR tick rate (e.g. a screen capture tagged `90000/1`) would make the
+/// CFR filter synthesize an unbounded frame count: an export that never finishes and fills the
+/// disk. A rate above the cap reads as *unknown*, so the next-best reading or the shared
+/// fallback answers instead — the cap must guard the preferred `avg_frame_rate` reading too,
+/// not just the `r_frame_rate` fallback, or the guard never fires on the value that wins.
+pub const MAX_PROBED_VIDEO_FPS: f32 = 240.0;
+
 impl SampledFrameStream {
     pub fn width(&self) -> u32 {
         self.width
@@ -1623,8 +1634,11 @@ impl FfmpegMediaExtractor {
     }
 
     /// Best-effort probe of a file's average video frame rate: `avg_frame_rate` first, then
-    /// `r_frame_rate` (capped at 240 like [`MediaExtractor::probe_media`] caps it, so a
-    /// mis-tagged stream cannot make a CFR filter synthesize an unbounded frame count).
+    /// `r_frame_rate`, with [`MAX_PROBED_VIDEO_FPS`] applied to **both** readings so a
+    /// mis-tagged stream cannot make a CFR filter synthesize an unbounded frame count.
+    /// A rate above the cap reads as unknown and the next-best reading answers, so a
+    /// mistagged `avg_frame_rate` of `90000/1` falls through to a sane `r_frame_rate`
+    /// instead of driving `-vf fps=90000`.
     ///
     /// `None` means *unknown* — a missing or broken `ffprobe`, an unreadable file, or a stream
     /// that reports no usable rate (`0/0` on some variable-frame-rate captures) — never an
@@ -1654,9 +1668,9 @@ impl FfmpegMediaExtractor {
         let mut base = None;
         for line in text.lines() {
             if let Some(v) = line.strip_prefix("avg_frame_rate=") {
-                avg = parse_fps(Some(v.trim()));
+                avg = parse_fps(Some(v.trim())).filter(|&rate| rate <= MAX_PROBED_VIDEO_FPS);
             } else if let Some(v) = line.strip_prefix("r_frame_rate=") {
-                base = parse_fps(Some(v.trim())).filter(|&rate| rate <= 240.0);
+                base = parse_fps(Some(v.trim())).filter(|&rate| rate <= MAX_PROBED_VIDEO_FPS);
             }
         }
         avg.filter(|f| f.is_finite() && *f > 0.0)
@@ -2438,8 +2452,13 @@ impl MediaExtractor for FfmpegMediaExtractor {
                 } else {
                     (raw_w, raw_h)
                 };
-                let avg = parse_fps(v.avg_frame_rate.as_deref());
-                let r_fps = parse_fps(v.r_frame_rate.as_deref()).filter(|&rate| rate <= 240.0);
+                // Both readings carry [`MAX_PROBED_VIDEO_FPS`]: a mistagged average must not
+                // be ingested into the workspace ref, because `resolve_export_fps` trusts a
+                // ref's own fps verbatim and would otherwise feed the mistag straight into
+                // the CFR resampler on every later export.
+                let avg =
+                    parse_fps(v.avg_frame_rate.as_deref()).filter(|&rate| rate <= MAX_PROBED_VIDEO_FPS);
+                let r_fps = parse_fps(v.r_frame_rate.as_deref()).filter(|&rate| rate <= MAX_PROBED_VIDEO_FPS);
                 (w, h, avg.or(r_fps).unwrap_or(30.0))
             }
             None => (0, 0, 0.0),
@@ -2860,6 +2879,95 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    /// Writes an executable fake `ffprobe` shell script that echoes a fixed body, so the
+    /// probe paths can be exercised against a mistagged container without crafting a real
+    /// file whose metadata misbehaves.
+    #[cfg(unix)]
+    fn write_fake_ffprobe(body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tinycut_fake_ffprobe_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir for fake ffprobe");
+        let script = dir.join("fake-ffprobe.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat <<'TINYCUT_EOF'\n{body}\nTINYCUT_EOF\n"))
+            .expect("write fake ffprobe");
+        let mut perms = std::fs::metadata(&script).expect("stat fake ffprobe").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod fake ffprobe");
+        (dir, script)
+    }
+
+    /// A mistagged container rate must not survive the probe: `avg_frame_rate` is the
+    /// *preferred* reading, so a sanity cap guarding only the `r_frame_rate` fallback never
+    /// fires on the value actually fed to `-vf fps=` — a VFR capture tagged `90000/1` would
+    /// make the CFR filter synthesize 90,000 frames per second of media and the export
+    /// would never finish. The cap must guard both readings.
+    #[cfg(unix)]
+    #[test]
+    fn probe_video_stream_fps_caps_a_mistagged_average_rate_on_both_readings() {
+        let media_path = std::path::Path::new("/tmp/tinycut-mistagged.mp4");
+
+        // A mistagged average falls through to the sane r_frame_rate instead of winning.
+        let (dir, script) = write_fake_ffprobe("avg_frame_rate=90000/1\nr_frame_rate=30/1");
+        let extractor = FfmpegMediaExtractor::new("ffmpeg", script.to_str().unwrap());
+        assert_eq!(
+            extractor.probe_video_stream_fps(media_path),
+            Some(30.0),
+            "a mistagged avg_frame_rate must be capped, not trusted verbatim"
+        );
+
+        // A legitimate rate at the cap passes through untouched.
+        let (dir2, script) = write_fake_ffprobe("avg_frame_rate=240/1\nr_frame_rate=240/1");
+        let extractor = FfmpegMediaExtractor::new("ffmpeg", script.to_str().unwrap());
+        assert_eq!(
+            extractor.probe_video_stream_fps(media_path),
+            Some(MAX_PROBED_VIDEO_FPS)
+        );
+
+        // Both readings mistagged reads as unknown, so the shared fallback answers instead.
+        let (dir3, script) = write_fake_ffprobe("avg_frame_rate=90000/1\nr_frame_rate=500/1");
+        let extractor = FfmpegMediaExtractor::new("ffmpeg", script.to_str().unwrap());
+        assert_eq!(
+            extractor.probe_video_stream_fps(media_path),
+            None,
+            "a fully mistagged container must read as unknown, not an unbounded rate"
+        );
+        let media = MediaRef {
+            id: Uuid::new_v4(),
+            path: media_path.to_str().unwrap().to_string(),
+            duration_ms: 1_000,
+            width: 320,
+            height: 240,
+            fps: 0.0,
+        };
+        assert_eq!(
+            extractor.resolve_export_fps(&media),
+            UNPROBED_FPS_FALLBACK,
+            "an unprobed ref against a mistagged container must resolve the shared fallback"
+        );
+        for d in [dir, dir2, dir3] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The same cap must hold at ingest: `resolve_export_fps` trusts a ref's own fps
+    /// verbatim, so a mistagged average that got persisted into the workspace would
+    /// re-enter the CFR resampler on every later export even with the probe fixed.
+    #[cfg(unix)]
+    #[test]
+    fn probe_media_ingest_caps_a_mistagged_average_rate() {
+        let body = r#"{"streams":[{"codec_type":"video","width":320,"height":240,"avg_frame_rate":"90000/1","r_frame_rate":"30/1"}],"format":{"duration":"2.0"}}"#;
+        let (dir, script) = write_fake_ffprobe(body);
+        let extractor = FfmpegMediaExtractor::new("ffmpeg", script.to_str().unwrap());
+        let media = extractor
+            .probe_media(std::path::Path::new("/tmp/tinycut-mistagged.mp4"))
+            .expect("probe should succeed against the fake ffprobe");
+        assert_eq!(
+            media.fps, 30.0,
+            "ingest must cap a mistagged avg_frame_rate and fall through to r_frame_rate"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
