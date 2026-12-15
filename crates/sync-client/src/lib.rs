@@ -4669,6 +4669,33 @@ mod tests {
         }
     }
 
+    /// A `Transcript` for the SSE-recovery fixtures, carrying **one** segment.
+    ///
+    /// `fix_subtitles_with_progress` derives the handshake's `media_duration_ms` from the
+    /// segments' `end_ms`, and the published floor rule (`cloud_boost_request_violation`)
+    /// refuses a zero-duration handshake before any socket is opened. A probe built from an
+    /// empty transcript would therefore be refused locally — correct for an empty transcript,
+    /// but a side show for tests about stream recovery, so they carry one segment and a real
+    /// duration instead.
+    #[cfg(feature = "cloud-boost")]
+    fn fix_subtitles_probe_transcript() -> Transcript {
+        Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "whisper-base".into(),
+            llm_model_version: None,
+            segments: vec![tinycut_core_domain::TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 0,
+                end_ms: 1_500,
+                raw_asr: "hello".into(),
+                llm_draft: None,
+                text: "hello".into(),
+                speaker: None,
+                words: vec![],
+            }],
+        }
+    }
+
     /// The published Cloud Boost bounds are enforced client-side *before* any expensive or
     /// irreversible work: an over-bound request never reaches the network, so the user hears the
     /// contract's number instead of waiting out a proxy build and a round trip only to be
@@ -5124,12 +5151,7 @@ mod tests {
         );
         assert_eq!(backend.sse_limits().max_stream_attempts, 1);
 
-        let raw = Transcript {
-            locale: "en-US".into(),
-            asr_model_version: "whisper-base".into(),
-            llm_model_version: None,
-            segments: vec![],
-        };
+        let raw = fix_subtitles_probe_transcript();
         let started = std::time::Instant::now();
         let outcome = backend.fix_subtitles_with_progress(&raw, &[], |_| {}).await;
         let elapsed = started.elapsed();
@@ -5230,12 +5252,7 @@ mod tests {
             stream_retry_backoff: Duration::from_millis(1),
             ..SseStreamLimits::default()
         });
-        let raw = Transcript {
-            locale: "en-US".into(),
-            asr_model_version: "whisper-base".into(),
-            llm_model_version: None,
-            segments: vec![],
-        };
+        let raw = fix_subtitles_probe_transcript();
         let mut messages = Vec::new();
         let recovered: Transcript = backend
             .fix_subtitles_with_progress(&raw, &[], |ev| messages.push(ev.message))
@@ -5528,12 +5545,7 @@ mod tests {
             stream_retry_backoff: Duration::from_millis(1),
             ..SseStreamLimits::default()
         });
-        let raw = Transcript {
-            locale: "en-US".into(),
-            asr_model_version: "whisper-base".into(),
-            llm_model_version: None,
-            segments: vec![],
-        };
+        let raw = fix_subtitles_probe_transcript();
         let outcome = backend.fix_subtitles_with_progress(&raw, &[], |_| {}).await;
         server.await.unwrap();
 
@@ -5597,12 +5609,7 @@ mod tests {
             stream_retry_backoff: Duration::from_millis(1),
             ..SseStreamLimits::default()
         });
-        let raw = Transcript {
-            locale: "en-US".into(),
-            asr_model_version: "whisper-base".into(),
-            llm_model_version: None,
-            segments: vec![],
-        };
+        let raw = fix_subtitles_probe_transcript();
         let outcome = backend.fix_subtitles_with_progress(&raw, &[], |_| {}).await;
         server.await.unwrap();
 
@@ -5638,12 +5645,7 @@ mod tests {
             max_frame_bytes: 4096,
             ..SseStreamLimits::default()
         });
-        let raw = Transcript {
-            locale: "en-US".into(),
-            asr_model_version: "whisper-base".into(),
-            llm_model_version: None,
-            segments: vec![],
-        };
+        let raw = fix_subtitles_probe_transcript();
         let outcome = backend.fix_subtitles_with_progress(&raw, &[], |_| {}).await;
         server.await.unwrap();
 
