@@ -3260,4 +3260,270 @@ mod tests {
             &half
         ));
     }
+
+    // ------------------------------------------------------------------
+    // Randomized invariant sweep over the Smart Auto-Cut compaction math.
+    // ------------------------------------------------------------------
+
+    /// Deterministic xorshift64* PRNG so every sweep is reproducible from its seed.
+    struct SweepRng(u64);
+
+    impl SweepRng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next_u64() % n.max(1)
+        }
+
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    struct SweepCase {
+        duration_ms: u64,
+        transcript: Transcript,
+        cuts: Vec<CutSpan>,
+    }
+
+    /// Builds one random but *well-formed* project: sorted, non-degenerate transcript
+    /// segments with sorted words inside them, plus an arbitrary cut list (overlaps,
+    /// disorder, spans past the media end, disabled and inverted spans included).
+    fn sweep_case(seed: u64) -> SweepCase {
+        let mut rng = SweepRng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let duration_ms = 20_000 + rng.below(40_000);
+
+        let mut segments = Vec::new();
+        let mut cursor = rng.below(2_000);
+        let seg_count = 2 + rng.below(10);
+        for _ in 0..seg_count {
+            if cursor >= duration_ms {
+                break;
+            }
+            let start = cursor;
+            let len = 200 + rng.below(3_000);
+            let end = (start + len).min(duration_ms);
+
+            let mut words = Vec::new();
+            let mut w_cursor = start;
+            let word_count = rng.below(6);
+            for w in 0..word_count {
+                if w_cursor >= end {
+                    break;
+                }
+                let w_len = 50 + rng.below(400);
+                let w_start = w_cursor;
+                let w_end = (w_start + w_len).min(end);
+                words.push(WordTiming {
+                    word: format!("w{w}"),
+                    start_ms: w_start,
+                    end_ms: w_end,
+                    confidence: 0.9,
+                });
+                w_cursor = w_end;
+            }
+
+            segments.push(TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: start,
+                end_ms: end,
+                raw_asr: String::new(),
+                llm_draft: None,
+                text: String::new(),
+                speaker: None,
+                words,
+            });
+            cursor = end + rng.below(600);
+        }
+
+        let transcript = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "sweep".into(),
+            llm_model_version: None,
+            segments,
+        };
+
+        let mut cuts = Vec::new();
+        let cut_count = rng.below(9);
+        for _ in 0..cut_count {
+            let start = rng.below(duration_ms + 2_000);
+            // Past-the-end, inverted, and touching spans all show up in real projects
+            // (stale detections after a trim, hand-painted spans, ASR silences).
+            let end = start + 50 + rng.below(4_000);
+            cuts.push(CutSpan {
+                start_ms: start,
+                end_ms: if rng.chance(8) { start } else { end },
+                reason: match rng.below(3) {
+                    0 => CutReason::Silence,
+                    1 => CutReason::RepeatedTake,
+                    _ => CutReason::Manual,
+                },
+                enabled: !rng.chance(20),
+            });
+        }
+
+        SweepCase {
+            duration_ms,
+            transcript,
+            cuts,
+        }
+    }
+
+    #[test]
+    fn randomized_cut_compaction_preserves_timeline_invariants() {
+        for seed in 0..3_000_u64 {
+            let case = sweep_case(seed);
+            let kept_total_ms = case.duration_ms - total_cut_ms(&case.cuts, Some(case.duration_ms));
+            let remapped = remap_transcript_for_cuts(&case.transcript, &case.cuts);
+
+            let mut prev_start: Option<u64> = None;
+            for (i, seg) in remapped.segments.iter().enumerate() {
+                let ctx = format!("seed {seed} segment {i}: {seg:?}");
+                assert!(seg.end_ms > seg.start_ms, "degenerate remapped span in {ctx}");
+                assert!(
+                    seg.end_ms <= kept_total_ms,
+                    "remapped span past the post-cut timeline in {ctx} (kept total {kept_total_ms})"
+                );
+                if let Some(prev) = prev_start {
+                    assert!(
+                        seg.start_ms > prev,
+                        "remapped segments out of order or touching in {ctx}"
+                    );
+                }
+                prev_start = Some(seg.start_ms);
+
+                let mut prev_word_start: Option<u64> = None;
+                for (j, word) in seg.words.iter().enumerate() {
+                    let wctx = format!("{ctx} word {j}: {word:?}");
+                    assert!(word.end_ms > word.start_ms, "zero-length remapped word in {wctx}");
+                    assert!(
+                        word.start_ms >= seg.start_ms && word.end_ms <= seg.end_ms,
+                        "remapped word escapes its segment in {wctx}"
+                    );
+                    if let Some(prev) = prev_word_start {
+                        // Non-decreasing: degenerate zero-length words can legitimately
+                        // share a timestamp, and remap preserves the source order.
+                        assert!(word.start_ms >= prev, "remapped words out of order in {wctx}");
+                    }
+                    prev_word_start = Some(word.start_ms);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn randomized_keep_ranges_partition_the_post_cut_timeline() {
+        for seed in 0..3_000_u64 {
+            let case = sweep_case(seed);
+            let keep = compute_keep_ranges(case.duration_ms, &case.cuts);
+            let removed = total_cut_ms(&case.cuts, Some(case.duration_ms));
+
+            // Independent oracle: clamp, sort, and merge the enabled cuts exactly the
+            // way the exporter does, then verify keep ranges and removed spans
+            // partition [0, duration_ms] — alternating, touching, never overlapping.
+            let mut intervals: Vec<(u64, u64)> = case
+                .cuts
+                .iter()
+                .filter(|c| c.enabled && c.end_ms > c.start_ms)
+                .map(|c| {
+                    (
+                        c.start_ms.min(case.duration_ms),
+                        c.end_ms.min(case.duration_ms),
+                    )
+                })
+                .filter(|&(s, e)| e > s)
+                .collect();
+            intervals.sort_unstable();
+            let mut removed_spans: Vec<(u64, u64)> = Vec::new();
+            for (s, e) in intervals {
+                if let Some(last) = removed_spans.last_mut()
+                    && s <= last.1
+                {
+                    last.1 = last.1.max(e);
+                } else {
+                    removed_spans.push((s, e));
+                }
+            }
+
+            let kept: u64 = keep.iter().map(|&(s, e)| e - s).sum();
+            let removed_sum: u64 = removed_spans.iter().map(|&(s, e)| e - s).sum();
+            assert_eq!(
+                kept + removed_sum,
+                case.duration_ms,
+                "seed {seed}: kept {kept} + removed {removed_sum} != duration {}",
+                case.duration_ms
+            );
+            assert_eq!(removed_sum, removed, "seed {seed}: oracle and total_cut_ms disagree");
+
+            let mut spans = keep.clone();
+            spans.extend(removed_spans.iter().copied());
+            spans.sort_unstable();
+            let mut cursor = 0_u64;
+            for (s, e) in spans {
+                assert!(
+                    s >= cursor,
+                    "seed {seed}: keep/removed spans overlap at ({s}, {e})"
+                );
+                assert_eq!(
+                    s, cursor,
+                    "seed {seed}: gap before ({s}, {e}) — the keep plan leaks or drops time"
+                );
+                assert!(e > s, "seed {seed}: empty span ({s}, {e})");
+                cursor = e;
+            }
+            assert_eq!(
+                cursor, case.duration_ms,
+                "seed {seed}: keep plan does not reach the media end"
+            );
+
+            // Every frame the encoders keep must agree with the millisecond plan, at
+            // every supported export frame rate.
+            for fps in [24.0_f64, 29.97, 30.0, 60.0] {
+                let mut frame = 0_u64;
+                let mut kept_frames = 0_u64;
+                loop {
+                    let frame_ms = (frame as f64 * 1000.0 / fps).round() as u64;
+                    // A duration that is not a whole multiple of the frame period has a
+                    // final partial frame past the timeline end; the keep plan (like the
+                    // exporters) only speaks about frames inside [0, duration_ms).
+                    if frame_ms >= case.duration_ms {
+                        break;
+                    }
+                    let inside_a_cut = removed_spans
+                        .iter()
+                        .any(|&(s, e)| frame_ms >= s && frame_ms < e);
+                    if source_frame_is_kept(frame_ms, &keep) {
+                        kept_frames += 1;
+                        assert!(
+                            !inside_a_cut,
+                            "seed {seed} @ {fps}fps: kept frame {frame_ms} inside a cut"
+                        );
+                    } else {
+                        assert!(
+                            inside_a_cut,
+                            "seed {seed} @ {fps}fps: dropped frame {frame_ms} outside every cut"
+                        );
+                    }
+                    frame += 1;
+                }
+                let expected = case.duration_ms.saturating_sub(removed) as f64 * fps / 1000.0;
+                // Each keep range contributes at most one frame of boundary rounding
+                // (start and end each round independently), plus one for the ceil'd
+                // total frame count.
+                let tolerance = keep.len() as f64 + 2.0;
+                assert!(
+                    (kept_frames as f64 - expected).abs() <= tolerance,
+                    "seed {seed} @ {fps}fps: kept {kept_frames} frames vs expected ~{expected}"
+                );
+            }
+        }
+    }
+
 }

@@ -3805,4 +3805,255 @@ mod tests {
         // The cue is only 200 ms of its padded 1300 ms window kept.
         assert!(report.contains("| 1 | 00:00:00.850 | 00:00:01.200 | 00:00:00.350 | mute |"));
     }
+
+    // ------------------------------------------------------------------
+    // Randomized invariant sweep over redaction-track cut remapping.
+    // ------------------------------------------------------------------
+
+    /// Deterministic xorshift64* PRNG so every sweep is reproducible from its seed.
+    struct SweepRng(u64);
+
+    impl SweepRng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next_u64() % n.max(1)
+        }
+
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    #[test]
+    fn randomized_redaction_remap_matches_the_post_cut_timeline_oracle() {
+        for seed in 0..2_000_u64 {
+            let mut rng = SweepRng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let fps = [24.0_f64, 29.97, 30.0, 60.0][rng.below(4) as usize] as f32;
+            let duration_ms = 10_000 + rng.below(50_000);
+
+            // Aggressive but realistic cut list: overlaps, disorder, spans past the
+            // media end, disabled and inverted spans included.
+            let mut cuts = Vec::new();
+            let cut_count = rng.below(8);
+            for _ in 0..cut_count {
+                let start = rng.below(duration_ms + 2_000);
+                let end = start + 50 + rng.below(4_000);
+                cuts.push(CutSpan {
+                    start_ms: start,
+                    end_ms: if rng.chance(8) { start } else { end },
+                    reason: CutReason::Silence,
+                    enabled: !rng.chance(20),
+                });
+            }
+
+            // Independent oracle: clamp + sort + merge the enabled cuts, then locate
+            // every millisecond by its position in the KEEP plan (cumulative keep-range
+            // offsets) instead of the implementation's removed-time prefix sums.
+            let mut intervals: Vec<(u64, u64)> = cuts
+                .iter()
+                .filter(|c| c.enabled && c.end_ms > c.start_ms)
+                .map(|c| (c.start_ms.min(duration_ms), c.end_ms.min(duration_ms)))
+                .filter(|&(s, e)| e > s)
+                .collect();
+            intervals.sort_unstable();
+            let mut removed: Vec<(u64, u64)> = Vec::new();
+            for (s, e) in intervals {
+                if let Some(last) = removed.last_mut()
+                    && s <= last.1
+                {
+                    last.1 = last.1.max(e);
+                } else {
+                    removed.push((s, e));
+                }
+            }
+            let mut keep: Vec<(u64, u64)> = Vec::new();
+            let mut cursor = 0_u64;
+            for &(cs, ce) in &removed {
+                if cs > cursor {
+                    keep.push((cursor, cs));
+                }
+                cursor = ce;
+            }
+            if cursor < duration_ms {
+                keep.push((cursor, duration_ms));
+            }
+
+            // Post-cut millisecond position of a timeline instant, via keep ranges.
+            // Inside a removed span the position is the right (post-cut) boundary;
+            // instants past the media end keep shifting by the total removed time.
+            let oracle_post_ms = |t: u64| -> u64 {
+                let removed_total: u64 = removed.iter().map(|&(s, e)| e - s).sum();
+                if t >= duration_ms {
+                    return t - removed_total;
+                }
+                let mut offset = 0_u64;
+                for &(s, e) in &keep {
+                    if t < s {
+                        // Inside the cut immediately before this keep range: the
+                        // surviving right boundary sits at `offset`.
+                        return offset;
+                    }
+                    if t < e {
+                        return offset + (t - s);
+                    }
+                    offset += e - s;
+                }
+                offset
+            };
+            let inside_a_cut = |t: u64| removed.iter().any(|&(s, e)| t >= s && t < e);
+            let oracle_frame = |t_ms: u64| ((t_ms as f64 / 1000.0) * fps as f64).round() as u64;
+
+            // Random tracks: sorted keyframes with unique confidences (so boundary
+            // dedup is deterministic), possibly reaching past the media end like the
+            // zero-leak padding does.
+            let max_frame = ((duration_ms as f64 / 1000.0) * fps as f64).ceil() as u64 + 2;
+            let mut tracks = Vec::new();
+            let track_count = 1 + rng.below(6);
+            for t in 0..track_count {
+                let kf_count = rng.below(8);
+                let mut keyframes = Vec::new();
+                let mut frame = rng.below(max_frame);
+                for k in 0..kf_count {
+                    keyframes.push(RedactionKeyframe {
+                        frame_index: frame,
+                        bbox: NormalizedBox {
+                            x: ((t * 8 + k) % 17) as f32 / 17.0,
+                            y: ((t + k * 3) % 13) as f32 / 13.0,
+                            w: 0.05 + ((k % 5) as f32) / 100.0,
+                            h: 0.05 + ((t % 5) as f32) / 100.0,
+                        },
+                        // Unique per keyframe: boundary-collapse dedup keeps the
+                        // higher confidence, and ties would make the oracle ambiguous.
+                        confidence: 0.5 + ((t * 8 + k) as f32) / 1000.0,
+                    });
+                    frame = (frame + rng.below(400)).min(max_frame);
+                }
+                tracks.push(RedactionTrack {
+                    track_id: t,
+                    kind: RedactionKind::Face,
+                    enabled: true,
+                    whitelisted: false,
+                    keyframes,
+                });
+            }
+
+            let out = remap_redaction_tracks_for_cuts(&tracks, &cuts, fps, duration_ms);
+
+            // Oracle expectation per track: with no effective cut the implementation
+            // documents "tracks are returned unchanged" (no sort, no dedup), so mirror
+            // that early return; otherwise a track with no surviving keyframes — empty
+            // to begin with, or every keyframe inside removed spans — is dropped, and
+            // every surviving keyframe projects to its post-cut position (inside-cut
+            // keyframes to the nearer surviving boundary), then sorts by frame and
+            // dedups by confidence.
+            let mut expected_tracks: Vec<Vec<RedactionKeyframe>> = Vec::new();
+            if removed.is_empty() {
+                for track in &tracks {
+                    expected_tracks.push(track.keyframes.clone());
+                }
+                let out = remap_redaction_tracks_for_cuts(&tracks, &cuts, fps, duration_ms);
+                assert_eq!(
+                    out, tracks,
+                    "seed {seed}: no effective cuts must return the tracks unchanged"
+                );
+                continue;
+            }
+            for track in &tracks {
+                if track
+                    .keyframes
+                    .iter()
+                    .all(|kf| inside_a_cut(frame_to_ms(kf.frame_index, fps)))
+                {
+                    continue;
+                }
+                let mut mapped: Vec<RedactionKeyframe> = Vec::new();
+                for kf in &track.keyframes {
+                    let kf_ms = frame_to_ms(kf.frame_index, fps);
+                    let target_ms = if let Some(&(cs, ce)) =
+                        removed.iter().find(|&&(s, e)| kf_ms >= s && kf_ms < e)
+                    {
+                        // `oracle_post_ms` already returns the post-cut RIGHT boundary
+                    // position for an instant inside a removed span; no +1 needed.
+                    let right = oracle_post_ms(ce.saturating_sub(1));
+                        if cs == 0 {
+                            right
+                        } else {
+                            let left = oracle_post_ms(cs - 1);
+                            if kf_ms - (cs - 1) <= ce - kf_ms {
+                                left
+                            } else {
+                                right
+                            }
+                        }
+                    } else {
+                        oracle_post_ms(kf_ms)
+                    };
+                    mapped.push(RedactionKeyframe {
+                        frame_index: oracle_frame(target_ms),
+                        bbox: kf.bbox,
+                        confidence: kf.confidence,
+                    });
+                }
+                mapped.sort_by(|a, b| {
+                    a.frame_index
+                        .cmp(&b.frame_index)
+                        .then(b.confidence.total_cmp(&a.confidence))
+                });
+                mapped.dedup_by_key(|kf| kf.frame_index);
+                if !mapped.is_empty() {
+                    expected_tracks.push(mapped);
+                }
+            }
+
+            let out_non_empty: Vec<&RedactionTrack> =
+                out.iter().filter(|t| !t.keyframes.is_empty()).collect();
+            assert_eq!(
+                out_non_empty.len(),
+                expected_tracks
+                    .iter()
+                    .filter(|kfs| !kfs.is_empty())
+                    .count(),
+                "seed {seed}: track count {} vs expected {}",
+                out_non_empty.len(),
+                expected_tracks.iter().filter(|k| !k.is_empty()).count()
+            );
+            let mut expected_idx = expected_tracks.iter();
+            for track in &out {
+                match expected_idx.next() {
+                    Some(expected) => {
+                        assert_eq!(
+                            &track.keyframes, expected,
+                            "seed {seed} track {}: remapped keyframes diverge from the post-cut oracle",
+                            track.track_id
+                        );
+                    }
+                    None => panic!("seed {seed}: unexpected extra output track"),
+                }
+            }
+            assert_eq!(
+                expected_idx.count(),
+                0,
+                "seed {seed}: expected tracks missing from the output"
+            );
+
+            // Geometry sanity that does not depend on the oracle: sorted, unique frames.
+            for track in &out {
+                for w in track.keyframes.windows(2) {
+                    assert!(
+                        w[0].frame_index < w[1].frame_index,
+                        "seed {seed}: output keyframes not strictly increasing"
+                    );
+                }
+            }
+        }
+    }
+
 }
