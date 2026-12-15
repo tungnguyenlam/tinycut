@@ -1397,6 +1397,22 @@ pub struct CloudBoostJobParameters {
 }
 
 impl CloudBoostJobParameters {
+    /// Builds the envelope from the one parameter the contract always carries.
+    ///
+    /// The glossary and the shield are empty/absent, which is the whole caller configuration of a
+    /// job that set neither — the shape [`golden::CLOUD_BOOST_JOB_PARAMETERS_MINIMAL`] pins. This
+    /// exists so a backend can name the locale a job runs in without spelling out two `Default`s:
+    /// there is deliberately no `Default` impl, because an envelope whose `locale` is the empty
+    /// string is a job the contract refuses, and a type that can be built into that state by
+    /// forgetting a field would let one slip through.
+    pub fn new(locale: impl Into<String>) -> Self {
+        Self {
+            locale: locale.into(),
+            glossary_terms: Vec::new(),
+            shield_config: None,
+        }
+    }
+
     /// Builds the parameters a [`CreateCloudBoostJobRequest`] describes, dropping the fields that
     /// describe the upload instead of the caller's intent.
     ///

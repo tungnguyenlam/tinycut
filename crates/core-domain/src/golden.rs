@@ -584,6 +584,26 @@ mod tests {
         );
     }
 
+    /// The single-parameter constructor renders exactly the minimal golden body's canonical form,
+    /// so a backend that builds the envelope by hand and one that reads it off a request agree.
+    #[test]
+    fn the_locale_only_envelope_is_the_minimal_one_filled_in() {
+        let built = CloudBoostJobParameters::new("en-US");
+        assert!(built.is_default());
+        let canonical = r#"{"locale":"en-US","glossary_terms":[],"shield_config":null}"#;
+        assert_eq!(
+            serde_json::to_string(&built).expect("encodes"),
+            canonical,
+            "building the envelope by hand must render the same bytes as reading it off the wire"
+        );
+
+        // And the minimal golden body *is* that envelope with the two optional keys left out, so
+        // both spellings of "no glossary, no shield" land on the one value this constructor builds.
+        let minimal: CloudBoostJobParameters =
+            serde_json::from_str(CLOUD_BOOST_JOB_PARAMETERS_MINIMAL).expect("decodes");
+        assert_eq!(serde_json::to_string(&minimal).expect("encodes"), canonical);
+    }
+
     /// The envelope is *derived* from the create handshake, never hand-written beside it: the two
     /// must agree term for term, and the upload-description fields must stay out of it.
     #[test]
