@@ -1856,6 +1856,12 @@ pub fn export_pii_censor_report(ranges: &[AudioRedactRange]) -> String {
 /// really contains: windows swallowed by cuts are dropped (and counted), windows clipped by a
 /// cut boundary are split into their surviving pieces, and "Total censored audio" sums the
 /// surviving pieces only.
+///
+/// With cuts applied, every printed timestamp is in the exported media's **post-cut timeline**
+/// — the same compaction the jump-cut render applies (surviving keep ranges concatenated back
+/// to back), so each surviving piece plays at exactly the time the report prints it and a
+/// window straddling a cut boundary shows the two pieces adjacent in the export, not apart as
+/// in the source clip.
 pub fn export_pii_censor_report_with_cuts(
     ranges: &[AudioRedactRange],
     keep_ranges_ms: &[(u64, u64)],
@@ -1878,22 +1884,39 @@ pub fn export_pii_censor_report_with_cuts(
         return out;
     }
 
-    // Clip each padded window to the surviving (kept) ranges, in source-timeline coordinates.
+    // Clip each padded window to the surviving (kept) ranges, then place every surviving
+    // piece on the exported media's post-cut timeline: the jump-cut render concatenates the
+    // keep ranges back to back, so a source instant `t` inside keep range `[ks, ke)` plays at
+    // `kept_before(ks) + (t - ks)` in the exported file. Printing source times here would put
+    // the audit timestamps milliseconds (or seconds) away from the beeps they describe.
     let mut pieces: Vec<(u64, u64, AudioRedactMode)> = Vec::new();
     let mut dropped_windows = 0_usize;
     let mut clipped_windows = 0_usize;
+    // Post-cut start of each keep range: the total length of all preceding keep ranges.
+    let mut keep_offsets: Vec<u64> = Vec::with_capacity(merged_keeps.len());
+    {
+        let mut acc = 0_u64;
+        for &(ks, ke) in &merged_keeps {
+            keep_offsets.push(acc);
+            acc += ke - ks;
+        }
+    }
     for w in &windows {
         if merged_keeps.is_empty() {
             pieces.push((w.start_ms, w.end_ms, w.mode));
             continue;
         }
         let mut kept_ms = 0_u64;
-        for &(ks, ke) in &merged_keeps {
+        for (ki, &(ks, ke)) in merged_keeps.iter().enumerate() {
             let lo = w.start_ms.max(ks);
             let hi = w.end_ms.min(ke);
             if hi > lo {
                 kept_ms += hi - lo;
-                pieces.push((lo, hi, w.mode));
+                pieces.push((
+                    keep_offsets[ki] + (lo - ks),
+                    keep_offsets[ki] + (hi - ks),
+                    w.mode,
+                ));
             }
         }
         if kept_ms == 0 {
@@ -1916,6 +1939,14 @@ pub fn export_pii_censor_report_with_cuts(
         n = pieces.len(),
         secs = total_ms as f64 / 1000.0
     ));
+
+    if !merged_keeps.is_empty() {
+        out.push_str(
+            "Timestamps below are on the exported media's post-cut timeline: cut audio is \
+             removed and the surviving ranges play back to back, so each window plays at \
+             exactly the time printed here.\n\n",
+        );
+    }
 
     if !merged_keeps.is_empty() && (dropped_windows > 0 || clipped_windows > 0) {
         out.push_str(&format!(
@@ -3782,17 +3813,67 @@ mod tests {
     #[test]
     fn censor_report_clips_a_window_straddling_a_cut_and_keeps_the_surviving_mode() {
         // Padded window 850..2150; a cut 1400..1800 splits it into 850..1400 and 1800..2150.
+        // The second piece is printed on the exported media's post-cut timeline: the 400 ms
+        // cut is already gone, so it plays at 1400..1750 — adjacent to its first piece —
+        // not at the source times 1800..2150 the exported file no longer contains.
         let report = export_pii_censor_report_with_cuts(
             &[redact_range(1_000, 2_000, AudioRedactMode::Beep)],
             &[(0, 1_400), (1_800, 10_000)],
         );
         assert!(report.contains("- Censor windows: 2 (2 beep, 0 mute)"));
         assert!(report.contains("| 1 | 00:00:00.850 | 00:00:01.400 | 00:00:00.550 | beep |"));
-        assert!(report.contains("| 2 | 00:00:01.800 | 00:00:02.150 | 00:00:00.350 | beep |"));
+        assert!(report.contains("| 2 | 00:00:01.400 | 00:00:01.750 | 00:00:00.350 | beep |"));
         assert!(report.contains("- Total censored audio: 0.900 s"));
         assert!(report.contains("1 window(s) were clipped at a cut boundary"));
         // No window was dropped entirely, so the report must not claim one was.
         assert!(report.contains("0 window(s) fell entirely inside cut ranges"));
+        // The report states its coordinate system so the audit can be trusted.
+        assert!(report.contains("post-cut timeline"));
+    }
+
+    #[test]
+    fn censor_report_places_windows_after_a_cut_on_the_compacted_timeline() {
+        // A beep armed at source 7000..7400 (padded to 6850..7550) sits in the second keep
+        // range of a plan that removes 3000..6000. In the exported file the cut audio is
+        // gone, so the beep plays 3000 ms earlier: the report must print 3850..4550, the
+        // time it is actually audible.
+        let report = export_pii_censor_report_with_cuts(
+            &[redact_range(7_000, 7_400, AudioRedactMode::Beep)],
+            &[(0, 3_000), (6_000, 10_000)],
+        );
+        assert!(report.contains("| 1 | 00:00:03.850 | 00:00:04.550 | 00:00:00.700 | beep |"));
+        // No window was dropped or clipped, yet the timestamps still moved: the coordinate
+        // note must appear even when the drop/clip note does not.
+        assert!(report.contains("post-cut timeline"));
+        assert!(!report.contains("fell entirely inside cut ranges"));
+    }
+
+    #[test]
+    fn censor_report_post_cut_pieces_stay_ordered_inside_the_compacted_duration() {
+        // Windows in both keep ranges, one straddling the cut: every printed piece must be
+        // ordered and inside the post-cut duration (sum of keep lengths = 6000 ms).
+        let keeps = [(0, 2_000), (5_000, 9_000)];
+        let report = export_pii_censor_report_with_cuts(
+            &[
+                redact_range(200, 600, AudioRedactMode::Beep),
+                redact_range(1_800, 5_600, AudioRedactMode::Mute),
+                redact_range(8_000, 8_300, AudioRedactMode::Beep),
+            ],
+            &keeps,
+        );
+        // Padded windows: 50..750, 1650..5750, 7850..8450. The cut 2000..5000 removes
+        // 3000 ms, so the second keep range starts at post-cut 2000:
+        //   50..750 stays; the straddling mute splits into 1650..2000 + 5000..5750,
+        //   printing as the adjacent 1650..2000 + 2000..2750; and 7850..8450 -> 4850..5450.
+        assert!(report.contains("| 1 | 00:00:00.050 | 00:00:00.750 | 00:00:00.700 | beep |"));
+        assert!(report.contains("| 2 | 00:00:01.650 | 00:00:02.000 | 00:00:00.350 | mute |"));
+        assert!(report.contains("| 3 | 00:00:02.000 | 00:00:02.750 | 00:00:00.750 | mute |"));
+        assert!(report.contains("| 4 | 00:00:04.850 | 00:00:05.450 | 00:00:00.600 | beep |"));
+        // Totals are unchanged by the remap: 700 + 350 + 750 + 600 = 2400 ms.
+        assert!(report.contains("- Total censored audio: 2.400 s"));
+        // Every piece fits inside the compacted 6000 ms export and none reaches a source-only
+        // time any longer: 00:00:08.x existed only on the source timeline.
+        assert!(!report.contains("00:00:08."));
     }
 
     #[test]
