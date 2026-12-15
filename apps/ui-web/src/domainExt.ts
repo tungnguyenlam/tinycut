@@ -4604,12 +4604,21 @@ export function scrubPiiLocal(input: string): string {
     // spaced `api_key: abc123` path, and `://` tokens stay with the URL rules.
     const colonIdx = !isUrl && !trimmed.includes("://") ? trimmed.indexOf(":") : -1;
     if (colonIdx > 0) {
-      const lhsKey = lowerAscii(trimDelims(trimmed.slice(0, colonIdx)));
-      if (
-        CREDENTIAL_KEYS.includes(lhsKey) &&
-        isPlaintextCredentialValue(trimmed.slice(colonIdx + 1))
-      ) {
+      const lhs = trimmed.slice(0, colonIdx);
+      const rhsRaw = trimmed.slice(colonIdx + 1);
+      const lhsKey = lowerAscii(trimDelims(lhs));
+      if (CREDENTIAL_KEYS.includes(lhsKey) && isPlaintextCredentialValue(rhsRaw)) {
         out.push(`${lhsKey}=[REDACTED_KEY]`);
+        i++;
+        continue;
+      }
+      // Mirror the `=` path for every other key: a glued value that is itself a
+      // recognizable secret shape (JWT, email, provider token, 9+-digit identifier)
+      // is scrubbed under *any* label, exactly like the Rust `scrub_pii` fallback —
+      // `session:eyJ…` (glued) must never disagree with `session: eyJ…` (spaced).
+      const colonRedaction = scrubVal(trimDelims(rhsRaw));
+      if (colonRedaction) {
+        out.push(`${lhs}=${colonRedaction}`);
         i++;
         continue;
       }

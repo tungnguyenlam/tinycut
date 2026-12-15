@@ -88,3 +88,36 @@ test("ordinary provider words are never flagged or scrubbed", () => {
     assert.equal(scrubPiiLocal(text), text, `must not scrub: ${text}`);
   }
 });
+
+const GLUED_JWT =
+  "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.SflKxwRJSMeKKF2QT4fwpM";
+
+test("scrubPiiLocal scrubs glued-colon secret values under any key", () => {
+  // Mirrors the Rust `scrub_pii` fallback: the glued single-token form
+  // (`session:eyJ…` — the shape a log line or config paste carries) must scrub
+  // identically to the spaced form under a NON-credential key, never leak.
+  assert.equal(
+    scrubPiiLocal(`login session: ${GLUED_JWT} expired`),
+    "login session: [REDACTED_TOKEN] expired"
+  );
+  assert.equal(
+    scrubPiiLocal(`login session:${GLUED_JWT} expired`),
+    "login session=[REDACTED_TOKEN] expired"
+  );
+  assert.equal(scrubPiiLocal("note:sk-proj-abcdefghijklmnop"), "note=[REDACTED_KEY]");
+  assert.equal(scrubPiiLocal("profile:john.doe@example.com"), "profile=[REDACTED_EMAIL]");
+  assert.equal(scrubPiiLocal("ref:123456789012"), "ref=[REDACTED_NUMBER]");
+
+  // Ordinary colon prose, clock times, short numerics, and URLs stay untouched.
+  assert.equal(
+    scrubPiiLocal("note:the meeting starts at noon"),
+    "note:the meeting starts at noon"
+  );
+  assert.equal(scrubPiiLocal("meeting 10:30:45 sharp"), "meeting 10:30:45 sharp");
+  assert.equal(scrubPiiLocal("ratio:5.5"), "ratio:5.5");
+  assert.equal(scrubPiiLocal("db:host:5432"), "db:host:5432");
+  assert.equal(
+    scrubPiiLocal("link:https://site.io/docs"),
+    "link:https://site.io/docs"
+  );
+});

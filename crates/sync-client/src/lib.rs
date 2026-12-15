@@ -666,6 +666,16 @@ fn scrub_token(token: &str) -> String {
         {
             return format!("{lhs_key}=[REDACTED_KEY]");
         }
+        // Mirror the `=` path for every other key: a glued value that is itself a
+        // recognizable secret shape (JWT, email, provider token, 9+-digit identifier)
+        // is scrubbed under *any* label. The on-screen classifier splits OCR text on
+        // `=`/`:` and flags those shapes regardless of the key, so `session: eyJ…`
+        // (spaced) and `session:eyJ…` (glued — the shape a log line or config paste
+        // carries) must never disagree, or a secret the classifier beeps rides
+        // through opt-in telemetry as ordinary prose.
+        if let Some(redacted) = scrub_value_kind(trim_token_delimiters(rhs)) {
+            return format!("{lhs}={redacted}");
+        }
     }
     if let Some(redacted) = scrub_value_kind(trimmed) {
         return redacted.into();
@@ -3040,6 +3050,47 @@ mod tests {
         assert_eq!(
             scrub_pii("see https://user@site.com/docs"),
             "see [REDACTED_URL]"
+        );
+    }
+
+    #[test]
+    fn scrub_pii_glued_colon_values_under_any_key() {
+        // The on-screen classifier splits OCR text on `=`/`:` and flags a JWT under
+        // ANY key, so the glued single-token form (`session:eyJ…` — the shape a log
+        // line or config paste carries) must scrub identically to the spaced form.
+        // Before the fallback, only credential-label keys (`api_key:sk-…`) redacted
+        // here and every other key's glued secret rode through opt-in telemetry.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.SflKxwRJSMeKKF2QT4fwpM";
+        // Spaced and glued forms agree on the same value under the same label.
+        assert_eq!(
+            scrub_pii(&format!("login session: {jwt} expired")),
+            "login session: [REDACTED_TOKEN] expired"
+        );
+        assert_eq!(
+            scrub_pii(&format!("login session:{jwt} expired")),
+            "login session=[REDACTED_TOKEN] expired"
+        );
+
+        // The same fallback covers every value shape `scrub_value_kind` knows.
+        assert_eq!(
+            scrub_pii("note:sk-proj-abcdefghijklmnop"),
+            "note=[REDACTED_KEY]"
+        );
+        assert_eq!(scrub_pii("profile:john.doe@example.com"), "profile=[REDACTED_EMAIL]");
+        assert_eq!(scrub_pii("ref:123456789012"), "ref=[REDACTED_NUMBER]");
+
+        // Ordinary colon prose, clock times, and short numeric labels stay untouched.
+        assert_eq!(
+            scrub_pii("note:the meeting starts at noon"),
+            "note:the meeting starts at noon"
+        );
+        assert_eq!(scrub_pii("meeting 10:30:45 sharp"), "meeting 10:30:45 sharp");
+        assert_eq!(scrub_pii("ratio:5.5"), "ratio:5.5");
+        assert_eq!(scrub_pii("db:host:5432"), "db:host:5432");
+        // URLs keep their existing behavior: the scheme colon is never split.
+        assert_eq!(
+            scrub_pii("link:https://site.io/docs"),
+            "link:https://site.io/docs"
         );
     }
 
