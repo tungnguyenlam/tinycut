@@ -43,6 +43,7 @@ import {
   hexToAssColor,
   insertSubtitleCueAtMs,
   interpolateTrackAt,
+  expandBox,
   mergeTranscriptSegments,
   moveTranscriptSegment,
   splitTranscriptSegment,
@@ -455,6 +456,68 @@ test("interpolateTrackAt applies spatial and temporal zero-leak padding", () => 
 
   assert.ok(interpolateTrackAt(track, 23, cfg) !== null);
   assert.equal(interpolateTrackAt(track, 24, cfg), null);
+});
+
+test("expandBox never shrinks or corrupts a privacy box on hostile shield config", () => {
+  const box = { x: 0.2, y: 0.4, w: 0.2, h: 0.1 };
+  const honest = expandBox(box, 0.1);
+  assert.ok(honest.w > box.w && honest.h > box.h);
+
+  // A corrupted saved workspace can carry a negative or non-finite
+  // spatial_padding_ratio past the SQLite row into interpolateTrackAt: parity
+  // with Rust `NormalizedBox::expand` says padding never shrinks the box, so a
+  // hostile ratio must behave exactly like ratio 0 — never below the raw box.
+  for (const hostile of [-0.5, -1e9, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const grown = expandBox(box, hostile);
+    const zero = expandBox(box, 0);
+    assert.deepEqual(grown, zero, `ratio ${hostile} must equal ratio 0`);
+    assert.ok(Math.abs(grown.w - box.w) < 1e-9);
+    assert.ok(Math.abs(grown.h - box.h) < 1e-9);
+    for (const v of [grown.x, grown.y, grown.w, grown.h]) {
+      assert.ok(Number.isFinite(v));
+    }
+  }
+
+  // Corrupt keyframe geometry (non-finite fields) must not leak NaN into the
+  // Stage canvas: every output field stays finite and non-negative.
+  const corrupt = expandBox(
+    { x: Number.NaN, y: Number.POSITIVE_INFINITY, w: -0.3, h: Number.NaN },
+    0.1
+  );
+  for (const v of [corrupt.x, corrupt.y, corrupt.w, corrupt.h]) {
+    assert.ok(Number.isFinite(v) && v >= 0);
+  }
+  assert.equal(corrupt.w, 0);
+  assert.equal(corrupt.h, 0);
+});
+
+test("interpolateTrackAt with a hostile padding ratio still never shrinks the box", () => {
+  const track = {
+    track_id: 1,
+    kind: "face" as const,
+    enabled: true,
+    whitelisted: false,
+    keyframes: [
+      { frame_index: 0, bbox: { x: 0.3, y: 0.3, w: 0.2, h: 0.2 }, confidence: 0.9 },
+    ],
+  };
+  const base = {
+    detect_plates: true,
+    detect_faces: true,
+    detect_screen_pii: false,
+    detect_qr: true,
+    blur_style: "gaussian" as const,
+    spatial_padding_ratio: 0,
+    temporal_padding_frames: 0,
+  };
+  const honest = interpolateTrackAt(track, 0, base);
+  const hostile = interpolateTrackAt(track, 0, {
+    ...base,
+    spatial_padding_ratio: -0.25,
+  });
+  assert.ok(honest !== null && hostile !== null);
+  assert.deepEqual(hostile.padded, honest.padded);
+  assert.ok(Math.abs(hostile.padded.w - 0.2) < 1e-9);
 });
 
 test("detectSpokenPii and prepareExportTranscript handle PII and SRT rendering", () => {

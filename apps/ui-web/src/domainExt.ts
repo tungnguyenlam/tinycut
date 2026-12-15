@@ -4783,12 +4783,28 @@ export function expandBox(
   box: NormalizedBox,
   marginRatio: number
 ): NormalizedBox {
-  const dw = box.w * marginRatio;
-  const dh = box.h * marginRatio;
-  const x1 = clamp01(box.x - dw * 0.5);
-  const y1 = clamp01(box.y - dh * 0.5);
-  const x2 = clamp01(box.x + box.w + dw * 0.5);
-  const y2 = clamp01(box.y + box.h + dh * 0.5);
+  // Parity with Rust `NormalizedBox::expand` (crates/core-domain): the Zero-Leak
+  // promise is that padding can only ever **grow** a privacy box. A corrupted or
+  // hand-edited saved workspace can carry a negative or non-finite
+  // `spatial_padding_ratio`, and corrupt keyframes can carry non-finite box
+  // fields — neither the SQLite row nor `load_workspace_state` refuses them (the
+  // import-file sanitizer is a different path). Without these guards a negative
+  // ratio would *shrink* the preview overlay below the tracked face while the
+  // export keeps the honest padded box, and NaN geometry would blank the Stage
+  // canvas instead of redacting.
+  const margin = Number.isFinite(marginRatio)
+    ? Math.max(0, marginRatio)
+    : 0;
+  const x = Number.isFinite(box.x) ? box.x : 0;
+  const y = Number.isFinite(box.y) ? box.y : 0;
+  const w = Number.isFinite(box.w) ? Math.max(0, box.w) : 0;
+  const h = Number.isFinite(box.h) ? Math.max(0, box.h) : 0;
+  const dw = w * margin;
+  const dh = h * margin;
+  const x1 = clamp01(x - dw * 0.5);
+  const y1 = clamp01(y - dh * 0.5);
+  const x2 = clamp01(x + w + dw * 0.5);
+  const y2 = clamp01(y + h + dh * 0.5);
   return {
     x: x1,
     y: y1,
