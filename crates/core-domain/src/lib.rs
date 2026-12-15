@@ -563,7 +563,10 @@ pub struct RedactionTrack {
     pub keyframes: Vec<RedactionKeyframe>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// `PartialEq` and not `Eq`: `spatial_padding_ratio` is an `f32`, and a config that compares equal
+// only bitwise would make a caller's "did my settings change?" test depend on a round trip through
+// a float that the wire renders as decimal text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ShieldConfig {
     pub detect_plates: bool,

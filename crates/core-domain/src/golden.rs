@@ -584,6 +584,32 @@ mod tests {
         );
     }
 
+    /// Two envelopes are compared by value, so a backend can tell "the parameters I recorded are
+    /// the ones this request described" from "something changed" -- and a changed glossary term is
+    /// a change, which is the comparison that matters when a job is re-sent.
+    #[test]
+    fn parameter_envelopes_compare_by_value() {
+        let request: CreateCloudBoostJobRequest = serde_json::from_str(
+            r#"{"task":"detect_privacy","locale":"vi-VN","media_duration_ms":12000,"proxy_content_type":"video/mp4","proxy_size_bytes":84000000,"glossary_terms":["TinyCut"],"shield_config":{"detect_plates":true,"detect_faces":true,"detect_screen_pii":false,"detect_qr":true,"blur_style":"pixelate","spatial_padding_ratio":0.15,"temporal_padding_frames":5}}"#,
+        )
+        .expect("decodes");
+        assert_eq!(
+            CloudBoostJobParameters::from_create_request(&request),
+            CloudBoostJobParameters::from_create_request(&request),
+            "the same request describes the same envelope"
+        );
+        assert_ne!(
+            CloudBoostJobParameters::from_create_request(&request),
+            CloudBoostJobParameters::new("vi-VN"),
+            "a glossary the caller set is part of the envelope"
+        );
+        assert_ne!(
+            CloudBoostJobParameters::new("vi-VN"),
+            CloudBoostJobParameters::new("en-US"),
+            "so is the locale"
+        );
+    }
+
     /// The single-parameter constructor renders exactly the minimal golden body's canonical form,
     /// so a backend that builds the envelope by hand and one that reads it off a request agree.
     #[test]

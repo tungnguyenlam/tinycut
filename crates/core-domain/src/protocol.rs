@@ -1367,10 +1367,9 @@ pub const CLOUD_BOOST_JOB_PARAMETERS_WIRE_FIELDS: &[&str] =
 /// glossary", never "no glossary field" — which is why `shield_config` is `Option` and the glossary
 /// is `#[serde(default)]` rather than required. `locale` is the one field the contract always carries,
 /// because it is the one whose absence would make a transcript lie about the language it is in.
-// Deliberately without `PartialEq`, for the same reason `CreateCloudBoostJobRequest` is: it embeds
-// `ShieldConfig`, whose padding ratio is an `f32`, and a struct equality that compares a float is a
-// trap. Two envelopes are compared by their rendered wire form, which is what travels anyway.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// `PartialEq` so a backend can ask whether the parameters it recorded are the ones a request
+// described, and not `Eq`: the embedded `ShieldConfig` carries an `f32` padding ratio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct CloudBoostJobParameters {
     /// The locale the caller asked the job to run in (BCP-47, e.g. `vi`, `en-US`).
