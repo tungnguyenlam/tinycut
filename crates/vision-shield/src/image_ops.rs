@@ -271,9 +271,17 @@ pub fn extract_text_boxes_from_prob_map(
     boxes
 }
 
-fn is_iso_date_or_timestamp(s: &str) -> bool {
+/// Consumes a leading ISO date / OS clock / log timestamp (e.g. `2026-11-30 14:22`,
+/// `2026/11/30T14:22:09.123Z`) from `s` and returns whatever trails it.
+///
+/// The exemption this powers must never clear more than the timestamp itself: the
+/// check used to skip the digit-run scan for the *whole* string whenever it began
+/// with a date/time, so a screen showing an OS clock next to a card number or a
+/// CCCD (`2026-11-30 14:22 012345678901`) escaped detection entirely. `None` means
+/// `s` does not *start* with a recognisable timestamp, so the caller scans all of it.
+fn leading_iso_timestamp(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
-    // Match YYYY-MM-DD or YYYY/MM/DD optionally followed by time HH:MM(:SS)
+    // Match YYYY-MM-DD or YYYY/MM/DD optionally followed by time HH:MM(:SS(.sss)?Z?)
     if bytes.len() >= 10
         && bytes[0..4].iter().all(|b| b.is_ascii_digit())
         && matches!(bytes[4], b'-' | b'/')
@@ -283,23 +291,44 @@ fn is_iso_date_or_timestamp(s: &str) -> bool {
     {
         let rest = s[10..].trim();
         if rest.is_empty() {
-            return true;
+            return Some("");
         }
         let rest = rest
             .strip_prefix('T')
             .or_else(|| rest.strip_prefix('t'))
             .unwrap_or(rest);
-        // HH:MM or HH:MM:SS(.sss)?Z?
         let rb = rest.as_bytes();
+        // HH:MM is the required floor of the time part; `:SS`, `.fraction` and a
+        // trailing `Z` are consumed when present. Every character consumed here is
+        // ASCII, so `pos` is always a valid char boundary for `rest[pos..]`.
         if rb.len() >= 5
             && rb[0..2].iter().all(|b| b.is_ascii_digit())
             && rb[2] == b':'
             && rb[3..5].iter().all(|b| b.is_ascii_digit())
         {
-            return true;
+            let mut pos = 5usize;
+            if rb.len() >= pos + 3
+                && rb[pos] == b':'
+                && rb[pos + 1..pos + 3].iter().all(|b| b.is_ascii_digit())
+            {
+                pos += 3;
+            }
+            if rb.len() > pos && rb[pos] == b'.' {
+                let mut frac = pos + 1;
+                while frac < rb.len() && rb[frac].is_ascii_digit() {
+                    frac += 1;
+                }
+                if frac > pos + 1 {
+                    pos = frac;
+                }
+            }
+            if rb.len() > pos && (rb[pos] == b'Z' || rb[pos] == b'z') {
+                pos += 1;
+            }
+            return Some(rest[pos..].trim_start());
         }
     }
-    false
+    None
 }
 
 fn has_secret_token(trimmed: &str) -> bool {
@@ -511,10 +540,10 @@ pub fn is_screen_pii_text(text: &str) -> bool {
         }
     }
 
-    // Ignore ISO dates / OS clocks / log timestamps (e.g. "2026-11-30 14:22").
-    if is_iso_date_or_timestamp(trimmed) {
-        return false;
-    }
+    // Ignore ISO dates / OS clocks / log timestamps (e.g. "2026-11-30 14:22") — but
+    // only as a *prefix*: a leading timestamp exempts itself, never the rest of the
+    // line, so digits trailing it (a card number beside an OS clock) still flag.
+    let digit_scan_text = leading_iso_timestamp(trimmed).unwrap_or(trimmed);
 
     // Long digit runs (phones, bank accounts, credit cards, Vietnamese 12-digit CCCD),
     // scanned as maximal runs of digits and phone separators ('-', ' ', '.', '+', '(', ')').
@@ -526,7 +555,7 @@ pub fn is_screen_pii_text(text: &str) -> bool {
     // characters around the number proper (a leading '+' dial prefix counts as part of it):
     // punctuation- or whitespace-delimited numbers still flag, even when hyphens touch them
     // (`order-4155550132-ref`), exactly as the spoken flagger flags them.
-    let chars: Vec<char> = trimmed.chars().collect();
+    let chars: Vec<char> = digit_scan_text.chars().collect();
     let is_number_char =
         |c: char| c.is_ascii_digit() || matches!(c, '-' | ' ' | '.' | '+' | '(' | ')');
     let mut i = 0usize;

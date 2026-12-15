@@ -1188,6 +1188,24 @@ mod tests {
     }
 
     #[test]
+    fn screen_pii_timestamp_exemption_covers_only_the_timestamp_prefix() {
+        // A leading OS clock / log timestamp exempts *itself* — never the whole line.
+        // The exemption used to skip the digit-run scan for the entire string, so a
+        // card number or CCCD displayed beside a timestamp escaped detection.
+        assert!(!image_ops::is_screen_pii_text("2026-11-30 14:22"));
+        assert!(!image_ops::is_screen_pii_text("2026-11-30 14:22:09"));
+        assert!(!image_ops::is_screen_pii_text("2026-11-30T14:22:09.123Z"));
+        assert!(!image_ops::is_screen_pii_text("2026-11-30 14:22:09 +0700"));
+        assert!(!image_ops::is_screen_pii_text("2026/11/30 14:22 order shipped"));
+        assert!(image_ops::is_screen_pii_text("2026-11-30 14:22 4111111111111111"));
+        assert!(image_ops::is_screen_pii_text("2026-11-30 14:22:09 012345678901"));
+        assert!(image_ops::is_screen_pii_text("2026/11/30 14:22 order 4155550132"));
+        // The date itself without a time component keeps the old whole-string
+        // behaviour: its digits are only exempt when nothing sensitive trails them.
+        assert!(!image_ops::is_screen_pii_text("2026-11-30"));
+    }
+
+    #[test]
     fn screen_pii_never_flags_a_number_embedded_in_a_longer_alphanumeric_token() {
         // The on-screen mirror of the spoken-PII flagger's rule: a digit run glued into a
         // longer alphanumeric token is a part number, order reference, or SKU — not a number
