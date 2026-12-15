@@ -232,12 +232,20 @@ export function msToFrame(ms: number, fps: number): number {
   return Math.floor((Math.max(0, ms) / 1000) * Math.max(1, fps));
 }
 
-/** NTSC pull-down rates, matching Rust `is_ntsc_fps` within ±0.05 fps. */
+/**
+ * NTSC pull-down rates, matching Rust `is_ntsc_fps` within ±0.01 fps.
+ *
+ * The window must stay tight: the exact pull-down values probes report
+ * (24000/1001, 30000/1001, 60000/1001) are ≤ 0.001 from these spellings, while
+ * true 24.000/30.000/60.000 fps media is ≥ 0.024 away. The old ±0.05 window
+ * swallowed genuine 24p/30p footage and stamped a 0.1%-wrong 1001 frame grid
+ * (and `<ntsc>TRUE</ntsc>`) onto media that has no pull-down.
+ */
 const NTSC_EXPORT_RATES = [23.976, 29.97, 59.94] as const;
 
 /** `true` when `fps` is an NTSC pull-down rate that needs 1001-semantics. */
 function isNtscExportFps(fps: number): boolean {
-  return NTSC_EXPORT_RATES.some((rate) => Math.abs(fps - rate) < 0.05);
+  return NTSC_EXPORT_RATES.some((rate) => Math.abs(fps - rate) < 0.01);
 }
 
 /**

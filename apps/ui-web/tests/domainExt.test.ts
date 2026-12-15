@@ -2238,6 +2238,52 @@ test("renderExportLocal NLE exports are NTSC-aware at 29.97 fps", () => {
   assert.ok(edl.includes("002  AX       V     C        00:00:01:07 00:00:04:15"));
 });
 
+test("renderExportLocal NLE exports do not mistake whole-number rates for NTSC pull-down", () => {
+  // Regression, parity with Rust `whole_number_rates_are_not_mistaken_for_ntsc_pull_down`:
+  // the ±0.05 tolerance window swallowed true 24.000/30.000 fps media (0.024/0.03
+  // from the pull-down spellings) and stamped a 0.1%-wrong 1001 frame grid and
+  // `<ntsc>TRUE</ntsc>` onto footage that has no pull-down.
+  const fcp24 = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(24.0) as never,
+    "fcpxml"
+  );
+  assert.ok(fcp24.includes('frameDuration="1/24s"'));
+  const prem24 = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(24.0) as never,
+    "premiere_xml"
+  );
+  assert.ok(prem24.includes("<timebase>24</timebase><ntsc>FALSE</ntsc>"));
+
+  const fcp30 = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(30.0) as never,
+    "fcpxml"
+  );
+  assert.ok(fcp30.includes('frameDuration="1/30s"'));
+  const prem30 = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(30.0) as never,
+    "premiere_xml"
+  );
+  assert.ok(prem30.includes("<timebase>30</timebase><ntsc>FALSE</ntsc>"));
+
+  // The exact pull-down spellings probes report (24000/1001, 30000/1001) stay NTSC.
+  const fcpPd = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(24000 / 1001) as never,
+    "fcpxml"
+  );
+  assert.ok(fcpPd.includes('frameDuration="1001/24000s"'));
+  const premPd = renderExportLocal(
+    messyNleTranscript() as never,
+    nleMedia(30000 / 1001) as never,
+    "premiere_xml"
+  );
+  assert.ok(premPd.includes("<timebase>30</timebase><ntsc>TRUE</ntsc>"));
+});
+
 test("renderExportLocal NLE exports honor sub-24 fps media instead of clamping to 24", () => {
   // A 15 fps screen recording is timecoded at its true rate everywhere, the
   // way the desktop engine does: the web exports used to clamp to 24 fps and

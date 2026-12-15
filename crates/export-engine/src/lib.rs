@@ -64,9 +64,20 @@ fn frame_duration_ms(fps: f32) -> u64 {
     (1000.0 / fps).round().max(1.0) as u64
 }
 
+/// `true` when `fps` is a genuine NTSC pull-down rate that must carry 1001 semantics.
+///
+/// The tolerance has to stay **tight**: the exact pull-down values probes report
+/// (23.976025 = 24000/1001, 29.970030 = 30000/1001, 59.940060 = 60000/1001) sit within
+/// 0.001 of the nominal spellings, while a true 24.000 / 30.000 / 60.000 fps file is only
+/// 0.024 / 0.03 / 0.06 away from the pull-down rates. The old ±0.05 window therefore
+/// misclassified genuine 24p/30p media as NTSC and stamped a 0.1%-wrong 1001 frame grid
+/// (`frameDuration="1001/24000s"`, `<ntsc>TRUE</ntsc>`) onto footage that has no pull-down,
+/// making the NLE's timecode drift against the real wall clock. 0.01 sits cleanly between
+/// the two clusters: every pull-down spelling is ≤ 0.001 away, every whole-number rate is
+/// ≥ 0.024 away. Mirrored by ui-web's `isNtscExportFps`.
 fn is_ntsc_fps(fps: f32) -> bool {
     const NTSC_RATES: [f32; 3] = [23.976, 29.97, 59.94];
-    NTSC_RATES.iter().any(|&r| (fps - r).abs() < 0.05)
+    NTSC_RATES.iter().any(|&r| (fps - r).abs() < 0.01)
 }
 
 fn fcpxml_frame_duration(fps_f: f32, fps_int: u64) -> String {
@@ -3621,6 +3632,56 @@ mod tests {
         assert!(prem.contains("<ntsc>TRUE</ntsc>"));
         let cut_fcp = export_cut_fcpxml(&[(0, 2_000)], &ntsc_media);
         assert!(cut_fcp.contains("src=\"file:///C:/Users/Creator/My%20Video.mp4\""));
+    }
+
+    #[test]
+    fn whole_number_rates_are_not_mistaken_for_ntsc_pull_down() {
+        // Regression: the ±0.05 tolerance window swallowed true 24.000/30.000 fps media
+        // (0.024/0.03 from the pull-down spellings) and stamped a 0.1%-wrong 1001 frame
+        // grid onto footage that has no pull-down.
+        let media_at = |fps: f32| MediaRef {
+            id: Uuid::new_v4(),
+            path: "/tmp/rate.mov".into(),
+            duration_ms: 5_000,
+            width: 1920,
+            height: 1080,
+            fps,
+        };
+        let tr = sample_transcript();
+
+        let fcp24 = export_fcpxml(&tr, &media_at(24.0));
+        assert!(
+            fcp24.contains("frameDuration=\"1/24s\""),
+            "true 24p must keep the 1/24s grid: {fcp24}"
+        );
+        let prem24 = export_premiere_xml(&tr, &media_at(24.0));
+        assert!(
+            prem24.contains("<ntsc>FALSE</ntsc>"),
+            "true 24p must not declare NTSC: {prem24}"
+        );
+
+        let fcp30 = export_fcpxml(&tr, &media_at(30.0));
+        assert!(
+            fcp30.contains("frameDuration=\"1/30s\""),
+            "true 30p must keep the 1/30s grid: {fcp30}"
+        );
+        let prem30 = export_premiere_xml(&tr, &media_at(30.0));
+        assert!(
+            prem30.contains("<timebase>30</timebase><ntsc>FALSE</ntsc>"),
+            "true 30p must not declare NTSC: {prem30}"
+        );
+
+        // The exact pull-down spellings probes report (24000/1001, 30000/1001) stay NTSC.
+        let fcp_pd = export_fcpxml(&tr, &media_at(24000.0 / 1001.0));
+        assert!(
+            fcp_pd.contains("frameDuration=\"1001/24000s\""),
+            "24000/1001 must keep the 1001 grid: {fcp_pd}"
+        );
+        let prem_pd = export_premiere_xml(&tr, &media_at(30000.0 / 1001.0));
+        assert!(
+            prem_pd.contains("<ntsc>TRUE</ntsc>"),
+            "30000/1001 must declare NTSC: {prem_pd}"
+        );
     }
 
     fn redact_range(start_ms: u64, end_ms: u64, mode: AudioRedactMode) -> AudioRedactRange {
