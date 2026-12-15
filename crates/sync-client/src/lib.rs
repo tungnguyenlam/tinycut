@@ -13,8 +13,9 @@ use serde::Serialize;
 use tinycut_core_domain::ApiErrorEnvelope;
 #[cfg(feature = "cloud-boost")]
 use tinycut_core_domain::{
-    CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus, CloudBoostTaskKind,
-    CreateCloudBoostJobRequest, CreateCloudBoostJobResponse, InferenceBackend, JobProgressEvent,
+    CloudBoostJobCancellation, CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus,
+    CloudBoostTaskKind, CreateCloudBoostJobRequest, CreateCloudBoostJobResponse,
+    InferenceBackend, JobProgressEvent,
     MAX_GLOSSARY_TERM_CHARS, MAX_GLOSSARY_TERMS, MAX_MEDIA_DURATION_MS, MAX_PROXY_BYTES,
     MAX_SPATIAL_PADDING_RATIO, MAX_TEMPORAL_PADDING_FRAMES, MediaRef, ModelManifestResponse,
     RedactionTrack, ShieldConfig, ShieldConfigViolation, Transcript, Uuid, cloud_boost_result_path,
@@ -901,6 +902,11 @@ pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 /// (`GET /v1/jobs/{id}`). The snapshot is a handful of scalar fields and one short message;
 /// 256 KiB is already orders of magnitude more than any real backend writes.
 pub const MAX_JOB_STATUS_BYTES: usize = 256 * 1024;
+
+/// Largest response body this client will buffer for a cancellation receipt
+/// (`DELETE /v1/jobs/{id}`). Three scalars; the bound exists so the read path is capped like
+/// every other one, not because a real backend writes anywhere near it.
+pub const MAX_JOB_CANCELLATION_BYTES: usize = 16 * 1024;
 
 /// Reads a **success** JSON response body, capped so a runaway or hostile backend can never
 /// spend the client's memory: `resp.bytes()` buffers whatever the peer keeps streaming, which
@@ -2105,6 +2111,99 @@ impl CloudBoostBackend {
         let bytes = read_json_body_capped(resp, MAX_JOB_STATUS_BYTES, "job status").await?;
         serde_json::from_slice(&bytes)
             .map_err(|e| DomainError::Inference(format!("invalid job status JSON: {e}")))
+    }
+
+    /// Stops a Cloud Boost job the caller no longer wants via `DELETE /v1/jobs/{job_id}`, and
+    /// reports what the backend actually stopped.
+    ///
+    /// The lifecycle's missing verb. Before it, the only way to stop a job was
+    /// [`Self::erase_my_telemetry`], which is the wrong tool: erasure deletes *every* telemetry row
+    /// for the identity and retires the id, so a user who abandoned one job could not cancel just
+    /// that job without also destroying their opt-in history. Leaving a job running instead costs
+    /// three things a client cannot make up for — a GPU worker still claims the queued job and
+    /// infers on a proxy the user gave up on, the ephemeral smart proxy stays in the service's
+    /// temp bucket past the moment the user believed it was deleted, and the caller's own UI keeps
+    /// showing a job it has no way to stop.
+    ///
+    /// # Result
+    ///
+    /// `Ok(Some(receipt))` when the backend answered with the published
+    /// [`CloudBoostJobCancellation`] shape; `Ok(None)` when it accepted the cancellation but answered
+    /// something this client cannot read (a bare `2xx`, or a body that is not the receipt). `None`
+    /// means **cancelled, details unknown** — never "not cancelled", and never a reason to retry,
+    /// because the cancel already happened. Use [`CloudBoostJobCancellation::is_terminal`] to assert
+    /// the job is really stopped rather than trusting a `2xx`.
+    ///
+    /// A refusal is an error carrying the usual [`ServerRejection`] code, and each one has a
+    /// different meaning worth branching on: `job_not_found` means the job is gone (finished, purged,
+    /// or an id this backend never issued) and is effectively already what the caller wanted;
+    /// `conflict` with `details.status` means it had already finished — a `succeeded` job still has
+    /// its payload at [`Self::fetch_job_result`], so read it rather than retrying; the two identity
+    /// codes mean this backend recorded a different owner (or needs the header) and the id alone is
+    /// not a cancel capability.
+    ///
+    /// # Identity
+    ///
+    /// This backend's [`Self::with_anonymous_client_id`] is attached as
+    /// [`ANONYMOUS_CLIENT_ID_HEADER`], mirroring the handshake, so a job created *with* an identity
+    /// can be cancelled *with* it. A backend built without one keeps the historical capability-only
+    /// behaviour: the `job_id` alone identifies the job.
+    ///
+    /// The [`PROTOCOL_VERSION_HEADER`] gate applies here as everywhere on this path, so a
+    /// version-drifted backend is refused before its body is read.
+    pub async fn cancel_job(
+        &self,
+        job_id: Uuid,
+    ) -> DomainResult<Option<CloudBoostJobCancellation>> {
+        let url = self.endpoint.endpoint(&format!("/v1/jobs/{job_id}"));
+        let mut request =
+            with_optional_auth(self.client.delete(&url), self.endpoint.auth_token.as_deref());
+        if let Some(id) = self
+            .anonymous_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            request = request.header(ANONYMOUS_CLIENT_ID_HEADER, id);
+        }
+        let resp = request
+            .send()
+            .await
+            .map_err(|e| DomainError::Inference(format!("cloud boost cancel job {url} failed: {e}")))?;
+
+        // The protocol gate before the body, as on every other job call: a `v2` backend that refuses
+        // a cancel for a reason this client cannot phrase must not surface as a decode failure.
+        if let Some(version) = protocol_version_mismatch(resp.headers()) {
+            return Err(DomainError::Inference(format!(
+                "cloud boost backend {url} speaks /v1 protocol {version}, but this client implements {PROTOCOL_VERSION}; refusing to cancel job {job_id} against it"
+            )));
+        }
+
+        if !resp.status().is_success() {
+            return Err(rejection_error("cloud boost cancel job", &url, resp).await);
+        }
+
+        // The receipt is optional by design. A self-hosted backend that answers `204 No Content` has
+        // still honoured the cancel, and reporting a failure for a succeeded one is worse than not
+        // knowing the detail — so anything unparseable decodes to `None` instead of failing the call.
+        let bytes = read_json_body_capped(resp, MAX_JOB_CANCELLATION_BYTES, "job cancellation")
+            .await
+            .ok();
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let Ok(receipt) = serde_json::from_slice::<CloudBoostJobCancellation>(&bytes) else {
+            return Ok(None);
+        };
+        // A stale or cross-wired backend must not hand back a receipt for a job that was not the one
+        // cancelled — the same check `fetch_job_result` makes, for the same reason.
+        if receipt.job_id != job_id {
+            return Err(DomainError::Inference(format!(
+                "cloud boost answered the cancellation of job {} for job {}",
+                receipt.job_id, job_id
+            )));
+        }
+        Ok(Some(receipt))
     }
 
     /// Retrieves the stored payload of a finished Cloud Boost job from
@@ -3452,6 +3551,252 @@ mod tests {
         assert!(
             !status.status.is_terminal(),
             "a processing job is still running"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// Serves one canned response to a single `DELETE /v1/jobs/{job_id}`, the same way
+    /// [`serve_job_result`] serves the result read. `with_identity` decides whether the backend is
+    /// built with an anonymous id, so a test can exercise both the attributed and the
+    /// capability-only path against the identical server.
+    #[cfg(feature = "cloud-boost")]
+    async fn serve_cancel(
+        status_line: &str,
+        content_type: &str,
+        body: &str,
+        extra_headers: &str,
+        with_identity: bool,
+    ) -> (CloudBoostBackend, tokio::task::JoinHandle<()>, Uuid) {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let job_id = Uuid::new_v4();
+        let expected_path = format!("/v1/jobs/{job_id}");
+        let body = body.replace("__JOB_ID__", &job_id.to_string());
+        let status_line = status_line.to_string();
+        let content_type = content_type.to_string();
+        let extra_headers = extra_headers.to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, headers, _body) = read_http_request(&mut sock).await;
+            assert_eq!(
+                method, "DELETE",
+                "cancelling must not be a read: a `GET` here would leave the job running"
+            );
+            assert_eq!(path, expected_path);
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-token"),
+            );
+            let identity_present = headers
+                .to_ascii_lowercase()
+                .contains(&format!(
+                    "{}: caller-anon-id",
+                    ANONYMOUS_CLIENT_ID_HEADER.to_ascii_lowercase()
+                ));
+            assert_eq!(
+                identity_present,
+                with_identity,
+                "the identity header must ride the cancel exactly when the backend has one"
+            );
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\n{extra}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+                status = status_line,
+                ct = content_type,
+                extra = extra_headers,
+                len = body.len(),
+                body = body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, Some("test-token".into()));
+        let backend = if with_identity {
+            backend.with_anonymous_client_id("caller-anon-id")
+        } else {
+            backend
+        };
+        (backend, server, job_id)
+    }
+
+    /// `DELETE /v1/jobs/{job_id}` is sent as a `DELETE` carrying the caller's identity, and the
+    /// backend's receipt decodes into [`CloudBoostJobCancellation`] — the client can now assert the
+    /// job really stopped instead of trusting a status code.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cancel_job_sends_a_delete_and_decodes_the_receipt() {
+        use tinycut_core_domain::CloudBoostJobState;
+
+        let (backend, server, job_id) = serve_cancel(
+            "200 OK",
+            "application/json",
+            r#"{"job_id":"__JOB_ID__","status":"failed","proxy_purged":true}"#,
+            "",
+            true,
+        )
+        .await;
+
+        let receipt = backend
+            .cancel_job(job_id)
+            .await
+            .expect("a cancellable job answers with its receipt")
+            .expect("the published receipt must decode");
+        assert_eq!(receipt.job_id, job_id);
+        assert_eq!(receipt.status, CloudBoostJobState::Failed);
+        assert!(receipt.proxy_purged, "the backend reported the proxy purge");
+        assert!(
+            receipt.is_terminal(),
+            "a cancelled job is terminal, which is what lets a UI stop spinning on it"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// A backend that has not caught up with the purge field still gets a receipt: `proxy_purged`
+    /// is optional on the read side, so deploying the client before the server cannot turn a
+    /// successful cancel into a client-visible failure.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cancel_job_tolerates_a_backend_that_cannot_report_the_purge() {
+        use tinycut_core_domain::CloudBoostJobState;
+
+        let (backend, server, job_id) = serve_cancel(
+            "200 OK",
+            "application/json",
+            r#"{"job_id":"__JOB_ID__","status":"failed"}"#,
+            "",
+            false,
+        )
+        .await;
+
+        let receipt = backend.cancel_job(job_id).await.unwrap().expect("decoded");
+        assert_eq!(receipt.status, CloudBoostJobState::Failed);
+        assert!(!receipt.proxy_purged);
+
+        server.await.unwrap();
+    }
+
+    /// A success the client cannot read is **not** a failure: the cancel already happened, so
+    /// reporting an error would invite a retry of a call that succeeded. A bare `204` and an
+    /// off-shape body both read as `Ok(None)` — cancelled, details unknown.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cancel_job_reads_an_unreadable_success_as_cancelled_with_unknown_detail() {
+        for (status_line, content_type, body) in [
+            ("204 No Content", "application/json", ""),
+            ("200 OK", "application/json", "{}"),
+            ("200 OK", "application/json", "not json at all"),
+            ("200 OK", "application/json", r#"{"status":"failed"}"#),
+        ] {
+            let (backend, server, job_id) =
+                serve_cancel(status_line, content_type, body, "", false).await;
+            let receipt = backend.cancel_job(job_id).await;
+            assert_eq!(
+                receipt.expect("an unreadable success must not fail the call"),
+                None,
+                "`{status_line}` with body {body:?} must read as cancelled-but-unknown"
+            );
+            server.await.unwrap();
+        }
+    }
+
+    /// A `job_id` that belongs to another identity is refused with the backend's own code and
+    /// message quoted — the ownership rule on
+    /// [`tinycut_core_domain::CloudBoostJobCancellation`], enforced on the wire.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cancel_job_reports_someone_elses_job_as_a_server_rejection() {
+        let (backend, server, job_id) = serve_cancel(
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"code":"anonymous_client_id_mismatch","message":"x-tinycut-anonymous-client-id does not match the owner of this Cloud Boost job"}}"#,
+            "",
+            true,
+        )
+        .await;
+
+        let err = backend.cancel_job(job_id).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("anonymous_client_id_mismatch"),
+            "the refusal must quote the backend's code, got: {message}"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// A job that already finished is a `conflict`, not a success — the client must be able to tell
+    /// "read the result you paid for" from "your cancel worked", and only the code carries that.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cancel_job_reports_an_already_finished_job_as_a_conflict() {
+        let (backend, server, job_id) = serve_cancel(
+            "409 Conflict",
+            "application/json",
+            r#"{"error":{"code":"conflict","message":"cloud boost job __JOB_ID__ already succeeded; nothing to cancel","details":{"status":"succeeded"}}}"#,
+            "",
+            false,
+        )
+        .await;
+
+        let err = backend.cancel_job(job_id).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("conflict") && message.contains("already succeeded"),
+            "the refusal must quote the server's code and message, got: {message}"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// A version-drifted backend is refused on the cancel path before its body is read, exactly as
+    /// on the handshake, the stream, the status poll and the result read.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn a_foreign_protocol_header_refuses_the_cancel() {
+        let (backend, server, job_id) = serve_cancel(
+            "200 OK",
+            "application/json",
+            r#"{"job_id":"__JOB_ID__","status":"failed","proxy_purged":true}"#,
+            "x-tinycut-protocol-version: v2\r\n",
+            false,
+        )
+        .await;
+
+        let err = backend.cancel_job(job_id).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("v2") && message.contains(PROTOCOL_VERSION),
+            "the mismatch must name both versions, got: {message}"
+        );
+
+        server.await.unwrap();
+    }
+
+    /// A backend that answers the cancel of one job with a receipt for another is a cross-wired
+    /// response, and must be refused rather than recorded as "job B is cancelled".
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cancel_job_refuses_a_receipt_for_another_job() {
+        let (backend, server, job_id) = serve_cancel(
+            "200 OK",
+            "application/json",
+            r#"{"job_id":"00000000-0000-0000-0000-000000000000","status":"failed","proxy_purged":true}"#,
+            "",
+            false,
+        )
+        .await;
+
+        let err = backend.cancel_job(job_id).await.unwrap_err();
+        assert!(
+            err.to_string().contains("00000000-0000-0000-0000-000000000000"),
+            "the mismatch must name the job the backend answered for, got: {err}"
         );
 
         server.await.unwrap();

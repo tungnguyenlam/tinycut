@@ -354,13 +354,63 @@ pub const ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK: &str =
 pub const ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK: &str =
     r#"{"error":{"code":"validation_failed","message":"glossary terms must be non-empty","details":{"field":"glossary_terms","index":1}}}"#;
 
+// The three published refusals of `DELETE /v1/jobs/{job_id}`. Cancelling is the destructive half of
+// the job lifecycle, so it is the one job verb with more than one way to be wrong, and every one of
+// them lands on a client that has already given up on the job — an opaque refusal here is read as
+// "my cancel failed and the job is still burning" when the truth is one of three very different
+// things. They are pinned together, and next to
+// [`ERROR_JOB_NOT_FOUND`] rather than far from it, because the first question a client asks about a
+// refused cancel is always "did it stop?" and the code is the only answer.
+
+/// `DELETE /v1/jobs/{job_id}` — the job had already finished, so there was nothing left to stop.
+///
+/// A *succeeded* job is refused rather than cancelled on purpose: its payload is still retrievable
+/// from `GET /v1/jobs/{job_id}/result`, and a cancel that deleted it would destroy output the caller
+/// paid for and may still want. `details.status` names the state it actually reached (`succeeded`,
+/// `failed`), so a client can tell "your job finished, read the result" from "your job failed" — the
+/// same `details.status` the result endpoint uses for the mirror-image refusal.
+///
+/// Decodes into [`crate::ApiErrorEnvelope`]; the code is [`crate::ERROR_CODE_CONFLICT`], which is
+/// **not** retryable. The `9f1b0c2e-…` id and the `succeeded` status are a fixed example; the
+/// control plane's parity suite pins its live already-finished `409` to these exact bytes.
+pub const ERROR_JOB_CANCEL_ALREADY_FINISHED: &str =
+    r#"{"error":{"code":"conflict","message":"cloud boost job 9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e already succeeded; nothing to cancel","details":{"status":"succeeded"}}}"#;
+
+/// `DELETE /v1/jobs/{job_id}` — the caller presented an identity that does not own the job.
+///
+/// The published consequence of the ownership rule on
+/// [`crate::CloudBoostJobCancellation`]: a `job_id` is a *read* capability and nothing more, so a
+/// job created with [`crate::ANONYMOUS_CLIENT_ID_HEADER`] can only be cancelled by that same id.
+/// Without this refusal, one `job_id` scraped out of a log line or an SSE frame would let a stranger
+/// stop somebody else's paid GPU work and delete their uploaded proxy — a cheap denial-of-wallet.
+///
+/// Decodes into [`crate::ApiErrorEnvelope`]; the code is
+/// [`crate::ERROR_CODE_ANONYMOUS_ID_MISMATCH`] (`400`), which is **not** retryable: repeating the
+/// same identity earns the same refusal, so a client must not spin on it.
+pub const ERROR_JOB_CANCEL_NOT_OWNER: &str =
+    r#"{"error":{"code":"anonymous_client_id_mismatch","message":"x-tinycut-anonymous-client-id does not match the owner of this Cloud Boost job"}}"#;
+
+/// `DELETE /v1/jobs/{job_id}` — an owned job was presented with no identity at all.
+///
+/// The other half of the same rule. The message deliberately does **not** quote the shared
+/// [`crate::ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID`] wording ("header or `anonymous_client_id`
+/// field"), because erasure and job creation can carry the id in a JSON body while a cancel is a
+/// bodyless `DELETE` where the header is the only place an identity can ride — a message offering a
+/// body field points a client at a door that does not exist on this endpoint.
+///
+/// Decodes into [`crate::ApiErrorEnvelope`]; the code is
+/// [`crate::ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID`] (`400`), not retryable.
+pub const ERROR_JOB_CANCEL_IDENTITY_REQUIRED: &str =
+    r#"{"error":{"code":"missing_anonymous_client_id","message":"x-tinycut-anonymous-client-id is required to cancel a Cloud Boost job this identity does not own"}}"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        ApiErrorEnvelope, ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_SERVICE_UNAVAILABLE,
-        ERROR_CODE_VALIDATION_FAILED, MODEL_FIELD_DOWNLOAD_URL, PROTOCOL_VERSION,
-        SHIELD_DETAIL_NO_DETECTOR,
+        ApiErrorEnvelope, ERROR_CODE_ANONYMOUS_ID_MISMATCH, ERROR_CODE_CONFLICT,
+        ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID,
+        ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_VALIDATION_FAILED,
+        MODEL_FIELD_DOWNLOAD_URL, PROTOCOL_VERSION, SHIELD_DETAIL_NO_DETECTOR,
         SHIELD_FIELD_SPATIAL_PADDING_RATIO, SHIELD_FIELD_TEMPORAL_PADDING_FRAMES,
         ServerVersionInfo, TELEMETRY_DETAIL_BATCH_TOO_LARGE, TelemetryErasureResponse,
         TelemetryIngestReceipt,
@@ -395,6 +445,9 @@ mod tests {
             ERROR_CLOUD_BOOST_PROXY_SIZE_ZERO,
             ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK,
             ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK,
+            ERROR_JOB_CANCEL_ALREADY_FINISHED,
+            ERROR_JOB_CANCEL_NOT_OWNER,
+            ERROR_JOB_CANCEL_IDENTITY_REQUIRED,
         ] {
             let value: serde_json::Value = serde_json::from_str(body)
                 .unwrap_or_else(|error| panic!("golden body is not valid JSON ({error}): {body}"));
@@ -476,6 +529,9 @@ mod tests {
             ERROR_CLOUD_BOOST_PROXY_SIZE_ZERO,
             ERROR_CLOUD_BOOST_PROXY_CONTENT_TYPE_BLANK,
             ERROR_CLOUD_BOOST_GLOSSARY_TERM_BLANK,
+            ERROR_JOB_CANCEL_ALREADY_FINISHED,
+            ERROR_JOB_CANCEL_NOT_OWNER,
+            ERROR_JOB_CANCEL_IDENTITY_REQUIRED,
         ] {
             let decoded: ApiErrorEnvelope = serde_json::from_str(golden).expect("decodes");
             assert_eq!(
@@ -542,6 +598,42 @@ mod tests {
             serde_json::from_str(ERROR_JOB_NOT_FOUND).expect("decodes");
         assert_eq!(missing.error.code, ERROR_CODE_JOB_NOT_FOUND);
         assert!(!missing.error.is_retryable());
+        // The cancel refusals are the three ways `DELETE /v1/jobs/{job_id}` can be wrong, and none
+        // of them is retryable: a job that already finished will not un-finish, and an identity the
+        // backend does not record as the owner will not become the owner by being sent again. The
+        // already-finished body must name the state the job reached under `details.status` — the same
+        // key the result endpoint's mirror-image refusal uses — because "read the result" and "the
+        // job failed" are different advice for the same HTTP code.
+        let finished: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_JOB_CANCEL_ALREADY_FINISHED).expect("decodes");
+        assert_eq!(finished.error.code, ERROR_CODE_CONFLICT);
+        assert!(!finished.error.is_retryable());
+        assert_eq!(
+            finished
+                .error
+                .detail("status")
+                .and_then(serde_json::Value::as_str),
+            Some("succeeded"),
+            "the already-finished refusal must name the state under details.status"
+        );
+
+        let not_owner: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_JOB_CANCEL_NOT_OWNER).expect("decodes");
+        assert_eq!(not_owner.error.code, ERROR_CODE_ANONYMOUS_ID_MISMATCH);
+        assert!(!not_owner.error.is_retryable());
+        assert!(
+            not_owner.error.details.is_none(),
+            "the ownership refusal must not echo the rejected identity back: it is a \
+             secret-adjacent value and an error page is the worst place to repeat one"
+        );
+
+        let identity_required: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_JOB_CANCEL_IDENTITY_REQUIRED).expect("decodes");
+        assert_eq!(
+            identity_required.error.code, ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID
+        );
+        assert!(!identity_required.error.is_retryable());
+
         assert_eq!(
             missing
                 .error

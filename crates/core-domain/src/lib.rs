@@ -10,7 +10,8 @@ pub mod golden;
 pub mod protocol;
 pub use protocol::{
     ANONYMOUS_CLIENT_ID_HEADER, AnonymousClientIdViolation, ApiErrorBody,
-    ApiErrorEnvelope, BackendConnectionReport, CLOCK_SKEW_TOLERANCE_SECS, CloudBoostJobResult,
+    ApiErrorEnvelope, BackendConnectionReport, CLOCK_SKEW_TOLERANCE_SECS,
+    CloudBoostJobCancellation, CloudBoostJobResult,
     CloudBoostJobState, CloudBoostJobStatus, CloudBoostRequestViolation, CloudBoostTaskKind,
     CLOUD_BOOST_FIELD_GLOSSARY_TERMS, CLOUD_BOOST_FIELD_LOCALE, CLOUD_BOOST_FIELD_MEDIA_DURATION_MS,
     CLOUD_BOOST_FIELD_PROXY_CONTENT_TYPE, CLOUD_BOOST_FIELD_PROXY_SIZE_BYTES,

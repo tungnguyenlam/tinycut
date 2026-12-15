@@ -151,6 +151,7 @@ Defined in `crates/core-domain/src/protocol.rs`. The client talks to any server 
 | `GET /v1/jobs/{job_id}/stream` | SSE `JobProgressEvent` + final JSON | Stream progress and final `Transcript` / `Vec<RedactionTrack>` |
 | `GET /v1/jobs/{job_id}` | `CloudBoostJobStatus` | Point-in-time status snapshot for a job the client is not (or no longer) streaming |
 | `GET /v1/jobs/{job_id}/result` | `CloudBoostJobResult` | Retrieve the stored payload of a **finished** job without reopening the SSE stream |
+| `DELETE /v1/jobs/{job_id}` | `CloudBoostJobCancellation` | Cancel one queued/processing job and its ephemeral proxy; proves ownership via `ANONYMOUS_CLIENT_ID_HEADER` when the job was created with one |
 | `POST /v1/telemetry/text-diffs` | `TextDiffTelemetryBatch` → `202` `TelemetryIngestReceipt` | Strictly opt-in, locally PII-scrubbed subtitle diffs (≤ `MAX_CORRECTIONS_PER_BATCH` per batch) |
 | `POST /v1/telemetry/label-corrections` | `LabelCorrectionTelemetryBatch` → `202` `TelemetryIngestReceipt` | Strictly opt-in, locally PII-scrubbed manual label corrections across all features (missing labels, false positives, reclassifications, bound adjustments) (≤ `MAX_CORRECTIONS_PER_BATCH` per batch) |
 | `POST /v1/telemetry/vision-negatives` | `VisionHardNegativeRequest` → `VisionHardNegativeUploadResponse` | Strictly opt-in false-positive crops (`<= 256x256px`) |
@@ -298,6 +299,39 @@ bare status. These details are worth pinning because they surprise:
   one that `failed`, so there is nothing to serve — is `conflict` (`409`) with `details.status`
   naming where it actually got to. A client therefore reads "not available yet" through the same
   path as every other rejection.
+- **One job can be cancelled without erasing the account.** `DELETE /v1/jobs/{job_id}` is the
+  lifecycle's missing verb, and its absence had a cost: the only cancellation `/v1` offered was
+  `DELETE /v1/telemetry/me`, which deletes *every* telemetry row for the identity and retires the
+  id — so a user who abandoned one job could not stop just that job without destroying their opt-in
+  history, and the alternatives were all worse. A job left running is still claimed by a GPU worker
+  and inferred on a proxy the user gave up on; its ephemeral smart proxy sits in the service's temp
+  bucket until the retention failsafe fires, well past the moment the user believed their media was
+  deleted; and the caller's own UI keeps showing a job it has no way to stop. The endpoint names
+  **one** job, leaves telemetry untouched, and answers a `CloudBoostJobCancellation` —
+  `{ "job_id": uuid, "status": <state>, "proxy_purged": bool }` — instead of a bare `204`, so a
+  client can assert the stop happened rather than trust a status code. `proxy_purged` is read
+  through `#[serde(default)]`, so a backend that cannot yet report it stays compatible exactly as
+  `objects_purged` does on the erasure receipt; `false` means *unknown*, never *the media survived*.
+
+  Cancelling is destructive, so the `job_id` is **not** the whole capability here — unlike the read
+  paths, where the unguessable UUIDv4 is. A `job_id` leaks easily (logs, `stream_path`, SSE frames,
+  error envelopes), and a stranger holding one must not be able to stop somebody else's paid GPU
+  work and delete their upload. So when a job was created with `ANONYMOUS_CLIENT_ID_HEADER` — the
+  normal case — the cancel must present the **same** id: `anonymous_client_id_mismatch`
+  (`400`, `golden::ERROR_JOB_CANCEL_NOT_OWNER`) for a different one,
+  `missing_anonymous_client_id` (`400`, `golden::ERROR_JOB_CANCEL_IDENTITY_REQUIRED`) for none. A
+  job created without the header has no recorded owner and keeps the historical capability-only
+  rule, because there is no identity to contradict. Note the mismatch body deliberately does not
+  echo the rejected id back: an error page is the worst place to repeat a secret-adjacent value.
+
+  A job that already finished is `conflict` (`409`) with `details.status` naming the state it
+  actually reached (`golden::ERROR_JOB_CANCEL_ALREADY_FINISHED`) — the mirror image of the result
+  endpoint's refusal, and for the same reason: cancelling a `succeeded` job would discard a payload
+  the caller paid for, so read it from `GET /v1/jobs/{job_id}/result` instead, and a `failed` job
+  has nothing left to stop. All three are non-retryable. `CloudBoostBackend::cancel_job` returns
+  `Ok(None)` when a backend accepted the cancel but answered without the receipt shape —
+  *cancelled, details unknown*, and never a reason to retry — and refuses a receipt whose `job_id`
+  is not the one asked for.
 - **A served catalog may carry promoted releases, and a promotion only lands if it replaces its
   slot.** `GET /v1/models/manifest` answers with the pinned default catalog (`default_model_manifest`,
   mirrored by every open client build) plus whatever a backend's operator has promoted. The mapping

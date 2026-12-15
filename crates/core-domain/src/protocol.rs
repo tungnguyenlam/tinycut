@@ -1095,6 +1095,90 @@ impl CloudBoostJobResult {
     }
 }
 
+/// Receipt for `DELETE /v1/jobs/{job_id}`: what a backend actually stopped for one Cloud Boost job.
+///
+/// This is the missing verb of the job lifecycle. `POST /v1/jobs/cloud-boost` reserves work, the
+/// stream and the [`CloudBoostJobStatus`] snapshot report it, and [`CloudBoostJobResult`] reads back
+/// what it produced — but until now a client had **no** way to stop work it no longer wants. The
+/// only cancellation the `/v1` contract offered was `DELETE /v1/telemetry/me`, which is the wrong
+/// tool for the ordinary case: it erases *every* telemetry row for the identity and retires the id,
+/// so a user who abandoned one job could not cancel just that job without destroying their opt-in
+/// history. The consequences of the missing verb are concrete rather than theoretical:
+///
+/// * the job stays in the dispatch queue, so a GPU worker still claims it and infers on the proxy
+///   the user gave up on — real GPU spend for output nobody will read;
+/// * the ephemeral smart proxy stays in the service's temp bucket until the retention failsafe
+///   fires, which is longer than the user expects their media to have been deleted;
+/// * a Studio that started the job has nothing to point "cancel" at, so the only stop it can offer
+///   is "close the app and hope".
+///
+/// The endpoint is therefore a *narrow* counterpart to erasure: it names one job, leaves telemetry
+/// untouched, and reports what it did instead of answering a bare `204`.
+///
+/// # Authorization
+///
+/// `GET /v1/jobs/{job_id}` and the stream treat the unguessable UUIDv4 `job_id` as the whole
+/// capability, which is right for a *read*. Cancelling is destructive, and a `job_id` leaks far
+/// more easily than a secret — it is logged, it rides inside `stream_path`, and it appears in SSE
+/// frames and error envelopes — so a compatible backend additionally proves ownership whenever it
+/// recorded one: when the job was created with [`ANONYMOUS_CLIENT_ID_HEADER`] (the normal case,
+/// since a Cloud Boost client attaches it whenever the caller's identity is known), the cancel must
+/// present the **same** id or it earns `anonymous_client_id_mismatch`, and presenting none at all
+/// earns `missing_anonymous_client_id`. A capability-only job — created without the header, so no
+/// owner was ever recorded — keeps the historical rule and stays cancellable by its `job_id` alone,
+/// because there is no identity to contradict.
+///
+/// # Refusals
+///
+/// All in the shared failure envelope: a malformed id is `validation_failed` (`400`, the same rule
+/// the stream and the result endpoint apply), a well-formed but unknown or purged id is
+/// `job_not_found` (`404`, [`golden::ERROR_JOB_NOT_FOUND`]), an identity that does not own the job
+/// is `anonymous_client_id_mismatch` / `missing_anonymous_client_id` (`400`), and a job that has
+/// already finished is `conflict` (`409`) with `details.status` naming the state it actually reached
+/// ([`golden::ERROR_JOB_CANCEL_ALREADY_FINISHED`]) — cancelling a succeeded job would discard a
+/// payload the caller may still want, and cancelling a failed one has nothing left to stop.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct CloudBoostJobCancellation {
+    /// The job this receipt is about — the same id the handshake and the status snapshot use.
+    pub job_id: Uuid,
+    /// The state the job is left in. A cancelled job ends as [`CloudBoostJobState::Failed`], which
+    /// is exactly what a client still reading the stream sees: the failure update closes that SSE
+    /// feed with its terminal `error` frame rather than leaving it open against work that will never
+    /// arrive.
+    pub status: CloudBoostJobState,
+    /// `true` when the job's ephemeral smart proxy was deleted together with the job.
+    ///
+    /// Read `false` as *unknown*, never as *the media is still there*: the field is
+    /// `#[serde(default)]` so a backend answering only `{ "job_id", "status" }` — or one that cannot
+    /// yet report the purge — stays compatible with this client instead of failing the whole
+    /// receipt, the same tolerance [`TelemetryErasureResponse::objects_purged`] asks for. A backend
+    /// that *can* answer it should, because "your uploaded proxy is gone" is the one fact a user
+    /// cancelling out of privacy concern actually wants confirmed.
+    #[serde(default)]
+    pub proxy_purged: bool,
+}
+
+impl CloudBoostJobCancellation {
+    /// Builds the receipt directly, for a backend rendering it by hand and for tests.
+    pub fn new(job_id: Uuid, status: CloudBoostJobState, proxy_purged: bool) -> Self {
+        Self {
+            job_id,
+            status,
+            proxy_purged,
+        }
+    }
+
+    /// `true` when the job is left in a state no further progress can arrive from.
+    ///
+    /// Lets a caller assert the cancel actually terminated the job instead of trusting a `2xx`: a
+    /// backend that answered success while leaving the job `processing` is a bug this check names,
+    /// rather than a Studio that keeps spinning on a job the server never stopped.
+    pub fn is_terminal(&self) -> bool {
+        self.status.is_terminal()
+    }
+}
+
 /// Response wrapper for `GET /v1/models/manifest`.
 pub type ModelManifestResponse = ModelManifest;
 
@@ -2198,6 +2282,76 @@ mod tests {
         .unwrap();
         assert_eq!(omitted.error, None);
         assert_eq!(omitted.status, CloudBoostJobState::Succeeded);
+    }
+
+    /// The exact bodies `tinycut-cloud`'s `DELETE /v1/jobs/{job_id}` handler renders, transcribed
+    /// as golden fixtures. The first is the shape this change publishes; the second is what a
+    /// backend that cannot yet report the purge answers, and must stay compatible.
+    const GOLDEN_JOB_CANCELLATION: &str =
+        r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","status":"failed","proxy_purged":true}"#;
+    const GOLDEN_JOB_CANCELLATION_NO_PURGE: &str =
+        r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","status":"failed"}"#;
+
+    /// The published cancellation receipt decodes, and re-encodes to exactly the bytes a compatible
+    /// backend was told to render.
+    #[test]
+    fn golden_job_cancellation_round_trips() {
+        let receipt: CloudBoostJobCancellation =
+            serde_json::from_str(GOLDEN_JOB_CANCELLATION).expect("golden receipt must decode");
+        assert_eq!(
+            receipt.job_id.to_string(),
+            "9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e"
+        );
+        assert_eq!(receipt.status, CloudBoostJobState::Failed);
+        assert!(receipt.proxy_purged);
+        assert!(
+            receipt.is_terminal(),
+            "a cancelled job is terminal, so a client can assert the stop actually happened"
+        );
+        assert_eq!(
+            serde_json::to_string(&receipt).expect("encodes"),
+            GOLDEN_JOB_CANCELLATION,
+            "the published receipt must equal CloudBoostJobCancellation's canonical encoding"
+        );
+    }
+
+    /// `proxy_purged` is optional on the read side: a backend that answers only `{job_id, status}`
+    /// — the shape a deploy that has not caught up with this change renders — still parses, rather
+    /// than turning a successful cancel into a client-visible decode failure.
+    #[test]
+    fn golden_job_cancellation_tolerates_a_missing_purge_flag() {
+        let receipt: CloudBoostJobCancellation =
+            serde_json::from_str(GOLDEN_JOB_CANCELLATION_NO_PURGE).expect("decodes");
+        assert_eq!(receipt.status, CloudBoostJobState::Failed);
+        assert!(
+            !receipt.proxy_purged,
+            "an absent flag reads as `false` — unknown, never as proof the media survives"
+        );
+    }
+
+    /// The wire field set of the receipt, pinned exactly. This is a brand-new type, so nothing
+    /// already-deployed can break on it — the point of pinning is the opposite direction: a later
+    /// rename of `job_id`, `status`, or `proxy_purged` breaks here instead of quietly breaking every
+    /// backend that started rendering these keys.
+    #[test]
+    fn the_job_cancellation_wire_shape_is_pinned() {
+        let receipt = CloudBoostJobCancellation::new(
+            Uuid::parse_str("9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e").unwrap(),
+            CloudBoostJobState::Failed,
+            true,
+        );
+        let wire = serde_json::to_value(&receipt).expect("serializes");
+        let object = wire.as_object().expect("an object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["job_id", "proxy_purged", "status"],
+            "the published receipt is exactly these three keys"
+        );
+        // The `status` is the same snake_case code the snapshot and the SSE frames use, so a client
+        // branching on one string works for all three.
+        assert_eq!(object["status"], json!("failed"));
     }
 
     /// The `202 Accepted` body `tinycut-cloud`'s telemetry handlers render, transcribed as golden
