@@ -182,6 +182,21 @@ bare status. These details are worth pinning because they surprise:
   refuses the **whole batch** over it with `validation_failed` (`golden::ERROR_USER_FINAL_EMPTY`),
   naming `details.field` / `details.index` (and `details.limit` for the length bound),
   non-retryably.
+- **The batch's own metadata is bounded too, because the server copies it onto every row.**
+  `MAX_TELEMETRY_METADATA_CHARS` (128) fits `app_version`, `asr_model_version`, `llm_model_version`,
+  `model_version`, and `MAX_AUDIO_CLIP_REF_CHARS` (256) fits an `EditDiff::audio_clip_ref` handle —
+  wider because it is a client's own opaque pointer, not free text. `MAX_TELEMETRY_LABEL_CHARS`
+  (128) fits the labels a classifier is trained on: `machine_label`, `user_label`, `rejected_label`.
+  `locale` and `content_domain` deliberately carry **no** bound — they hold an application's own
+  vocabulary, and the request body's own ceiling is the bound that fits them. All of them render
+  through one published predicate (`telemetry_field_violation`) and the whole-batch refusal
+  `golden::ERROR_TELEMETRY_METADATA_TOO_LONG`, with `details.field` naming the wire name and
+  `details.index` present only for a row field. `text_diff_metadata_violations` /
+  `label_correction_metadata_violations` / `vision_hard_negative_metadata_violations` apply them to
+  a whole batch, and `tinycut-sync-client` runs the same predicates before a request leaves the
+  device: an oversized `app_version` is one build string, but the refusal is whole-batch and
+  non-retryable, so it would otherwise wedge the offline queue's flush group until the app was
+  rebuilt.
 - **The stamp is the row's own, and the clock rule is asymmetric on purpose.** Every correction row
   carries its own `created_at_unix` in Unix seconds, taken where the edit happens — not where the
   queue is flushed. Telemetry only leaves the device on an explicit *Sync now*, so a batch can hold

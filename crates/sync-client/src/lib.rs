@@ -24,10 +24,12 @@ use tinycut_core_domain::{
 #[cfg(feature = "telemetry")]
 use tinycut_core_domain::{
     EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, MAX_REQUEST_BODY_BYTES,
-    TelemetryErasureResponse, TelemetryIngestReceipt, TextDiffTelemetryBatch,
-    VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
-    label_correction_unsendable_rows, telemetry_stamp_violation,
-    telemetry_text_within_bound, telemetry_timestamp_within_bound, text_diff_unsendable_rows,
+    TelemetryErasureResponse, TelemetryFieldViolation, TelemetryIngestReceipt,
+    TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
+    label_correction_metadata_violations, label_correction_unsendable_rows,
+    telemetry_stamp_violation, telemetry_text_within_bound, telemetry_timestamp_within_bound,
+    text_diff_metadata_violations, text_diff_unsendable_rows,
+    vision_hard_negative_metadata_violations,
 };
 // `fetch_model_manifest` (the OTA catalog fetch) lives in the cloud-boost-gated
 // `CloudBoostBackend` impl, so this import must stay available under that feature;
@@ -1491,6 +1493,10 @@ impl TelemetryClient {
         // a non-retryable `validation_failed` on this and every other identity-carrying call, and
         // an empty batch would otherwise swallow that fault silently.
         check_anonymous_client_id_bound(&batch.anonymous_client_id)?;
+        check_telemetry_metadata_bounds(
+            "/v1/telemetry/text-diffs",
+            &text_diff_metadata_violations(batch),
+        )?;
         if batch.corrections.is_empty() {
             return Ok(None);
         }
@@ -1532,6 +1538,10 @@ impl TelemetryClient {
         // The published identity rule, same as the text-diff submit: a corrupted local id is a
         // local fault to name here, not a `validation_failed` to meet on the wire.
         check_anonymous_client_id_bound(&batch.anonymous_client_id)?;
+        check_telemetry_metadata_bounds(
+            "/v1/telemetry/label-corrections",
+            &label_correction_metadata_violations(batch),
+        )?;
         if batch.corrections.is_empty() {
             return Ok(None);
         }
@@ -1574,6 +1584,10 @@ impl TelemetryClient {
         // The published identity rule: a corrupted local id is refused here, not by the endpoint's
         // `validation_failed`, so the fault is named before any request leaves the device.
         check_anonymous_client_id_bound(&req.anonymous_client_id)?;
+        check_telemetry_metadata_bounds(
+            "/v1/telemetry/vision-negatives",
+            &vision_hard_negative_metadata_violations(req),
+        )?;
         if req.crop_width == 0
             || req.crop_height == 0
             || req.crop_width > MAX_HARD_NEGATIVE_CROP_PX
@@ -1957,6 +1971,37 @@ fn check_anonymous_client_id_bound(raw: &str) -> DomainResult<()> {
             violation.description(),
         ))),
     }
+}
+
+/// Refuses a telemetry batch whose own metadata or labels overran a published bound, naming the
+/// field, the bound and — for a row field — the row.
+#[cfg(feature = "telemetry")]
+fn check_telemetry_metadata_bounds(
+    endpoint: &str,
+    violations: &[TelemetryFieldViolation],
+) -> DomainResult<()> {
+    if violations.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<String> = violations
+        .iter()
+        .map(|violation| match violation.index() {
+            Some(index) => format!(
+                "{} in row {index} ({} characters)",
+                violation.field(),
+                violation.chars()
+            ),
+            None => format!("{} ({} characters)", violation.field(), violation.chars()),
+        })
+        .collect();
+    let plural = named.len() != 1;
+    Err(DomainError::Inference(format!(
+        "refusing to POST {endpoint}: {} exceed{} the published bound of {} characters; {} this batch would be refused whole and non-retryably, so it must be fixed or truncated before it is sent",
+        named.join(", "),
+        if plural { "" } else { "s" },
+        violations[0].limit(),
+        if plural { "these" } else { "it" },
+    )))
 }
 
 /// Outcome of one `/v1/jobs/{id}/stream` connection attempt.
@@ -4935,6 +4980,101 @@ mod tests {
         assert!(
             !err.to_string().contains("corrupted anonymous client id"),
             "a legal id must pass the gate: {err}"
+        );
+    }
+
+    /// The published metadata and label bounds run client-side too, for the same reason the
+    /// identity rule does — and with a sharper consequence.
+    ///
+    /// An oversized `app_version` is one build string, but the refusal is whole-batch and
+    /// non-retryable, so the endpoint would answer the same way on every sync cycle until the app
+    /// was rebuilt. Naming the field locally turns "telemetry is permanently broken" into "your
+    /// build string is 640 characters long", before a request leaves the device.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn telemetry_metadata_gate_refuses_an_oversized_build_string_before_the_wire() {
+        // Port 1 listens to nothing: if the gate let an oversized field through, the error would be
+        // a connection refusal rather than the one asserted below.
+        let client = TelemetryClient::new(ApiEndpointConfig::new("http://127.0.0.1:1", None));
+        let open_proj = sample_project(false);
+        let diff = EditDiff {
+            raw_asr: "hello".into(),
+            llm_draft: None,
+            user_final: "hello".into(),
+            edit_type: EditType::WordFix,
+            audio_clip_ref: None,
+            created_at_unix: 1_700_000_000,
+        };
+
+        // The realistic accident: a CI build that puts its whole commit description in `app_version`.
+        let batch = build_scrubbed_text_diff_batch(
+            true,
+            &open_proj,
+            "anon-42",
+            "v1.2.3 ".repeat(tinycut_core_domain::MAX_TELEMETRY_METADATA_CHARS),
+            "whisper-base",
+            None,
+            std::slice::from_ref(&diff),
+        )
+        .unwrap();
+        let err = client.submit_text_diff_batch(&batch).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("app_version") && message.contains("128"),
+            "the refusal must name the field and its bound, not just say the batch was bad: {message}"
+        );
+        assert!(
+            !message.contains("telemetry submit request failed"),
+            "the gate must fire before the request leaves the device: {message}"
+        );
+
+        // A label over its own bound is refused the same way, and the row is named: unlike the
+        // batch's metadata, a bad label is one row's fault and a caller can act on that.
+        let corrections = vec![LabelCorrectionFeedback {
+            id: Uuid::new_v4(),
+            feature: tinycut_core_domain::FeatureArea::Subtitles,
+            correction: tinycut_core_domain::CorrectionKind::TextFix,
+            machine_label: Some("x".repeat(tinycut_core_domain::MAX_TELEMETRY_LABEL_CHARS + 1)),
+            user_label: None,
+            machine_text: Some("hello".into()),
+            user_text: Some("hello there".into()),
+            machine_bbox: None,
+            user_bbox: None,
+            machine_start_ms: None,
+            machine_end_ms: None,
+            user_start_ms: None,
+            user_end_ms: None,
+            model_version: None,
+            machine_confidence: None,
+            locale: "en-US".into(),
+            content_domain: None,
+            created_at_unix: 1_700_000_000,
+        }];
+        let batch =
+            build_scrubbed_label_correction_batch(true, &open_proj, "anon-42", "1.0.0", &corrections)
+                .unwrap();
+        let err = client.submit_label_correction_batch(&batch).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("machine_label") && message.contains("row 0"),
+            "a row field must be refused with its row named: {message}"
+        );
+
+        // A clean batch passes the gate: the failure is the dead endpoint, not the metadata rule.
+        let batch = build_scrubbed_text_diff_batch(
+            true,
+            &open_proj,
+            "anon-42",
+            "1.0.0",
+            "whisper-base",
+            None,
+            std::slice::from_ref(&diff),
+        )
+        .unwrap();
+        let err = client.submit_text_diff_batch(&batch).await.unwrap_err();
+        assert!(
+            !err.to_string().contains("exceed the published bound"),
+            "a clean batch must pass the gate: {err}"
         );
     }
 

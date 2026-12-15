@@ -114,6 +114,27 @@ pub const ERROR_REQUEST_BODY_TOO_LARGE: &str = r#"{"error":{"code":"payload_too_
 /// keys to recover from a refusal is guessing at the contract either way.
 pub const ERROR_FIELD_TOO_LONG: &str = r#"{"error":{"code":"validation_failed","message":"user_final exceeds 4000 characters","details":{"field":"user_final","index":0,"limit":4000}}}"#;
 
+/// A `validation_failed` refusal for a telemetry batch whose **metadata** overran its bound.
+///
+/// [`ERROR_FIELD_TOO_LONG`] bounds what a correction says; this bounds what the batch says about
+/// itself. [`crate::MAX_TELEMETRY_METADATA_CHARS`] is written out as the `128` below, because a
+/// `const` cannot interpolate, and
+/// `the_published_metadata_bounds_match_their_golden_bodies` fails the moment the two drift.
+///
+/// Two details are pinned here that the text refusal does not pin, and both matter to a client
+/// reading a refusal it cannot retry its way out of. First, the `field` is one of the published
+/// [`crate::TELEMETRY_FIELD_APP_VERSION`] and friends, never free prose: the bound covers eight
+/// fields, so a client told only "your batch was rejected" cannot tell which of its own build
+/// strings to fix. Second, there is **no `index`**: the batch's own metadata is one value for the
+/// whole batch, and a client that read a missing `index` as row `0` would quarantine a perfectly
+/// good correction and resubmit the same refusal forever.
+///
+/// `app_version` is quoted rather than a text field because it is the one an ordinary accident
+/// overruns — a CI build that writes its full commit description into it — and the details carry no
+/// `index` key at all rather than a null one, exactly as everywhere else in this contract.
+pub const ERROR_TELEMETRY_METADATA_TOO_LONG: &str =
+    r#"{"error":{"code":"validation_failed","message":"app_version exceeds 128 characters","details":{"field":"app_version","limit":128}}}"#;
+
 /// A `validation_failed` refusal for a text-diff row whose `user_final` is empty.
 ///
 /// `user_final` — the corrected text the creator settled on — is the one [`EditDiff`](crate::EditDiff)
@@ -430,6 +451,7 @@ mod tests {
             ERROR_SERVICE_UNAVAILABLE,
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
+            ERROR_TELEMETRY_METADATA_TOO_LONG,
             ERROR_USER_FINAL_EMPTY,
             ERROR_TEXT_DIFF_STAMP_TOO_OLD,
             ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE,
@@ -514,6 +536,7 @@ mod tests {
             ERROR_SERVICE_UNAVAILABLE,
             ERROR_REQUEST_BODY_TOO_LARGE,
             ERROR_FIELD_TOO_LONG,
+            ERROR_TELEMETRY_METADATA_TOO_LONG,
             ERROR_USER_FINAL_EMPTY,
             ERROR_TEXT_DIFF_STAMP_TOO_OLD,
             ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE,
@@ -736,6 +759,95 @@ mod tests {
         assert!(!crate::telemetry_text_within_bound(
             &"x".repeat(crate::MAX_TELEMETRY_TEXT_CHARS + 1)
         ));
+    }
+
+    /// The cross-repo drift guard for the metadata and label bounds.
+    ///
+    /// The literal `128` inside [`ERROR_TELEMETRY_METADATA_TOO_LONG`] is
+    /// [`crate::MAX_TELEMETRY_METADATA_CHARS`], and the `message` is that violation's own
+    /// `description` byte-for-byte — the same coupling
+    /// `the_published_identity_bound_matches_its_golden_body` sets up for the identity bound, and
+    /// for the same reason: a backend rendering the published rule and a client explaining it
+    /// locally must never quote two sentences for one defect. The absence of `index` is asserted as
+    /// deliberately as its presence is for a row.
+    #[test]
+    fn the_published_metadata_bounds_match_their_golden_bodies() {
+        let envelope: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_TELEMETRY_METADATA_TOO_LONG).expect("decodes");
+        assert_eq!(envelope.error.code, crate::ERROR_CODE_VALIDATION_FAILED);
+        // Not retryable, and it must not become retryable: resubmitting the same build string gets
+        // the same refusal, so a client that retried would spend its whole budget on a batch that
+        // can only be fixed by rebuilding.
+        assert!(!envelope.error.is_retryable());
+        assert_eq!(
+            envelope
+                .error
+                .detail("limit")
+                .and_then(serde_json::Value::as_u64),
+            Some(crate::MAX_TELEMETRY_METADATA_CHARS as u64),
+            "the golden body's `limit` must be MAX_TELEMETRY_METADATA_CHARS exactly"
+        );
+        assert_eq!(
+            envelope
+                .error
+                .detail("field")
+                .and_then(serde_json::Value::as_str),
+            Some(crate::TELEMETRY_FIELD_APP_VERSION)
+        );
+        assert_eq!(
+            envelope.error.detail("index"),
+            None,
+            "batch metadata belongs to the whole batch; an `index` here would send a client to \
+             quarantine a row that has nothing to do with the refusal"
+        );
+
+        // The published predicate renders exactly this body's `message` and `details`, so the two
+        // can never disagree about what the rule says.
+        let violation = crate::telemetry_field_violation(
+            crate::TELEMETRY_FIELD_APP_VERSION,
+            crate::MAX_TELEMETRY_METADATA_CHARS,
+            &"v".repeat(crate::MAX_TELEMETRY_METADATA_CHARS + 1),
+            None,
+        )
+        .expect("one character over the bound is refused");
+        assert_eq!(violation.description(), envelope.error.message);
+        assert_eq!(serde_json::to_value(violation.details()).unwrap(), {
+            let mut details = envelope.error.details.clone().expect("details");
+            details.as_object_mut().expect("object").remove("index");
+            details
+        });
+
+        // And a walker built from a batch carrying only the offending metadata reports that same
+        // single violation, which is what ties the golden body to the function a client calls.
+        let batch = crate::TextDiffTelemetryBatch {
+            anonymous_client_id: "anon-1".to_string(),
+            app_version: "v".repeat(crate::MAX_TELEMETRY_METADATA_CHARS + 1),
+            asr_model_version: "whisper-base".to_string(),
+            llm_model_version: None,
+            locale: "en-US".to_string(),
+            content_domain: None,
+            corrections: Vec::new(),
+        };
+        let found = crate::text_diff_metadata_violations(&batch);
+        assert_eq!(found.len(), 1, "exactly one field is over the bound");
+        assert_eq!(found[0].description(), envelope.error.message);
+
+        // The label bound is published, quoted in no golden body yet, and enforced by the very same
+        // predicate: inclusive at the bound, refused one character past it.
+        assert!(crate::telemetry_field_violation(
+            crate::TELEMETRY_FIELD_USER_LABEL,
+            crate::MAX_TELEMETRY_LABEL_CHARS,
+            &"l".repeat(crate::MAX_TELEMETRY_LABEL_CHARS),
+            Some(0)
+        )
+        .is_none());
+        assert!(crate::telemetry_field_violation(
+            crate::TELEMETRY_FIELD_USER_LABEL,
+            crate::MAX_TELEMETRY_LABEL_CHARS,
+            &"l".repeat(crate::MAX_TELEMETRY_LABEL_CHARS + 1),
+            Some(0)
+        )
+        .is_some());
     }
 
     /// The cross-repo drift guard for the anonymous identity bound: the literal `128` inside

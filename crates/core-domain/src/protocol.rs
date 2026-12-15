@@ -217,6 +217,292 @@ pub fn telemetry_text_within_bound(text: &str) -> bool {
     text.chars().count() <= MAX_TELEMETRY_TEXT_CHARS
 }
 
+/// Largest number of characters a telemetry batch's **metadata** strings may carry (128).
+///
+/// [`MAX_TELEMETRY_TEXT_CHARS`] bounds the content a correction *is*; this bounds the strings that
+/// *describe* it — [`TextDiffTelemetryBatch::app_version`],
+/// [`TextDiffTelemetryBatch::asr_model_version`],
+/// [`TextDiffTelemetryBatch::llm_model_version`], [`EditDiff::audio_clip_ref`], the label and
+/// version strings of a [`LabelCorrectionFeedback`], and the `app_version` / `model_version` of a
+/// [`VisionHardNegativeRequest`]. It deliberately does **not** cover
+/// [`TextDiffTelemetryBatch::locale`], [`TextDiffTelemetryBatch::content_domain`] and the same two
+/// on [`LabelCorrectionTelemetryBatch`] and every [`LabelCorrectionFeedback`]: those carry an
+/// application's own vocabulary, and bounding them would refuse a legitimate locale or a project
+/// domain this contract cannot enumerate. They are bounded by the body instead —
+/// [`MAX_REQUEST_BODY_BYTES`], on the request as a whole.
+///
+/// The rule exists because a metadata field is copied onto **every row of the batch** at ingest:
+/// one oversized `model_version` on a 500-row batch is not one oversized value, it is five hundred,
+/// and unlike a text field — which [`MAX_TELEMETRY_TEXT_CHARS`] keeps finite — nothing else bounded
+/// them. A version string is produced by the app's own build, so an unbounded one is not a
+/// hypothetical attack but an ordinary accident: a CI build that writes its full commit description
+/// into `app_version` would push that description into every telemetry row the device ever sent.
+///
+/// A compatible backend refuses the **whole batch** with [`ERROR_CODE_VALIDATION_FAILED`] and
+/// `details.field` naming the offending field, exactly as it does for
+/// [`MAX_TELEMETRY_TEXT_CHARS`]. `tinycut_core_domain::telemetry_field_violation` is the check to
+/// size against, and the `*_metadata_violations` functions below apply it to a whole batch.
+pub const MAX_TELEMETRY_METADATA_CHARS: usize = 128;
+
+/// Largest number of characters a telemetry **label** may carry (128).
+///
+/// The label half of a label correction — [`LabelCorrectionFeedback::machine_label`],
+/// [`LabelCorrectionFeedback::user_label`] and [`VisionHardNegativeRequest::rejected_label`] — is
+/// supervised signal a classifier is trained on, and a classifier's label set is small and fixed.
+/// A label of any length at all is therefore not merely wasteful but unusable: it is a row whose
+/// training target no model will ever produce, and unlike an over-long text field it cannot be
+/// quarantined as "too long to judge" because there is no rule saying how long a label is.
+///
+/// A compatible backend refuses the **whole batch** with [`ERROR_CODE_VALIDATION_FAILED`], for the
+/// same reason and rendered the same way as [`MAX_TELEMETRY_METADATA_CHARS`].
+pub const MAX_TELEMETRY_LABEL_CHARS: usize = 128;
+
+/// Largest number of characters an [`EditDiff::audio_clip_ref`] handle may carry (256).
+///
+/// Wider than [`MAX_TELEMETRY_METADATA_CHARS`] because the field is not free text: it is an opaque
+/// pointer into the user's own library, and a client's handle format is its business. It is
+/// published at all for the same reason the others are — the reference is copied onto every row,
+/// and the field is documented as *never a URL*, which is a shape bound with no size bound.
+pub const MAX_AUDIO_CLIP_REF_CHARS: usize = 256;
+
+/// Wire names of the telemetry batch and row fields the size bounds above are reported under, in a
+/// refusal's `details.field`.
+///
+/// Published for the same reason [`TELEMETRY_FIELD_CREATED_AT_UNIX`] is: a client that recovers
+/// from a refusal by reading a `details` key is guessing at the contract otherwise, and the three
+/// telemetry endpoints must name a defect the same way.
+pub const TELEMETRY_FIELD_APP_VERSION: &str = "app_version";
+pub const TELEMETRY_FIELD_ASR_MODEL_VERSION: &str = "asr_model_version";
+pub const TELEMETRY_FIELD_LLM_MODEL_VERSION: &str = "llm_model_version";
+pub const TELEMETRY_FIELD_MODEL_VERSION: &str = "model_version";
+pub const TELEMETRY_FIELD_AUDIO_CLIP_REF: &str = "audio_clip_ref";
+pub const TELEMETRY_FIELD_MACHINE_LABEL: &str = "machine_label";
+pub const TELEMETRY_FIELD_USER_LABEL: &str = "user_label";
+pub const TELEMETRY_FIELD_REJECTED_LABEL: &str = "rejected_label";
+
+/// One bounded string of a telemetry batch that breaks its published bound.
+///
+/// A batch is refused **whole** over a single one of these, so a client that learns of the defect
+/// needs to know which field to fix and — for a row field — which row. `index` is `None` for the
+/// batch's own metadata and `Some(row)` for a correction's, exactly as
+/// [`TelemetryStampViolation::details`] renders it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelemetryFieldViolation {
+    field: &'static str,
+    limit: usize,
+    chars: usize,
+    index: Option<usize>,
+}
+
+impl TelemetryFieldViolation {
+    /// The offending field's wire name, matching the constant this was reported under.
+    pub fn field(self) -> &'static str {
+        self.field
+    }
+
+    /// The bound that was broken, in characters.
+    pub fn limit(self) -> usize {
+        self.limit
+    }
+
+    /// How many characters the offending string actually carried.
+    ///
+    /// Carried so a client can say *by how much* it was over rather than only that it was, which is
+    /// the difference between "your build string is wrong" and "your build string is three pages
+    /// long".
+    pub fn chars(self) -> usize {
+        self.chars
+    }
+
+    /// The offending row, or `None` for the batch's own metadata.
+    pub fn index(self) -> Option<usize> {
+        self.index
+    }
+
+    /// A short human-readable statement of the broken rule, for a refusal `message`.
+    ///
+    /// Exactly the `message` the official control plane's `validation_failed` envelope carries and
+    /// the golden bodies in [`crate::golden`] pin, so a backend rendering the published rule and a
+    /// client explaining it locally never quote two sentences for one defect.
+    pub fn description(self) -> String {
+        format!("{} exceeds {} characters", self.field, self.limit)
+    }
+
+    /// The structured `details` object a [`ERROR_CODE_VALIDATION_FAILED`] envelope carries.
+    ///
+    /// The same `field` / `limit` / `index` keys [`TelemetryStampViolation::details`] and the
+    /// [`MAX_TELEMETRY_TEXT_CHARS`] refusal use, so one queue drain reads a whole-batch telemetry
+    /// refusal the same way whichever of the rules produced it.
+    pub fn details(self) -> Value {
+        match self.index {
+            Some(index) => serde_json::json!({
+                "field": self.field,
+                "limit": self.limit,
+                "index": index,
+            }),
+            None => serde_json::json!({ "field": self.field, "limit": self.limit }),
+        }
+    }
+}
+
+/// The published size rule for one bounded telemetry string, as a violation the caller can render.
+///
+/// `None` is the answer that matters: the string fits its bound, so a batch may carry it. `field`
+/// names the wire name a refusal reports it under — one of the
+/// [`TELEMETRY_FIELD_APP_VERSION`] and friends — and `index` is `Some(row)` for a correction's
+/// field, `None` for the batch's own. Counted in characters, not bytes, for the reason
+/// [`MAX_TELEMETRY_TEXT_CHARS`] is.
+///
+/// This is the **single** rule both a backend's validator and a client's pre-flight call, which is
+/// the point: the two sides agreeing on a bound they each wrote themselves is how a published
+/// contract drifts into two contracts.
+pub fn telemetry_field_violation(
+    field: &'static str,
+    limit: usize,
+    value: &str,
+    index: Option<usize>,
+) -> Option<TelemetryFieldViolation> {
+    let chars = value.chars().count();
+    if chars > limit {
+        return Some(TelemetryFieldViolation {
+            field,
+            limit,
+            chars,
+            index,
+        });
+    }
+    None
+}
+
+/// Helper for the batch walkers below: checks one optional string, naming its row.
+fn optional_field_violation(
+    field: &'static str,
+    limit: usize,
+    value: Option<&String>,
+    index: Option<usize>,
+) -> Option<TelemetryFieldViolation> {
+    value.and_then(|value| telemetry_field_violation(field, limit, value, index))
+}
+
+/// Every published size bound a `POST /v1/telemetry/text-diffs` batch breaks.
+///
+/// Empty is the answer that matters: as far as this contract can tell the batch is sendable. A
+/// non-empty list names the fields to fix before sending, because the refusal is whole-batch and
+/// non-retryable — the same argument as [`text_diff_unsendable_rows`], reached by a different rule.
+///
+/// Checks the batch's own `app_version` / `asr_model_version` / `llm_model_version` against
+/// [`MAX_TELEMETRY_METADATA_CHARS`] and every row's `audio_clip_ref` against
+/// [`MAX_AUDIO_CLIP_REF_CHARS`]. It does **not** check the content fields —
+/// [`text_diff_unsendable_rows`] owns [`MAX_TELEMETRY_TEXT_CHARS`] and the non-empty `user_final`
+/// rule for those — and it does not check `locale` / `content_domain`, which carry no published
+/// bound.
+pub fn text_diff_metadata_violations(
+    batch: &TextDiffTelemetryBatch,
+) -> Vec<TelemetryFieldViolation> {
+    let mut found = Vec::new();
+    found.extend(telemetry_field_violation(
+        TELEMETRY_FIELD_APP_VERSION,
+        MAX_TELEMETRY_METADATA_CHARS,
+        &batch.app_version,
+        None,
+    ));
+    found.extend(telemetry_field_violation(
+        TELEMETRY_FIELD_ASR_MODEL_VERSION,
+        MAX_TELEMETRY_METADATA_CHARS,
+        &batch.asr_model_version,
+        None,
+    ));
+    found.extend(optional_field_violation(
+        TELEMETRY_FIELD_LLM_MODEL_VERSION,
+        MAX_TELEMETRY_METADATA_CHARS,
+        batch.llm_model_version.as_ref(),
+        None,
+    ));
+    for (index, correction) in batch.corrections.iter().enumerate() {
+        found.extend(optional_field_violation(
+            TELEMETRY_FIELD_AUDIO_CLIP_REF,
+            MAX_AUDIO_CLIP_REF_CHARS,
+            correction.audio_clip_ref.as_ref(),
+            Some(index),
+        ));
+    }
+    found
+}
+
+/// [`text_diff_metadata_violations`] for `POST /v1/telemetry/label-corrections`.
+///
+/// Checks the batch's `app_version` against [`MAX_TELEMETRY_METADATA_CHARS`] and, per row,
+/// `model_version` against the same bound and both labels against
+/// [`MAX_TELEMETRY_LABEL_CHARS`]. A row may carry its own `locale` / `content_domain` overriding
+/// the batch's; neither carries a published bound, and neither is checked here.
+pub fn label_correction_metadata_violations(
+    batch: &LabelCorrectionTelemetryBatch,
+) -> Vec<TelemetryFieldViolation> {
+    let mut found = Vec::new();
+    found.extend(telemetry_field_violation(
+        TELEMETRY_FIELD_APP_VERSION,
+        MAX_TELEMETRY_METADATA_CHARS,
+        &batch.app_version,
+        None,
+    ));
+    for (index, correction) in batch.corrections.iter().enumerate() {
+        let row = Some(index);
+        found.extend(optional_field_violation(
+            TELEMETRY_FIELD_MACHINE_LABEL,
+            MAX_TELEMETRY_LABEL_CHARS,
+            correction.machine_label.as_ref(),
+            row,
+        ));
+        found.extend(optional_field_violation(
+            TELEMETRY_FIELD_USER_LABEL,
+            MAX_TELEMETRY_LABEL_CHARS,
+            correction.user_label.as_ref(),
+            row,
+        ));
+        found.extend(optional_field_violation(
+            TELEMETRY_FIELD_MODEL_VERSION,
+            MAX_TELEMETRY_METADATA_CHARS,
+            correction.model_version.as_ref(),
+            row,
+        ));
+    }
+    found
+}
+
+/// [`text_diff_metadata_violations`] for `POST /v1/telemetry/vision-negatives`.
+///
+/// The single-request endpoint has no rows, so every violation it returns carries no `index`.
+/// Checks `app_version` and `model_version` against [`MAX_TELEMETRY_METADATA_CHARS`] and
+/// `rejected_label` against [`MAX_TELEMETRY_LABEL_CHARS`]; the crop pixels themselves are bounded
+/// by [`MAX_HARD_NEGATIVE_CROP_PX`], which the caller enforces before uploading.
+///
+/// All three are plain `String` here rather than optional, so an empty one is the only shape this
+/// function lets through — and the control plane, not this crate, is what refuses it.
+pub fn vision_hard_negative_metadata_violations(
+    request: &VisionHardNegativeRequest,
+) -> Vec<TelemetryFieldViolation> {
+    let mut found = Vec::new();
+    found.extend(telemetry_field_violation(
+        TELEMETRY_FIELD_APP_VERSION,
+        MAX_TELEMETRY_METADATA_CHARS,
+        &request.app_version,
+        None,
+    ));
+    found.extend(telemetry_field_violation(
+        TELEMETRY_FIELD_MODEL_VERSION,
+        MAX_TELEMETRY_METADATA_CHARS,
+        &request.model_version,
+        None,
+    ));
+    found.extend(telemetry_field_violation(
+        TELEMETRY_FIELD_REJECTED_LABEL,
+        MAX_TELEMETRY_LABEL_CHARS,
+        &request.rejected_label,
+        None,
+    ));
+    found
+}
+
 /// `true` when `created_at_unix` sits inside the [`CLOCK_SKEW_TOLERANCE_SECS`] window around
 /// `now_unix`.
 ///
@@ -1903,6 +2189,161 @@ mod tests {
     #[test]
     fn the_published_anonymous_id_bound_is_stable() {
         assert_eq!(MAX_ANONYMOUS_CLIENT_ID_CHARS, 128);
+    }
+
+    /// The metadata and label bounds move only as a deliberate contract change, and the golden body
+    /// that quotes them (`golden::ERROR_TELEMETRY_METADATA_TOO_LONG`) moves with them.
+    #[test]
+    fn the_published_telemetry_size_bounds_are_stable() {
+        assert_eq!(MAX_TELEMETRY_METADATA_CHARS, 128);
+        assert_eq!(MAX_TELEMETRY_LABEL_CHARS, 128);
+        assert_eq!(MAX_AUDIO_CLIP_REF_CHARS, 256);
+    }
+
+    #[test]
+    fn telemetry_field_violation_is_inclusive_and_counts_characters() {
+        let at_bound = "\u{00e9}".repeat(MAX_TELEMETRY_METADATA_CHARS);
+        assert_eq!(
+            telemetry_field_violation(
+                TELEMETRY_FIELD_APP_VERSION,
+                MAX_TELEMETRY_METADATA_CHARS,
+                &at_bound,
+                None,
+            ),
+            None,
+            "exactly the bound must fit"
+        );
+
+        // The same string one character longer, still multi-byte: the bound counts characters, so
+        // UTF-8 byte length is not the measure.
+        let over = format!("{at_bound}\u{00e9}");
+        let violation = telemetry_field_violation(
+            TELEMETRY_FIELD_APP_VERSION,
+            MAX_TELEMETRY_METADATA_CHARS,
+            &over,
+            Some(3),
+        )
+        .expect("one character over the bound must be refused");
+        assert_eq!(violation.field(), TELEMETRY_FIELD_APP_VERSION);
+        assert_eq!(violation.limit(), MAX_TELEMETRY_METADATA_CHARS);
+        assert_eq!(violation.chars(), MAX_TELEMETRY_METADATA_CHARS + 1);
+        assert_eq!(violation.index(), Some(3));
+        assert_eq!(violation.description(), "app_version exceeds 128 characters");
+        assert!(
+            over.len() > over.chars().count(),
+            "this test must use a multi-byte script"
+        );
+    }
+
+    #[test]
+    fn telemetry_violation_details_render_the_published_keys() {
+        let none = telemetry_field_violation(
+            TELEMETRY_FIELD_APP_VERSION,
+            MAX_TELEMETRY_METADATA_CHARS,
+            &"v".repeat(MAX_TELEMETRY_METADATA_CHARS + 1),
+            None,
+        )
+        .expect("over the bound");
+        assert_eq!(
+            serde_json::to_value(none.details()).unwrap(),
+            serde_json::json!({ "field": "app_version", "limit": 128 }),
+            "a batch-level field carries no index"
+        );
+
+        let row = telemetry_field_violation(
+            TELEMETRY_FIELD_AUDIO_CLIP_REF,
+            MAX_AUDIO_CLIP_REF_CHARS,
+            &"r".repeat(MAX_AUDIO_CLIP_REF_CHARS + 1),
+            Some(7),
+        )
+        .expect("over the bound");
+        assert_eq!(
+            serde_json::to_value(row.details()).unwrap(),
+            serde_json::json!({
+                "field": "audio_clip_ref",
+                "limit": 256,
+                "index": 7,
+            }),
+        );
+    }
+
+    /// A batch is refused whole over one oversized metadata string, so the walkers must find it in
+    /// both the batch's own fields and every correction's — a row field the walker skips is a
+    /// refusal the client cannot pre-check, which is the entire point of publishing the rule.
+    #[test]
+    fn metadata_violations_walk_the_batch_and_every_row() {
+        let mut batch = text_diff_batch(vec![text_diff("a", None, "a"), text_diff("b", None, "b")]);
+        batch.app_version = "v".repeat(MAX_TELEMETRY_METADATA_CHARS + 1);
+        let found = text_diff_metadata_violations(&batch);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].field(), TELEMETRY_FIELD_APP_VERSION);
+        assert_eq!(found[0].index(), None);
+
+        batch.app_version = "1.0.0".to_string();
+        batch.llm_model_version = Some("l".repeat(MAX_TELEMETRY_METADATA_CHARS + 1));
+        let found = text_diff_metadata_violations(&batch);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].field(), TELEMETRY_FIELD_LLM_MODEL_VERSION);
+
+        // The row's own handle, on the second row: `index` is what a drain would act on.
+        batch.llm_model_version = None;
+        batch.corrections[1].audio_clip_ref = Some("r".repeat(MAX_AUDIO_CLIP_REF_CHARS + 1));
+        let found = text_diff_metadata_violations(&batch);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].field(), TELEMETRY_FIELD_AUDIO_CLIP_REF);
+        assert_eq!(found[0].index(), Some(1));
+
+        // A clean batch finds nothing, so the pre-check never blocks a drain on its own.
+        let clean = text_diff_batch(vec![text_diff("a", None, "a")]);
+        assert!(text_diff_metadata_violations(&clean).is_empty());
+    }
+
+    #[test]
+    fn label_correction_violations_are_found_and_cleared() {
+        let mut batch = label_correction_batch(vec![
+            label_correction(Some("a"), 1_700_000_000),
+            label_correction(Some("b"), 1_700_000_000),
+        ]);
+        batch.app_version = "v".repeat(MAX_TELEMETRY_METADATA_CHARS + 1);
+        batch.corrections[0].machine_label = Some("m".repeat(MAX_TELEMETRY_LABEL_CHARS + 1));
+        batch.corrections[1].user_label = Some("u".repeat(MAX_TELEMETRY_LABEL_CHARS + 1));
+        batch.corrections[1].model_version = Some("w".repeat(MAX_TELEMETRY_METADATA_CHARS + 1));
+
+        let found = label_correction_metadata_violations(&batch);
+        let fields: Vec<(&str, Option<usize>)> =
+            found.iter().map(|v| (v.field(), v.index())).collect();
+        assert_eq!(
+            fields,
+            vec![
+                (TELEMETRY_FIELD_APP_VERSION, None),
+                (TELEMETRY_FIELD_MACHINE_LABEL, Some(0)),
+                (TELEMETRY_FIELD_USER_LABEL, Some(1)),
+                (TELEMETRY_FIELD_MODEL_VERSION, Some(1)),
+            ],
+            "every broken field must be reported, batch metadata before the rows"
+        );
+
+        let clean = label_correction_batch(vec![label_correction(Some("a"), 1_700_000_000)]);
+        assert!(label_correction_metadata_violations(&clean).is_empty());
+
+        // The single-request endpoint has no rows, so nothing it reports carries an `index`.
+        let mut negative = VisionHardNegativeRequest {
+            anonymous_client_id: "anon-1".to_string(),
+            app_version: "1.0.0".to_string(),
+            model_version: "yolo-v1".to_string(),
+            rejected_label: "person".to_string(),
+            crop_width: 256,
+            crop_height: 256,
+        };
+        assert!(vision_hard_negative_metadata_violations(&negative).is_empty());
+        negative.rejected_label = "r".repeat(MAX_TELEMETRY_LABEL_CHARS + 1);
+        negative.model_version = "m".repeat(MAX_TELEMETRY_METADATA_CHARS + 1);
+        let found = vision_hard_negative_metadata_violations(&negative);
+        assert_eq!(found.len(), 2);
+        assert!(
+            found.iter().all(|v| v.index().is_none()),
+            "a single request has no rows to index"
+        );
     }
 
     #[test]
