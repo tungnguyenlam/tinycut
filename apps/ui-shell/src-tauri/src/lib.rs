@@ -34,6 +34,7 @@ use tinycut_sync_client::{
     CLOCK_SKEW_TOLERANCE_SECS, MAX_TELEMETRY_TEXT_CHARS, CloudBoostBackend, QuarantineReason,
     ApiEndpointConfig, TelemetryClient, quarantine_label_correction_batch,
     quarantine_text_diff_batch, scrub_label_correction, scrub_pii,
+    split_label_correction_batch, split_text_diff_batch,
 };
 use tinycut_vision_shield::{
     LocalVisionEngine, apply_zero_leak_padding, interpolate_boxes_for_frame,
@@ -138,6 +139,33 @@ fn sendable_row_ids<T>(held_back: &[usize], rows: &[(i64, T)]) -> Vec<i64> {
         .collect()
 }
 
+/// Splits the queue row ids of a quarantined group's sendable rows into the id lists each
+/// wire-sized chunk covers, in send order.
+///
+/// [`split_text_diff_batch`] and [`split_label_correction_batch`] cut a group into contiguous,
+/// order-preserving windows whose correction counts sum to the group's sendable total, so the
+/// `i`-th window's rows are exactly the `i`-th slice of [`sendable_row_ids`]. Per-chunk deletion
+/// then removes only what the server actually accepted: a group that drains partially keeps the
+/// failed chunks' rows queued for the next sync instead of deleting rows that never arrived.
+/// A chunk length that overshoots the sendable total yields an empty tail rather than a panic —
+/// the split and this mapping are computed from the same batch, so the invariant holds in
+/// production and the guard is defense in depth.
+fn sendable_row_id_chunks<T>(
+    held_back: &[usize],
+    rows: &[(i64, T)],
+    chunk_lens: &[usize],
+) -> Vec<Vec<i64>> {
+    let sendable = sendable_row_ids(held_back, rows);
+    let mut chunks = Vec::with_capacity(chunk_lens.len());
+    let mut next = 0usize;
+    for &len in chunk_lens {
+        let end = next.saturating_add(len).min(sendable.len());
+        chunks.push(sendable[next..end].to_vec());
+        next = end;
+    }
+    chunks
+}
+
 /// Flushes the offline opt-in telemetry queues to a compatible `/v1` server:
 /// queued PII-scrubbed text diffs and label corrections are grouped by their
 /// enqueue-time project context, uploaded, and only then deleted from SQLite.
@@ -156,6 +184,13 @@ fn sendable_row_ids<T>(held_back: &[usize], rows: &[(i64, T)]) -> Vec<i64> {
 /// over-wide row or one wrong device clock costs its own rows rather than the whole group — and
 /// never costs it on every subsequent sync either, which is what an all-or-nothing refusal that
 /// the client keeps resubmitting amounts to.
+///
+/// What is left is then split into **wire-sized** batches
+/// ([`split_text_diff_batch`] / [`split_label_correction_batch`]) — the pairing the sync-client's
+/// own drain rule prescribes — because the `/v1` endpoints bound a request twice (row count **and**
+/// serialized bytes) and refuse an over-limit batch **whole** with a non-retryable code. Sending a
+/// group as one oversized request would therefore wedge that group on every sync cycle for the
+/// life of the queue; draining it in windows means each accepted window deletes only its own rows.
 async fn flush_telemetry_queue_impl(
     store: &SqliteStore,
     endpoint: Option<ApiEndpointConfig>,
@@ -240,15 +275,27 @@ async fn flush_telemetry_queue_impl(
         if quarantined.sendable.corrections.is_empty() {
             continue;
         }
-        match client.submit_text_diff_batch(&quarantined.sendable).await {
-            Ok(()) => {
-                let ids = sendable_row_ids(&quarantined.held_back, &rows);
-                store
-                    .delete_telemetry_ids(&ids)
-                    .map_err(|e| e.to_string())?;
-            }
-            Err(e) => {
-                failures.push(format!("{group_label}: {e}"));
+        // Wire-sized drain: the batch-level bounds (row count and serialized bytes) refuse an
+        // over-limit request whole and non-retryably, so a group that outgrew them must leave in
+        // windows instead of one poisoned request. Each window is its own POST; a window the
+        // server accepts deletes only its own rows, and a failed window stays queued while the
+        // rest of the group keeps draining.
+        let chunks = split_text_diff_batch(&quarantined.sendable);
+        let id_chunks = sendable_row_id_chunks(
+            &quarantined.held_back,
+            &rows,
+            &chunks.iter().map(|c| c.corrections.len()).collect::<Vec<_>>(),
+        );
+        for (chunk, ids) in chunks.into_iter().zip(id_chunks) {
+            match client.submit_text_diff_batch(&chunk).await {
+                Ok(()) => {
+                    if !ids.is_empty() {
+                        store.delete_telemetry_ids(&ids).map_err(|e| e.to_string())?;
+                    }
+                }
+                Err(e) => {
+                    failures.push(format!("{group_label}: {e}"));
+                }
             }
         }
     }
@@ -289,15 +336,25 @@ async fn flush_telemetry_queue_impl(
         if quarantined.sendable.corrections.is_empty() {
             continue;
         }
-        match client.submit_label_correction_batch(&quarantined.sendable).await {
-            Ok(()) => {
-                let ids = sendable_row_ids(&quarantined.held_back, &rows);
-                store
-                    .delete_label_correction_ids(&ids)
-                    .map_err(|e| e.to_string())?;
-            }
-            Err(e) => {
-                failures.push(format!("{group_label}: {e}"));
+        // Same wire-sized drain as the text-diff group above, per chunk.
+        let chunks = split_label_correction_batch(&quarantined.sendable);
+        let id_chunks = sendable_row_id_chunks(
+            &quarantined.held_back,
+            &rows,
+            &chunks.iter().map(|c| c.corrections.len()).collect::<Vec<_>>(),
+        );
+        for (chunk, ids) in chunks.into_iter().zip(id_chunks) {
+            match client.submit_label_correction_batch(&chunk).await {
+                Ok(()) => {
+                    if !ids.is_empty() {
+                        store
+                            .delete_label_correction_ids(&ids)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                Err(e) => {
+                    failures.push(format!("{group_label}: {e}"));
+                }
             }
         }
     }
@@ -2755,6 +2812,33 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(store.pending_telemetry_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn sendable_row_id_chunks_maps_each_wire_chunk_to_its_queued_rows() {
+        let rows: Vec<(i64, ())> = (1..=6).map(|id| (id, ())).collect();
+
+        // Nothing quarantined: one chunk carries every id, in queue order.
+        assert_eq!(
+            sendable_row_id_chunks(&[], &rows, &[6]),
+            vec![vec![1, 2, 3, 4, 5, 6]]
+        );
+
+        // Quarantined rows never surface in any chunk: the held-back queue ids 2 and 4 stay
+        // queued while the sendable rows drain in order across two wire-sized chunks.
+        let held_back = [1usize, 3];
+        assert_eq!(
+            sendable_row_id_chunks(&held_back, &rows, &[2, 2]),
+            vec![vec![1, 3], vec![5, 6]]
+        );
+
+        // Defense in depth: chunk lengths that undershoot the sendable total never panic, and a
+        // zero-length chunk maps to an empty id list the caller skips.
+        assert_eq!(
+            sendable_row_id_chunks(&[], &rows, &[2, 10]),
+            vec![vec![1, 2], vec![3, 4, 5, 6]]
+        );
+        assert_eq!(sendable_row_id_chunks(&[], &rows, &[0]), vec![Vec::<i64>::new()]);
     }
 
     #[tokio::test]
