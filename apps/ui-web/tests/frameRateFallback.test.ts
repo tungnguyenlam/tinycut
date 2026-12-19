@@ -5,6 +5,7 @@ import {
   frameToMs,
   msToFrame,
   safeFrameRate,
+  stepFrameSeek,
 } from "../src/domainExt.ts";
 
 // An unprobed media ref carries `fps: 0`, and an older workspace build can restore
@@ -67,4 +68,32 @@ test("frame↔ms round-trips stay finite for every rate class", () => {
     const rate = safeFrameRate(fps);
     assert.ok(Math.abs(back - 12_345) <= 1_000 / rate + 1);
   }
+});
+
+test("stepFrameSeek snaps on the safe policy's grid, never a 1 fps clamp", () => {
+  // The frame-seek shortcut used to snap with `Math.max(1, fps)` while converting
+  // with `frameToMs`'s safe rate — two clocks inside one function. A broken rate
+  // must step exactly one frame at the shared 30 fps fallback, and never hand the
+  // playhead `NaN`.
+  assert.equal(stepFrameSeek(1_000, 1, 0, 60_000), 1_033); // frame 30 → 31
+  assert.equal(stepFrameSeek(1_000, -1, 0, 60_000), 967); // frame 30 → 29
+  assert.equal(stepFrameSeek(1_000, 1, Number.NaN, 60_000), 1_033);
+  assert.equal(stepFrameSeek(1_000, 1, -5, 60_000), stepFrameSeek(1_000, 1, 30, 60_000));
+  assert.ok(Number.isFinite(stepFrameSeek(1_000, 1, Number.NaN, 60_000)));
+  // Usable integer rates are unchanged.
+  assert.equal(stepFrameSeek(1_000, 1, 25, 60_000), 1_040);
+  assert.equal(stepFrameSeek(1_000, -1, 30, 60_000), 967); // frame 30 → 29
+});
+
+test("stepFrameSeek keeps sub-1 fps media on its true frame grid", () => {
+  // A VFR capture tagged at a sub-1 fps rate is legal: the old 1 fps snap grid
+  // overshot every step (4s + one frame stepped to 10s instead of 6s, three
+  // frames at once). The snap grid must be the same 0.5 fps clock `frameToMs`
+  // converts with.
+  assert.equal(stepFrameSeek(4_000, 1, 0.5, 20_000), 6_000); // frame 2 → 3
+  assert.equal(stepFrameSeek(4_000, -1, 0.5, 20_000), 2_000); // frame 2 → 1
+  // Repeated presses from mid-frame positions land on frame boundaries and
+  // never stall: 3.5s snaps to frame 2, then steps to frame 3 (6s).
+  assert.equal(stepFrameSeek(3_500, 1, 0.5, 20_000), 6_000);
+  assert.equal(stepFrameSeek(2_500, 1, 0.5, 20_000), 4_000); // snap frame 1 → step to 2
 });

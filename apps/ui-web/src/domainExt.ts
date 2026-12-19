@@ -498,6 +498,15 @@ export function resolveCmdCopyShortcut(input: {
  * Frame-accurate relative seek for ←/→ NLE transport shortcuts.
  * Snaps the current position to its frame boundary, moves `frames` frames
  * (negative to go backwards), and clamps to the playable range.
+ *
+ * The snap grid resolves through [`safeFrameRate`] — the one frame-rate policy —
+ * so it is always the same grid [`frameToMs`] converts with. A raw
+ * `Math.max(1, fps)` clamp here would silently split the two clocks apart:
+ * sub-1 fps media (a VFR capture tagged `1/2`, say) would snap on a 1 fps grid
+ * while the conversion below runs at the true rate, so one keypress would step
+ * two or three frames instead of one; and a broken rate (`0` / `NaN` from an
+ * unprobed ref) would either walk a 30×-too-coarse grid or poison the playhead
+ * with `NaN` instead of falling back to the shared 30 fps.
  */
 export function stepFrameSeek(
   currentMs: number,
@@ -507,7 +516,7 @@ export function stepFrameSeek(
 ): number {
   // Snap to the *nearest* frame boundary (not floor), so repeated steps from a
   // rounded millisecond position never stall on the same frame.
-  const snapped = Math.round((clampSeekMs(currentMs, durationMs) / 1000) * Math.max(1, fps));
+  const snapped = Math.round((clampSeekMs(currentMs, durationMs) / 1000) * safeFrameRate(fps));
   const next = Math.max(0, snapped + Math.trunc(frames));
   return clampSeekMs(frameToMs(next, fps), durationMs);
 }
