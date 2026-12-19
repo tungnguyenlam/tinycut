@@ -1460,12 +1460,26 @@ pub fn segment_words_into_lines(
                 lines.push(std::mem::take(&mut cur));
                 cur_chars = 0;
             } else if next_chars > SUBTITLE_MAX_LINE_CHARS || next_dur > SUBTITLE_MAX_LINE_MS {
-                // Prefer breaking after the last clause comma rather than mid-phrase.
+                // Prefer breaking after the last clause comma rather than mid-phrase — but
+                // only when the carried remainder actually fits. Accepting a comma split
+                // whose carry (plus the incoming word) still exceeds a bound would emit a
+                // line over `SUBTITLE_MAX_LINE_CHARS` / `SUBTITLE_MAX_LINE_MS` with no
+                // further chance to split it (most fatally when the incoming word is the
+                // transcript's last), so a comma that cannot rescue the line falls back to
+                // the plain split point instead.
                 let comma_at = cur
                     .iter()
                     .rposition(|w| w.word.ends_with([',', ';', ':', '，']))
                     .filter(|&k| k + 1 < cur.len() && k >= 1);
-                let carry = match comma_at {
+                let carry_fits = comma_at.is_none_or(|k| {
+                    let carry = &cur[k + 1..];
+                    let carry_chars = carry.iter().map(|w| w.word.chars().count()).sum::<usize>()
+                        + carry.len().saturating_sub(1);
+                    let carry_dur = w.end_ms.saturating_sub(carry[0].start_ms);
+                    carry_chars + 1 + w.word.chars().count() <= SUBTITLE_MAX_LINE_CHARS
+                        && carry_dur <= SUBTITLE_MAX_LINE_MS
+                });
+                let carry = match comma_at.filter(|_| carry_fits) {
                     Some(k) => cur.split_off(k + 1),
                     None => Vec::new(),
                 };
@@ -3116,6 +3130,66 @@ mod tests {
             end_ms,
             confidence: 1.0,
         }
+    }
+
+    #[test]
+    fn comma_preferred_split_never_overflows_the_char_bound() {
+        // Char-bound case: the comma at k=1 ("b,") leaves a 35-char carry; the
+        // trigger word (13 chars) pushes cur_chars+1+w to 49, so carry+w is a
+        // 49-char line > SUBTITLE_MAX_LINE_CHARS when the carry is accepted
+        // without re-checking the bound.
+        let words = vec![
+            wt("a,", 0, 100),
+            wt("b,", 100, 200),
+            wt("abcde", 300, 500),
+            wt("abcde", 600, 800),
+            wt("abcde", 900, 1100),
+            wt("abcde", 1200, 1400),
+            wt("abcde", 1500, 1700),
+            wt("abcde", 1800, 2000),
+            wt("unbelievable!", 2300, 2600),
+        ];
+        let lines = segment_words_into_lines(&words, None);
+        for l in &lines {
+            println!("LINE({}): {:?}", l.text.chars().count(), l.text);
+        }
+        assert!(lines
+            .iter()
+            .all(|l| l.text.chars().count() <= SUBTITLE_MAX_LINE_CHARS));
+    }
+
+    #[test]
+    fn comma_preferred_split_never_overflows_the_duration_bound() {
+        // Duration-bound case: carry starts at 200ms, incoming word ends at
+        // 6510ms -> a 6310ms line > SUBTITLE_MAX_LINE_MS if the comma split is
+        // accepted without re-checking.
+        let words = vec![
+            wt("So", 0, 100),
+            wt("yeah,", 100, 200),
+            wt("a", 200, 300),
+            wt("b", 890, 990),
+            wt("c", 1580, 1680),
+            wt("d", 2270, 2370),
+            wt("e", 2960, 3060),
+            wt("f", 3650, 3750),
+            wt("g", 4340, 4440),
+            wt("h", 5030, 5130),
+            wt("i", 5720, 5820),
+            wt("j", 6410, 6510),
+        ];
+        let lines = segment_words_into_lines(&words, None);
+        for l in &lines {
+            println!(
+                "DLINE({}..{}={}ms): {:?}",
+                l.start_ms,
+                l.end_ms,
+                l.end_ms - l.start_ms,
+                l.text
+            );
+        }
+        assert!(lines
+            .iter()
+            .all(|l| l.end_ms.saturating_sub(l.start_ms) <= SUBTITLE_MAX_LINE_MS));
     }
 
     #[test]
