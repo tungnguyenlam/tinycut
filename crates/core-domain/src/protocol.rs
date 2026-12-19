@@ -2352,7 +2352,10 @@ mod tests {
     /// emitted without `details`; the control plane also renders it with
     /// `details: {"field": "locale"}`, which is what `GOLDEN_WITH_FIELD` covers.
     const GOLDEN_NO_DETAILS: &str = crate::golden::ERROR_VALIDATION_NO_DETAILS;
-    const GOLDEN_WITH_FIELD: &str = r#"{"error":{"code":"validation_failed","message":"locale must be non-empty","details":{"field":"locale"}}}"#;
+    /// Sourced from the published golden body rather than re-typed: the cloud's parity suite pins
+    /// `crate::golden::ERROR_CLOUD_BOOST_LOCALE_BLANK` byte-for-byte, so this fixture and the
+    /// server's refusal cannot drift apart without failing one of the two suites.
+    const GOLDEN_WITH_FIELD: &str = crate::golden::ERROR_CLOUD_BOOST_LOCALE_BLANK;
     /// Sourced from the published golden body, not re-typed: this fixture used to quote a 25 MiB
     /// limit that no compatible backend served while the control plane enforced 32 MiB, so the two
     /// suites agreed with each other and with neither server.

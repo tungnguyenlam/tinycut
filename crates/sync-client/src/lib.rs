@@ -6655,16 +6655,23 @@ mod tests {
 
     // ---- /v1 structured error envelope -----------------------------------------------
 
-    /// The exact bodies the TinyCut control plane renders, as golden fixtures shared with
-    /// `tinycut-cloud/control-plane/tests/v1_wire_parity.rs`. If either side changes the shape,
-    /// one of the two suites fails.
-    const GOLDEN_UNAVAILABLE: &str = r#"{"error":{"code":"service_unavailable","message":"cloud boost is at capacity; try again shortly"}}"#;
+    /// The exact bodies the TinyCut control plane renders, **sourced from the published golden
+    /// module** rather than re-typed: `tinycut-cloud/control-plane/tests/v1_wire_parity.rs`
+    /// pins the same constants byte-for-byte, so a re-worded server message fails one of the two
+    /// suites instead of leaving a fixture here that no backend serves.
+    const GOLDEN_UNAVAILABLE: &str = tinycut_core_domain::golden::ERROR_SERVICE_UNAVAILABLE;
     /// The control plane's golden refusal for a batch over the published corrections-per-batch
-    /// bound: the whole batch is rejected, with that bound named in `details.limit`. Key order
-    /// matches what the control plane emits, so an exact comparison would also hold.
+    /// bound: the whole batch is rejected, with that bound named in `details.limit`. Sourced from
+    /// the published golden module, which the cloud's suite asserts byte-for-byte.
     #[cfg(feature = "telemetry")]
-    const GOLDEN_BATCH_TOO_LARGE: &str = r#"{"error":{"code":"validation_failed","message":"batch holds 501 corrections, limit is 500","details":{"count":501,"limit":500,"reason":"batch_too_large"}}}"#;
-    const GOLDEN_VALIDATION: &str = r#"{"error":{"code":"validation_failed","message":"locale must be a BCP-47 tag","details":{"field":"locale"}}}"#;
+    const GOLDEN_BATCH_TOO_LARGE: &str = tinycut_core_domain::golden::ERROR_BATCH_TOO_LARGE;
+    /// The control plane's real locale refusal, sourced from the published golden module: it
+    /// rejects an **empty** locale, never a BCP-47 syntax one — the wire contract documents the
+    /// tag format descriptively and bounds the request by body size instead, and no compatible
+    /// backend renders a `locale must be a BCP-47 tag` refusal. This fixture used to quote that
+    /// sentence as "the exact body the TinyCut control plane renders", the same fiction the
+    /// GOLDEN_OVERSIZED fixup removed; sourcing the constant makes it impossible.
+    const GOLDEN_VALIDATION: &str = tinycut_core_domain::golden::ERROR_CLOUD_BOOST_LOCALE_BLANK;
     /// Sourced from the published golden module rather than re-typed. It used to carry a `26214400`
     /// (25 MiB) ceiling that no compatible backend served — the control plane enforces
     /// [`tinycut_core_domain::MAX_REQUEST_BODY_BYTES`], 32 MiB — so this fixture and the cloud's
