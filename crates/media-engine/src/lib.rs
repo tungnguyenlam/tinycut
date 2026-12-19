@@ -2034,11 +2034,14 @@ impl FfmpegMediaExtractor {
                 "export_smart_cut_video requires a video stream (non-zero width/height)".into(),
             ));
         }
-        let min_frame_ms = if media.fps.is_finite() && media.fps > 0.0 {
-            (1000.0 / media.fps as f64).ceil() as u64
-        } else {
-            1
-        };
+        // The sliver floor is a frame-index consumer, so its rate resolves through the same
+        // one rule (`resolve_export_fps`) as the burn-in stream and the matte: reading the raw
+        // `media.fps` here collapsed the floor to 1 ms for an unprobed ref (`fps: 0`), letting
+        // the jump-cut export accept sub-frame keep plans every other path quantizes away —
+        // concatenating empty video segments or shipping audio-only slivers where the burn-in
+        // path refuses the plan cleanly.
+        let min_frame_ms =
+            ((1000.0 / self.resolve_export_fps(media) as f64).ceil() as u64).max(1);
         // One keep-plan rule for every export path, then the video's own frame floor: a
         // sub-frame sliver is still refused, but an unsorted or overlapping plan is sorted
         // and merged first so the concat plays the union exactly once, in order.
@@ -2355,11 +2358,12 @@ impl FfmpegMediaExtractor {
             .max(2)
             & !1;
 
-        let fps = if media.fps.is_finite() && media.fps > 0.0 {
-            media.fps as f64
-        } else {
-            30.0
-        };
+        // The frame-index→timestamp conversion rides the one shared rate rule too: an unprobed
+        // ref must seek at the container's probed rate, never a bare 30 fps fallback — the same
+        // per-path divergence that once made a matte drift 20% against its burn-in video. A
+        // wrong clock here seeks the whitelist-face embedding and the hard-negative crop to the
+        // wrong frame of an unprobed ref (a stranger's face, or bare background).
+        let fps = self.resolve_export_fps(media) as f64;
         let secs = frame_index as f64 / fps;
         let secs_str = format!("{secs:.6}");
         let vf = format!("scale={target_w}:{target_h}");
@@ -4174,6 +4178,141 @@ mod tests {
             .expect("probe on smart-cut mp4 should succeed");
         assert_eq!(cut_media.width, 160);
         assert_eq!(cut_media.height, 120);
+        assert!(
+            (850..=1200).contains(&cut_media.duration_ms),
+            "expected ~1000ms cut duration, got {}ms",
+            cut_media.duration_ms
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Builds a clip whose first half is pure red and second half pure blue at `fps`, so a
+    /// test can tell *which* decoded frame a seek landed on by sampling one pixel's color.
+    fn generate_half_color_video(path: &Path, fps: u32, duration_s: u32) {
+        let half = duration_s / 2;
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=red:s=160x120:r={fps}:d={half}"),
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=blue:s=160x120:r={fps}:d={half}"),
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg must be installed to generate test video");
+        assert!(status.success(), "ffmpeg failed to generate test video");
+    }
+
+    /// `extract_single_frame_rgba` is a frame-index consumer: its frame→timestamp conversion
+    /// must resolve through the one shared rate rule, so an unprobed ref (`fps: 0`) seeks at
+    /// the container's probed rate instead of a bare 30 fps fallback that lands on the wrong
+    /// frame (the divergence that once made a matte drift 20% against its burn-in video).
+    #[test]
+    fn extract_single_frame_rgba_seeks_an_unprobed_ref_at_the_probed_rate() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_halfcolor_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("halfcolor_2s.mp4");
+        // 10 fps, 2 s: frame 15 is the first frame of the blue half (t = 1.5 s). A bare
+        // 30 fps fallback would seek t = 0.5 s and hand back a red frame instead.
+        generate_half_color_video(&src_mp4, 10, 2);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let mut media = extractor
+            .probe_media(&src_mp4)
+            .expect("probe should succeed");
+        assert_eq!(extractor.resolve_export_fps(&media), 10.0);
+
+        let center_pixel = |frame: &DecodedFrame| -> [u8; 3] {
+            let idx = ((frame.height / 2) as usize * (frame.width as usize)
+                + (frame.width / 2) as usize)
+                * 4;
+            [frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2]]
+        };
+
+        media.fps = 0.0;
+        let unprobed = extractor
+            .extract_single_frame_rgba(&media, 15, 0)
+            .expect("unprobed-ref extraction should succeed");
+        let [r, _g, b] = center_pixel(&unprobed);
+        assert!(
+            b as u16 > r as u16 + 32,
+            "frame 15 of an unprobed 10 fps ref must seek at the probed rate (blue half), got r={r} b={b}"
+        );
+
+        // A probed ref of the same clip resolves the identical frame: the fix changes only
+        // the unprobed path, never the already-agreeing one.
+        media.fps = 10.0;
+        let probed = extractor
+            .extract_single_frame_rgba(&media, 15, 0)
+            .expect("probed-ref extraction should succeed");
+        let [r2, _g2, b2] = center_pixel(&probed);
+        assert!(
+            b2 as u16 > r2 as u16 + 32,
+            "frame 15 of a probed 10 fps ref must also land in the blue half, got r={r2} b={b2}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// The sub-frame sliver floor of `export_smart_cut_video` resolves its rate through the
+    /// shared rule too: an unprobed ref must refuse sub-frame keep plans exactly like a
+    /// probed one, instead of collapsing the floor to 1 ms and concatenating empty video
+    /// segments (or shipping audio-only slivers) that every other export path quantizes away.
+    #[test]
+    fn export_smart_cut_video_refuses_sub_frame_slivers_on_an_unprobed_fps_ref() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_sliver_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("source_2s.mp4");
+        generate_test_video(&src_mp4, 160, 120, 10, 2);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let mut media = extractor
+            .probe_media(&src_mp4)
+            .expect("probe should succeed");
+        media.fps = 0.0;
+        // The shared rule resolves the container's real 10 fps: the frame floor is 100 ms.
+        assert_eq!(extractor.resolve_export_fps(&media), 10.0);
+
+        // Every range is a sub-frame sliver at 10 fps — the plan must be refused with the
+        // same actionable error a probed ref gets, not rendered from empty video segments.
+        let slivers = vec![(0, 50), (200, 250)];
+        let err = extractor
+            .export_smart_cut_video(&media, &slivers, &[], &tmp_dir.join("slivers.mp4"))
+            .expect_err("sub-frame slivers must be refused on an unprobed ref");
+        assert!(
+            err.to_string()
+                .contains("at least one valid keep range"),
+            "unexpected refusal: {err}"
+        );
+
+        // One sub-frame sliver beside one real range: the sliver is dropped by the resolved
+        // floor and the surviving range renders (identically to the probed-ref behavior).
+        let mixed = vec![(0, 50), (300, 1300)];
+        let cut_mp4 = tmp_dir.join("nested").join("sliver_dropped.mp4");
+        extractor
+            .export_smart_cut_video(&media, &mixed, &[], &cut_mp4)
+            .expect("the surviving range should export on an unprobed ref");
+        let cut_media = extractor
+            .probe_media(&cut_mp4)
+            .expect("probe on the sliver-dropped mp4 should succeed");
         assert!(
             (850..=1200).contains(&cut_media.duration_ms),
             "expected ~1000ms cut duration, got {}ms",
