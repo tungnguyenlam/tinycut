@@ -23,6 +23,7 @@ import {
   resolveSpokenPii,
   resolveTimelineInsertClick,
   resolveZoomReset,
+  safeFrameRate,
   subtitleClipNeighbors,
   SUBTITLE_CLIP_DRAG_THRESHOLD_PX,
   type SubtitleClipClamp,
@@ -563,7 +564,7 @@ export const Timeline: Component = () => {
   }
 
   const durMs = () => Math.max(1, state.project().media.duration_ms);
-  const fps = () => Math.max(1, state.project().media.fps);
+  const fps = () => safeFrameRate(state.project().media.fps);
   const totalFrames = () => Math.max(1, msToFrame(durMs(), fps()));
   const pxPerSec = () => state.timelineZoom();
   const pxPerMs = () => pxPerSec() / 1000;

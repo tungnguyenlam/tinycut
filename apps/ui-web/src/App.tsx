@@ -24,6 +24,7 @@ import {
   pageSeekMs,
   resolveCmdCopyShortcut,
   resolveEscapeStep,
+  safeFrameRate,
   resolveTimelineEndMs,
   resolveZoomReset,
   shiftTranscriptSegment,
@@ -663,7 +664,7 @@ const StudioWorkspace: Component = () => {
         }
         evt.preventDefault();
         const dir = evt.code === "Period" ? 1 : -1;
-        const fps = Math.max(1, state.project().media.fps);
+        const fps = safeFrameRate(state.project().media.fps);
         const frameMs = 1000 / fps;
         const stepMs = evt.shiftKey ? 1_000 : Math.max(1, Math.round(frameMs));
         const delta = dir * stepMs;
@@ -723,7 +724,7 @@ const StudioWorkspace: Component = () => {
         evt.preventDefault();
         const dir = key === "ArrowRight" ? 1 : -1;
         const dur = Math.max(1, state.project().media.duration_ms);
-        const fps = Math.max(1, state.project().media.fps);
+        const fps = safeFrameRate(state.project().media.fps);
         const target = evt.shiftKey
           ? stepFrameSeek(state.currentMs(), dir, fps, dur)
           : clampSeekMs(state.currentMs() + dir * 1_000, dur);

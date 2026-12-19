@@ -1,5 +1,5 @@
 import { For, Show, createSignal, type Component } from "solid-js";
-import { HISTORY_PANEL_SHORTCUT, msToFrame } from "../domainExt";
+import { HISTORY_PANEL_SHORTCUT, msToFrame, safeFrameRate } from "../domainExt";
 import { useFocusTrap } from "../focus";
 import { useStudio, type ToastSeverity } from "../state";
 import { IconAlert, IconCheck, IconClose, IconPause } from "./Icons";
@@ -33,7 +33,7 @@ function toastIconClass(sev: ToastSeverity): string {
 export const StatusBar: Component = () => {
   const state = useStudio();
 
-  const fps = () => Math.max(1, state.project().media.fps);
+  const fps = () => safeFrameRate(state.project().media.fps);
   const curFrame = () => msToFrame(state.currentMs(), fps());
   const totalFrames = () =>
     msToFrame(Math.max(1, state.project().media.duration_ms), fps());

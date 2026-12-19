@@ -10,6 +10,7 @@ import {
   planProjectTransferImport,
   projectTransferFilename,
   restoreProjectIntoRecent,
+  safeFrameRate,
 } from "../domainExt";
 import { DEMO_MEDIA_PATH, newUuid, useStudio } from "../state";
 import { LOCALE_OPTIONS } from "../settings";
@@ -512,7 +513,7 @@ export const MediaInspector: Component = () => {
                 <span class="tc-form-row__label">Resolution</span>
                 <span class="tc-form-row__sub tc-mono">
                   {state.project().media.width}×{state.project().media.height} ·{" "}
-                  {Math.round(state.project().media.fps)}fps
+                  {Math.round(safeFrameRate(state.project().media.fps))}fps
                 </span>
               </div>
               <div class="tc-form-row">

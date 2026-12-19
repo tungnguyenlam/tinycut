@@ -7,6 +7,7 @@ import {
   normalizeProjectTitle,
   resolveHistoryAffordance,
   resolveSaveIndicator,
+  safeFrameRate,
 } from "../domainExt";
 import { useStudio } from "../state";
 import {
@@ -172,7 +173,7 @@ export const StudioBar: Component = () => {
           >
             <span class="tc-proj-trigger__name">{state.project().title}</span>
             <span class="tc-proj-trigger__meta tc-mono">
-              {resLabel()} · {Math.round(state.project().media.fps)}fps
+              {resLabel()} · {Math.round(safeFrameRate(state.project().media.fps))}fps
             </span>
             <span class="tc-muted">
               <IconChevronDown />

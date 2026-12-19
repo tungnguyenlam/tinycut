@@ -62,9 +62,25 @@ function formatSmpteFromFrames(totalFrames: number, fps: number): string {
  * 30 fps (parity with the Rust `safe_fps` helper).
  */
 export function formatSmpte(ms: number, fps: number): string {
-  const exactFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const exactFps = safeFrameRate(fps);
   const totalFrames = Math.floor((Math.max(0, ms) / 1000) * exactFps);
   return formatSmpteFromFrames(totalFrames, fps);
+}
+
+/**
+ * The one frame-rate policy every live-UI frame↔time computation shares: a non-finite
+ * (`NaN` / `±Infinity`) or non-positive rate — the `fps: 0` / `NaN` an unprobed media ref
+ * carries from an older workspace build — falls back to 30 fps, the same fallback the Rust
+ * `safe_fps` helper and [`formatSmpte`] apply.
+ *
+ * Callers must not clamp with `Math.max(1, fps)` instead: that turns a broken rate into a
+ * 1 fps frame grid (30× coarser than the transport readout, the EDL, and every export path,
+ * which all read a broken rate as 30 fps), and `Math.max(1, NaN)` is `NaN`, so a `NaN` rate
+ * propagated `NaN` frames into timeline widths, scrub readouts, and label-correction
+ * telemetry instead of falling back.
+ */
+export function safeFrameRate(fps: number): number {
+  return Number.isFinite(fps) && fps > 0 ? fps : 30;
 }
 
 /**
@@ -73,7 +89,7 @@ export function formatSmpte(ms: number, fps: number): string {
  * into an NLE file (parity with the Rust `safe_fps` helper).
  */
 function safeExportFps(fps: number): number {
-  return Number.isFinite(fps) && fps > 0 ? fps : 30;
+  return safeFrameRate(fps);
 }
 
 /** A transcript cue normalized for frame-based NLE export. */
@@ -229,7 +245,7 @@ export function formatTransportTimecode(
 }
 
 export function msToFrame(ms: number, fps: number): number {
-  return Math.floor((Math.max(0, ms) / 1000) * Math.max(1, fps));
+  return Math.floor((Math.max(0, ms) / 1000) * safeFrameRate(fps));
 }
 
 /**
@@ -256,12 +272,11 @@ function isNtscExportFps(fps: number): boolean {
  * half-frame one frame earlier than the desktop export.
  */
 function msToNearestExportFrame(ms: number, fps: number): number {
-  const exactFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
-  return Math.round((Math.max(0, ms) / 1000) * exactFps);
+  return Math.round((Math.max(0, ms) / 1000) * safeFrameRate(fps));
 }
 
 export function frameToMs(frame: number, fps: number): number {
-  return Math.round((Math.max(0, frame) / Math.max(1, fps)) * 1000);
+  return Math.round((Math.max(0, frame) / safeFrameRate(fps)) * 1000);
 }
 
 /** Clamps a target seek position into the playable range `[0, durationMs]`. */

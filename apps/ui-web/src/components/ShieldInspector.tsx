@@ -9,6 +9,7 @@ import {
   frameToMs,
   interpolateTrackAt,
   msToFrame,
+  safeFrameRate,
 } from "../domainExt";
 import { sampleTracks, sampleTrackVerdicts, useStudio } from "../state";
 import { EmptyState } from "./EmptyState";
@@ -170,7 +171,7 @@ export const ShieldInspector: Component = () => {
 
   const cfg = () => state.shieldCfg();
   const tracks = () => state.tracks();
-  const fps = () => Math.max(1, state.project().media.fps);
+  const fps = () => safeFrameRate(state.project().media.fps);
   const busy = () => state.busyJob() !== null;
 
   const plateCount = () =>

@@ -23,6 +23,7 @@ import {
   frameToMs,
   interpolateTrackAt,
   msToFrame,
+  safeFrameRate,
   resolveTimelineEndMs,
   wrapPlayheadInABLoop,
   type InterpolatedBox,
@@ -217,7 +218,7 @@ export const Stage: Component = () => {
     return computeVideoContentRect(canvasW, canvasH, vw, vh);
   }
 
-  const fps = () => Math.max(1, state.project().media.fps);
+  const fps = () => safeFrameRate(state.project().media.fps);
   // Transport timecode display style — SMPTE frames by default, wall clock
   // when toggled (click the readout or Settings › Interface).
   const tcFormat = (): TransportTimecodeFormat =>
@@ -358,7 +359,7 @@ export const Stage: Component = () => {
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, rect.width, rect.height);
 
-    const frame = msToFrame(state.currentMs(), Math.max(1, state.project().media.fps));
+    const frame = msToFrame(state.currentMs(), safeFrameRate(state.project().media.fps));
     const cfg = state.shieldCfg();
     const tracks = state.tracks();
     const verdicts = state.trackVerdicts();

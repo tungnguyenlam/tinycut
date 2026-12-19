@@ -78,6 +78,7 @@ import {
   resolveSegmentPreview,
   resolveSessionRestore,
   resolveToastAction,
+  safeFrameRate,
   setABLoopPoint,
   describeABLoopRegion,
   type ABLoopPoints,
@@ -2086,7 +2087,7 @@ export function createStudioState() {
       trackVerdicts(),
       currentMs(),
       direction,
-      Math.max(1, project().media.fps)
+      safeFrameRate(project().media.fps)
     );
     if (!target) {
       notify(
@@ -2174,7 +2175,7 @@ export function createStudioState() {
       )
     );
     if (!manualTrackIds().has(trackId)) {
-      const fpsVal = Math.max(1, project().media.fps);
+      const fpsVal = safeFrameRate(project().media.fps);
       const firstKf = target.keyframes[0];
       const lastKf = target.keyframes[target.keyframes.length - 1];
       recordLabelCorrection({
@@ -2708,7 +2709,7 @@ export function createStudioState() {
         await loadProjectWorkspace(proj);
         notify(
           "success",
-          `Opened ${proj.title} (${proj.media.width}×${proj.media.height} · ${Math.round(proj.media.fps)}fps)`
+          `Opened ${proj.title} (${proj.media.width}×${proj.media.height} · ${Math.round(safeFrameRate(proj.media.fps))}fps)`
         );
         return true;
       } catch (e) {

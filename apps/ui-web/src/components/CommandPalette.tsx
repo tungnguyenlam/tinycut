@@ -15,6 +15,7 @@ import {
   resolveHistoryAffordance,
   resolveTimelineEndMs,
   resolveZoomReset,
+  safeFrameRate,
   shiftTranscriptSegment,
   splitTranscriptSegment,
   splitTranscriptSegmentAtMs,
@@ -75,7 +76,7 @@ function nudgeSelectedSegment(state: StudioState, dir: 1 | -1): void {
     state.notify("info", "Select a subtitle line first (, / . nudges it)");
     return;
   }
-  const fps = Math.max(1, state.project().media.fps);
+  const fps = safeFrameRate(state.project().media.fps);
   const frameMs = Math.max(1, Math.round(1000 / fps));
   state.closeOverlays();
   state.pushUndo(`Nudge subtitle ${dir > 0 ? "+" : "−"}1 frame`);
