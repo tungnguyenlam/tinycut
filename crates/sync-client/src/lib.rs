@@ -2926,7 +2926,11 @@ impl SseFrameAccumulator {
         chunk: &[u8],
         limits: SseStreamLimits,
     ) -> DomainResult<Vec<Vec<u8>>> {
-        self.buf.extend_from_slice(chunk);
+        // Line endings are normalized to `\n` on append so the frame scanner recognizes one
+        // separator shape no matter whether the server terminates lines with `\r\n`, `\r`, or
+        // `\n` (all legal per the WHATWG event-stream spec).
+        self.buf
+            .extend_from_slice(&normalize_sse_line_endings(chunk));
         let mut frames: Vec<Vec<u8>> = Vec::new();
         while let Some((sep_idx, sep_len)) = find_sse_block_separator(&self.buf) {
             let end = sep_idx + sep_len;
@@ -2987,20 +2991,40 @@ fn sse_block_carries_payload(block: &[u8]) -> bool {
     })
 }
 
-/// Locates the first SSE frame terminator (`\n\n` or `\r\n\r\n`) and its byte length.
+/// Locates the first frame terminator (`\n\n`) and its byte length. The accumulator normalizes
+/// every line terminator to `\n` on append, so this single LF pair covers all three terminators
+/// the event-stream spec allows (`\r\n`, `\r`, `\n`) — including frames closed by `\r\r`,
+/// `\r\n\r`, or `\n\r\n`.
 #[cfg(feature = "cloud-boost")]
 fn find_sse_block_separator(buf: &[u8]) -> Option<(usize, usize)> {
-    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
-    let crlf = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| (i, 4));
-    match (lf, crlf) {
-        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+    buf.windows(2)
+        .position(|window| window == b"\n\n")
+        .map(|sep_idx| (sep_idx, 2))
+}
+
+/// Rewrites SSE line terminators (`\r\n`, `\r`, `\n`) to plain `\n` so the frame scanner only
+/// ever has to recognize one separator shape. A trailing `\r` at a chunk boundary is converted
+/// eagerly: if the next chunk begins with `\n`, the true stream held a line terminator directly
+/// followed by another line terminator — a real frame boundary either way — and the stray blank
+/// line that opens the next frame is skipped by the block parser; if it does not, the `\r` was a
+/// complete terminator regardless.
+#[cfg(feature = "cloud-boost")]
+fn normalize_sse_line_endings(chunk: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !chunk.contains(&b'\r') {
+        return std::borrow::Cow::Borrowed(chunk);
     }
+    let mut out = Vec::with_capacity(chunk.len());
+    let mut i = 0usize;
+    while i < chunk.len() {
+        if chunk[i] != b'\r' {
+            out.push(chunk[i]);
+            i += 1;
+        } else {
+            out.push(b'\n');
+            i += if chunk.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(feature = "cloud-boost")]
@@ -5705,6 +5729,136 @@ mod tests {
         let mut acc = SseFrameAccumulator::default();
         assert!(acc.push(&[b'y'; 128], limits).is_err());
         assert!(acc.finish(limits).unwrap().is_none());
+    }
+
+    /// SSE lines may be terminated by `\r\n`, `\r`, or `\n` (WHATWG event-stream spec), mixed
+    /// within one stream. The accumulator must frame them all: a CR-terminated stream used to
+    /// never split, stalling every progress event and growing until `max_frame_bytes` aborted
+    /// the job as a fatal protocol error.
+    #[cfg(feature = "cloud-boost")]
+    #[test]
+    fn sse_accumulator_frames_cr_and_mixed_line_endings() {
+        let limits = SseStreamLimits::default();
+        let job_id = Uuid::new_v4();
+        let progress = serde_json::to_string(&JobProgressEvent {
+            job_id,
+            stage: "llm".into(),
+            percent: 50,
+            message: "polishing".into(),
+        })
+        .unwrap();
+
+        // Pure CR terminators: frames close with `\r\r` and still dispatch their progress.
+        let mut acc = SseFrameAccumulator::default();
+        let frames = acc
+            .push(
+                format!("event: progress\rdata: {progress}\r\revent: progress\rdata: {progress}\r\r")
+                    .as_bytes(),
+                limits,
+            )
+            .unwrap();
+        assert_eq!(frames.len(), 2, "CR-terminated frames must split");
+        let mut events = 0usize;
+        for frame in &frames {
+            let block = String::from_utf8_lossy(frame);
+            assert!(
+                !block.contains('\r'),
+                "frames are normalized to LF for the block parser: {block:?}"
+            );
+            assert!(
+                handle_sse_block::<JobProgressEvent, _>(&block, &mut |_| events += 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(events, 2);
+        assert!(acc.finish(limits).unwrap().is_none());
+
+        // Mixed terminators inside one stream (a CRLF frame followed by a CR frame).
+        let mut acc = SseFrameAccumulator::default();
+        let frames = acc
+            .push(
+                format!("event: progress\r\ndata: {progress}\r\n\r\nevent: progress\rdata: {progress}\r\r")
+                    .as_bytes(),
+                limits,
+            )
+            .unwrap();
+        assert_eq!(frames.len(), 2, "mixed line endings must frame");
+
+        // A CRLF pair split across chunk boundaries still yields exactly one frame.
+        let mut acc = SseFrameAccumulator::default();
+        let crlf = format!("event: progress\r\ndata: {progress}\r\n\r\n");
+        let split = crlf.len() / 2;
+        let a = acc.push(&crlf.as_bytes()[..split], limits).unwrap();
+        let b = acc.push(&crlf.as_bytes()[split..], limits).unwrap();
+        assert_eq!(a.len() + b.len(), 1, "a split CRLF frame emits exactly once");
+
+        // A `\r\r` pair split between the two CRs also frames exactly once: the eager
+        // conversion of a trailing CR is only ever a true boundary (a following `\n` would
+        // mean the stream itself held two consecutive terminators).
+        let mut acc = SseFrameAccumulator::default();
+        let cr = format!("event: progress\rdata: {progress}\r\r");
+        let split = cr.len() - 1;
+        let a = acc.push(&cr.as_bytes()[..split], limits).unwrap();
+        assert!(a.is_empty(), "a single trailing CR is not yet a boundary");
+        let b = acc.push(&cr.as_bytes()[split..], limits).unwrap();
+        assert_eq!(b.len(), 1, "the second CR completes the boundary");
+
+        // An unterminated final frame still parses through `finish`, CR-normalized.
+        let mut acc = SseFrameAccumulator::default();
+        acc.push(b"event: result\rdata: {\"ok\":true}", limits)
+            .unwrap();
+        assert_eq!(
+            acc.finish(limits).unwrap().as_deref(),
+            Some("event: result\ndata: {\"ok\":true}")
+        );
+    }
+
+    /// End-to-end: a spec-legal server that terminates every SSE line with a lone CR must
+    /// still complete the job — progress fires and the result parses — instead of stalling
+    /// until the stream closes without a payload.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn cloud_boost_completes_a_cr_terminated_sse_stream() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let job_id = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            let mut sock = accept_cloud_boost_handshake(&listener, job_id).await;
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            let ev = serde_json::to_string(&JobProgressEvent {
+                job_id,
+                stage: "llm".into(),
+                percent: 50,
+                message: "polishing".into(),
+            })
+            .unwrap();
+            let result = fix_subtitles_probe_transcript();
+            let res_json = serde_json::to_string(&result).unwrap();
+            // CR-only line endings, legal per the WHATWG event-stream spec.
+            let body = format!("event: progress\rdata: {ev}\r\revent: result\rdata: {res_json}\r\r");
+            sock.write_all(body.as_bytes()).await.unwrap();
+        });
+
+        let backend = CloudBoostBackend::new(&base_url, None);
+        let mut progress_seen = 0usize;
+        let transcript = backend
+            .fix_subtitles_with_progress(&fix_subtitles_probe_transcript(), &[], |ev| {
+                assert_eq!(ev.job_id, job_id);
+                progress_seen += 1;
+            })
+            .await
+            .unwrap();
+        // Awaiting the stub surfaces any panic in the fake server as a test failure.
+        server.await.unwrap();
+        assert_eq!(progress_seen, 1, "the CR-terminated progress frame must fire");
+        assert_eq!(transcript.segments.len(), 1);
     }
 
     #[cfg(feature = "cloud-boost")]
