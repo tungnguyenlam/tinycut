@@ -530,7 +530,11 @@ fn part_token_ranges(lines: &[WrappedLine], parts: &[Vec<usize>]) -> Vec<(usize,
 
 /// Maps each part's token range onto ASR word timings, or `None` when the
 /// timings cannot be trusted to line up one-to-one with the cue's words (an
-/// LLM-rewritten line, a missing word list, or a single mismatched token).
+/// LLM-rewritten line, a missing word list, or a single mismatched token), or
+/// when they cannot tile the cue without leaving it: every part must hold at
+/// least 1 ms inside `[seg_start, seg_end]`, so word timings that overshoot
+/// the segment end (a cue trimmed in the editor, ASR word ends past the
+/// segment) are refused and the caller falls back to the proportional split.
 /// Each part's span is clamped inside the source cue and held strictly past
 /// its start, and spans never run backwards.
 fn part_spans_from_words(
@@ -543,9 +547,10 @@ fn part_spans_from_words(
     if words.len() != tokens.len() {
         return None;
     }
-    let mut spans = Vec::with_capacity(ranges.len());
+    let total_parts = ranges.len();
+    let mut spans = Vec::with_capacity(total_parts);
     let mut prev_end = seg_start;
-    for &(a, b) in ranges {
+    for (part_idx, &(a, b)) in ranges.iter().enumerate() {
         if b <= a || b > tokens.len() {
             return None;
         }
@@ -554,7 +559,18 @@ fn part_spans_from_words(
                 return None;
             }
         }
+        // This part and every later one must still hold at least 1 ms inside
+        // the cue, so its start can never reach `seg_end - (parts left)`. The
+        // check used to be missing: a word timing that overshoots `seg_end`
+        // clamped the previous part's end onto `seg_end`, and every later
+        // part became a 1 ms sliver marching past the segment end and
+        // overlapping the next cue. The honest tiling no longer fits, so
+        // refuse it and let the caller fall back to proportional timing.
+        let latest_start = seg_end.saturating_sub((total_parts - part_idx) as u64);
         let start = words[a].start_ms.clamp(seg_start, seg_end).max(prev_end);
+        if start > latest_start {
+            return None;
+        }
         let end = words[b - 1].end_ms.clamp(seg_start, seg_end).max(start + 1);
         spans.push((start, end));
         prev_end = end;
@@ -578,12 +594,22 @@ fn proportional_boundaries(parts: &[Vec<String>], duration_ms: u64) -> Vec<u64> 
         bounds[i + 1] = cum.saturating_mul(duration) / total.max(1);
     }
     bounds[n] = duration;
+    // Reserve at least 1 ms for every part after `i` before enforcing strict
+    // increase. A skewed weight split (one long part, several tiny ones) used
+    // to let the `bounds[i - 1] + 1` chain march the final boundary past
+    // `duration`, so the last split cue overran the source segment; the
+    // backward pass this replaces could never pull the chain back down, since
+    // it is always a no-op after the forward pass.
+    for (b, room) in bounds[1..n]
+        .iter_mut()
+        .zip((1..n).rev().map(|k| duration.saturating_sub(k as u128)))
+    {
+        *b = (*b).min(room);
+    }
     for i in 1..=n {
         bounds[i] = bounds[i].max(bounds[i - 1] + 1);
     }
-    for i in (0..n).rev() {
-        bounds[i] = bounds[i].min(bounds[i + 1] - 1);
-    }
+    bounds[n] = duration;
     bounds.into_iter().map(|b| b as u64).collect()
 }
 
@@ -2414,6 +2440,102 @@ mod tests {
                 "parts must advance monotonically"
             );
             assert!(w[1].end_ms > w[1].start_ms);
+        }
+    }
+
+    #[test]
+    fn proportional_boundaries_stay_inside_the_cue_for_skewed_weights() {
+        // One part carrying most of the character weight used to let the
+        // strict-increase chain march the final boundary past the duration,
+        // so the last split cue overran the source segment.
+        let part = |chars: usize| vec!["x".repeat(chars)];
+        let cases: Vec<(Vec<Vec<String>>, u64)> = vec![
+            (vec![part(90), part(5), part(5)], 10),
+            (vec![part(90), part(1), part(1), part(1), part(1)], 5),
+            (vec![part(5), part(0), part(0)], 10),
+        ];
+        for (parts, duration) in cases {
+            let bounds = proportional_boundaries(&parts, duration);
+            assert_eq!(bounds.first(), Some(&0));
+            assert_eq!(bounds.last(), Some(&duration));
+            for w in bounds.windows(2) {
+                assert!(w[1] > w[0], "bounds must strictly increase: {bounds:?}");
+                assert!(w[1] <= duration, "bound past the cue: {bounds:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn part_spans_refuse_timings_that_cannot_tile_the_cue() {
+        let words = || {
+            vec![
+                WordTiming { word: "a".into(), start_ms: 1_000, end_ms: 1_400, confidence: 0.9 },
+                WordTiming { word: "b".into(), start_ms: 1_400, end_ms: 1_800, confidence: 0.9 },
+                WordTiming { word: "c".into(), start_ms: 1_800, end_ms: 2_200, confidence: 0.9 },
+            ]
+        };
+        let tokens = ["a", "b", "c"];
+        // Timings inside the cue tile it cleanly, each part spanning its words.
+        let spans = part_spans_from_words(&words(), &tokens, &[(0, 2), (2, 3)], 1_000, 2_200);
+        assert_eq!(spans.as_deref(), Some(&[(1_000, 1_800), (1_800, 2_200)][..]));
+        // A word ending past the segment leaves the later part no room inside
+        // the cue: the tiling is refused instead of marching 1 ms slivers past
+        // `seg_end`.
+        let mut overshoot = words();
+        overshoot[1].end_ms = 2_600;
+        assert_eq!(
+            part_spans_from_words(&overshoot, &tokens, &[(0, 2), (2, 3)], 1_000, 2_200),
+            None
+        );
+    }
+
+    #[test]
+    fn overshooting_word_timings_never_push_split_cues_past_the_segment() {
+        // A cue trimmed in the editor (or ASR word ends past the segment)
+        // makes the word-timing tiling infeasible: the part after the
+        // overshooting word has no room left inside the cue. The split must
+        // fall back to proportional timing that stays inside the segment
+        // instead of emitting 1 ms slivers marching past `seg.end_ms` and
+        // overlapping the next cue.
+        let words_text = [
+            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+            "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma",
+        ];
+        let text = words_text.join(" ");
+        let mut words: Vec<WordTiming> = words_text
+            .iter()
+            .enumerate()
+            .map(|(i, w)| WordTiming {
+                word: (*w).into(),
+                start_ms: 1_000 + (i as u64) * 200,
+                end_ms: 1_000 + (i as u64) * 200 + 150,
+                confidence: 0.9,
+            })
+            .collect();
+        // Token 14 ("omicron") ends the first wrapped part; let its timing
+        // overshoot the segment end by half a second.
+        words[14].end_ms = 5_500;
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "t".into(),
+            llm_model_version: None,
+            segments: vec![cue_seg(&text, 1_000, 5_000, None, words)],
+        };
+        let cues = split_cues_for_readability(&tr, 42, 2);
+        assert!(cues.len() >= 2);
+        for (i, cue) in cues.iter().enumerate() {
+            assert!(
+                cue.start_ms >= 1_000 && cue.end_ms <= 5_000,
+                "cue {i} escaped the segment: ({}, {})",
+                cue.start_ms,
+                cue.end_ms
+            );
+            assert!(cue.end_ms > cue.start_ms);
+        }
+        assert_eq!(cues.first().unwrap().start_ms, 1_000);
+        assert_eq!(cues.last().unwrap().end_ms, 5_000);
+        for w in cues.windows(2) {
+            assert!(w[1].start_ms >= w[0].end_ms);
         }
     }
 

@@ -2624,8 +2624,13 @@ function wrapTokensWithRanges(
   return lines;
 }
 
-/** Strictly increasing 0..duration boundaries split by character weight. */
-function proportionalBoundaries(weights: number[], durationMs: number): number[] {
+/**
+ * Strictly increasing 0..durationMs boundaries split by character weight.
+ * Callers must guarantee `durationMs >= weights.length` so every part can hold
+ * at least 1 ms. Exported for the parity test suite; the proportional fallback
+ * of `splitCuesForReadability` uses it.
+ */
+export function proportionalBoundaries(weights: number[], durationMs: number): number[] {
   const total = weights.reduce((a, b) => a + b, 0) || 1;
   const n = weights.length;
   const bounds = new Array<number>(n + 1).fill(0);
@@ -2635,8 +2640,15 @@ function proportionalBoundaries(weights: number[], durationMs: number): number[]
     bounds[i + 1] = Math.floor((cum * durationMs) / total);
   }
   bounds[n] = durationMs;
+  // Reserve at least 1 ms for every part after `i` before enforcing strict
+  // increase (parity with Rust `proportional_boundaries`): a skewed weight
+  // split would otherwise let the `bounds[i - 1] + 1` chain march the final
+  // boundary past `durationMs`, so the last split cue overran the source
+  // segment. The backward pass this replaces could never pull the chain back
+  // down — it is always a no-op after the forward pass.
+  for (let i = 1; i < n; i += 1) bounds[i] = Math.min(bounds[i], durationMs - (n - i));
   for (let i = 1; i <= n; i += 1) bounds[i] = Math.max(bounds[i], bounds[i - 1] + 1);
-  for (let i = n - 1; i >= 0; i -= 1) bounds[i] = Math.min(bounds[i], bounds[i + 1] - 1);
+  bounds[n] = durationMs;
   return bounds;
 }
 
@@ -2698,7 +2710,8 @@ export function splitCuesForReadability(
       const candidate: Array<[number, number]> = [];
       let ok = true;
       let prevEnd = startMs;
-      for (const group of groups) {
+      for (let gi = 0; gi < groups.length; gi += 1) {
+        const group = groups[gi];
         const a = wrapped[group[0]].tokenStart;
         const b = wrapped[group[group.length - 1]].tokenEnd;
         for (let i = a; i < b; i += 1) {
@@ -2708,8 +2721,20 @@ export function splitCuesForReadability(
           }
         }
         if (!ok) break;
+        // This part and every later one must still hold at least 1 ms inside
+        // the cue (parity with Rust `part_spans_from_words`), so its start can
+        // never reach `endMs - (parts left)`. The check used to be missing: a
+        // word timing that overshoots the segment end clamped the previous
+        // part's end onto `endMs`, and every later part became a 1 ms sliver
+        // marching past it, overlapping the next cue. The honest tiling no
+        // longer fits, so refuse it and fall back to proportional timing.
+        const latestStart = endMs - (groups.length - gi);
         const s = Math.min(Math.max(words[a].start_ms, startMs), endMs);
         const start = Math.max(Math.min(s, endMs), prevEnd);
+        if (start > latestStart) {
+          ok = false;
+          break;
+        }
         const end = Math.max(Math.min(Math.max(words[b - 1].end_ms, startMs), endMs), start + 1);
         candidate.push([start, end]);
         prevEnd = end;

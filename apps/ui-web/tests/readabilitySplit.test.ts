@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   RECOMMENDED_MAX_CUE_LINES,
   RECOMMENDED_MAX_LINE_CHARS,
+  proportionalBoundaries,
   renderExportLocal,
   splitCuesForReadability,
 } from "../src/domainExt.ts";
@@ -141,6 +142,61 @@ test("mismatched word timings fall back to proportional timing", () => {
   for (let i = 1; i < cues.length; i += 1) {
     assert.ok(cues[i].start_ms > cues[i - 1].start_ms);
     assert.ok(cues[i].end_ms > cues[i].start_ms);
+  }
+});
+
+test("word timings that overshoot the segment end never push split cues past it", () => {
+  // A cue trimmed in the editor (or ASR word ends past the segment) makes the
+  // word-timing tiling infeasible: the part after the overshooting word has no
+  // room left inside the cue. The split must fall back to proportional timing
+  // that stays inside the segment instead of emitting 1 ms slivers marching
+  // past the segment end and overlapping the next cue (parity with Rust
+  // `overshooting_word_timings_never_push_split_cues_past_the_segment`).
+  const wordsText = [
+    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota",
+    "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma",
+  ];
+  const words: WordTiming[] = wordsText.map((word, i) => ({
+    word,
+    start_ms: 1_000 + i * 200,
+    end_ms: 1_000 + i * 200 + 150,
+    confidence: 0.9,
+  }));
+  // "omicron" ends the first wrapped part; let its timing overshoot by 500 ms.
+  words[14].end_ms = 5_500;
+  const transcript = tr([seg(wordsText.join(" "), 1_000, 5_000, null, words)]);
+  const cues = splitCuesForReadability(transcript);
+  assert.ok(cues.length >= 2);
+  for (const cue of cues) {
+    assert.ok(cue.start_ms >= 1_000, `cue starts before the segment: ${cue.start_ms}`);
+    assert.ok(cue.end_ms <= 5_000, `cue escapes the segment: ${cue.start_ms}-${cue.end_ms}`);
+    assert.ok(cue.end_ms > cue.start_ms);
+  }
+  assert.equal(cues[0].start_ms, 1_000);
+  assert.equal(cues[cues.length - 1].end_ms, 5_000);
+  for (let i = 1; i < cues.length; i += 1) {
+    assert.ok(cues[i].start_ms >= cues[i - 1].end_ms, "parts never overlap");
+  }
+});
+
+test("proportionalBoundaries stay inside the cue for skewed weights", () => {
+  // One part carrying most of the character weight used to let the
+  // strict-increase chain march the final boundary past the duration, so the
+  // last split cue overran the source segment (parity with Rust
+  // `proportional_boundaries_stay_inside_the_cue_for_skewed_weights`).
+  const cases: Array<[number[], number]> = [
+    [[90, 5, 5], 10],
+    [[90, 1, 1, 1, 1], 5],
+    [[5, 0, 0], 10],
+  ];
+  for (const [weights, duration] of cases) {
+    const bounds = proportionalBoundaries(weights, duration);
+    assert.equal(bounds[0], 0);
+    assert.equal(bounds[bounds.length - 1], duration);
+    for (let i = 1; i < bounds.length; i += 1) {
+      assert.ok(bounds[i] > bounds[i - 1], `bounds must strictly increase: ${bounds}`);
+      assert.ok(bounds[i] <= duration, `bound past the cue: ${bounds}`);
+    }
   }
 });
 
