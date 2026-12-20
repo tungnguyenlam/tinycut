@@ -3167,6 +3167,11 @@ export function computeThreeWayDiff(
       .split(/\s+/)
       .filter(Boolean)
       .map(normalizeWord)
+      // A standalone punctuation token (the ` . ` / ` - ` pause tokens
+      // punctuation-restoring ASR emits) normalizes to the empty string. It
+      // must never enter the set: `Set.has("")` would then misattribute every
+      // punctuation-only insertion in the user's edit to the LLM draft.
+      .filter((norm) => norm.length > 0)
   );
 
   const n = rawWords.length;
@@ -3223,7 +3228,17 @@ export function computeThreeWayDiff(
           const w = rawWords[i];
           const filler = isFillerToken(w);
           if (!filler) {
-            delSpan.push(trimEdgePunct(w));
+            // A standalone punctuation token trims to the empty string: it is
+            // part of the diff display, but it is not something the user
+            // *said*, so it must never join the spoken variant — an empty
+            // entry would `join(" ")` into a leading-space-polluted glossary
+            // candidate (" big" instead of "big"), which the web-side save
+            // stores untrimmed while the Tauri store trims, desyncing the
+            // pill's saved state from the glossary.
+            const spokenWord = trimEdgePunct(w);
+            if (spokenWord.length > 0) {
+              delSpan.push(spokenWord);
+            }
           }
           tokens.push({
             text: w,
@@ -3236,7 +3251,13 @@ export function computeThreeWayDiff(
           const norm = normalizeWord(w);
           const inLlm = llmDraft !== null && llmSet.has(norm);
           const filler = isFillerToken(w);
-          insSpan.push(trimEdgePunct(w));
+          // Same rule on the insertion side: a punctuation-only insertion is
+          // not a term worth suggesting, and it must not pad the preferred
+          // term with leading/trailing spaces either.
+          const preferredWord = trimEdgePunct(w);
+          if (preferredWord.length > 0) {
+            insSpan.push(preferredWord);
+          }
           tokens.push({
             text: w,
             origin: inLlm ? "inserted_llm" : "inserted_user",

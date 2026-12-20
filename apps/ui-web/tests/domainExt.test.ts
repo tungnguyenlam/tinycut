@@ -470,6 +470,75 @@ test("computeThreeWayDiff extracts Vietnamese/English glossary candidates", () =
   );
 });
 
+test("computeThreeWayDiff keeps standalone punctuation out of glossary candidates", () => {
+  // Punctuation-restoring ASR emits standalone ` . ` / ` - ` pause tokens as
+  // whitespace-delimited words. They normalize to the empty string, so they
+  // never pair with a final-text word and always land in a change hunk — but
+  // they are not something the user *said*, so they must never pollute the
+  // spoken variant with leading/trailing spaces. A polluted candidate (" big"
+  // instead of "big") would be saved untrimmed by the web-side pill click
+  // while the Tauri store trims, desyncing the pill's saved state, and the
+  // toast/pill labels would carry invisible padding.
+  const { tokens, candidates } = computeThreeWayDiff(
+    "hello . big world",
+    null,
+    "hello . great brave world"
+  );
+  // The diff display still shows every token — only the candidate strings are
+  // cleaned, so the punctuation deletions/insertions remain visible.
+  assert.ok(tokens.some((t) => t.origin === "deleted_asr" && t.text === "."));
+  assert.ok(tokens.some((t) => t.origin === "deleted_asr" && t.text === "big"));
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].spoken_variant, "big");
+  assert.equal(candidates[0].preferred_term, "great brave");
+  for (const cand of candidates) {
+    assert.equal(cand.spoken_variant, cand.spoken_variant.trim());
+    assert.equal(cand.preferred_term, cand.preferred_term.trim());
+    assert.ok(cand.spoken_variant.length > 0);
+    assert.ok(cand.preferred_term.length > 0);
+  }
+
+  // A hunk whose deleted and inserted sides are punctuation-only carries no
+  // spoken content at all: before the empty-span entries were dropped it
+  // produced the garbage candidate { spoken_variant: " ", preferred_term:
+  // " great" } (a whitespace-only spoken variant joined through an empty
+  // string), which the no-op gate could not catch.
+  const punctOnly = computeThreeWayDiff(
+    "hello . ! world",
+    null,
+    "hello . great world"
+  );
+  assert.deepEqual(punctOnly.candidates, []);
+  assert.ok(
+    punctOnly.tokens.some(
+      (t) => t.origin === "deleted_asr" && (t.text === "." || t.text === "!")
+    )
+  );
+});
+
+test("computeThreeWayDiff never attributes a punctuation insertion to the LLM draft", () => {
+  // A standalone punctuation token in the LLM draft normalizes to the empty
+  // string; if that empty string rode along in the LLM word set, every
+  // punctuation-only insertion in the user's edit would be mislabelled
+  // `inserted_llm` (a different diff color) even though punctuation carries
+  // no LLM authorship. Real words must still attribute correctly.
+  const result = computeThreeWayDiff(
+    "hello world",
+    "hello . brave world",
+    "hello . brave world"
+  );
+  const punct = result.tokens.find(
+    (t) => t.text === "." && t.origin !== "unchanged"
+  );
+  assert.ok(punct !== undefined);
+  assert.equal(punct.origin, "inserted_user");
+  assert.ok(
+    result.tokens.some(
+      (t) => t.text === "brave" && t.origin === "inserted_llm"
+    )
+  );
+});
+
 test("interpolateTrackAt applies spatial and temporal zero-leak padding", () => {
   const track = {
     track_id: 1,
