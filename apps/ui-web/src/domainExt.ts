@@ -2688,11 +2688,62 @@ export interface SearchMatchRange {
   end: number;
 }
 
+/** A case-folded search haystack paired with its index map back into the original string. */
+export interface SearchFold {
+  /** The lowercased haystack matches are found in. */
+  hay: string;
+  /** `origStart[i]` — first original code unit the hay code unit `i` was folded from. */
+  origStart: number[];
+  /** `origEnd[i]` — one past the last original code unit the hay code unit `i` was folded from. */
+  origEnd: number[];
+}
+
+/**
+ * Case-folds `text` for search while keeping the offsets honest.
+ *
+ * `String.prototype.toLowerCase` is **not length-preserving**: one UTF-16
+ * code unit can fold into two — the Turkish dotted capital İ (`U+0130`)
+ * folds into `i` + combining dot above (`U+0307`) — so every match offset
+ * found inside a plain `text.toLowerCase()` haystack drifts by the number of
+ * expansions before it. Offsets drifted that way, read back against the
+ * original string, highlight the wrong characters and make "Replace all"
+ * splice the wrong ranges: searching `the` in `İstanbul theater` used to
+ * shred the word instead of replacing it.
+ *
+ * `foldForSearch` folds exactly like `toLowerCase` (simple, per-code-point,
+ * context-free mapping — so the haystack is identical for every string
+ * without a length-changing fold) but records, per hay code unit, the
+ * original code-unit range it was folded from. A hay match `[s, e)` maps to
+ * the original range `[origStart[s], origEnd[e - 1])`, which is always a
+ * whole-code-unit range and always covers a length-changing character in
+ * full — a match on the fold of `İ` highlights and replaces the `İ` itself.
+ */
+export function foldForSearch(text: string): SearchFold {
+  let hay = "";
+  const origStart: number[] = [];
+  const origEnd: number[] = [];
+  let unit = 0;
+  for (const ch of text) {
+    const step = ch.length;
+    const lower = ch.toLowerCase();
+    for (let i = 0; i < lower.length; i += 1) {
+      hay += lower.charAt(i);
+      origStart.push(unit);
+      origEnd.push(unit + step);
+    }
+    unit += step;
+  }
+  return { hay, origStart, origEnd };
+}
+
 /**
  * Finds all case-insensitive, non-overlapping occurrences of `query` in
  * `text` as [start, end) character ranges (UTF-16 code units, matching how
  * `<mark>` highlighting slices the string). An empty/whitespace-only query
- * matches nothing so the editor never "highlights" every character.
+ * matches nothing so the editor never "highlights" every character. The scan
+ * runs over the length-safe fold from [`foldForSearch`] and maps every match
+ * back onto the original string, so a length-changing case fold (e.g. `İ`)
+ * can never shift a range onto its neighbours.
  */
 export function findSearchMatches(
   text: string,
@@ -2700,14 +2751,15 @@ export function findSearchMatches(
 ): SearchMatchRange[] {
   const q = query.trim().toLowerCase();
   if (!q || text.length === 0) return [];
-  const haystack = text.toLowerCase();
+  const { hay, origStart, origEnd } = foldForSearch(text);
   const ranges: SearchMatchRange[] = [];
   let from = 0;
-  while (from <= haystack.length - q.length) {
-    const at = haystack.indexOf(q, from);
+  while (from <= hay.length - q.length) {
+    const at = hay.indexOf(q, from);
     if (at === -1) break;
-    ranges.push({ start: at, end: at + q.length });
-    from = at + q.length; // non-overlapping scan
+    const end = at + q.length;
+    ranges.push({ start: origStart[at], end: origEnd[end - 1] });
+    from = end; // non-overlapping scan
   }
   return ranges;
 }
@@ -2724,10 +2776,12 @@ export function countSearchMatches(text: string, query: string): number {
 /**
  * Replaces every non-overlapping, case-insensitive occurrence of the
  * already-trimmed/lowercased query `q` in `text`, returning the new text and
- * the number of occurrences swapped. The scan runs over lowercased copies
- * while splicing the *original* text, so a replacement that re-contains the
- * query (`"a" → "ab"`) is never re-replaced, and UTF-16 offsets stay aligned
- * with the `<mark>` highlighting.
+ * the number of occurrences swapped. The scan runs over the length-safe fold
+ * from [`foldForSearch`] while splicing the *original* text through its index
+ * map, so a replacement that re-contains the query (`"a" → "ab"`) is never
+ * re-replaced, UTF-16 offsets stay aligned with the `<mark>` highlighting,
+ * and a length-changing case fold (`İ`) can neither highlight nor replace the
+ * wrong characters.
  */
 export function replaceSearchTermInText(
   text: string,
@@ -2735,19 +2789,23 @@ export function replaceSearchTermInText(
   replacement: string
 ): { text: string; count: number } {
   if (!q) return { text, count: 0 };
-  const hay = text.toLowerCase();
-  if (hay.indexOf(q) === -1) return { text, count: 0 };
+  const { hay, origStart, origEnd } = foldForSearch(text);
   let out = "";
   let from = 0;
   let count = 0;
+  let cursor = 0; // code-unit cursor into the *original* string
   for (;;) {
     const at = hay.indexOf(q, from);
     if (at === -1) break;
-    out += text.slice(from, at) + replacement;
-    from = at + q.length;
+    const end = at + q.length;
+    const start = origStart[at];
+    const stop = origEnd[end - 1];
+    out += text.slice(cursor, start) + replacement;
+    cursor = stop;
+    from = end;
     count += 1;
   }
-  out += text.slice(from);
+  out += text.slice(cursor);
   return { text: out, count };
 }
 
@@ -8458,7 +8516,11 @@ export function glossaryHitsInText(
     .sort((a, b) => [...b.variant].length - [...a.variant].length);
   if (usable.length === 0 || text.trim().length === 0) return [];
 
-  const lower = text.toLowerCase();
+  // Fold through the length-safe search fold: a length-changing case fold
+  // (`İ` → `i` + combining dot) would otherwise drift every `indexOf` offset
+  // onto the wrong characters of `text`, mis-judging the word boundaries and
+  // masking the wrong units — the same drift the search path had to fix.
+  const { hay: lower, origStart, origEnd } = foldForSearch(text);
   const masked = new Array<boolean>(text.length).fill(false);
   const counts = new Map<string, GlossaryApplyHit>();
   for (const { variant, preferred } of usable) {
@@ -8472,8 +8534,10 @@ export function glossaryHitsInText(
       const idx = lower.indexOf(needle, from);
       if (idx < 0) break;
       from = idx + 1;
-      const end = idx + needle.length;
-      const prev = idx > 0 ? text[idx - 1] : undefined;
+      // Map the hay match [idx, end) back onto the original string's units.
+      const start = origStart[idx];
+      const end = origEnd[idx + needle.length - 1];
+      const prev = start > 0 ? text[start - 1] : undefined;
       const next = end < text.length ? text[end] : undefined;
       const leadingOk =
         !leadingIsWord || prev === undefined || !GLOSSARY_WORD_CHAR.test(prev);
@@ -8481,14 +8545,14 @@ export function glossaryHitsInText(
         !trailingIsWord || next === undefined || !GLOSSARY_WORD_CHAR.test(next);
       if (!leadingOk || !trailingOk) continue;
       let overlapped = false;
-      for (let i = idx; i < end; i += 1) {
+      for (let i = start; i < end; i += 1) {
         if (masked[i]) {
           overlapped = true;
           break;
         }
       }
       if (overlapped) continue;
-      for (let i = idx; i < end; i += 1) masked[i] = true;
+      for (let i = start; i < end; i += 1) masked[i] = true;
       const key = `${variant}\u0000${preferred}`;
       const hit =
         counts.get(key) ??

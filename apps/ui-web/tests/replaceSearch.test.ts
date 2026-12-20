@@ -86,6 +86,41 @@ test("replaceSearchTermInText is case-insensitive and never re-replaces", () => 
   assert.equal(del.count, 1);
 });
 
+test("search offsets survive a length-changing case fold (Turkish İ)", () => {
+  // `İ` (U+0130) is one UTF-16 unit that lowercases to TWO (`i` + combining
+  // dot U+0307), so a plain `text.toLowerCase()` haystack drifts every offset
+  // after it. The search must map matches back onto the original string.
+  const text = "İstanbul theater";
+  const ranges = findSearchMatches(text, "the");
+  assert.deepEqual(ranges, [{ start: 9, end: 12 }]);
+  assert.equal(text.slice(ranges[0].start, ranges[0].end), "the");
+
+  // The old drifted offsets highlighted/replaced `hea` (hay index 10) and
+  // shredded the word into "İstanbul tTHEter"; the replacement must land on
+  // the real `the`.
+  const swapped = replaceSearchTermInText(text, "the", "THE");
+  assert.equal(swapped.text, "İstanbul THEater");
+  assert.equal(swapped.count, 1);
+
+  // A match on the fold of İ (`i` + combining dot) covers the İ itself —
+  // highlighting and replacing the whole character, never its neighbours.
+  const dotted = findSearchMatches(text, "i\u0307");
+  assert.deepEqual(dotted, [{ start: 0, end: 1 }]);
+  const dottedSwap = replaceSearchTermInText(text, "i\u0307", "I");
+  assert.equal(dottedSwap.text, "Istanbul theater");
+  assert.equal(dottedSwap.count, 1);
+
+  // The highlight count and the replace-all count stay equal on folded text.
+  assert.equal(countSearchMatches(text, "the"), 1);
+
+  // Multi-fold drift: several length-changing characters before a match must
+  // not shift the replacement off target.
+  const multi = "İzmir İstanbul and the coast";
+  const multiSwap = replaceSearchTermInText(multi, "and", "&");
+  assert.equal(multiSwap.text, "İzmir İstanbul & the coast");
+  assert.equal(multiSwap.count, 1);
+});
+
 test("planSubtitleSearchReplacement swaps text and llm_draft, keeps raw ASR", () => {
   const tr = transcript(
     seg("s1", "clawed code is great", "Clawed Code is great"),

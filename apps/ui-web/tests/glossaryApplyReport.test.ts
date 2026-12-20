@@ -43,6 +43,25 @@ test("glossaryHitsInText counts repeated and case-insensitive matches", () => {
   assert.equal(hits[0].hits, 2);
 });
 
+test("glossaryHitsInText maps matches back over a length-changing case fold (Turkish İ)", () => {
+  // `İ` (U+0130) lowercases to two UTF-16 units, so a plain
+  // `text.toLowerCase()` scan drifts every later `indexOf` offset by one and
+  // judges word boundaries on the wrong characters: the old code read the
+  // unit before `bul` as the `b` of `bul` itself (a word char) and dropped
+  // the hit, while the mapped scan sees the real space before it.
+  const hits = glossaryHitsInText("İstanbul bul!", [entry("bul", "bullet")]);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].spoken_variant, "bul");
+  assert.equal(hits[0].preferred_term, "bullet");
+  assert.equal(hits[0].hits, 1);
+
+  // A genuinely glued occurrence (no space) is still rejected after the fold.
+  assert.deepEqual(
+    glossaryHitsInText("İstanbulbul!", [entry("bul", "bullet")]),
+    []
+  );
+});
+
 test("glossaryHitsInText returns nothing when no term matches", () => {
   assert.deepEqual(glossaryHitsInText("nothing here", [entry("curser", "Cursor")]), []);
   assert.deepEqual(glossaryHitsInText("   ", [entry("curser", "Cursor")]), []);

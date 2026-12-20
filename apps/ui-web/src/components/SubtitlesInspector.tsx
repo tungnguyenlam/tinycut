@@ -27,6 +27,7 @@ import {
   countTooShortSubtitles,
   describeSubtitleImport,
   findSearchMatches,
+  foldForSearch,
   formatGlossaryAppliedToast,
   formatSegTime,
   glossaryHitsAcrossTranscript,
@@ -767,7 +768,10 @@ export const SubtitlesInspector: Component = () => {
     const opts = piiOpts();
     return segments()
       .filter((seg) => {
-        if (q && !seg.text.toLowerCase().includes(q)) return false;
+        // Fold through the length-safe search fold so the filter can never
+        // show a row whose `<mark>` highlights (computed by `findSearchMatches`)
+        // disagree with it over a length-changing case fold (`İ`).
+        if (q && !foldForSearch(seg.text).hay.includes(q)) return false;
         if (
           onlyPii &&
           resolveSpokenPii(seg.id, seg.text, overrides, opts).kind === null
