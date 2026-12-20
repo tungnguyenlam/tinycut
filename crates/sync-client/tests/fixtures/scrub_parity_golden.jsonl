@@ -39,6 +39,12 @@
 {"input":"ping alice+tag@sub.example.co.uk now","scrubbed":"ping [REDACTED_EMAIL] now"}
 {"input":"reach me at john dot doe at gmail dot com","scrubbed":"reach me at [REDACTED_EMAIL]"}
 {"input":"john_doe_at_gmail_dot_com","scrubbed":"[REDACTED_EMAIL]"}
+{"input":"john dot doe at gmail.com","scrubbed":"[REDACTED_EMAIL]"}
+{"input":"john_doe_at_gmail.com","scrubbed":"[REDACTED_EMAIL]"}
+{"input":"contact at info.tinycut.dev","scrubbed":"[REDACTED_EMAIL]"}
+{"input":"i at tinycut.dev","scrubbed":"[REDACTED_EMAIL]"}
+{"input":"read it at 12.25 pm","scrubbed":"read it at 12.25 pm"}
+{"input":"the version is 1.2","scrubbed":"the version is 1.2"}
 {"input":"i at tinycut dot dev","scrubbed":"[REDACTED_EMAIL]"}
 {"input":"meet at the office","scrubbed":"meet at the office"}
 {"input":"dropped at five dot five dollars","scrubbed":"dropped at five dot five dollars"}

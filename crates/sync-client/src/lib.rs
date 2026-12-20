@@ -362,6 +362,26 @@ fn is_spoken_email_domain_label(token: &str) -> bool {
         && chars.iter().all(|c| c.is_ascii_alphanumeric() || *c == '-')
 }
 
+/// `true` when `token` is a domain already written in dotted form ("gmail.com", "tinycut.co.uk").
+/// This is the written equivalent of the spoken `label dot tld` shape: ASR engines routinely
+/// transcribe a read-aloud domain with a literal dot ("john dot doe at gmail.com"), and that form
+/// must be redacted exactly like the fully spoken one or the address leaks into telemetry.
+/// Every segment before the last must be a valid domain label and the final segment must be a
+/// known TLD, so versions ("1.2"), decimals ("3.14") and bare words never qualify.
+fn is_dotted_email_domain(token: &str) -> bool {
+    let segments: Vec<&str> = trim_token_delimiters(token).split('.').collect();
+    // The dotted form needs at least one dot: label(.label)* . TLD
+    if segments.len() < 2 {
+        return false;
+    }
+    for seg in &segments[..segments.len() - 1] {
+        if !is_spoken_email_domain_label(seg) {
+            return false;
+        }
+    }
+    is_spoken_email_tld(segments[segments.len() - 1])
+}
+
 fn is_spoken_keyword(token: &str, word: &str) -> bool {
     trim_token_delimiters(token).eq_ignore_ascii_case(word)
 }
@@ -374,8 +394,10 @@ fn is_spoken_email_tld(token: &str) -> bool {
 
 /// Scans a spoken-email run starting at `tokens[start]` — `<local part> (dot <part>)* at <domain>
 /// (dot <known TLD>)+`, e.g. "john dot doe at gmail dot com" — and returns the index just past
-/// the run. The trailing `dot <TLD>` group is mandatory and its TLD must be a known one, so
-/// ordinary sentences ("meet at the office", "dropped at five dot five dollars") never match.
+/// the run. The domain may also arrive already written with dots ("john dot doe at gmail.com"),
+/// in which case the known TLD is its final segment. The trailing TLD group is mandatory and must
+/// be a known one, so ordinary sentences ("meet at the office", "dropped at five dot five dollars",
+/// "version 1.2") never match.
 /// Tokens are matched delimiter-trimmed and case-insensitively.
 ///
 /// A read past the last token is a non-match, never an abort: a dictation that ends on its own
@@ -402,17 +424,25 @@ fn scan_spoken_email_run(tokens: &[&str], start: usize) -> Option<usize> {
         return None;
     }
     i += 1;
-    if !is_spoken_email_domain_label(at(i)) {
-        return None;
-    }
-    i += 1;
     let mut tld_groups = 0usize;
-    while is_spoken_keyword(at(i), "dot") {
-        if is_spoken_email_tld(at(i + 1)) {
-            i += 2;
-            tld_groups += 1;
-        } else {
-            break;
+    if is_dotted_email_domain(at(i)) {
+        // Written dotted form ("gmail.com", "tinycut.co.uk"): the known TLD is the final
+        // segment, so the single token is the whole domain and satisfies the mandatory TLD
+        // group in one step. The spoken `dot <TLD>` loop below does not apply to it.
+        i += 1;
+        tld_groups = 1;
+    } else {
+        if !is_spoken_email_domain_label(at(i)) {
+            return None;
+        }
+        i += 1;
+        while is_spoken_keyword(at(i), "dot") {
+            if is_spoken_email_tld(at(i + 1)) {
+                i += 2;
+                tld_groups += 1;
+            } else {
+                break;
+            }
         }
     }
     if tld_groups == 0 { None } else { Some(i) }
@@ -3318,6 +3348,22 @@ mod tests {
             scrub_pii("write john_dot_doe_at_gmail_dot_com now"),
             "write [REDACTED_EMAIL] now"
         );
+
+        // An ASR engine that writes a read-aloud domain with a literal dot ("… at gmail.com") is
+        // the written equivalent of the spoken "… at gmail dot com" and must scrub too, or the
+        // address leaks into telemetry. Multi-label written domains qualify as well, and a
+        // dotted domain whose final segment is a known TLD is the only thing that counts.
+        assert_eq!(
+            scrub_pii("reach me john dot doe at gmail.com"),
+            "reach me [REDACTED_EMAIL]"
+        );
+        assert_eq!(scrub_pii("john_doe_at_gmail.com"), "[REDACTED_EMAIL]");
+        assert_eq!(scrub_pii("contact at info.tinycut.dev"), "[REDACTED_EMAIL]");
+        // Decimals, versions and unknown dotted TLDs are not addresses: the TLD guard still
+        // does its job for the written form, so "at 12.25" and "at tinycut.co.zzzz" survive.
+        for safe in ["read it at 12.25 pm", "i at tinycut.co.zzzz", "the version is 1.2"] {
+            assert_eq!(scrub_pii(safe), safe, "must not scrub: {safe}");
+        }
 
         // Matching is case-insensitive, and a written address next to a spoken one scrubs both.
         assert_eq!(

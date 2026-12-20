@@ -1058,6 +1058,23 @@ test("scrubPiiLocal redacts spoken email addresses", () => {
     "write [REDACTED_EMAIL] now"
   );
 
+  // A domain ASR writes with literal dots is the written equivalent of the spoken "dot" form
+  // and must scrub too, or the address leaks. Multi-label written domains qualify; decimals,
+  // versions and unknown dotted TLDs are not addresses.
+  assert.equal(
+    scrubPiiLocal("reach me john dot doe at gmail.com"),
+    "reach me [REDACTED_EMAIL]"
+  );
+  assert.equal(scrubPiiLocal("john_doe_at_gmail.com"), "[REDACTED_EMAIL]");
+  assert.equal(scrubPiiLocal("contact at info.tinycut.dev"), "[REDACTED_EMAIL]");
+  for (const safe of [
+    "read it at 12.25 pm",
+    "i at tinycut.co.zzzz",
+    "the version is 1.2",
+  ]) {
+    assert.equal(scrubPiiLocal(safe), safe, `must not scrub: ${safe}`);
+  }
+
   // Matching is case-insensitive, and a written address next to a spoken one scrubs both.
   assert.equal(
     scrubPiiLocal("John Dot Doe At Gmail Dot Com or me@tinycut.dev"),
@@ -1413,6 +1430,12 @@ test("detectSpokenPii flags email addresses spoken word by word", () => {
     detectSpokenPii("ping jane_doe at protonmail dot com"),
     "Email"
   );
+  // A domain ASR writes with literal dots is the written equivalent of the spoken
+  // "dot" form and must be flagged too, or the address is never beeped. Multi-label
+  // written domains qualify; the final segment must be a known TLD.
+  assert.equal(detectSpokenPii("reach me john dot doe at gmail.com"), "Email");
+  assert.equal(detectSpokenPii("john_doe_at_gmail.com"), "Email");
+  assert.equal(detectSpokenPii("contact at info.tinycut.dev"), "Email");
   // Ordinary sentences with "at" / "dot" are not flagged.
   assert.equal(detectSpokenPii("we met at the office near the store"), null);
   assert.equal(
@@ -1420,6 +1443,9 @@ test("detectSpokenPii flags email addresses spoken word by word", () => {
     null
   );
   assert.equal(detectSpokenPii("type google dot com in the browser"), null);
+  // Decimals and unknown dotted TLDs are not addresses.
+  assert.equal(detectSpokenPii("read it at 12.25 pm"), null);
+  assert.equal(detectSpokenPii("i at tinycut.co.zzzz"), null);
   // A spoken phone number is still labeled Phone #, not swallowed by email.
   assert.equal(detectSpokenPii("call me at 415 555 0132 tomorrow"), "Phone #");
   // The email toggle governs spoken addresses too.

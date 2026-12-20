@@ -3540,10 +3540,12 @@ const EMAIL_TLD_ALTERNATIVES =
 /**
  * Spoken email shape: `<local parts joined by "dot"> at <domain labels joined
  * by "dot"> <TLD>`, e.g. "john dot doe at gmail dot com". The local part may
- * also arrive underscore-joined from some ASR engines ("john_doe").
+ * also arrive underscore-joined from some ASR engines ("john_doe"), and the
+ * domain may arrive already written with literal dots ("john dot doe at
+ * gmail.com") — both forms must be caught or the address leaks.
  */
 const SPOKEN_EMAIL_RE = new RegExp(
-  String.raw`\b[A-Za-z0-9._%+-]+(?:\s+dot\s+[A-Za-z0-9._%+-]+)*\s+at\s+[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\s+dot\s+(?:${EMAIL_TLD_ALTERNATIVES}))+\b`,
+  String.raw`\b[A-Za-z0-9._%+-]+(?:\s+dot\s+[A-Za-z0-9._%+-]+)*\s+at\s+(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\s+dot\s+(?:${EMAIL_TLD_ALTERNATIVES}))+|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.(?:${EMAIL_TLD_ALTERNATIVES})(?![.][A-Za-z0-9]))\b`,
   "i"
 );
 
@@ -4702,6 +4704,22 @@ function isSpokenEmailDomainLabel(token: string): boolean {
   return /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(trimTokenDelimiters(token));
 }
 
+/**
+ * `true` when `token` is a domain already written in dotted form ("gmail.com", "tinycut.co.uk") —
+ * the written equivalent of the spoken `label dot tld` shape, mirroring the Rust scrubber's
+ * `is_dotted_email_domain`. Every segment before the last must be a valid domain label and the
+ * final segment must be a known TLD, so versions ("1.2"), decimals ("3.14") and bare words never
+ * qualify.
+ */
+function isDottedEmailDomain(token: string): boolean {
+  const segments = trimTokenDelimiters(token).split(".");
+  if (segments.length < 2) return false;
+  for (let s = 0; s < segments.length - 1; s += 1) {
+    if (!isSpokenEmailDomainLabel(segments[s])) return false;
+  }
+  return SPOKEN_EMAIL_TLDS.has(trimTokenDelimiters(segments[segments.length - 1]).toLowerCase());
+}
+
 function isSpokenKeyword(token: string, word: string): boolean {
   return trimTokenDelimiters(token).toLowerCase() === word;
 }
@@ -4709,8 +4727,9 @@ function isSpokenKeyword(token: string, word: string): boolean {
 /**
  * Scans a spoken-email run starting at `tokens[start]` — `<local part> (dot <part>)* at <domain>
  * (dot <known TLD>)+` — and returns the index just past the run, mirroring
- * `scan_spoken_email_run` in `tinycut_sync_client`. The trailing `dot <TLD>` group is mandatory,
- * so ordinary sentences never match.
+ * `scan_spoken_email_run` in `tinycut_sync_client`. The domain may also arrive already written
+ * with dots ("john dot doe at gmail.com"), in which case the known TLD is its final segment. The
+ * trailing TLD group is mandatory, so ordinary sentences never match.
  */
 function scanSpokenEmailRun(tokens: readonly string[], start: number): number | null {
   let i = start;
@@ -4725,16 +4744,23 @@ function scanSpokenEmailRun(tokens: readonly string[], start: number): number | 
   }
   if (!isSpokenKeyword(tokens[i] ?? "", "at")) return null;
   i += 1;
-  if (!isSpokenEmailDomainLabel(tokens[i] ?? "")) return null;
-  i += 1;
   let tldGroups = 0;
-  while (isSpokenKeyword(tokens[i] ?? "", "dot")) {
-    const next = tokens[i + 1] ?? "";
-    if (SPOKEN_EMAIL_TLDS.has(trimTokenDelimiters(next).toLowerCase())) {
-      i += 2;
-      tldGroups += 1;
-    } else {
-      break;
+  if (isDottedEmailDomain(tokens[i] ?? "")) {
+    // Written dotted form ("gmail.com", "tinycut.co.uk"): the known TLD is the final segment, so
+    // the single token is the whole domain and satisfies the mandatory TLD group in one step.
+    i += 1;
+    tldGroups = 1;
+  } else {
+    if (!isSpokenEmailDomainLabel(tokens[i] ?? "")) return null;
+    i += 1;
+    while (isSpokenKeyword(tokens[i] ?? "", "dot")) {
+      const next = tokens[i + 1] ?? "";
+      if (SPOKEN_EMAIL_TLDS.has(trimTokenDelimiters(next).toLowerCase())) {
+        i += 2;
+        tldGroups += 1;
+      } else {
+        break;
+      }
     }
   }
   return tldGroups > 0 ? i : null;
