@@ -3857,10 +3857,13 @@ function isPlaintextSecretValue(value: string): boolean {
  * `sk_live_`/`rk_live_`/`pk_live_`, GitHub `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`/
  * `github_pat_`, Google `AIza`, AWS `AKIA`, Slack `xox*`/`xapp-`, and real-length
  * Hugging Face tokens. `hf_` alone is too common in ordinary identifiers, so it
- * only counts with a token-length floor (HF tokens are 37 characters).
+ * only counts with a token-length floor: 17+ characters after the prefix (20+
+ * total), the exact floor `scrub_pii`, `has_secret_token`, and `scrubPiiLocal`
+ * all use — a real HF token is 37 characters, and an identifier like
+ * `hf_model_checkpoint` (19 total) is not one.
  */
 const PROVIDER_SECRET_PREFIX_PATTERN =
-  "(?:sk-|sk_live_|rk_live_|pk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|AIza|AKIA|xox[baprs]-|xapp-|hf_\\S{16,})";
+  "(?:sk-|sk_live_|rk_live_|pk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|AIza|AKIA|xox[baprs]-|xapp-|hf_\\S{17,})";
 
 function detectSecretLeak(text: string): "API Key" | "Sensitive" | null {
   const tokens = text.split(/\s+/);

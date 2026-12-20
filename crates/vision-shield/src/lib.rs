@@ -1210,6 +1210,29 @@ mod tests {
     }
 
     #[test]
+    fn screen_pii_hf_floor_is_twenty_characters() {
+        // The `hf_` length floor is a parity surface shared with the on-device
+        // scrubber (`scrub_pii`) and the spoken-PII detector. The classifier must
+        // count an `hf_` token only at 20+ characters (17+ after the prefix), so a
+        // 19-character identifier like `hf_model_checkpoint` shown on screen is not
+        // flagged as a secret while a real-length HF token is.
+        let below = format!("hf_{}", "a".repeat(16)); // 19 total — one short
+        let at_floor = format!("hf_{}", "a".repeat(17)); // 20 total — the floor
+        assert_eq!(below.len(), 19);
+        assert_eq!(at_floor.len(), 20);
+        assert!(
+            !image_ops::is_screen_pii_text(&below),
+            "19-char hf_ must not flag"
+        );
+        assert!(
+            image_ops::is_screen_pii_text(&at_floor),
+            "20-char hf_ must flag"
+        );
+        // A realistic identifier at the same length stays unflagged.
+        assert!(!image_ops::is_screen_pii_text("hf_model_checkpoint"));
+    }
+
+    #[test]
     fn screen_pii_timestamp_exemption_covers_only_the_timestamp_prefix() {
         // A leading OS clock / log timestamp exempts *itself* — never the whole line.
         // The exemption used to skip the digit-run scan for the entire string, so a

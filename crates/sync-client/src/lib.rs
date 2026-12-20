@@ -3535,6 +3535,28 @@ mod tests {
     }
 
     #[test]
+    fn scrub_pii_hf_floor_is_twenty_characters() {
+        // The `hf_` length floor is a parity surface: the spoken-PII detector
+        // (`PROVIDER_SECRET_PREFIX_PATTERN` in the web app) and the screen
+        // classifier (`has_secret_token`) must count an `hf_` token at exactly
+        // this floor — 20+ total, 17+ after the prefix — or one path offers a
+        // 19-character identifier like `hf_model_checkpoint` for beeping while
+        // the others treat it as an ordinary word. Pin the floor here so the
+        // scrubber cannot silently drift from them.
+        let below = format!("hf_{}", "a".repeat(16)); // 19 total — one short
+        let at_floor = format!("hf_{}", "a".repeat(17)); // 20 total — the floor
+        assert_eq!(below.len(), 19);
+        assert_eq!(at_floor.len(), 20);
+        // Below the floor stays an ordinary identifier, even in prose.
+        let below_prose = format!("load {below} early");
+        assert_eq!(scrub_pii(&below_prose), below_prose);
+        // At the floor a real-length token is scrubbed and marked.
+        let scrubbed = scrub_pii(&format!("leaked {at_floor} here"));
+        assert!(!scrubbed.contains(&at_floor), "must scrub the at-floor token: {scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_KEY]"), "must mark the scrub: {scrubbed}");
+    }
+
+    #[test]
     fn endpoint_normalizes_trailing_slash() {
         let cfg = ApiEndpointConfig::new("http://127.0.0.1:8080/", None);
         assert_eq!(

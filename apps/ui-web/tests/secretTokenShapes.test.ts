@@ -89,6 +89,35 @@ test("ordinary provider words are never flagged or scrubbed", () => {
   }
 });
 
+test("the hf_ detector floor matches the scrubber and classifier at 20 characters", () => {
+  // `hf_` is the one provider prefix the detector gates on a length floor, so the
+  // floor itself is a parity surface: `scrub_pii`, `has_secret_token`, and
+  // `scrubPiiLocal` all count an `hf_` token only at 20+ characters (17+ after the
+  // prefix). The detector must agree exactly, or an identifier like
+  // `hf_model_checkpoint` (19 total) is offered for beeping as an "API Key" while
+  // every scrubber and the screen classifier treat it as an ordinary word.
+  const hfBelowFloor = `hf_${"a".repeat(16)}`; // 19 total — one short of the floor
+  const hfAtFloor = `hf_${"a".repeat(17)}`; //   20 total — exactly the floor
+  assert.equal(hfBelowFloor.length, 19);
+  assert.equal(hfAtFloor.length, 20);
+
+  // Below the floor: flagged by nothing, scrubbed by nothing — and a realistic
+  // 19-character identifier stays an identifier.
+  for (const text of [`load ${hfBelowFloor} early`, "set hf_model_checkpoint first"]) {
+    assert.equal(detectSpokenPii(text), null, `must not flag: ${text}`);
+    assert.deepEqual(detectSpokenPiiSpans(text), [], `must not span: ${text}`);
+    assert.equal(scrubPiiLocal(text), text, `must not scrub: ${text}`);
+  }
+
+  // At the floor: a real-length token, flagged and scrubbed identically.
+  assert.equal(detectSpokenPii(`leaked ${hfAtFloor} here`), "API Key");
+  assert.notEqual(
+    scrubPiiLocal(`leaked ${hfAtFloor} here`),
+    `leaked ${hfAtFloor} here`,
+    "must scrub the at-floor token"
+  );
+});
+
 const GLUED_JWT =
   "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.SflKxwRJSMeKKF2QT4fwpM";
 
