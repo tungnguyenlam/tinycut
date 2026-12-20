@@ -2117,6 +2117,10 @@ mod tests {
         tr.segments.push(seg("Markup", Some("A<B>")));
         tr.segments.push(seg("Newline", Some("Line\nbreak")));
         tr.segments.push(seg("Control", Some("bell\u{7}name")));
+        // C1 controls (U+0080-U+009F) are `char::is_control()` too: NEL here
+        // must drop the voice span exactly like the C0 bell above, and the web
+        // client's shared `isSafeVoiceSpanName` rule mirrors this bound.
+        tr.segments.push(seg("C1", Some("nel\u{85}name")));
         tr.segments.push(seg("Blank", Some("   ")));
         tr.segments.push(seg("Long", Some(&"x".repeat(65))));
         // 64 characters is still a safe voice name.
@@ -2127,10 +2131,12 @@ mod tests {
         assert!(vtt.contains("\nMarkup\n"));
         assert!(vtt.contains("\nNewline\n"));
         assert!(vtt.contains("\nControl\n"));
+        assert!(vtt.contains("\nC1\n"));
         assert!(vtt.contains("\nBlank\n"));
         assert!(!vtt.contains("<v A<B>"));
         assert!(!vtt.contains("<v >"));
         assert!(!vtt.contains("<v bell"));
+        assert!(!vtt.contains("<v nel"));
         assert!(vtt.contains(&format!("<v {}>Edge", "y".repeat(64))));
         // Exactly one `<v ` span per safe speaker (Alice, Edge), none for unsafe ones.
         assert_eq!(vtt.matches("<v ").count(), 2);

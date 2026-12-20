@@ -2734,12 +2734,26 @@ test("renderExportLocal vtt emits <v Speaker> voice spans for safe speakers only
         speaker: "Host",
         words: [],
       },
+      {
+        // U+0085 (NEL) is a C1 control char. Rust `char::is_control()` covers
+        // U+0080–U+009F, so `safe_vtt_voice` drops this voice span; the shared
+        // `isSafeVoiceSpanName` rule must drop it too or the preview would show
+        // a `<v>` span the Rust file writer never emits.
+        id: "s5",
+        start_ms: 4000,
+        end_ms: 5000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "C1 speaker",
+        speaker: "nel\u0085name",
+        words: [],
+      },
     ],
   };
   const media = {
     id: "m1",
     path: "/tmp/demo.mp4",
-    duration_ms: 4000,
+    duration_ms: 5000,
     width: 1920,
     height: 1080,
     fps: 30,
@@ -2753,7 +2767,11 @@ test("renderExportLocal vtt emits <v Speaker> voice spans for safe speakers only
   assert.ok(
     vtt.includes("00:00:03.000 --> 00:00:04.000\n<v Host>first\nsecond\n\n")
   );
+  // The C1 speaker is dropped like any other unsafe name: the cue text renders
+  // bare, with no `<v>` span and no embedded control character.
+  assert.ok(vtt.includes("00:00:04.000 --> 00:00:05.000\nC1 speaker\n\n"));
   assert.ok(!vtt.includes("A<B>"));
+  assert.ok(!vtt.includes("nel\u0085name"));
   assert.equal([...vtt.matchAll(/<v /g)].length, 2);
 });
 

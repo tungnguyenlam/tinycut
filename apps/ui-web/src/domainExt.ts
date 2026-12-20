@@ -5513,6 +5513,27 @@ function clampAssStyleNum(value: number, min: number, max: number, fallback: num
 }
 
 /**
+ * The one speaker-label safety rule shared by the WebVTT export preview
+ * (`renderExportLocal`), the WebVTT importer (`extractSubtitleVoiceSpan`), and
+ * the ASS importer (`safeSpeakerLabel`). Mirrors `safe_vtt_voice` in
+ * `tinycut-export-engine`: the name must be non-empty, at most 64 **code
+ * points** (Rust `chars().count()`, not UTF-16 units), and free of `<`, `>`,
+ * or any Unicode control character.
+ *
+ * The control-character test is Rust `char::is_control()` — the `\p{Cc}`
+ * general category — which covers C0 (U+0000–U+001F), DEL (U+007F), **and the
+ * C1 range (U+0080–U+009F)**. A hand-rolled `\u0000-\u001f\u007f` range
+ * silently misses C1: a speaker carrying e.g. U+0085 (NEL) would ride along in
+ * the web preview as a `<v Name>` span while the Rust file writer drops it,
+ * so the preview would not match the file that gets saved on desktop.
+ * `\p{Cc}` keeps the two implementations identical by construction — the same
+ * pattern `sanitizeAssFontName` already uses for the ASS font name.
+ */
+function isSafeVoiceSpanName(name: string): boolean {
+  return name.length > 0 && [...name].length <= 64 && !/[<>\p{Cc}]/u.test(name);
+}
+
+/**
  * Longest preview the export sheet renders before collapsing the tail.
  *
  * The preview box is ~220 px tall (~10 visible rows), so a window of a few
@@ -5837,16 +5858,14 @@ export function renderExportLocal(
         locale.length <= 16 &&
         /^([A-Za-z]{2,3})(-[A-Za-z0-9]+)*$/.test(locale);
       let out = safeLocale ? `WEBVTT\nlanguage:${locale}\n\n` : "WEBVTT\n\n";
-      // Safe voice-span name check mirrors Rust `safe_vtt_voice`: non-empty
-      // after trim, at most 64 characters, no `<`, `>`, CR/LF, tab, or other
-      // control characters so arbitrary speaker metadata can never break the
-      // cue text or inject markup.
+      // Safe voice-span name check mirrors Rust `safe_vtt_voice` through the
+      // shared `isSafeVoiceSpanName` rule: non-empty after trim, at most 64
+      // code points, no `<`, `>`, or any `\p{Cc}` control character (C0, DEL,
+      // and C1) so arbitrary speaker metadata can never break the cue text or
+      // inject markup — and the preview can never keep a speaker the Rust file
+      // writer drops.
       const safeVoice = (name: string): string | null =>
-        name.length > 0 &&
-        [...name].length <= 64 &&
-        !/[<>\n\r\t\u0000-\u001f\u007f]/.test(name)
-          ? name
-          : null;
+        isSafeVoiceSpanName(name) ? name : null;
       for (const c of readableCues) {
         const end = c.end_ms > c.start_ms ? c.end_ms : c.start_ms + 1;
         const lines = [...c.lines];
@@ -7658,11 +7677,7 @@ function extractSubtitleVoiceSpan(lines: string[]): string | null {
     const m = /<v\s*([^<>\n]*)>/.exec(raw);
     if (!m) continue;
     const name = (m[1] ?? "").trim();
-    if (
-      name.length > 0 &&
-      [...name].length <= 64 &&
-      !/[<>\n\r\t\u0000-\u001f\u007f]/.test(name)
-    ) {
+    if (isSafeVoiceSpanName(name)) {
       return name;
     }
     return null; // the first voice span wins, even when unsafe
@@ -7697,14 +7712,7 @@ function parseAssTimestamp(raw: string): number | null {
 /** Sanitizes a candidate ASS `Name` speaker label like `extractSubtitleVoiceSpan` does. */
 function safeSpeakerLabel(raw: string): string | null {
   const name = raw.trim();
-  if (
-    name.length > 0 &&
-    [...name].length <= 64 &&
-    !/[<>\n\r\t\u0000-\u001f\u007f]/.test(name)
-  ) {
-    return name;
-  }
-  return null;
+  return isSafeVoiceSpanName(name) ? name : null;
 }
 
 /**

@@ -107,6 +107,16 @@ test("an unsafe or nameless voice span carries no speaker but never breaks the c
   assert.equal(long.cues[0].speaker, null);
   assert.equal(long.cues[0].text, "Overlong name");
 
+  // A C1 control character (U+009B, CSI) in the voice-span name is unsafe just
+  // like a C0 one: `safe_vtt_voice` drops it via `char::is_control()`, and the
+  // shared `isSafeVoiceSpanName` rule (\p{Cc}) must agree on import too.
+  const c1 = parseSubtitleImport(
+    "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v esc\u009bsq>C1 name\n"
+  );
+  assert.equal(c1.ok, true);
+  assert.equal(c1.cues[0].speaker, null);
+  assert.equal(c1.cues[0].text, "C1 name");
+
   // Only the first voice span wins; later spans are just stripped tags.
   const second = parseSubtitleImport(
     "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Alice>text <v Bob>more\n"
@@ -308,6 +318,26 @@ test("ASS import strips override tags, keeps \\N breaks, and reads the Name spea
   assert.equal(result.cues.length, 1);
   assert.equal(result.cues[0].speaker, "Host");
   assert.equal(result.cues[0].text, "Hello there,\nsecond line done.");
+});
+
+test("ASS import drops a C1 control character in the Name speaker field", () => {
+  // U+009B (CSI) is a C1 control char; `safeSpeakerLabel` shares the
+  // `isSafeVoiceSpanName` (\p{Cc}) rule, so it must reject the label just like
+  // the WebVTT importer does instead of surfacing a control char as a speaker.
+  const raw = [
+    "[Script Info]",
+    "Title: c1",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    "Dialogue: 0,0:00:01.00,0:00:03.00,Default,esc\u009bsq,0,0,0,,C1 name speaker",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues.length, 1);
+  assert.equal(result.cues[0].speaker, null);
+  assert.equal(result.cues[0].text, "C1 name speaker");
 });
 
 test("ASS import skips Comment lines and counts malformed Dialogue timings", () => {
