@@ -1,0 +1,111 @@
+{"input":"","scrubbed":""}
+{"input":"   ","scrubbed":""}
+{"input":"...","scrubbed":"..."}
+{"input":"()","scrubbed":"()"}
+{"input":"-","scrubbed":"-"}
+{"input":"+","scrubbed":"+"}
+{"input":"=","scrubbed":"="}
+{"input":":","scrubbed":":"}
+{"input":";","scrubbed":";"}
+{"input":"hello world","scrubbed":"hello world"}
+{"input":"Email alice@tinycut.dev or call 0901 234 567 with token=sk-1234567890abcd","scrubbed":"Email [REDACTED_EMAIL] or call [REDACTED_NUMBER] with token=[REDACTED_KEY]"}
+{"input":"Liên hệ test@example.com hoặc 0912345678 xem https://secret.vn key sk-1234567890abcdef","scrubbed":"Liên hệ [REDACTED_EMAIL] hoặc [REDACTED_NUMBER] xem [REDACTED_URL] key [REDACTED_KEY]"}
+{"input":"Năm 2026 gọi 0901 234 567 hoặc +84 90 123 4567 dùng token ghp_abcdef123456","scrubbed":"Năm 2026 gọi [REDACTED_NUMBER] hoặc [REDACTED_NUMBER] dùng token [REDACTED_KEY]"}
+{"input":"Gọi \"0901 234 567\" hoặc 0901 234 567! Xem HTTPS://secret.vn và [doc](https://private.vn/a) với token=sk-1234567890abcdef và 'ghp_xyz987654'","scrubbed":"Gọi [REDACTED_NUMBER] hoặc [REDACTED_NUMBER] Xem [REDACTED_URL] và [REDACTED_URL] với token=[REDACTED_KEY] và [REDACTED_KEY]"}
+{"input":"call 0901 234 567","scrubbed":"call [REDACTED_NUMBER]"}
+{"input":"dial +84 90 123 4567 now","scrubbed":"dial [REDACTED_NUMBER] now"}
+{"input":"(415) 555-0132 call me","scrubbed":"[REDACTED_NUMBER] call me"}
+{"input":"415.555.0132","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"12345 678","scrubbed":"12345 678"}
+{"input":"12345678","scrubbed":"12345678"}
+{"input":"123456789","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"1234567890","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"CCCD 001234567890 xác minh","scrubbed":"CCCD [REDACTED_NUMBER] xác minh"}
+{"input":"order 4111111111111111 shipped","scrubbed":"order [REDACTED_NUMBER] shipped"}
+{"input":"pi is 3.141592653589793 approx","scrubbed":"pi is [REDACTED_NUMBER] approx"}
+{"input":"version 1.2.3.4 release","scrubbed":"version 1.2.3.4 release"}
+{"input":"year 2026 month 12 day 31","scrubbed":"year 2026 month 12 day 31"}
+{"input":"password: hunter2","scrubbed":"password=[REDACTED_KEY]"}
+{"input":"password = hunter2","scrubbed":"password=[REDACTED_KEY]"}
+{"input":"password=hunter2","scrubbed":"password=[REDACTED_KEY]"}
+{"input":"PASSWORD:hunter2","scrubbed":"password=[REDACTED_KEY]"}
+{"input":"api_key: abc123xyz","scrubbed":"api_key=[REDACTED_KEY]"}
+{"input":"api_key=abc123xyz","scrubbed":"api_key=[REDACTED_KEY]"}
+{"input":"token=sk-1234567890abcdef","scrubbed":"token=[REDACTED_KEY]"}
+{"input":"session:eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123","scrubbed":"session=[REDACTED_TOKEN]"}
+{"input":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123","scrubbed":"[REDACTED_TOKEN]"}
+{"input":"postgres://user:pass@host/db","scrubbed":"[REDACTED_URL]"}
+{"input":"https://user:pw@example.com/path?x=1","scrubbed":"[REDACTED_URL]"}
+{"input":"ping alice+tag@sub.example.co.uk now","scrubbed":"ping [REDACTED_EMAIL] now"}
+{"input":"reach me at john dot doe at gmail dot com","scrubbed":"reach me at [REDACTED_EMAIL]"}
+{"input":"john_doe_at_gmail_dot_com","scrubbed":"[REDACTED_EMAIL]"}
+{"input":"i at tinycut dot dev","scrubbed":"[REDACTED_EMAIL]"}
+{"input":"meet at the office","scrubbed":"meet at the office"}
+{"input":"dropped at five dot five dollars","scrubbed":"dropped at five dot five dollars"}
+{"input":"zero nine one two three four five six seven eight","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"ZERO NINE ONE TWO THREE FOUR FIVE SIX SEVEN","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"plus one four one five five five five zero one three two","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"double nine one two three four five six seven eight nine","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"triple four zero zero zero zero zero zero zero zero zero","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"oh seven eight one two three four five six","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"call zero nine zero one two three four five six seven now","scrubbed":"call [REDACTED_NUMBER] now"}
+{"input":"I counted one two three items","scrubbed":"I counted one two three items"}
+{"input":"double double nine nine nine nine nine nine nine nine nine nine","scrubbed":"double [REDACTED_NUMBER]"}
+{"input":"zero nine one two dash three four five six seven eight","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"zero nine one two pause three four five six seven eight nine","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"double","scrubbed":"double"}
+{"input":"plus","scrubbed":"plus"}
+{"input":"say o seven","scrubbed":"say o seven"}
+{"input":"hf_abcdefghijklmnopqurst","scrubbed":"[REDACTED_KEY]"}
+{"input":"hf_short","scrubbed":"hf_short"}
+{"input":"sk-123","scrubbed":"sk-123"}
+{"input":"sk-1234567890ab","scrubbed":"[REDACTED_KEY]"}
+{"input":"AKIAIOSFODNN7EXAMPLE","scrubbed":"[REDACTED_KEY]"}
+{"input":"AIzaSyA1234567890abcdefghijklmnop","scrubbed":"[REDACTED_KEY]"}
+{"input":"xoxb-fixtureprefix-not-a-real-token","scrubbed":"[REDACTED_KEY]"}
+{"input":"xapp-fixtureprefix-not-a-real-token","scrubbed":"[REDACTED_KEY]"}
+{"input":"-----BEGIN PRIVATE KEY-----","scrubbed":"[REDACTED_KEY]"}
+{"input":"MIIEowIBAAKCAQEA1234567890abcdef","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"line1\n-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----\nline2","scrubbed":"line1 [REDACTED_KEY] line2"}
+{"input":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----","scrubbed":"-----BEGIN CERTIFICATE----- MIIB -----END CERTIFICATE-----"}
+{"input":"=sk-1234567890abcdef","scrubbed":"=[REDACTED_KEY]"}
+{"input":":sk-1234567890abcdef","scrubbed":"[REDACTED_KEY]"}
+{"input":"=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123","scrubbed":"=[REDACTED_TOKEN]"}
+{"input":"url=https://example.com/a?b=1","scrubbed":"url=[REDACTED_URL]"}
+{"input":"redirect=https://evil.com","scrubbed":"redirect=[REDACTED_URL]"}
+{"input":"email=alice@tinycut.dev","scrubbed":"email=[REDACTED_EMAIL]"}
+{"input":"phone=0901234567","scrubbed":"phone=[REDACTED_NUMBER]"}
+{"input":"0901.234.567!","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"０９０１ ２３４５ ６７８９","scrubbed":"０９０１ ２３４５ ６７８９"}
+{"input":"call me 0901 234 5 67","scrubbed":"call me [REDACTED_NUMBER]"}
+{"input":"0901 234 five 678","scrubbed":"0901 234 five 678"}
+{"input":"john dot doe at gmail","scrubbed":"john dot doe at gmail"}
+{"input":"john dot at gmail dot com","scrubbed":"john [REDACTED_EMAIL]"}
+{"input":"at gmail dot com","scrubbed":"at gmail dot com"}
+{"input":"reach john_doe_at_my-site_dot_co_dot_uk","scrubbed":"reach [REDACTED_EMAIL]"}
+{"input":"one two three four five six seven eight nine zero","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"double oh seven one two three four five six seven eight","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"password is hunter2 okay","scrubbed":"password is hunter2 okay"}
+{"input":"pass hunter2","scrubbed":"pass hunter2"}
+{"input":"pwd=hunter2","scrubbed":"pwd=[REDACTED_KEY]"}
+{"input":"secret_key: abcdefgh","scrubbed":"secret_key=[REDACTED_KEY]"}
+{"input":"auth_token abcdefgh12345","scrubbed":"auth_token abcdefgh12345"}
+{"input":"my password: abc123","scrubbed":"my password=[REDACTED_KEY]"}
+{"input":"Email: alice@tinycut.dev.","scrubbed":"Email: [REDACTED_EMAIL]"}
+{"input":"write me at alice@tinycut.dev right now","scrubbed":"write me at [REDACTED_EMAIL] right now"}
+{"input":"see [link](https://private.vn/a) and email me@home.io","scrubbed":"see [REDACTED_URL] and email [REDACTED_EMAIL]"}
+{"input":"text 0901234567 and 0987654321 both","scrubbed":"text [REDACTED_NUMBER] and [REDACTED_NUMBER] both"}
+{"input":"0901234567 0987654321","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"id 123456789012 end","scrubbed":"id [REDACTED_NUMBER] end"}
+{"input":"number 987654321 zero","scrubbed":"number [REDACTED_NUMBER] zero"}
+{"input":"one 987654321","scrubbed":"one [REDACTED_NUMBER]"}
+{"input":"98765432one","scrubbed":"98765432one"}
+{"input":"call 0901-234-567 now","scrubbed":"call [REDACTED_NUMBER] now"}
+{"input":"(028) 3823 1234 hotline","scrubbed":"[REDACTED_NUMBER] hotline"}
+{"input":"1900 1000","scrubbed":"1900 1000"}
+{"input":"1900 100 000","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"  call   0901   234   567  ","scrubbed":"call [REDACTED_NUMBER]"}
+{"input":"tab\tsplit\tnumber 0901 234 567","scrubbed":"tab split number [REDACTED_NUMBER]"}
+{"input":"\n\nzero nine one two three four five six seven eight\n\n","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"trailing space password: hunter2 ","scrubbed":"trailing space password=[REDACTED_KEY]"}
+{"input":"  email me at   john dot doe at tinycut dot dev  ","scrubbed":"email me at [REDACTED_EMAIL]"}
