@@ -179,3 +179,51 @@ test("the readability pass honors a custom per-line character cap", () => {
     }
   }
 });
+// ---------------------------------------------------------------------------
+// Unicode whitespace parity with the Rust exporter: `split_whitespace` and
+// `str::trim` use the Unicode White_Space property, while JS `\s`/`trim`
+// differ in both directions (they miss U+0085 NEL and treat U+FEFF as
+// whitespace). Golden values below were captured from the Rust
+// `split_cues_for_readability` itself.
+// ---------------------------------------------------------------------------
+
+test("NEL (U+0085) splits a word like Rust split_whitespace", () => {
+  // "NEL\u0085only-line" is two Rust tokens; JS /\s+/ would keep it as one.
+  const cues = splitCuesForReadability(tr([seg("NEL\u0085only-line hello world", 0, 4000)]), 8, 2);
+  assert.deepEqual(cues, [
+    { start_ms: 0, end_ms: 2181, lines: ["NEL", "only-line"], sourceIdx: 0 },
+    { start_ms: 2181, end_ms: 4000, lines: ["hello", "world"], sourceIdx: 0 },
+  ]);
+});
+
+test("U+FEFF stays inside a Rust token instead of splitting like JS \\s", () => {
+  const cues = splitCuesForReadability(tr([seg("\ufeffabc def", 0, 1400)]), 5, 1);
+  assert.deepEqual(cues, [
+    { start_ms: 0, end_ms: 800, lines: ["\ufeffabc"], sourceIdx: 0 },
+    { start_ms: 800, end_ms: 1400, lines: ["def"], sourceIdx: 0 },
+  ]);
+});
+
+test("a NEL-only line trims to empty like Rust str::trim and is dropped", () => {
+  const cues = splitCuesForReadability(tr([seg("hello\n\u0085\nworld", 0, 3000)]));
+  assert.deepEqual(cues, [{ start_ms: 0, end_ms: 3000, lines: ["hello", "world"], sourceIdx: 0 }]);
+});
+
+test("word timings still map one-to-one across NEL-split tokens", () => {
+  const cues = splitCuesForReadability(
+    tr([
+      seg("abc\u0085def ghi", 0, 2000, null, [
+        { word: "abc", start_ms: 0, end_ms: 500, confidence: 0.9 },
+        { word: "def", start_ms: 500, end_ms: 1000, confidence: 0.9 },
+        { word: "ghi", start_ms: 1000, end_ms: 2000, confidence: 0.9 },
+      ]),
+    ]),
+    4,
+    1
+  );
+  assert.deepEqual(cues, [
+    { start_ms: 0, end_ms: 500, lines: ["abc"], sourceIdx: 0 },
+    { start_ms: 500, end_ms: 1000, lines: ["def"], sourceIdx: 0 },
+    { start_ms: 1000, end_ms: 2000, lines: ["ghi"], sourceIdx: 0 },
+  ]);
+});

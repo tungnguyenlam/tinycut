@@ -2533,6 +2533,34 @@ export interface ReadableCue {
 
 const cpLen = (s: string): number => [...s].length;
 
+/**
+ * Character class mirroring Rust's `char::is_whitespace` (the Unicode
+ * White_Space property) exactly, which is what the exporter's
+ * `split_whitespace` and `str::trim` run on. JS' `\s`/`trim` differ in **both**
+ * directions: `\s` misses U+0085 (NEL) that Rust splits on, and `\s`
+ * additionally treats U+FEFF as whitespace that Rust keeps inside a token.
+ * Without this exact class the web preview's caption exports diverge from the
+ * SRT/VTT/ASS files the Rust exporter writes for any transcript carrying those
+ * code points — different token counts change the wrap, the split decision,
+ * and every part timing downstream.
+ */
+const RUST_WS_CLASS =
+  "\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+
+/** `str::trim` parity: trims exactly the Rust `White_Space` set from both ends. */
+function rustTrim(text: string): string {
+  return text
+    .replace(new RegExp(`^[${RUST_WS_CLASS}]+`), "")
+    .replace(new RegExp(`[${RUST_WS_CLASS}]+$`), "");
+}
+
+/** `split_whitespace` parity: splits on runs of the Rust `White_Space` set. */
+function rustSplitWords(text: string): string[] {
+  return text
+    .split(new RegExp(`[${RUST_WS_CLASS}]+`, "g"))
+    .filter((t) => t.length > 0);
+}
+
 /** Greedy word-wrap of one cue's tokens; mirrors Rust `greedy_wrap_lines`. */
 function wrapTokensWithRanges(
   tokens: string[],
@@ -2602,12 +2630,12 @@ export function splitCuesForReadability(
     const lines = seg.text
       .replace(/\r\n?/g, "\n")
       .split("\n")
-      .map((l) => l.trim())
+      .map((l) => rustTrim(l))
       .filter((l) => l.length > 0);
     if (lines.length === 0) return;
     const startMs = Math.max(0, Math.floor(seg.start_ms));
     const endMs = Math.max(0, Math.floor(seg.end_ms));
-    const tokens = lines.join(" ").split(/\s+/).filter((t) => t.length > 0);
+    const tokens = rustSplitWords(lines.join(" "));
     if (tokens.length === 0) {
       cues.push({ start_ms: startMs, end_ms: endMs, lines, sourceIdx });
       return;
@@ -2642,7 +2670,7 @@ export function splitCuesForReadability(
         const a = wrapped[group[0]].tokenStart;
         const b = wrapped[group[group.length - 1]].tokenEnd;
         for (let i = a; i < b; i += 1) {
-          if ((words[i]?.word ?? "").trim() !== tokens[i]) {
+          if (rustTrim(words[i]?.word ?? "") !== tokens[i]) {
             ok = false;
             break;
           }
