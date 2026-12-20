@@ -443,15 +443,22 @@ impl ModelManager {
     }
 
     /// Returns the installation status of every default lightweight model in the catalog.
+    /// The spec attached to each row comes from [`Self::effective_specs`] — the same source the
+    /// download and integrity paths honour — so a cached OTA manifest promotion reports the
+    /// version, digest, and URL that were actually downloaded and verified, not the built-in
+    /// pins the file no longer matches.
     pub fn list_statuses(&self) -> Vec<ModelInstallStatus> {
-        default_lightweight_models()
+        self.effective_specs()
             .into_iter()
             .map(|spec| self.status_for_spec(spec))
             .collect()
     }
 
     pub fn status_for(&self, task: ModelType) -> Option<ModelInstallStatus> {
-        default_model_spec(task).map(|spec| self.status_for_spec(spec))
+        self.effective_specs()
+            .into_iter()
+            .find(|spec| spec.task == task)
+            .map(|spec| self.status_for_spec(spec))
     }
 
     fn status_for_spec(&self, spec: DefaultModelSpec) -> ModelInstallStatus {
@@ -648,11 +655,20 @@ impl ModelManager {
     where
         F: FnMut(u64, u64),
     {
-        let spec = default_model_spec(task).ok_or_else(|| {
-            DomainError::Storage(format!(
-                "no default lightweight model registered for {task:?}"
-            ))
-        })?;
+        // Same single source of truth as the download and integrity paths: a cached OTA
+        // manifest overrides the built-in pinning. Checking staleness against the built-in
+        // digest alone would call a manifest-fresh cache stale after a promotion and download
+        // the older built-in weights over it — or keep a manifest-flagged-corrupt file as
+        // "installed" forever.
+        let spec = self
+            .effective_specs()
+            .into_iter()
+            .find(|spec| spec.task == task)
+            .ok_or_else(|| {
+                DomainError::Storage(format!(
+                    "no default lightweight model registered for {task:?}"
+                ))
+            })?;
         if let Some(existing) = self.resolve_if_installed(task)
             && !installed_file_is_stale(&existing, &spec.sha256)
         {
@@ -1441,6 +1457,149 @@ mod tests {
 
         // Sanity: the built-in verdict was not already `Verified` by accident.
         assert_ne!(builtin_state, ModelIntegrityState::Verified);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_reports_follow_cached_manifest_overrides() {
+        use tinycut_core_domain::ModelArtifact;
+
+        let dir = temp_dir("status_manifest");
+        let mgr = ModelManager::with_dir(&dir);
+        let asr_spec = default_model_spec(ModelType::Asr).expect("built-in ASR spec");
+        let payload = vec![0x5A_u8; 4096];
+        write_model_file(&dir, &asr_spec, &payload);
+
+        // No cached manifest: the built-in catalog drives the status rows.
+        let builtin = mgr.status_for(ModelType::Asr).expect("ASR status");
+        assert!(builtin.installed);
+        assert_eq!(builtin.spec.id, asr_spec.id);
+        assert_eq!(builtin.spec.sha256, asr_spec.sha256);
+
+        let promoted_sha = format!("{:x}", Sha256::digest(&payload));
+        let manifest = ModelManifest {
+            generated_at_unix: 1_700_000_900,
+            models: vec![ModelArtifact {
+                model_type: ModelType::Asr,
+                tier: asr_spec.tier,
+                version: "whisper-base-ota".into(),
+                download_url: "https://models.tinycut.app/asr/ota.bin".into(),
+                sha256: promoted_sha.clone(),
+                size_bytes: payload.len() as u64,
+            }],
+        };
+        std::fs::write(
+            mgr.cached_manifest_path(),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // The status row must surface the promoted spec — the same one the download and
+        // integrity paths honour — instead of the built-in pins the cache no longer matches.
+        let merged = mgr.status_for(ModelType::Asr).expect("ASR status");
+        assert_eq!(merged.spec.id, "whisper-base-ota", "the promoted version surfaces");
+        assert_eq!(merged.spec.download_url, manifest.models[0].download_url);
+        assert_eq!(merged.spec.sha256, promoted_sha);
+        assert_eq!(merged.spec.size_bytes, payload.len() as u64);
+        assert!(merged.installed);
+        assert_eq!(
+            merged.bytes_on_disk,
+            builtin.bytes_on_disk,
+            "the on-disk byte count does not depend on the manifest"
+        );
+
+        // `list_statuses` agrees with `status_for`, and the integrity sweep agrees with both:
+        // the cache the status row reports installed must verify against the same pin.
+        let listed = mgr.list_statuses();
+        let listed_asr = listed
+            .iter()
+            .find(|s| s.spec.task == ModelType::Asr)
+            .expect("ASR row");
+        assert_eq!(listed_asr.spec.id, "whisper-base-ota");
+        assert_eq!(
+            mgr.verify_all()
+                .iter()
+                .find(|r| r.task == ModelType::Asr)
+                .expect("ASR integrity row")
+                .state,
+            ModelIntegrityState::Verified
+        );
+
+        // Untouched slots keep their built-in pinning.
+        let vad = listed
+            .iter()
+            .find(|s| s.spec.task == ModelType::Vad)
+            .expect("VAD row");
+        let builtin_vad = default_model_spec(ModelType::Vad).expect("built-in VAD spec");
+        assert_eq!(vad.spec.id, builtin_vad.id);
+        assert_eq!(vad.spec.sha256, builtin_vad.sha256);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_model_honours_cached_manifest_digest() {
+        use tinycut_core_domain::ModelArtifact;
+
+        let dir = temp_dir("ensure_manifest");
+        let mgr = ModelManager::with_dir(&dir);
+        let spec = default_model_spec(ModelType::FaceDetector).expect("built-in spec");
+        let payload = vec![0x3C_u8; 4096];
+        write_model_file(&dir, &spec, &payload);
+        let installed_path = dir.join(&spec.filename);
+
+        // A URL that refuses connections: any download attempt fails fast, so an `Ok`
+        // return from `ensure_model` itself proves the digest check short-circuited.
+        let dead_url = "http://127.0.0.1:9/never.bin".to_string();
+        let manifest = ModelManifest {
+            generated_at_unix: 1_700_000_900,
+            models: vec![ModelArtifact {
+                model_type: ModelType::FaceDetector,
+                tier: spec.tier,
+                version: "yunet-ota".into(),
+                download_url: dead_url.clone(),
+                sha256: format!("{:x}", Sha256::digest(&payload)),
+                size_bytes: payload.len() as u64,
+            }],
+        };
+        std::fs::write(
+            mgr.cached_manifest_path(),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // A cache matching the manifest pin is current even though the built-in pin differs:
+        // before this fix `ensure_model` re-downloaded the built-in weights over it.
+        let path = mgr
+            .ensure_model(ModelType::FaceDetector)
+            .await
+            .expect("the cache is manifest-fresh");
+        assert_eq!(path, installed_path);
+
+        // A drifted manifest pin the on-disk bytes do not satisfy must not pass: `ensure`
+        // attempts the download and surfaces the failure instead of trusting the cache.
+        let mut drifted = manifest;
+        drifted.models[0].sha256 = "0".repeat(64);
+        std::fs::write(
+            mgr.cached_manifest_path(),
+            serde_json::to_vec(&drifted).unwrap(),
+        )
+        .unwrap();
+        let err = mgr
+            .ensure_model(ModelType::FaceDetector)
+            .await
+            .expect_err("the drifted pin forces a download that cannot succeed");
+        assert!(
+            err.to_string().contains("127.0.0.1:9"),
+            "the failure must name the manifest URL it tried: {err}"
+        );
+        // The cache is untouched: the failed download never renamed anything over it.
+        assert_eq!(
+            std::fs::read(&installed_path).unwrap(),
+            payload,
+            "a failed repair must not clobber the existing cache"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
