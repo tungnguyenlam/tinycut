@@ -115,6 +115,8 @@ fn held_back_failure<T>(
         )
     } else if reasons.contains(&QuarantineReason::EmptyRequiredField) {
         "a queued row carries no final text — the server refuses a correction whose user_final is empty".to_string()
+    } else if reasons.contains(&QuarantineReason::UrlShapedClipRef) {
+        "a queued row's audio_clip_ref is a URL — the server refuses a telemetry handle that points at remote media".to_string()
     } else {
         format!("row(s) exceed the published {MAX_TELEMETRY_TEXT_CHARS}-character text bound")
     };

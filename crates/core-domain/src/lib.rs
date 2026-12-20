@@ -10,8 +10,8 @@ pub mod golden;
 pub mod protocol;
 pub use protocol::{
     ANONYMOUS_CLIENT_ID_HEADER, AnonymousClientIdViolation, ApiErrorBody, ApiErrorEnvelope,
-    BackendConnectionReport, CLOCK_SKEW_TOLERANCE_SECS, CLOUD_BOOST_FIELD_GLOSSARY_TERMS,
-    CLOUD_BOOST_FIELD_LOCALE, CLOUD_BOOST_FIELD_MEDIA_DURATION_MS,
+    AudioClipRefViolation, BackendConnectionReport, CLOCK_SKEW_TOLERANCE_SECS,
+    CLOUD_BOOST_FIELD_GLOSSARY_TERMS, CLOUD_BOOST_FIELD_LOCALE, CLOUD_BOOST_FIELD_MEDIA_DURATION_MS,
     CLOUD_BOOST_FIELD_PROXY_CONTENT_TYPE, CLOUD_BOOST_FIELD_PROXY_SIZE_BYTES,
     CLOUD_BOOST_JOB_PARAMETERS_WIRE_FIELDS, CloudBoostJobCancellation, CloudBoostJobParameters,
     CloudBoostJobResult, CloudBoostJobState, CloudBoostJobStatus, CloudBoostRequestViolation,
@@ -37,8 +37,8 @@ pub use protocol::{
     TelemetryErasureResponse, TelemetryFieldViolation, TelemetryIngestReceipt,
     TelemetryStampViolation, TextDiffTelemetryBatch, VISION_HARD_NEGATIVE_WIRE_FIELDS,
     VisionHardNegativeRequest, VisionHardNegativeUploadResponse, anonymous_client_id_violation,
-    cloud_boost_request_violation, cloud_boost_request_within_bound, cloud_boost_result_path,
-    is_safe_model_download_url, label_correction_metadata_violations,
+    audio_clip_ref_violation, cloud_boost_request_violation, cloud_boost_request_within_bound,
+    cloud_boost_result_path, is_safe_model_download_url, label_correction_metadata_violations,
     label_correction_unsendable_rows, merge_model_releases, model_artifact_url_violation,
     serde_wire_field_names, shield_config_detects_nothing, shield_config_violation,
     shield_config_within_bound, telemetry_field_violation, telemetry_stamp_violation,
@@ -293,6 +293,13 @@ pub struct EditDiff {
     pub llm_draft: Option<String>,
     pub user_final: String,
     pub edit_type: EditType,
+    /// Opaque pointer into the user's own library for the audio this cue came from — a client's
+    /// handle format is its business, and the field is bounded by
+    /// [`MAX_AUDIO_CLIP_REF_CHARS`](crate::MAX_AUDIO_CLIP_REF_CHARS) and judged for shape by
+    /// [`audio_clip_ref_violation`](crate::audio_clip_ref_violation): an absolute `http://` or
+    /// `https://` URL is refused by the whole batch, non-retryably. A drain runs the predicate
+    /// per row (via [`text_diff_unsendable_rows`](crate::text_diff_unsendable_rows)) and
+    /// quarantines a `Some`, exactly as `tinycut-sync-client` does.
     pub audio_clip_ref: Option<String>,
     /// When the creator actually made this edit, in Unix **seconds**.
     ///

@@ -261,8 +261,12 @@ pub const MAX_TELEMETRY_LABEL_CHARS: usize = 128;
 ///
 /// Wider than [`MAX_TELEMETRY_METADATA_CHARS`] because the field is not free text: it is an opaque
 /// pointer into the user's own library, and a client's handle format is its business. It is
-/// published at all for the same reason the others are — the reference is copied onto every row,
-/// and the field is documented as *never a URL*, which is a shape bound with no size bound.
+/// published at all for the same reason the others are — the reference is copied onto every row.
+///
+/// The shape half of the rule — *never a URL* — is published as
+/// [`audio_clip_ref_violation`] and pinned by
+/// [`ERROR_AUDIO_CLIP_REF_URL`](crate::golden::ERROR_AUDIO_CLIP_REF_URL); this constant is only
+/// the size half, and the two are checked independently.
 pub const MAX_AUDIO_CLIP_REF_CHARS: usize = 256;
 
 /// Wire names of the telemetry batch and row fields the size bounds above are reported under, in a
@@ -729,6 +733,90 @@ pub fn telemetry_stamp_violation(
     None
 }
 
+/// The published opaque-handle rule for [`EditDiff::audio_clip_ref`], as a **named** violation.
+///
+/// `audio_clip_ref` is an opaque pointer into the user's own library — a client's handle format is
+/// its business, and the official control plane copies the handle onto the stored row verbatim.
+/// What the contract does publish is the one shape a handle may never have: an absolute URL.
+/// A handle that is an `http://` or `https://` URL turns a telemetry row into a pointer at remote
+/// media, which is exactly the kind of reference the flywheel must never carry, so the official
+/// control plane refuses the whole batch over it and this predicate is the published form of that
+/// rule.
+///
+/// `None` is the answer that matters: the handle is opaque (or absent), so a backend may take the
+/// row. A `Some` says the handle is a URL and the batch must be held back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioClipRefViolation {
+    /// The handle is an absolute `http://` or `https://` URL (ASCII case-insensitive prefix).
+    UrlHandle,
+}
+
+impl AudioClipRefViolation {
+    /// Every variant, in the order a test enumerates them.
+    pub const ALL: [Self; 1] = [Self::UrlHandle];
+
+    /// The dotted wire path this violation belongs to, for a refusal's `details.field`.
+    pub fn field(self) -> &'static str {
+        TELEMETRY_FIELD_AUDIO_CLIP_REF
+    }
+
+    /// The stable identifier this violation is reported under — snake_case, unique across
+    /// everything the contract reports — for a backend that reports a named `details.reason`.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::UrlHandle => "audio_clip_ref_url",
+        }
+    }
+
+    /// A short human-readable statement of the broken rule, for a refusal `message`.
+    ///
+    /// Exactly the `message` the official control plane's `validation_failed` envelope carries,
+    /// pinned byte-for-byte by [`ERROR_AUDIO_CLIP_REF_URL`](crate::golden::ERROR_AUDIO_CLIP_REF_URL),
+    /// so a backend rendering the published rule and a client explaining it locally never quote
+    /// two sentences for one defect.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::UrlHandle => "audio_clip_ref must be an opaque handle, not a URL",
+        }
+    }
+
+    /// The structured `details` object a [`ERROR_CODE_VALIDATION_FAILED`] envelope carries.
+    ///
+    /// `index` names the offending row when the caller has one — every correction row does — and
+    /// is omitted for `None`.
+    pub fn details(self, index: Option<usize>) -> Value {
+        match index {
+            Some(index) => serde_json::json!({
+                "field": self.field(),
+                "index": index,
+            }),
+            None => serde_json::json!({ "field": self.field() }),
+        }
+    }
+}
+
+/// The published opaque-handle rule for one [`EditDiff::audio_clip_ref`] handle, as a verdict.
+///
+/// `None` is the answer that matters: the handle is opaque — or the row carries none — so a
+/// backend may take the row. A `Some` says the handle is an absolute `http://` or `https://` URL
+/// (ASCII case-insensitive prefix match, no trimming — the official control plane's rule verbatim,
+/// so publishing it changes nobody's accepted set), and a compatible backend refuses the **whole
+/// batch** with [`ERROR_CODE_VALIDATION_FAILED`], non-retryably, through the golden body
+/// [`ERROR_AUDIO_CLIP_REF_URL`](crate::golden::ERROR_AUDIO_CLIP_REF_URL).
+///
+/// The size bound is a different rule, published separately as
+/// [`MAX_AUDIO_CLIP_REF_CHARS`]; this predicate says nothing about length. A handle of any other
+/// shape — `clip://…`, `r2://…`, a plain local identifier — is legal at any length under the
+/// size bound, because the handle format is the client's business.
+pub fn audio_clip_ref_violation(reference: &str) -> Option<AudioClipRefViolation> {
+    let lowered = reference.to_ascii_lowercase();
+    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        Some(AudioClipRefViolation::UrlHandle)
+    } else {
+        None
+    }
+}
+
 /// Indices of the corrections of a `POST /v1/telemetry/text-diffs` batch that a compatible backend
 /// would refuse on a **published** rule.
 ///
@@ -738,12 +826,17 @@ pub fn telemetry_stamp_violation(
 /// whole-batch and non-retryable, and letting one of them through costs the *entire* batch, not
 /// just that row.
 ///
-/// Two published rules are checked: the [`MAX_TELEMETRY_TEXT_CHARS`] bound on every free-text
-/// field, and the non-empty `user_final` rule behind
+/// Three published rules are checked: the [`MAX_TELEMETRY_TEXT_CHARS`] bound on every free-text
+/// field; the non-empty `user_final` rule behind
 /// [`ERROR_USER_FINAL_EMPTY`](crate::golden::ERROR_USER_FINAL_EMPTY) — a correction whose final
 /// text is empty or whitespace-only is refused wholesale, so a drain holds it back rather than
 /// spending the whole flush group on a row the server can never accept. (The rule is reachable
-/// from a real gesture: a creator who deletes every word of a cue produces exactly that row.)
+/// from a real gesture: a creator who deletes every word of a cue produces exactly that row.);
+/// and the opaque-handle rule behind
+/// [`ERROR_AUDIO_CLIP_REF_URL`](crate::golden::ERROR_AUDIO_CLIP_REF_URL) — a row whose
+/// `audio_clip_ref` is an absolute URL is refused wholesale too, and a URL in a queue row is
+/// reachable from a hand-edited project file or a corrupted local row, so a drain holds it back
+/// rather than wedging the whole flush group on a row the server can never accept.
 ///
 /// The third per-row rule — the [`CLOCK_SKEW_TOLERANCE_SECS`] window on
 /// [`EditDiff::created_at_unix`] — is **not** checked here and cannot be: this function takes no
@@ -768,6 +861,10 @@ pub fn text_diff_unsendable_rows(batch: &TextDiffTelemetryBatch) -> Vec<usize> {
                     .is_some_and(|draft| !telemetry_text_within_bound(draft))
                 || !telemetry_text_within_bound(&diff.user_final)
                 || diff.user_final.trim().is_empty()
+                || diff
+                    .audio_clip_ref
+                    .as_deref()
+                    .is_some_and(|reference| audio_clip_ref_violation(reference).is_some())
         })
         .map(|(index, _)| index)
         .collect()

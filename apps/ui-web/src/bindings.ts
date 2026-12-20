@@ -209,6 +209,15 @@ export type EditDiff = {
 	llm_draft: string | null,
 	user_final: string,
 	edit_type: EditType,
+	/**
+	 *  Opaque pointer into the user's own library for the audio this cue came from — a client's
+	 *  handle format is its business, and the field is bounded by
+	 *  [`MAX_AUDIO_CLIP_REF_CHARS`](crate::MAX_AUDIO_CLIP_REF_CHARS) and judged for shape by
+	 *  [`audio_clip_ref_violation`](crate::audio_clip_ref_violation): an absolute `http://` or
+	 *  `https://` URL is refused by the whole batch, non-retryably. A drain runs the predicate
+	 *  per row (via [`text_diff_unsendable_rows`](crate::text_diff_unsendable_rows)) and
+	 *  quarantines a `Some`, exactly as `tinycut-sync-client` does.
+	 */
 	audio_clip_ref: string | null,
 	/**
 	 *  When the creator actually made this edit, in Unix **seconds**.

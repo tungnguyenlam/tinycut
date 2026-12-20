@@ -212,6 +212,26 @@ pub const ERROR_TEXT_DIFF_STAMP_TOO_OLD: &str = r#"{"error":{"code":"validation_
 /// whole-batch consequence, and the same pre-check that keeps a client from earning it.
 pub const ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE: &str = r#"{"error":{"code":"validation_failed","message":"created_at_unix is further in the future than the tolerated clock skew","details":{"field":"created_at_unix","index":0}}}"#;
 
+/// A `validation_failed` refusal for a text-diff row whose `audio_clip_ref` is an absolute URL.
+///
+/// The wire form of [`crate::AudioClipRefViolation::UrlHandle`]: the `message` is the violation's
+/// own [`description`](crate::AudioClipRefViolation::description), `details.field` is
+/// [`crate::TELEMETRY_FIELD_AUDIO_CLIP_REF`], and `details.index` names the row — the same
+/// `field` / `index` pair [`ERROR_FIELD_TOO_LONG`], [`ERROR_USER_FINAL_EMPTY`], and the stamp
+/// bodies use, so one drain reads a whole-batch refusal from any of the per-row rules the same
+/// way.
+///
+/// `audio_clip_ref` is an opaque pointer into the user's own library, and the handle format is the
+/// client's business — but a handle that is an `http://` or `https://` URL turns the row into a
+/// pointer at remote media, which the flywheel must never carry, so a compatible backend refuses
+/// the **whole batch** over it. The refusal is **not retryable** and not per-row: repeating the
+/// same bytes earns the same body. That is exactly why
+/// [`crate::audio_clip_ref_violation`] is published — a URL in a queue row is reachable from a
+/// hand-edited project file or a corrupted local row, and a drain that ran the predicate first
+/// holds the row back and reports the defect instead of wedging the flush group on a refusal it
+/// can neither explain nor heal.
+pub const ERROR_AUDIO_CLIP_REF_URL: &str = r#"{"error":{"code":"validation_failed","message":"audio_clip_ref must be an opaque handle, not a URL","details":{"field":"audio_clip_ref","index":0}}}"#;
+
 /// A `validation_failed` refusal for an anonymous client id over the published length bound.
 ///
 /// The body a compatible backend answers **any** identity-carrying request with when its
@@ -478,6 +498,7 @@ mod tests {
             ERROR_USER_FINAL_EMPTY,
             ERROR_TEXT_DIFF_STAMP_TOO_OLD,
             ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE,
+            ERROR_AUDIO_CLIP_REF_URL,
             ERROR_ANONYMOUS_ID_TOO_LONG,
             ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER,
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
@@ -744,6 +765,7 @@ mod tests {
             ERROR_USER_FINAL_EMPTY,
             ERROR_TEXT_DIFF_STAMP_TOO_OLD,
             ERROR_TEXT_DIFF_STAMP_TOO_FAR_IN_FUTURE,
+            ERROR_AUDIO_CLIP_REF_URL,
             ERROR_ANONYMOUS_ID_TOO_LONG,
             ERROR_ANONYMOUS_ID_ILLEGAL_CHARACTER,
             ERROR_SHIELD_TEMPORAL_PADDING_OVER_CEILING,
@@ -1761,6 +1783,129 @@ mod tests {
                 Some(0)
             );
         }
+    }
+
+    /// The published opaque-handle rule renders **exactly** its golden body, so a backend that
+    /// builds its `validation_failed` envelope out of [`crate::AudioClipRefViolation`] reproduces
+    /// the published bytes without quoting a message of its own — and the handles the contract
+    /// itself ships (`clip://…`, `r2://…`) stay legal, because the rule refuses URLs, not schemes.
+    #[test]
+    fn the_audio_clip_ref_rule_matches_its_golden_body() {
+        use crate::{
+            ApiErrorBody, ApiErrorEnvelope, ERROR_CODE_VALIDATION_FAILED,
+            TELEMETRY_FIELD_AUDIO_CLIP_REF, audio_clip_ref_violation,
+        };
+
+        // Every URL shape the rule names, in the casing a hand-edited row actually carries.
+        for reference in [
+            "http://evil.example/clip.opus",
+            "https://evil.example/clip.opus",
+            "HTTP://EVIL.EXAMPLE/clip.opus",
+            "hTTps://mixed.example/clip.opus",
+        ] {
+            let violation = audio_clip_ref_violation(reference)
+                .unwrap_or_else(|| panic!("{reference} must be refused"));
+            let envelope = ApiErrorEnvelope {
+                error: ApiErrorBody {
+                    code: ERROR_CODE_VALIDATION_FAILED.to_string(),
+                    message: violation.description().to_string(),
+                    details: Some(violation.details(Some(0))),
+                },
+            };
+            let rendered = serde_json::to_string(&envelope).expect("serializes");
+            assert_eq!(
+                rendered,
+                ERROR_AUDIO_CLIP_REF_URL,
+                "the published rule must render the published bytes for {reference}"
+            );
+        }
+
+        // Opaque handles of any other shape are legal at any length under the size bound: the
+        // handle format is the client's business, and the two schemes the contract itself ships
+        // must never earn this body.
+        for reference in [
+            "clip://abc",
+            "r2://clips/1",
+            "local-clip-42",
+            "",
+            "not http://evil.example",
+            " clip://leading-space",
+        ] {
+            assert_eq!(
+                audio_clip_ref_violation(reference),
+                None,
+                "{reference} is an opaque handle, not a URL"
+            );
+        }
+
+        // Decoding the golden back gives the same rule: the constant is a contract, not just a
+        // literal, so it must survive the round trip both sides read it in.
+        let parsed: ApiErrorEnvelope =
+            serde_json::from_str(ERROR_AUDIO_CLIP_REF_URL).expect("the golden body decodes");
+        assert!(
+            !parsed.error.is_retryable(),
+            "a URL handle does not heal on retry"
+        );
+        assert_eq!(
+            parsed
+                .error
+                .detail("field")
+                .and_then(serde_json::Value::as_str),
+            Some(TELEMETRY_FIELD_AUDIO_CLIP_REF),
+            "the refusal must name the field the published constant names"
+        );
+        assert_eq!(
+            parsed
+                .error
+                .detail("index")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            parsed.error.message,
+            crate::AudioClipRefViolation::UrlHandle.description()
+        );
+    }
+
+    /// A row whose `audio_clip_ref` is a URL is refused by [`crate::text_diff_unsendable_rows`],
+    /// so a drain holds it back instead of sending a batch the server will refuse wholesale — the
+    /// whole point of publishing the rule next to the size and non-empty rules it joins.
+    #[test]
+    fn a_url_shaped_clip_ref_makes_its_row_unsendable() {
+        use crate::{EditDiff, EditType, TextDiffTelemetryBatch, text_diff_unsendable_rows};
+
+        let row = |audio_clip_ref: Option<String>| EditDiff {
+            raw_asr: "xin chào".into(),
+            llm_draft: None,
+            user_final: "xin chao".into(),
+            edit_type: EditType::Rewrite,
+            audio_clip_ref,
+            created_at_unix: 0,
+        };
+        let batch = |corrections: Vec<EditDiff>| TextDiffTelemetryBatch {
+            anonymous_client_id: "anon-1".into(),
+            app_version: "1.2.3".into(),
+            asr_model_version: "whisper-large-v3".into(),
+            llm_model_version: None,
+            locale: "vi".into(),
+            content_domain: None,
+            corrections,
+        };
+
+        // The two shapes the rule refuses, plus the uppercase spelling a hand-edited row carries.
+        for reference in ["http://evil.example/a.opus", "HTTPS://evil.example/b.opus"] {
+            let held = text_diff_unsendable_rows(&batch(vec![row(Some(reference.into()))]));
+            assert_eq!(held, vec![0], "{reference} must hold its row back");
+        }
+
+        // A healthy row next to a URL row holds back exactly the URL row: the pre-check is
+        // per-row, so the flush group keeps every row the server would accept.
+        let mixed = text_diff_unsendable_rows(&batch(vec![
+            row(Some("clip://abc".into())),
+            row(Some("https://evil.example/a.opus".into())),
+            row(None),
+        ]));
+        assert_eq!(mixed, vec![1]);
     }
 
     /// Every violation owns a distinct stable `reason`, and `details()` omits `index` when the

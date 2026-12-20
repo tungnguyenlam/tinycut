@@ -25,9 +25,9 @@ use tinycut_core_domain::{
     EditDiff, LabelCorrectionTelemetryBatch, MAX_CORRECTIONS_PER_BATCH, MAX_REQUEST_BODY_BYTES,
     TelemetryErasureResponse, TelemetryFieldViolation, TelemetryIngestReceipt,
     TextDiffTelemetryBatch, VisionHardNegativeRequest, VisionHardNegativeUploadResponse,
-    label_correction_metadata_violations, label_correction_unsendable_rows,
-    telemetry_stamp_violation, telemetry_text_within_bound, telemetry_timestamp_within_bound,
-    text_diff_metadata_violations, text_diff_unsendable_rows,
+    audio_clip_ref_violation, label_correction_metadata_violations,
+    label_correction_unsendable_rows, telemetry_stamp_violation, telemetry_text_within_bound,
+    telemetry_timestamp_within_bound, text_diff_metadata_violations, text_diff_unsendable_rows,
     vision_hard_negative_metadata_violations,
 };
 // `fetch_model_manifest` (the OTA catalog fetch) lives in the cloud-boost-gated
@@ -1272,6 +1272,12 @@ pub enum QuarantineReason {
     /// (`tinycut_core_domain::golden::ERROR_USER_FINAL_EMPTY`). Reachable from a real gesture: a
     /// creator who deletes every word of a cue produces exactly that row.
     EmptyRequiredField,
+    /// A text-diff row's `audio_clip_ref` is an absolute `http://` or `https://` URL — the handle
+    /// is supposed to stay an opaque pointer into the user's own library, and a compatible
+    /// backend refuses the whole batch over a URL-shaped one
+    /// (`tinycut_core_domain::golden::ERROR_AUDIO_CLIP_REF_URL`). Reachable from a hand-edited
+    /// project file or a corrupted local row, never from a healthy client.
+    UrlShapedClipRef,
 }
 
 #[cfg(feature = "telemetry")]
@@ -1285,7 +1291,7 @@ impl<T> QuarantinedBatch<T> {
 /// Cuts a text-diff batch down to the rows `POST /v1/telemetry/text-diffs` will accept, holding
 /// back every row a **published** rule would refuse.
 ///
-/// The batch-level bounds are [`split_text_diff_batch`]'s job; this is the per-row one. Three
+/// The batch-level bounds are [`split_text_diff_batch`]'s job; this is the per-row one. Four
 /// published rules refuse a row, and each refuses the **whole batch** non-retryably, so sending a
 /// batch that carries one costs every healthy row in the group with it:
 ///
@@ -1293,9 +1299,12 @@ impl<T> QuarantinedBatch<T> {
 /// * an empty (or whitespace-only) `user_final` — a correction with no final text is unusable
 ///   training signal, and the refusal behind it is published as
 ///   [`ERROR_USER_FINAL_EMPTY`](tinycut_core_domain::golden::ERROR_USER_FINAL_EMPTY);
+/// * an `audio_clip_ref` that is an absolute `http://` or `https://` URL — the handle is supposed
+///   to stay opaque, and the refusal behind it is published as
+///   [`ERROR_AUDIO_CLIP_REF_URL`](tinycut_core_domain::golden::ERROR_AUDIO_CLIP_REF_URL);
 /// * a `created_at_unix` outside [`CLOCK_SKEW_TOLERANCE_SECS`] of `now_unix`, through
 ///   [`telemetry_stamp_violation`] — the same rule the label-correction rows are judged by, and the
-///   only one of the three that needs a clock, which is why this function takes `now_unix` and
+///   only one of the four that needs a clock, which is why this function takes `now_unix` and
 ///   [`text_diff_unsendable_rows`] does not.
 ///
 /// Because a queue drain resubmits what it could not send, one such row holds its group hostage
@@ -1338,6 +1347,15 @@ pub fn quarantine_text_diff_batch(
                 held_back.contains(&index) && diff.user_final.trim().is_empty()
             }) {
                 reasons.push(QuarantineReason::EmptyRequiredField);
+            }
+            if batch.corrections.iter().enumerate().any(|(index, diff)| {
+                held_back.contains(&index)
+                    && diff
+                        .audio_clip_ref
+                        .as_deref()
+                        .is_some_and(|reference| audio_clip_ref_violation(reference).is_some())
+            }) {
+                reasons.push(QuarantineReason::UrlShapedClipRef);
             }
             if batch.corrections.iter().enumerate().any(|(index, diff)| {
                 held_back.contains(&index)
@@ -7453,6 +7471,31 @@ mod tests {
         }
     }
 
+    /// Builds a text-diff batch whose `index`-th row carries an absolute URL as its
+    /// `audio_clip_ref` — the shape a hand-edited project file or a corrupted local row brings
+    /// in, and the one a compatible backend refuses with
+    /// `golden::ERROR_AUDIO_CLIP_REF_URL`.
+    #[cfg(feature = "telemetry")]
+    fn text_diffs_with_url_clip_refs(urls: &[usize]) -> TextDiffTelemetryBatch {
+        let batch = text_diff_batch(6);
+        TextDiffTelemetryBatch {
+            corrections: batch
+                .corrections
+                .iter()
+                .enumerate()
+                .map(|(index, diff)| EditDiff {
+                    audio_clip_ref: if urls.contains(&index) {
+                        Some(format!("https://evil.example/{index}.opus"))
+                    } else {
+                        diff.audio_clip_ref.clone()
+                    },
+                    ..diff.clone()
+                })
+                .collect(),
+            ..batch
+        }
+    }
+
     /// A single over-wide row must not be able to hold a flush group hostage.
     ///
     /// The refusal for an over-long text field is `validation_failed` and **non-retryable**: the
@@ -7552,17 +7595,89 @@ mod tests {
     #[cfg(feature = "telemetry")]
     #[test]
     fn quarantine_reasons_name_every_rule_that_fired() {
-        let mut batch = text_diffs_with_empty_final_rows(&[1]);
+        let mut batch = text_diffs_with_url_clip_refs(&[5]);
+        batch.corrections[1].user_final = String::new();
         batch.corrections[3].user_final = "x".repeat(MAX_TELEMETRY_TEXT_CHARS + 1);
 
         let quarantined = quarantine_text_diff_batch(&batch, FIXTURE_NOW_UNIX);
-        assert_eq!(quarantined.held_back, vec![1, 3]);
+        assert_eq!(quarantined.held_back, vec![1, 3, 5]);
         assert_eq!(
             quarantined.reasons,
             vec![
                 QuarantineReason::EmptyRequiredField,
+                QuarantineReason::UrlShapedClipRef,
                 QuarantineReason::TextTooLong
             ]
+        );
+    }
+
+    /// A single URL-shaped `audio_clip_ref` row must not be able to hold a flush group hostage.
+    ///
+    /// The mirror of the empty-`user_final` case, reached through the opaque-handle rule: a queue
+    /// row whose `audio_clip_ref` is an absolute `http://`/`https://` URL — a hand-edited project
+    /// file, a corrupted local row — is refused wholesale by a compatible backend,
+    /// `golden::ERROR_AUDIO_CLIP_REF_URL`, non-retryable, identical on every attempt for the life
+    /// of the install. Quarantining the offender before the request is what lets the healthy rows
+    /// drain while it stays queued and named instead of being silently dropped.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn one_url_shaped_clip_ref_row_no_longer_blocks_its_group() {
+        let batch = text_diffs_with_url_clip_refs(&[4]);
+        let quarantined = quarantine_text_diff_batch(&batch, FIXTURE_NOW_UNIX);
+
+        assert!(!quarantined.nothing_held_back());
+        assert_eq!(quarantined.held_back, vec![4]);
+        assert_eq!(
+            quarantined.reasons,
+            vec![QuarantineReason::UrlShapedClipRef],
+            "the report must name the rule that actually fired, not the length bound"
+        );
+        assert_eq!(
+            quarantined.sendable.corrections.len(),
+            batch.corrections.len() - 1
+        );
+        // Attribution and order survive the cut, so the server stores what it is sent unchanged.
+        assert_eq!(
+            quarantined.sendable.anonymous_client_id,
+            batch.anonymous_client_id
+        );
+        assert_eq!(quarantined.sendable.locale, batch.locale);
+        // The sendable remainder is clean, so it composes with the batch-level split.
+        for chunk in split_text_diff_batch(&quarantined.sendable) {
+            assert!(chunk.corrections.len() <= MAX_CORRECTIONS_PER_BATCH);
+            assert!(tinycut_core_domain::text_diff_unsendable_rows(&chunk).is_empty());
+        }
+    }
+
+    /// The rule is a prefix match on `http://`/`https://`, case-insensitive, and nothing else:
+    /// an opaque handle of any other shape — including the two schemes the contract itself ships
+    /// (`clip://`, `r2://`) — stays sendable, because the handle format is the client's business.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn opaque_clip_ref_handles_stay_sendable() {
+        let mut batch = text_diff_batch(6);
+        let handles = [
+            Some("clip://abc".to_string()),
+            Some("r2://clips/1".to_string()),
+            Some("local-clip-42".to_string()),
+            None,
+        ];
+        for (index, diff) in batch.corrections.iter_mut().enumerate() {
+            diff.audio_clip_ref = handles.get(index).cloned().flatten();
+        }
+        let quarantined = quarantine_text_diff_batch(&batch, FIXTURE_NOW_UNIX);
+        assert!(
+            quarantined.nothing_held_back(),
+            "an opaque handle is legal at any shape the size bound allows"
+        );
+
+        // The uppercase spelling a hand-edited row actually carries is refused too.
+        batch.corrections[2].audio_clip_ref = Some("HTTP://EVIL.EXAMPLE/x.opus".into());
+        let quarantined = quarantine_text_diff_batch(&batch, FIXTURE_NOW_UNIX);
+        assert_eq!(quarantined.held_back, vec![2]);
+        assert_eq!(
+            quarantined.reasons,
+            vec![QuarantineReason::UrlShapedClipRef]
         );
     }
 
