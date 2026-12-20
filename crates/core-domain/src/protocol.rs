@@ -3103,6 +3103,58 @@ mod tests {
         assert_eq!(back.crop_height, MAX_HARD_NEGATIVE_CROP_PX);
     }
 
+    /// The `201 Created` slot body `POST /v1/telemetry/vision-negatives` answers with, pinned the
+    /// same way every other per-response shape is. [`VisionHardNegativeUploadResponse`] mints a
+    /// fresh `upload_id` and a fresh presigned `upload_url` per call, so — like the Cloud Boost
+    /// create response, the job-status snapshot, the job-result envelope and the SSE progress
+    /// frame — it is pinned by a **typed round trip that asserts the exact key set** rather than a
+    /// frozen literal: a literal could only ever test against an `upload_id` no real server would
+    /// emit. The client reads this shape in `tinycut-sync-client`'s hard-negative upload path and
+    /// `tinycut-cloud` renders it from the very same DTO, so a key renamed, added, or dropped
+    /// fails this suite instead of surfacing later as a slot the client cannot read — the same
+    /// silent-divergence door the published constants and golden bodies exist to close.
+    #[test]
+    fn the_hard_negative_upload_slot_wire_shape_is_pinned() {
+        let upload_id = Uuid::parse_str("9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e").unwrap();
+        let slot = VisionHardNegativeUploadResponse {
+            upload_id,
+            upload_url: "https://tinycut-flywheel.r2.tinycut-cloud.internal/staging/hard-negatives/9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e?x-tinycut-slot=token"
+                .into(),
+            // A representative slot lifetime; the value itself is per-deployment, the *key* and
+            // its numeric type are what the contract publishes.
+            expires_in_secs: 300,
+        };
+
+        // The published slot is exactly these three keys — no more, no fewer. A backend that starts
+        // sending a fourth key, or drops one of these, fails here rather than silently changing
+        // what the client reads back.
+        let wire = serde_json::to_value(&slot).expect("serializes");
+        let object = wire.as_object().expect("an object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["expires_in_secs", "upload_id", "upload_url"],
+            "the published slot is exactly these three keys"
+        );
+
+        // `upload_id` rides the wire as the hyphenated UUID *string*, not an array of bytes or a
+        // bare integer, so a client parsing it as a string keeps working across serde/uuid versions.
+        assert_eq!(object["upload_id"], json!(upload_id.to_string()));
+
+        // A decode into the published DTO and back is byte-stable: the shape the client reads is
+        // exactly the shape a compatible backend writes, with no key reordering or type drift.
+        let canonical = serde_json::to_string(&slot).unwrap();
+        let decoded: VisionHardNegativeUploadResponse =
+            serde_json::from_str(&canonical).expect("canonical slot decodes");
+        assert_eq!(decoded, slot);
+        assert_eq!(
+            serde_json::to_string(&decoded).unwrap(),
+            canonical,
+            "re-encoding a decoded slot must reproduce the canonical bytes"
+        );
+    }
+
     #[test]
     fn golden_ingest_receipts_deserialize_into_the_typed_body() {
         let all: TelemetryIngestReceipt = serde_json::from_str(GOLDEN_INGEST_ALL).unwrap();

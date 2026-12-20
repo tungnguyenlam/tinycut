@@ -4968,6 +4968,91 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// The hard-negative upload path reads the `201 Created` slot into the published
+    /// [`VisionHardNegativeUploadResponse`] and then fills the presigned URL it hands back, so the
+    /// slot's three keys, the UUID-string `upload_id`, and the absolute `upload_url` are pinned
+    /// end to end here against a stub that answers exactly what `tinycut-cloud` renders. A renamed
+    /// key, a non-string `upload_id`, or a relative `upload_url` the client would refuse fails this
+    /// test instead of silently bricking the opt-in upload against a real backend — the client-side
+    /// half of the same wire shape `tinycut-core-domain`'s typed round trip pins.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn hard_negative_upload_reads_the_published_slot_and_fills_the_url() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let upload_id = "9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e";
+        let upload_path = format!("/crops/{upload_id}");
+        // The absolute loopback slot URL a control plane presigns: `is_safe_transport_url` accepts
+        // `http://` to 127.0.0.1 and `resolve_url` passes an absolute URL through untouched, so the
+        // client PUTs the crop to exactly this URL.
+        let upload_url = format!("http://{addr}{upload_path}");
+        let slot_body = format!(
+            r#"{{"upload_id":"{upload_id}","upload_url":"{upload_url}","expires_in_secs":300}}"#
+        );
+
+        let server = tokio::spawn(async move {
+            // 1. POST /v1/telemetry/vision-negatives -> the published 201 slot.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/v1/telemetry/vision-negatives");
+            let req: VisionHardNegativeRequest = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req.crop_width, 64);
+            assert_eq!(req.crop_height, 64);
+            let response = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{slot_body}",
+                slot_body.len()
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+
+            // 2. PUT the crop to the presigned URL the slot handed back.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, headers, body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "PUT");
+            assert_eq!(path, upload_path);
+            assert!(
+                headers.to_ascii_lowercase().contains("content-type: image/jpeg"),
+                "the crop PUT must carry the caller's content-type, got: {headers}"
+            );
+            assert_eq!(
+                body,
+                vec![1u8, 2, 3, 4],
+                "the crop bytes must ride the PUT body verbatim"
+            );
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let client = TelemetryClient::new(ApiEndpointConfig::new(&base_url, None));
+        let open_proj = sample_project(false);
+        let req = VisionHardNegativeRequest {
+            anonymous_client_id: "anon-42".into(),
+            app_version: "0.1.0".into(),
+            model_version: "rtdetrv2-r18-plate".into(),
+            rejected_label: "license_plate".into(),
+            crop_width: 64,
+            crop_height: 64,
+        };
+        let slot: VisionHardNegativeUploadResponse = client
+            .upload_vision_hard_negative(true, &open_proj, &req, &[1, 2, 3, 4], "image/jpeg")
+            .await
+            .expect("the slot + PUT handshake must succeed");
+
+        // The client hands back exactly the slot the backend published: the UUID-string id, the
+        // absolute URL it then filled, and the numeric lifetime all survive the parse intact.
+        assert_eq!(slot.upload_id.to_string(), upload_id);
+        assert_eq!(slot.upload_url, upload_url);
+        assert_eq!(slot.expires_in_secs, 300);
+
+        server.await.unwrap();
+    }
+
     /// The client-side gate and the published rule can never disagree: an id the rule accepts,
     /// the gate accepts; an id the rule refuses by name, the gate refuses naming that same
     /// violation — so a corrupted local id is always explained in the contract's own words.

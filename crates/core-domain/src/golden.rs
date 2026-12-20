@@ -27,10 +27,11 @@
 //! answers, so a backend can be checked against them byte-for-byte. Payloads that legitimately
 //! differ per response because they carry a fresh identifier or URL — the Cloud Boost create
 //! response (`job_id`, `upload_url`, `stream_path`), the job-status snapshot, the job-result
-//! envelope, and the SSE progress frame — are instead pinned by *typed* round-trip tests in
-//! [`crate::protocol`], which assert the key set and the decode-into-the-published-DTO rather than
-//! one frozen example. Freezing one of those as a literal would only ever test against a `job_id`
-//! no real server would emit.
+//! envelope, the vision hard-negative upload slot (`upload_id`, `upload_url`), and the SSE
+//! progress frame — are instead pinned by *typed* round-trip tests in [`crate::protocol`], which
+//! assert the key set and the decode-into-the-published-DTO rather than one frozen example.
+//! Freezing one of those as a literal would only ever test against a `job_id` or `upload_id` no
+//! real server would emit.
 
 /// `GET /v1/version` — the body every compatible backend answers the version probe with.
 ///
