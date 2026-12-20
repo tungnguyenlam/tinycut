@@ -5463,6 +5463,56 @@ export function hexToAssColor(raw: string): string {
 }
 
 /**
+ * Normalizes `#RGB` / `#RRGGBB` (case-insensitive, optional leading `#`s) into
+ * uppercase `#RRGGBB`, or `null` when the value is not a valid hex color.
+ *
+ * Parity with Rust `normalize_hex_color` in core-domain: the byte-for-byte
+ * ASS file writer runs every color through that normalizer (falling back to
+ * the default palette on `None`) before translating it, so the preview has to
+ * apply the same rule — otherwise a malformed picker value renders black in
+ * the preview while the written file uses the default white.
+ */
+export function normalizeHexColor(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^#+/, "");
+  if (!/^[0-9A-Fa-f]+$/.test(trimmed)) return null;
+  if (trimmed.length !== 3 && trimmed.length !== 6) return null;
+  const expanded =
+    trimmed.length === 3
+      ? trimmed
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : trimmed;
+  return `#${expanded.toUpperCase()}`;
+}
+
+/**
+ * Sanitizes an ASS `Style:` font name exactly like the Rust file writer.
+ *
+ * Parity with `SubtitleStyle::sanitized()` + `export_ass_with_style`:
+ * strip Unicode control characters (Rust `char::is_control` = `\p{Cc}`),
+ * cap at 64 *code points* (Rust `take(64)` on chars, not UTF-16 units — an
+ * emoji must not be sliced into a lone surrogate), trim, and fall back to
+ * `Inter` when nothing usable remains. Only then are the ASS-reserved
+ * delimiters `,` `{` `}` swapped for spaces — with no run collapsing, so
+ * `"Bold, Font"` keeps the double space the written file carries.
+ */
+export function sanitizeAssFontName(raw: string): string {
+  const capped = Array.from(raw.replace(/[\p{Cc}]/gu, ""))
+    .slice(0, 64)
+    .join("");
+  const trimmed = capped.trim();
+  const name = trimmed.length > 0 ? trimmed : "Inter";
+  return name.replace(/[,{}]/g, " ");
+}
+
+/** Clamps a numeric style field into the Rust `u32` clamp window, integer-safe. */
+function clampAssStyleNum(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+/**
  * Longest preview the export sheet renders before collapsing the tail.
  *
  * The preview box is ~220 px tall (~10 visible rows), so a window of a few
@@ -5541,16 +5591,28 @@ export function renderExportLocal(
         shadow: 1,
         margin_v: 48,
       };
-      const font = (s.font_name || "Inter")
-        .replace(/[,{}\r\n]/g, " ")
-        .replace(/\s{2,}/g, " ")
-        .trim()
-        .slice(0, 64);
-      const size = Math.max(12, Math.min(288, Math.round(s.font_size)));
+      // Parity with Rust `SubtitleStyle::sanitized()` + `export_ass_with_style`:
+      // the same 23-field `Format:`/`Style:` pair the desktop file writer emits,
+      // including the Outline/Shadow widths the style editor exposes — the preview
+      // must show the file that gets written, not a reduced subset. Font names,
+      // colors, sizes, and margins all run through the same sanitization rules
+      // (control chars stripped, 64-code-point cap, blank → `Inter`, malformed
+      // colors → default palette, u32 clamps).
+      const font = sanitizeAssFontName(s.font_name);
+      const size = clampAssStyleNum(s.font_size, 12, 288, 54);
+      const primary = hexToAssColor(
+        normalizeHexColor(s.primary_color) ?? "#FFFFFF"
+      );
+      const outlineColor = hexToAssColor(
+        normalizeHexColor(s.outline_color) ?? "#000000"
+      );
+      const outlineWidth = clampAssStyleNum(s.outline, 0, 16, 2);
+      const shadowDepth = clampAssStyleNum(s.shadow, 0, 16, 1);
+      const marginV = clampAssStyleNum(s.margin_v, 0, 1080, 48);
       let out =
         "[Script Info]\nTitle: TinyCut Subtitles\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n" +
-        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Alignment, MarginV\n" +
-        `Style: Default,${font},${size},${hexToAssColor(s.primary_color)},${hexToAssColor(s.outline_color)},&H64000000,${s.bold ? -1 : 0},2,${Math.max(0, Math.min(1080, Math.round(s.margin_v)))}\n\n` +
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n" +
+        `Style: Default,${font},${size},${primary},&H000000FF,${outlineColor},&H64000000,${s.bold ? -1 : 0},0,0,0,100,100,0,0,1,${outlineWidth},${shadowDepth},2,40,40,${marginV},1\n\n` +
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
       // Parity with Rust `export_ass_with_style`: dialogue events are emitted
       // in chronological order (stable by start time) after the readability

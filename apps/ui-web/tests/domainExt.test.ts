@@ -42,6 +42,8 @@ import {
   formatSmpte,
   formatTransportTimecode,
   hexToAssColor,
+  normalizeHexColor,
+  sanitizeAssFontName,
   insertSubtitleCueAtMs,
   interpolateTrackAt,
   expandBox,
@@ -1717,7 +1719,18 @@ test("renderExportLocal ass honors custom subtitle style", () => {
     media as never,
     "ass"
   );
-  assert.ok(plain.includes("Style: Default,Inter,54"));
+  // The preview must carry the full 23-field style block the Rust file writer
+  // emits — not a reduced subset that hides Outline/Shadow from the user.
+  assert.ok(
+    plain.includes(
+      "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+    )
+  );
+  assert.ok(
+    plain.includes(
+      "Style: Default,Inter,54,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,48,1"
+    )
+  );
 
   const styled = renderExportLocal(
     transcript as never,
@@ -1734,9 +1747,106 @@ test("renderExportLocal ass honors custom subtitle style", () => {
       margin_v: 96,
     }
   );
-  assert.ok(styled.includes("Style: Default,Bold Font,288"));
-  assert.ok(styled.includes("&H0000CCFF"));
-  assert.ok(styled.includes("-1,2,96"));
+  // "bad" is valid 3-digit hex (b, a, d) → #BBAADD → &H00DDAABB (BGR order),
+  // and the comma in the font name becomes a space WITHOUT run collapsing,
+  // exactly like the Rust writer (`"Bold, Font"` → `"Bold  Font"`).
+  assert.ok(
+    styled.includes(
+      "Style: Default,Bold  Font,288,&H0000CCFF,&H000000FF,&H00DDAABB,&H64000000,-1,0,0,0,100,100,0,0,1,4,2,2,40,40,96,1"
+    )
+  );
+});
+
+test("renderExportLocal ass style block matches the Rust writer's sanitization", () => {
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Hi",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 1000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const baseStyle = {
+    font_name: "Inter",
+    font_size: 54,
+    primary_color: "#FFFFFF",
+    outline_color: "#000000",
+    bold: false,
+    outline: 2,
+    shadow: 1,
+    margin_v: 48,
+  };
+  const styleOf = (patch: Record<string, unknown>): string => {
+    const out = renderExportLocal(
+      transcript as never,
+      media as never,
+      "ass",
+      { ...baseStyle, ...patch } as never
+    );
+    const line = out.split("\n").find((l) => l.startsWith("Style: Default,"));
+    assert.ok(line, "Style line present");
+    return line as string;
+  };
+
+  // A whitespace-only font name is blank after Rust's trim → default "Inter"
+  // (the old preview guard `|| "Inter"` let it through as an empty font).
+  assert.ok(styleOf({ font_name: "   \t " }).startsWith("Style: Default,Inter,"));
+
+  // Control characters are stripped outright (Rust `char::is_control`), not
+  // replaced with spaces: "Co\u0007nda\t" → "Conda".
+  assert.ok(
+    styleOf({ font_name: "Co\u0007nda\t" }).startsWith("Style: Default,Conda,")
+  );
+
+  // The 64-char cap counts code points, not UTF-16 units: 63 "A" + one emoji
+  // fills the cap, so the trailing "BBBB" never reaches the Style line and the
+  // emoji is never sliced into a lone surrogate.
+  const capped = styleOf({
+    font_name: `${"A".repeat(63)}\u{1F600}${"B".repeat(10)}`,
+  });
+  assert.ok(capped.includes(`${"A".repeat(63)}\u{1F600},`));
+  assert.ok(!capped.includes("B"));
+
+  // A malformed primary color falls back to the default palette (white),
+  // exactly like the file — never to the black raw-hex fallback.
+  assert.ok(
+    styleOf({ font_name: "Inter", primary_color: "nope!!" }).includes(
+      "Inter,54,&H00FFFFFF,"
+    )
+  );
+  // ...while a malformed outline color falls back to black.
+  assert.ok(
+    styleOf({ font_name: "Inter", outline_color: "nope!!" }).includes(
+      "&H00FFFFFF,&H000000FF,&H00000000,"
+    )
+  );
+
+  // u32 clamps mirror the Rust writer: outline/shadow clamp to 0..16 and
+  // margin_v to 0..1080 (the old preview emitted unclamped outline/shadow).
+  const clamped = styleOf({ font_name: "Inter", outline: 99, shadow: 42, margin_v: 5000 });
+  assert.ok(clamped.includes(",1,16,16,2,40,40,1080,1"));
+
+  // Helper-level pins for the two new parity helpers.
+  assert.equal(normalizeHexColor("##abc"), "#AABBCC");
+  assert.equal(normalizeHexColor("  #FFCC00 "), "#FFCC00");
+  assert.equal(normalizeHexColor("abcd"), null);
+  assert.equal(normalizeHexColor(""), null);
+  assert.equal(sanitizeAssFontName("A{B},C"), "A B  C");
+  assert.equal(sanitizeAssFontName(""), "Inter");
 });
 
 test("renderExportLocal ass escapes override braces, sanitizes speakers, skips empty lines", () => {
