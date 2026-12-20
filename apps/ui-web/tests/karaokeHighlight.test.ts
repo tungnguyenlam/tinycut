@@ -98,3 +98,26 @@ test("karaoke: a zero-length word window still lights at its start", () => {
   assert.equal(buildKaraokeLine(s, 1_000)?.activeWordIndex, 1);
   assert.equal(buildKaraokeLine(s, 999)?.activeWordIndex, null);
 });
+
+test("karaoke: merged cue with out-of-order word timings lights the spoken word", () => {
+  // mergeTranscriptSegments concatenates a contained line's word timings onto
+  // its parent's, so the merged cue's `words` are not in time order. The active
+  // word must be the one whose start is latest at or before the playhead — not
+  // whatever the last time-ordered scan happens to reach before a later start.
+  // Mirrors the merge test's cur [0,5000] + contained [1000,3000] shape.
+  const s = seg("the fox jumps over", [
+    word("the", 0, 400),
+    word("fox", 4_200, 5_000),
+    word("jumps", 1_000, 1_800),
+    word("over", 1_900, 3_000),
+  ]);
+  // Playhead inside the contained line ("jumps"/"over" at 1000–3000): the old
+  // scan broke at "fox" (4200) and lit "the" (0) instead.
+  assert.equal(buildKaraokeLine(s, 1_500)?.activeWordIndex, 2);
+  assert.equal(buildKaraokeLine(s, 2_500)?.activeWordIndex, 3);
+  // Playhead before any contained word but after the parent's first word still
+  // lands on the latest start at or before the playhead.
+  assert.equal(buildKaraokeLine(s, 600)?.activeWordIndex, 0);
+  // Past every word: the latest-starting word ("fox" at 4200) remains lit.
+  assert.equal(buildKaraokeLine(s, 9_999)?.activeWordIndex, 1);
+});

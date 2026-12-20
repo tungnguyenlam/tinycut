@@ -157,7 +157,9 @@ export interface KaraokeLine {
   chunks: KaraokeChunk[];
   /**
    * Index of the word being spoken at the playhead, or null when the playhead
-   * has not reached the first timed word yet.
+   * has not reached the first timed word yet. Resolved as the word with the
+   * latest `start_ms` at or before the playhead, so a merged cue whose word
+   * timings are not in time order still highlights the word actually spoken.
    */
   activeWordIndex: number | null;
 }
@@ -202,10 +204,21 @@ export function buildKaraokeLine(
     }
   }
 
+  // Resolve the active word as the one with the latest start at or before the
+  // playhead. `words` is not guaranteed to be in time order: a merged cue
+  // concatenates the contained line's word timings onto its parent's
+  // (`mergeTranscriptSegments` keeps both parts' words), so breaking on the
+  // first later-starting word would strand the genuinely-spoken word sitting
+  // later in the array. Scanning the whole array still lands on the last
+  // started word for an ordinary, time-ordered line.
   let activeWordIndex: number | null = null;
+  let latestStartMs = Number.NEGATIVE_INFINITY;
   for (let i = 0; i < words.length; i++) {
-    if (words[i].start_ms <= ms) activeWordIndex = i;
-    else break;
+    const startMs = words[i].start_ms;
+    if (startMs <= ms && startMs >= latestStartMs) {
+      activeWordIndex = i;
+      latestStartMs = startMs;
+    }
   }
   return { chunks, activeWordIndex };
 }
