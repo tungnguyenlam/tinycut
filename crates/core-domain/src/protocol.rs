@@ -3316,7 +3316,10 @@ mod tests {
     /// The `job_id` and presigned `upload_url` are minted per request, so the response and progress
     /// fixtures pin the field set, types, and a representative value rather than a real one; the
     /// request is wholly the client's to send, so it is pinned as the exact POST body.
-    const GOLDEN_CREATE_REQUEST: &str = r#"{"task":"transcribe","locale":"vi-VN","media_duration_ms":600000,"proxy_content_type":"audio/ogg","proxy_size_bytes":3600000,"glossary_terms":["TinyCut"],"shield_config":null}"#;
+    /// Sourced from the shared golden so the open client and `tinycut-cloud` pin one copy of the
+    /// create-request body rather than two that a human keeps identical. See
+    /// [`crate::golden::CLOUD_BOOST_CREATE_REQUEST`].
+    const GOLDEN_CREATE_REQUEST: &str = crate::golden::CLOUD_BOOST_CREATE_REQUEST;
     const GOLDEN_CREATE_RESPONSE: &str = r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","upload_url":"https://tinycut-cloud-temp.r2.dev/cloud-boost/proxies/9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e?X-Amz-Algorithm=AWS4-HMAC-SHA256","upload_expires_in_secs":300,"stream_path":"/v1/jobs/9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e/stream"}"#;
     const GOLDEN_PROGRESS_FRAME: &str = r#"{"job_id":"9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e","stage":"transcribing","percent":60,"message":"whisper-base"}"#;
 

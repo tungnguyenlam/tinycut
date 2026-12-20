@@ -77,6 +77,22 @@ pub const CLOUD_BOOST_JOB_PARAMETERS: &str = r#"{"locale":"vi-VN","glossary_term
 /// A backend must read both spellings of "no glossary" alike; only `locale` is always present.
 pub const CLOUD_BOOST_JOB_PARAMETERS_MINIMAL: &str = r#"{"locale":"en-US"}"#;
 
+/// `POST /v1/jobs/cloud-boost` — the exact request body a `transcribe` job sends.
+///
+/// This is the one Cloud Boost body that carries **no** freshly-minted identifier or presigned URL,
+/// so — unlike the create *response*, the job-status snapshot, the job-result envelope, and the SSE
+/// progress frame, which all mint a `job_id` per request and are therefore pinned by typed
+/// round-trip tests rather than a frozen body — it is wholly the client's to send and can be published
+/// as bytes a backend is checked against byte-for-byte. `tinycut-sync-client` renders exactly these
+/// bytes for a transcribe job, and `tinycut-cloud`'s wire-parity suite POSTs this string verbatim and
+/// asserts the job comes back with these parameters, so a field renamed, added, or dropped between
+/// the open client and the control plane fails a suite instead of silently changing what the server
+/// is asked to do. Decodes into [`crate::CreateCloudBoostJobRequest`]; the two `#[serde(default)]`
+/// keys (`glossary_terms`, `shield_config`) are written explicitly here so the published body is the
+/// canonical encoding, and a backend that omits either still reads it.
+pub const CLOUD_BOOST_CREATE_REQUEST: &str =
+    r#"{"task":"transcribe","locale":"vi-VN","media_duration_ms":600000,"proxy_content_type":"audio/ogg","proxy_size_bytes":3600000,"glossary_terms":["TinyCut"],"shield_config":null}"#;
+
 /// A `validation_failed` refusal that carries no structured `details`.
 ///
 /// The failure envelope omits `details` entirely when the server has none to offer (never an
@@ -431,7 +447,8 @@ mod tests {
     use super::*;
     use crate::{
         ApiErrorEnvelope, CLOUD_BOOST_JOB_PARAMETERS_WIRE_FIELDS, CloudBoostJobParameters,
-        CreateCloudBoostJobRequest, ERROR_CODE_ANONYMOUS_ID_MISMATCH, ERROR_CODE_CONFLICT,
+        CloudBoostTaskKind, CreateCloudBoostJobRequest, ERROR_CODE_ANONYMOUS_ID_MISMATCH,
+        ERROR_CODE_CONFLICT,
         ERROR_CODE_JOB_NOT_FOUND, ERROR_CODE_MISSING_ANONYMOUS_CLIENT_ID,
         ERROR_CODE_SERVICE_UNAVAILABLE, ERROR_CODE_VALIDATION_FAILED, MODEL_FIELD_DOWNLOAD_URL,
         PROTOCOL_VERSION, SHIELD_DETAIL_NO_DETECTOR, SHIELD_FIELD_SPATIAL_PADDING_RATIO,
@@ -450,6 +467,7 @@ mod tests {
             TELEMETRY_ERASURE_RECEIPT_NOTHING,
             CLOUD_BOOST_JOB_PARAMETERS,
             CLOUD_BOOST_JOB_PARAMETERS_MINIMAL,
+            CLOUD_BOOST_CREATE_REQUEST,
             ERROR_VALIDATION_NO_DETAILS,
             ERROR_BATCH_TOO_LARGE,
             ERROR_SERVICE_UNAVAILABLE,
@@ -562,6 +580,57 @@ mod tests {
             .map(|f| (*f).to_string())
             .collect();
         assert_eq!(fields, expected, "the envelope's wire keys drifted");
+    }
+
+    /// The published create-request body is exactly what [`crate::CreateCloudBoostJobRequest`]
+    /// encodes: it decodes into the DTO, re-renders to the same object (key set and values), and
+    /// carries exactly the published key set. The create request is the one Cloud Boost body with no
+    /// per-response identifier, so this is the byte-for-byte pin the identifier-bearing response
+    /// bodies cannot carry — a rename, addition, or removal fails here rather than shipping a body the
+    /// control plane rejects or, worse, silently asks it to do something different.
+    #[test]
+    fn cloud_boost_create_request_is_exactly_what_the_dto_writes() {
+        let decoded: CreateCloudBoostJobRequest =
+            serde_json::from_str(CLOUD_BOOST_CREATE_REQUEST).expect("decodes");
+        assert_eq!(decoded.task, CloudBoostTaskKind::Transcribe);
+        assert_eq!(decoded.locale, "vi-VN");
+        assert_eq!(decoded.media_duration_ms, 600_000);
+        assert_eq!(decoded.proxy_content_type, "audio/ogg");
+        assert_eq!(decoded.proxy_size_bytes, 3_600_000);
+        assert_eq!(decoded.glossary_terms, vec!["TinyCut".to_string()]);
+        assert!(
+            decoded.shield_config.is_none(),
+            "a transcribe job carries no privacy config"
+        );
+
+        // Re-rendering reproduces the published object key for key. The comparison is an
+        // order-independent `Value` equality because `CreateCloudBoostJobRequest` deliberately does
+        // not implement `PartialEq`, exactly as the client's own round-trip test does it — the key set
+        // and values are the contract, not the field order on the wire.
+        let rendered = serde_json::to_value(&decoded).expect("encodes");
+        let expected: serde_json::Value =
+            serde_json::from_str(CLOUD_BOOST_CREATE_REQUEST).expect("golden is valid JSON");
+        assert_eq!(
+            rendered, expected,
+            "the create request drifted from its published body"
+        );
+
+        // And the key set is the published one, read from serde's own output rather than a hand-typed
+        // struct dump, so the pin tracks the DTO rather than a private copy of it.
+        let fields = serde_wire_field_names(&decoded);
+        let expected_fields: std::collections::BTreeSet<String> = [
+            "task",
+            "locale",
+            "media_duration_ms",
+            "proxy_content_type",
+            "proxy_size_bytes",
+            "glossary_terms",
+            "shield_config",
+        ]
+        .iter()
+        .map(|f| (*f).to_string())
+        .collect();
+        assert_eq!(fields, expected_fields, "the request's wire keys drifted");
     }
 
     /// An envelope that omits the optional keys still decodes — and re-encodes **filled in**, not
