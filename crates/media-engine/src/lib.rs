@@ -1688,13 +1688,29 @@ impl FfmpegMediaExtractor {
     /// the writer downstream encodes at, or keep-span decisions run against the wrong clock
     /// and the audio track drifts further out of sync at every cut.
     ///
+    /// "Usable" also means **within [`MAX_PROBED_VIDEO_FPS`]**. This function is the last line
+    /// of defence for the CFR frame-count guard: the rate it returns is the one
+    /// [`Self::stream_all_frames_rgba`] feeds straight into `-vf fps=`, so an over-cap rate
+    /// here synthesizes an unbounded frame count (the "export that never finishes and fills
+    /// the disk" bomb the cap exists to prevent). The cap is applied at ingest
+    /// ([`Self::probe_media`]) and at probe time ([`Self::probe_video_stream_fps`]), but a
+    /// MediaRef does not have to come from either — the web project importer accepts a file's
+    /// `fps` verbatim, so a hand-edited or mistagged project (`fps: 90000`) would otherwise
+    /// reach this branch and win. An over-cap ref fps therefore reads as *unknown* and falls
+    /// through to a fresh container probe (which recovers the true rate when the container is
+    /// sane) and then the shared fallback — the same verdict a mistagged container reading
+    /// gets, so the guard fires on the value that actually drives CFR, not just on the probe.
+    ///
     /// Every frame-index consumer — the burn-in decode stream ([`Self::stream_all_frames_rgba`]),
     /// the alpha-mask matte export, and the cut-EDL timecodes — must resolve the rate through
     /// this one function. Resolving it separately per path is how a mask once drifted 20%
     /// against its burn-in video: the stream probed the container (25 fps) while the matte
     /// caller fell back to a bare 30 fps for the same unprobed ref.
     pub fn resolve_export_fps(&self, media: &MediaRef) -> f32 {
-        if media.fps.is_finite() && media.fps > 0.0 {
+        if media.fps.is_finite()
+            && media.fps > 0.0
+            && media.fps <= MAX_PROBED_VIDEO_FPS
+        {
             media.fps
         } else {
             self.probe_video_stream_fps(Path::new(&media.path))
@@ -2883,6 +2899,62 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    /// The CFR frame-count guard must fire on the rate that actually drives `-vf fps=`, not
+    /// only on the probe: a MediaRef whose `fps` was persisted over the cap reaches
+    /// [`Self::resolve_export_fps`] verbatim (the web project importer accepts a file's `fps`
+    /// with nothing but a `> 0` check, so a hand-edited or mistagged `fps: 90000` project is a
+    /// real input). An over-cap ref fps must read as *unknown* — a sane container recovers its
+    /// true rate, an unsane one falls to the shared fallback — never an unbounded CFR frame
+    /// count, which is exactly the "export that never finishes and fills the disk" bomb
+    /// [`MAX_PROBED_VIDEO_FPS`] exists to prevent.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_export_fps_caps_an_over_cap_ref_fps_before_it_reaches_the_cfr_resampler() {
+        let media_path = std::path::Path::new("/tmp/tinycut-overcap-ref.mp4");
+        let media_ref = |fps: f32| MediaRef {
+            id: Uuid::new_v4(),
+            path: media_path.to_str().unwrap().to_string(),
+            duration_ms: 1_000,
+            width: 320,
+            height: 240,
+            fps,
+        };
+
+        // A sane container recovers the true rate even though the ref fps is mistagged over
+        // the cap: the over-cap ref reads as unknown and the probe answers 25, instead of the
+        // ref's 90000 winning and feeding `-vf fps=90000`.
+        let (dir, script) = write_fake_ffprobe("avg_frame_rate=25/1\nr_frame_rate=25/1");
+        let extractor = FfmpegMediaExtractor::new("ffmpeg", script.to_str().unwrap());
+        assert_eq!(
+            extractor.resolve_export_fps(&media_ref(90_000.0)),
+            25.0,
+            "an over-cap ref fps must fall through to the container's true rate, not win verbatim"
+        );
+
+        // A container that is mistagged too reads as unknown, so the shared fallback answers
+        // instead of an unbounded rate.
+        let (dir2, script2) =
+            write_fake_ffprobe("avg_frame_rate=90000/1\nr_frame_rate=90000/1");
+        let blind = FfmpegMediaExtractor::new("ffmpeg", script2.to_str().unwrap());
+        assert_eq!(
+            blind.resolve_export_fps(&media_ref(1.0e9)),
+            UNPROBED_FPS_FALLBACK,
+            "an over-cap ref fps against an unsane container must read as unknown, not an unbounded rate"
+        );
+
+        // A legitimate rate exactly at the cap is still usable and preserved verbatim: the cap
+        // is a ceiling on mistags, not a reason to distrust a sane ref.
+        assert_eq!(
+            extractor.resolve_export_fps(&media_ref(MAX_PROBED_VIDEO_FPS)),
+            MAX_PROBED_VIDEO_FPS,
+            "a rate at the cap is usable and must be preserved untouched"
+        );
+
+        for d in [dir, dir2] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// Writes an executable fake `ffprobe` shell script that echoes a fixed body, so the
