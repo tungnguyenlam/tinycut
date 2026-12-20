@@ -2915,6 +2915,12 @@ impl CloudBoostBackend {
 #[derive(Debug, Default)]
 pub(crate) struct SseFrameAccumulator {
     buf: Vec<u8>,
+    /// True while `buf`'s trailing `\n` stands for a `\r` whose CRLF partner — a leading `\n`
+    /// of the next chunk — has not arrived yet. `\r\n` is **one** line terminator per the
+    /// WHATWG event-stream spec, so a chunk that ends mid-CRLF must not be folded eagerly:
+    /// the `\n` already written for that `\r` must not meet the partner `\n` as a `\n\n`
+    /// frame separator, which would cut the frame's `event:` line away from its `data:` line.
+    pending_cr: bool,
     payload_frames: usize,
 }
 
@@ -2926,11 +2932,34 @@ impl SseFrameAccumulator {
         chunk: &[u8],
         limits: SseStreamLimits,
     ) -> DomainResult<Vec<Vec<u8>>> {
+        // An empty read carries no terminator evidence either way; keep waiting.
+        if chunk.is_empty() {
+            return Ok(Vec::new());
+        }
         // Line endings are normalized to `\n` on append so the frame scanner recognizes one
         // separator shape no matter whether the server terminates lines with `\r\n`, `\r`, or
         // `\n` (all legal per the WHATWG event-stream spec).
-        self.buf
-            .extend_from_slice(&normalize_sse_line_endings(chunk));
+        let mut chunk = chunk;
+        if self.pending_cr {
+            // The previous chunk ended with `\r`, whose `\n` is already folded into `buf`. If
+            // this chunk opens with `\n`, the two formed one CRLF: consume the partner so it
+            // cannot materialize a second `\n` (and a bogus `\n\n` boundary). Otherwise the
+            // held `\r` was a complete lone-CR terminator and the chunk is appended as-is.
+            self.pending_cr = false;
+            if chunk.first() == Some(&b'\n') {
+                chunk = &chunk[1..];
+            }
+        }
+        if chunk.last() == Some(&b'\r') {
+            // Hold the trailing `\r` back: fold everything before it, write its `\n`, and let
+            // the next push decide whether the `\r` was lone or the first half of a CRLF.
+            self.buf
+                .extend_from_slice(&normalize_sse_line_endings(&chunk[..chunk.len() - 1]));
+            self.buf.push(b'\n');
+            self.pending_cr = true;
+        } else {
+            self.buf.extend_from_slice(&normalize_sse_line_endings(chunk));
+        }
         let mut frames: Vec<Vec<u8>> = Vec::new();
         while let Some((sep_idx, sep_len)) = find_sse_block_separator(&self.buf) {
             let end = sep_idx + sep_len;
@@ -2941,6 +2970,7 @@ impl SseFrameAccumulator {
         }
         if self.payload_frames > limits.max_frames {
             self.buf.clear();
+            self.pending_cr = false;
             return Err(DomainError::Inference(format!(
                 "cloud boost job produced more than {} SSE frames; abandoning the stream",
                 limits.max_frames
@@ -2949,6 +2979,7 @@ impl SseFrameAccumulator {
         if self.buf.len() > limits.max_frame_bytes {
             let held = self.buf.len();
             self.buf.clear();
+            self.pending_cr = false;
             return Err(DomainError::Inference(format!(
                 "cloud boost SSE frame exceeded {max} bytes (held {held}); abandoning the stream",
                 max = limits.max_frame_bytes
@@ -2967,11 +2998,15 @@ impl SseFrameAccumulator {
         if self.buf.len() > limits.max_frame_bytes {
             let held = self.buf.len();
             self.buf.clear();
+            self.pending_cr = false;
             return Err(DomainError::Inference(format!(
                 "cloud boost SSE frame exceeded {max} bytes (held {held}); abandoning the stream",
                 max = limits.max_frame_bytes
             )));
         }
+        // A held-back trailing `\r` at end of stream was a lone CR: its `\n` is already in
+        // `buf`, so the tail needs no further normalization.
+        self.pending_cr = false;
         let tail = std::mem::take(&mut self.buf);
         let text = String::from_utf8_lossy(&tail).replace("\r\n", "\n");
         if text.trim().is_empty() {
@@ -3003,11 +3038,10 @@ fn find_sse_block_separator(buf: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Rewrites SSE line terminators (`\r\n`, `\r`, `\n`) to plain `\n` so the frame scanner only
-/// ever has to recognize one separator shape. A trailing `\r` at a chunk boundary is converted
-/// eagerly: if the next chunk begins with `\n`, the true stream held a line terminator directly
-/// followed by another line terminator — a real frame boundary either way — and the stray blank
-/// line that opens the next frame is skipped by the block parser; if it does not, the `\r` was a
-/// complete terminator regardless.
+/// ever has to recognize one separator shape. A trailing `\r` must **not** be resolved here:
+/// `\r\n` is one terminator, so a chunk ending mid-CRLF only learns the truth from the next
+/// chunk's first byte. [`SseFrameAccumulator::push`] holds that `\r` back (folding its `\n`
+/// into the buffer and marking `pending_cr`) and consumes the partner `\n` when it arrives.
 #[cfg(feature = "cloud-boost")]
 fn normalize_sse_line_endings(chunk: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if !chunk.contains(&b'\r') {
@@ -5793,9 +5827,10 @@ mod tests {
         let b = acc.push(&crlf.as_bytes()[split..], limits).unwrap();
         assert_eq!(a.len() + b.len(), 1, "a split CRLF frame emits exactly once");
 
-        // A `\r\r` pair split between the two CRs also frames exactly once: the eager
-        // conversion of a trailing CR is only ever a true boundary (a following `\n` would
-        // mean the stream itself held two consecutive terminators).
+        // A `\r\r` pair split between the two CRs also frames exactly once: the held-back `\r`
+        // is resolved by the next push — a following `\n` there is its CRLF partner (one
+        // terminator, the `\n` already folded), anything else means the `\r` was a lone CR and
+        // its folded `\n` stands alone.
         let mut acc = SseFrameAccumulator::default();
         let cr = format!("event: progress\rdata: {progress}\r\r");
         let split = cr.len() - 1;
@@ -5812,6 +5847,72 @@ mod tests {
             acc.finish(limits).unwrap().as_deref(),
             Some("event: result\ndata: {\"ok\":true}")
         );
+    }
+
+    /// A network chunk boundary landing *inside* a `\r\n` terminator of a line within one frame
+    /// must not split that frame: `\r\n` is a single line terminator per the WHATWG event-stream
+    /// spec, so a trailing `\r` at a chunk edge is only half of a CRLF until the next chunk
+    /// proves otherwise. Eagerly folding it to `\n` wrote `\n\n` into the buffer and cut the
+    /// `event:` line away from its `data:` line — an `error` frame's message then matched no
+    /// dispatch branch and was silently swallowed, turning the server's fatal error into a
+    /// transient retry, and a multi-`data:` frame was lost whole.
+    #[cfg(feature = "cloud-boost")]
+    #[test]
+    fn sse_accumulator_keeps_a_crlf_split_at_a_chunk_boundary_inside_one_frame() {
+        let limits = SseStreamLimits::default();
+        let job_id = Uuid::new_v4();
+        let progress = serde_json::to_string(&JobProgressEvent {
+            job_id,
+            stage: "llm".into(),
+            percent: 50,
+            message: "polishing".into(),
+        })
+        .unwrap();
+
+        // Byte-for-byte feed of one CRLF-terminated frame: exactly one frame, still carrying
+        // both its `event:` and its `data:` line, at every chunk boundary.
+        let wire = format!("event: progress\r\ndata: {progress}\r\n\r\n");
+        for split in 0..=wire.len() {
+            let mut acc = SseFrameAccumulator::default();
+            let mut frames = acc.push(&wire.as_bytes()[..split], limits).unwrap();
+            frames.extend(acc.push(&wire.as_bytes()[split..], limits).unwrap());
+            frames.extend(acc.finish(limits).unwrap().into_iter().map(Vec::from));
+            assert_eq!(
+                frames.len(),
+                1,
+                "split at {split} must yield exactly one frame, got {frames:?}"
+            );
+            let block = String::from_utf8_lossy(&frames[0]);
+            assert!(
+                block.contains("event: progress") && block.contains(&format!("data: {progress}")),
+                "split at {split}: the frame must keep its event and data lines together: {block:?}"
+            );
+        }
+
+        // Same for a multi-`data:` frame and an `error` frame fed one byte per chunk: the error
+        // must still surface as the server's own message, never be swallowed as an unknown
+        // payload.
+        let mut acc = SseFrameAccumulator::default();
+        let body = "event: progress\r\ndata: one\r\ndata: two\r\n\r\nevent: error\r\ndata: boom\r\n\r\n";
+        let mut saw_error = false;
+        for byte in body.bytes() {
+            for frame in acc.push(&[byte], limits).unwrap() {
+                let block = String::from_utf8_lossy(&frame);
+                match handle_sse_block::<serde_json::Value, _>(&block, &mut |_| {}) {
+                    Ok(Some(_)) => panic!("a progress/error stream must not complete: {block:?}"),
+                    Ok(None) => assert!(
+                        block.contains("event: progress") && block.contains("data: one")
+                            && block.contains("data: two"),
+                        "the multi-data frame must stay whole: {block:?}"
+                    ),
+                    Err(e) => {
+                        assert!(e.to_string().contains("boom"), "{e}");
+                        saw_error = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_error, "the split CRLF must not swallow the error frame");
     }
 
     /// End-to-end: a spec-legal server that terminates every SSE line with a lone CR must
