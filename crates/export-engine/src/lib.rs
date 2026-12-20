@@ -378,6 +378,14 @@ fn ordered_cues<'a>(
 ) -> Vec<(u64, u64, String)> {
     let mut cues: Vec<(u64, u64, String)> = Vec::new();
     for seg in &transcript.segments {
+        // The skip test is the segment's own text, never the mapped text: a
+        // speaker label alone must not turn an empty cue into an exported one
+        // (a phantom zero-content EDL event), matching the "empty cues are
+        // skipped" contract every other export — and ui-web's `orderedNleCues`,
+        // from which all three NLE formats are previewed — applies.
+        if seg.text.trim().is_empty() {
+            continue;
+        }
         let text = map_text(seg);
         if text.trim().is_empty() {
             continue;
@@ -3047,6 +3055,40 @@ mod tests {
         assert!(edl.contains("* FROM CLIP NAME: Zero-length cue"));
         // The blank cue is gone entirely rather than exported as an empty clip.
         assert!(!edl.contains("004"));
+    }
+
+    /// A speaker label alone must never turn an empty cue into an exported
+    /// event: the skip test is the segment's own text, matching
+    /// `ordered_frame_cues` (FCPXML/Premiere) and ui-web's `orderedNleCues`,
+    /// from which all three NLE formats are previewed. Otherwise a
+    /// whitespace-only line with a speaker label emits a phantom zero-content
+    /// EDL event the preview never showed, and renumbers every later event.
+    #[test]
+    fn edl_never_emits_a_speaker_only_phantom_event() {
+        let mut speaker_only = seg(0, 1_000, "   ");
+        speaker_only.speaker = Some("Alice".into());
+        let real = seg(1_000, 2_000, "Hello there.");
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![speaker_only, real],
+        };
+
+        let edl = export_edl(&tr, 30.0);
+        // No phantom zero-content event for the empty line: the only event is
+        // the real one, still numbered 001.
+        assert!(!edl.contains("Alice"));
+        assert_eq!(edl.matches("  AX       V     C").count(), 1);
+        assert!(edl.contains(
+            "001  AX       V     C        00:00:01:00 00:00:02:00 00:00:01:00 00:00:02:00"
+        ));
+        assert!(edl.contains("* FROM CLIP NAME: Hello there."));
+
+        // The same empty line is skipped by the other NLE formats, so the
+        // desktop file and the web preview agree on the event count.
+        assert!(!export_fcpxml(&tr, &sample_media()).contains("Alice"));
+        assert!(!export_premiere_xml(&tr, &sample_media()).contains("Alice"));
     }
 
     /// A transcript exercising the three speaker shapes every NLE export must
