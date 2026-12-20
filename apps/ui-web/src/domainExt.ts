@@ -5843,7 +5843,7 @@ export function renderExportLocal(
       const cues = orderedNleCues(transcript, fpsExact);
       const lastCueEnd = cues.reduce((acc, cue) => Math.max(acc, cue.end_ms), 0);
       const dur = Math.max(media.duration_ms, lastCueEnd);
-      let out = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n<fcpxml version="1.10">\n  <resources>\n    <format id="r1" name="FFVideoFormat${h}p${fpsInt}" frameDuration="${frameDuration}" width="${w}" height="${h}"/>\n  </resources>\n  <library>\n    <event name="TinyCut Export">\n      <project name="TinyCut Subtitles">\n        <sequence format="r1" duration="${dur}/1000s">\n          <spine>\n            <gap name="Subtitle Track" offset="0/1000s" duration="${dur}/1000s">\n`;
+      let out = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n<fcpxml version="1.10">\n  <resources>\n    <format id="r1" name="FFVideoFormat${h}p${fpsInt}" frameDuration="${frameDuration}" width="${w}" height="${h}"/>\n    <effect id="r2" name="Basic Title" uid=".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti"/>\n  </resources>\n  <library>\n    <event name="TinyCut Export">\n      <project name="TinyCut Subtitles">\n        <sequence format="r1" duration="${dur}/1000s">\n          <spine>\n            <gap name="Subtitle Track" offset="0/1000s" duration="${dur}/1000s">\n`;
       cues.forEach((cue, i) => {
         // Attribution rides the title name, never the caption body, so the
         // rendered line stays exactly what was said.
@@ -5851,7 +5851,13 @@ export function renderExportLocal(
           cue.speaker.length > 0
             ? `Sub ${i + 1} — ${escapeXml(cue.speaker)}`
             : `Sub ${i + 1}`;
-        out += `              <title lane="1" name="${titleName}" offset="${cue.start_ms}/1000s" duration="${cue.end_ms - cue.start_ms}/1000s">\n                <text>${escapeXml(cue.text)}</text>\n              </title>\n`;
+        // Parity with Rust `export_fcpxml`: every caption is a `Basic Title`
+        // generator instance (`ref="r2"`) carrying its own centered Inter text
+        // style. The desktop exporter always emitted this effect reference and
+        // style; without it the live preview and the web download would import
+        // plain default captions while the desktop Save writes designed titles,
+        // so the preview would no longer show the file Save writes.
+        out += `              <title ref="r2" lane="1" name="${titleName}" offset="${cue.start_ms}/1000s" duration="${cue.end_ms - cue.start_ms}/1000s" start="${cue.start_ms}/1000s">\n                <text><text-style ref="ts${i + 1}">${escapeXml(cue.text)}</text-style></text>\n                <text-style-def id="ts${i + 1}"><text-style font="Inter" fontSize="48" alignment="center"/></text-style-def>\n              </title>\n`;
       });
       out +=
         "            </gap>\n          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n";

@@ -2275,6 +2275,53 @@ test("renderExportLocal fcpxml grows the sequence to cover a bumped title end", 
   assert.ok(fcpxml.includes('<sequence format="r1" duration="10007/1000s">'));
 });
 
+test("renderExportLocal fcpxml matches Rust: Basic Title effect, ref=r2, start, and text style", () => {
+  // Parity with Rust `export_fcpxml`: every caption is a `Basic Title`
+  // generator instance (`ref="r2"`) with its own centered Inter text style,
+  // and each title carries an explicit `start=`. The desktop exporter always
+  // emitted these; the web preview and download must too, or the preview would
+  // no longer show the file Save writes.
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 1000,
+        end_ms: 2000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Hello & welcome",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const fcpxml = renderExportLocal(
+    transcript as never,
+    nleMedia(30) as never,
+    "fcpxml"
+  );
+  // The Basic Title generator effect is declared once in <resources>.
+  assert.ok(fcpxml.includes('<effect id="r2" name="Basic Title"'));
+  assert.ok(fcpxml.includes("Basic Title.localized/Basic Title.moti"));
+  // The title references that effect and carries an explicit start point.
+  assert.ok(
+    fcpxml.includes(
+      '<title ref="r2" lane="1" name="Sub 1" offset="1000/1000s" duration="1000/1000s" start="1000/1000s">'
+    )
+  );
+  // The caption text is a styled run, and the style is defined once.
+  assert.ok(
+    fcpxml.includes(
+      '<text><text-style ref="ts1">Hello &amp; welcome</text-style></text>'
+    )
+  );
+  assert.ok(
+    fcpxml.includes(
+      '<text-style-def id="ts1"><text-style font="Inter" fontSize="48" alignment="center"/></text-style-def>'
+    )
+  );
+});
+
 test("renderExportLocal premiere_xml markers are chronological with out past in", () => {
   const xml = renderExportLocal(
     messyNleTranscript() as never,
