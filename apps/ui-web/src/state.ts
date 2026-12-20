@@ -2112,8 +2112,10 @@ export function createStudioState() {
 
   /**
    * Moves a subtitle line up or down past its neighbour (Alt+↑ / Alt+↓ and the
-   * command palette). The line keeps its selection; the transcript stays sorted
-   * because the whole line swaps with the adjacent one.
+   * command palette). The line keeps its selection; the whole line (timings
+   * included) swaps with the adjacent one, so list order and time order are
+   * independent afterwards — temporal consumers pick neighbours by timing,
+   * never by array position.
    */
   function moveSegmentById(segmentId: string, direction: -1 | 1): void {
     const result = moveTranscriptSegment(transcript(), segmentId, direction);

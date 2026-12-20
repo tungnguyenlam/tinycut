@@ -1174,7 +1174,9 @@ export const DEFAULT_INSERT_CUE_DURATION_MS = 2_000;
  * phrase entirely, and split/duplicate can't recover words that were never
  * transcribed, so this creates a fresh cue the user can type into.
  *
- * Placement rules (the transcript must stay overlap-free):
+ * Placement rules (the transcript must stay overlap-free). The clamping cues
+ * are the temporal neighbours — selected by timing, never by list position,
+ * because Alt+↑/↓ reordering decouples the two orders:
  * - When the playhead sits in a gap between cues, the new cue starts there and
  *   is clamped so it never crosses the following cue's start.
  * - When the playhead sits *inside* a cue, the new cue is placed directly after
@@ -1194,26 +1196,39 @@ export function insertSubtitleCueAtMs(
   const segs = transcript.segments;
   const ms = Math.max(0, Math.floor(playheadMs));
 
-  // First cue that starts strictly after the playhead = insertion boundary.
-  let insertAt = segs.length;
+  // Temporal neighbours are selected by timing, not by list position:
+  // Alt+↑/↓ (moveTranscriptSegment) swaps whole lines, so the array order is
+  // the subtitle list's display order and can disagree with time order.
+  // Clamping against array neighbours could drop the new cue on top of a line
+  // that is not actually next to it in time. On a time-sorted transcript this
+  // picks exactly the cues the old boundary scan picked.
+  let prev: TranscriptSegment | undefined;
+  let prevIdx = -1;
+  let next: TranscriptSegment | undefined;
   for (let i = 0; i < segs.length; i++) {
-    if (segs[i].start_ms > ms) {
-      insertAt = i;
-      break;
+    const seg = segs[i];
+    if (seg.start_ms <= ms) {
+      // The latest-starting cue at or before the playhead; ties keep the
+      // later list position, matching "last cue before the boundary" on a
+      // sorted transcript.
+      if (!prev || seg.start_ms >= prev.start_ms) {
+        prev = seg;
+        prevIdx = i;
+      }
+    } else if (!next || seg.start_ms < next.start_ms) {
+      next = seg;
     }
   }
 
-  // If the playhead is inside the cue just before the boundary, start the new
+  // If the playhead sits inside the temporally preceding cue, start the new
   // cue at that cue's end instead of overlapping it.
   let start = ms;
-  const prev = insertAt > 0 ? segs[insertAt - 1] : undefined;
   if (prev && ms < prev.end_ms) {
     start = prev.end_ms;
   }
 
-  // Clamp against the following cue (or keep the default duration when there
-  // is none, i.e. appending after the last line).
-  const next = segs[insertAt];
+  // Clamp against the temporally following cue (or keep the default duration
+  // when there is none, i.e. appending after the last line).
   let end = start + Math.max(1, Math.floor(defaultDurationMs));
   if (next) end = Math.min(end, next.start_ms);
   if (end - start < MIN_SUBTITLE_TRIM_DURATION_MS) return null;
@@ -1229,7 +1244,10 @@ export function insertSubtitleCueAtMs(
     words: [],
   };
   const nextList = [...segs];
-  nextList.splice(insertAt, 0, inserted);
+  // The fresh line lands directly after its temporal predecessor in the list
+  // (or at the very top when it precedes every line), so the list keeps
+  // reading in playback order around the new cue.
+  nextList.splice(prevIdx + 1, 0, inserted);
   return {
     transcript: { ...transcript, segments: nextList },
     inserted,
@@ -1300,9 +1318,13 @@ export interface MoveSegmentResult {
 /**
  * Moves a subtitle line up or down past its neighbour (Alt+↑ / Alt+↓ in the
  * global shortcuts and the command palette). The whole line — text, timing,
- * and word timestamps — swaps places with the adjacent one, so the transcript
- * stays sorted by start time. Returns null when the line is already at the
- * edge of the list or the id no longer exists.
+ * and word timestamps — swaps places with the adjacent one, so the line keeps
+ * its own timings while changing its position in the subtitle list. List
+ * order and time order are therefore independent after a move, and anything
+ * that reasons about temporal neighbours (cue insertion, split-line merge
+ * planning) must select them by timing instead of array adjacency. Returns
+ * null when the line is already at the edge of the list or the id no longer
+ * exists.
  */
 export function moveTranscriptSegment(
   transcript: Transcript,
@@ -1862,6 +1884,11 @@ function speakersCompatible(a: string | null, b: string | null): boolean {
  *    and are never absorbed),
  *  - the gap from the earlier cue's end to the next cue's start is at most
  *    `SPLIT_MERGE_MAX_GAP_MS` (negative/overlapping gaps count as adjacent),
+ *  - the pair runs forwards in time (the later list line does not start before
+ *    the earlier one): Alt+↑/↓ reordering can leave list-adjacent lines
+ *    time-reversed, and their gap reads as negative — merging such a pair
+ *    would fold the transcript into an inverted cue with the two texts glued
+ *    in playback-wrong order,
  *  - the speakers match (both unset, or the same name case-insensitively), and
  *  - the earlier line does not already end a sentence with `.`, `!`, `?`, or
  *    `…` — a completed sentence is a boundary, not a split.
@@ -1888,6 +1915,11 @@ export function planSplitLineMerges(
       curText.length > 0 &&
       prevText.length > 0 &&
       gapOk &&
+      // The merge keeps prev's start, takes seg's end, and joins
+      // prev.text + seg.text — so the pair must run forwards in time. A
+      // time-reversed list neighbour (possible after an Alt+↑/↓ move) would
+      // otherwise fold into an inverted cue with the texts in the wrong order.
+      seg.start_ms >= prev.start_ms &&
       speakersCompatible(prev.speaker, seg.speaker) &&
       !endsWithSentencePunctuation(prev.text);
     if (canMerge && prev !== undefined) {

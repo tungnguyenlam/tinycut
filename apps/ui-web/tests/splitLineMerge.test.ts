@@ -10,6 +10,8 @@
  *  - chaining: A + B + C in one breath becomes ONE cue,
  *  - sentence-final punctuation (with glued quotes/brackets) is a boundary,
  *  - blank placeholder rows break the chain and are never absorbed,
+ *  - time-reversed list neighbours (possible after an Alt+↑/↓ reorder) are
+ *    never folded — their negative "gap" must not read as same-breath,
  *  - untouched lines keep object identity so open textareas don't churn,
  *  - the source array is never mutated,
  *  - the inspector badge count equals the planner's merge count, and the
@@ -107,6 +109,39 @@ test("overlapping cues count as the same breath", () => {
     seg("b", "welcome back", 1_500, 3_000),
   ]);
   assert.equal(plan.merges.length, 1);
+});
+
+test("time-reversed list neighbours are never merged", () => {
+  // Alt+↑/↓ reordering can leave list-adjacent lines time-reversed. Their
+  // gap reads as negative — the same-breath check alone would fold them —
+  // but the merge keeps prev's start, takes seg's end, and joins
+  // prev.text + seg.text, so a reversed pair must be refused: merging it
+  // would produce an inverted cue with the two texts in playback-wrong order.
+  const plan = planSplitLineMerges([
+    seg("b", "how are you", 1_000, 2_000),
+    seg("a", "hello there", 0, 1_000),
+    seg("c", "fine thanks", 2_000, 3_000),
+  ]);
+  assert.deepEqual(plan.merges, []);
+  assert.equal(plan.segments.length, 3);
+
+  // A partially reversed pair is refused too: b [1000,2000] followed by
+  // a [500,1500] runs backwards in time even though the windows overlap.
+  const partial = planSplitLineMerges([
+    seg("b", "how are you", 1_000, 2_000),
+    seg("a", "hello there", 500, 1_500),
+  ]);
+  assert.deepEqual(partial.merges, []);
+
+  // A genuine ASR seam still folds when other lines were reordered around
+  // it: x is time-reversed against a (refused), but a [0,1000] + b
+  // [1100,2000] run forwards and share one breath.
+  const seam = planSplitLineMerges([
+    seg("x", "unrelated line", 5_000, 6_000),
+    seg("a", "the quick brown fox", 0, 1_000),
+    seg("b", "jumps over the lazy dog", 1_100, 2_000),
+  ]);
+  assert.deepEqual(seam.merges, [{ keptId: "a", removedId: "b" }]);
 });
 
 test("sentence-final punctuation is a boundary, quotes and brackets included", () => {

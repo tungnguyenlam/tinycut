@@ -3886,6 +3886,78 @@ test("insertSubtitleCueAtMs places an empty cue in gaps, after cues, and clamps 
   ]);
 });
 
+test("insertSubtitleCueAtMs clamps against temporal neighbours after a line reorder", () => {
+  const seg = (id: string, start: number, end: number): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: `raw ${id}`,
+    llm_draft: null,
+    text: `text ${id}`,
+    speaker: null,
+    words: [],
+  });
+  // Sorted transcript: a [0,1000], b [2000,3000], c [4000,5000].
+  const tr = {
+    locale: "en-US",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: [seg("a", 0, 1_000), seg("b", 2_000, 3_000), seg("c", 4_000, 5_000)],
+  };
+
+  // Alt+↑ on c: the list order becomes [a, c, b] while every line keeps its
+  // timings — list order and time order are now independent.
+  const moved = moveTranscriptSegment(tr, "c", -1);
+  assert.ok(moved);
+  assert.deepEqual(moved.transcript.segments.map((s) => s.id), ["a", "c", "b"]);
+
+  // Playhead 1500 sits in the gap between a [0,1000] and b [2000,3000]. The
+  // temporally following cue is b even though c is the list-neighbour after
+  // a: the cue must clamp to b's start — clamping against c (as array
+  // adjacency would) spills the new line over b — and land directly after its
+  // temporal predecessor a in the list.
+  const inGap = insertSubtitleCueAtMs(moved.transcript, 1_500, "new-1");
+  assert.ok(inGap);
+  assert.equal(inGap.inserted.start_ms, 1_500);
+  assert.equal(inGap.inserted.end_ms, 2_000);
+  assert.deepEqual(inGap.transcript.segments.map((s) => s.id), [
+    "a",
+    "new-1",
+    "c",
+    "b",
+  ]);
+  assert.equal(countOverlappingSubtitles(inGap.transcript.segments), 0);
+
+  // Playhead inside c [4000,5000] — the last line in time but the middle of
+  // the list: the new cue lands at c's end with the default duration, right
+  // after c in the list, and overlaps nothing.
+  const inside = insertSubtitleCueAtMs(moved.transcript, 4_500, "new-2");
+  assert.ok(inside);
+  assert.equal(inside.inserted.start_ms, 5_000);
+  assert.equal(inside.inserted.end_ms, 5_000 + DEFAULT_INSERT_CUE_DURATION_MS);
+  assert.deepEqual(inside.transcript.segments.map((s) => s.id), [
+    "a",
+    "c",
+    "new-2",
+    "b",
+  ]);
+  assert.equal(countOverlappingSubtitles(inside.transcript.segments), 0);
+
+  // No temporal room means no insertion even when the list has room around
+  // it: after moving b up, a [0,1000] ends exactly where b [1000,2000] starts,
+  // so a playhead inside a has nowhere to go — the cue is refused instead of
+  // being dropped on top of a.
+  const tight = {
+    locale: "en-US",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: [seg("a", 0, 1_000), seg("b", 1_000, 2_000), seg("c", 2_000, 3_000)],
+  };
+  const tightMoved = moveTranscriptSegment(tight, "b", -1);
+  assert.ok(tightMoved);
+  assert.equal(insertSubtitleCueAtMs(tightMoved.transcript, 500, "new-3"), null);
+});
+
 test("resolveTimelineInsertClick only takes a primary double-click on empty lane space", () => {
   const base = {
     button: TIMELINE_INSERT_PRIMARY_BUTTON,
