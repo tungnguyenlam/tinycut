@@ -3616,6 +3616,59 @@ test("capitalizeLineText capitalizes only the first ASCII letter, safely", () =>
   assert.equal(capitalizeLineText("i met john in hanoi"), "I met john in hanoi");
 });
 
+test("capitalizeLineText never capitalizes a non-word-start letter mid-word", () => {
+  // Regression: the scan used to skip every non-[a-zA-Z0-9] character —
+  // including accented letters that *open* a word — and capitalize the first
+  // ASCII letter it found, corrupting the word ("éclair" → "éClair"). The
+  // first real letter is now capitalized in place, matching the Rust fixer's
+  // `first.to_uppercase()`.
+  assert.equal(capitalizeLineText("éclair"), "Éclair");
+  assert.equal(capitalizeLineText("über morgen"), "Über morgen");
+  assert.equal(capitalizeLineText("«école» est belle"), "«École» est belle");
+  // Vietnamese: the stroke-d is a letter like any other.
+  assert.equal(capitalizeLineText("đi đâu đó"), "Đi đâu đó");
+  assert.equal(capitalizeLineText("ôI grave"), "ÔI grave");
+  // An already-capitalized non-ASCII letter is untouched (uppercase maps to
+  // itself), and caseless scripts stay byte-identical.
+  assert.equal(capitalizeLineText("Éclair"), "Éclair");
+  assert.equal(capitalizeLineText("日本語の字幕"), "日本語の字幕");
+  // Astral letters are scanned code-point-wise, not as broken surrogate halves:
+  // Deseret 𐐨 (U+10428) capitalizes to 𐐀 (U+10400) exactly like Rust's
+  // `first.to_uppercase()`, and a caseless astral letter (mathematical 𝐚,
+  // U+1D41A — unmapped in both engines) stays byte-identical.
+  assert.equal(capitalizeLineText("\u{10428}ello"), "\u{10400}ello");
+  assert.equal(capitalizeLineText("\u{1D41A}ello"), "\u{1D41A}ello");
+  // A multi-code-unit uppercase (ß → SS) still lands on the true first letter.
+  assert.equal(capitalizeLineText("ßtraße"), "SStraße");
+  // Emoji / symbol / punctuation openings still reach the first real letter.
+  assert.equal(capitalizeLineText("🎉 hello"), "🎉 Hello");
+  assert.equal(capitalizeLineText("[music] plays"), "[Music] plays");
+  // A line with no letter at all is never touched.
+  assert.equal(capitalizeLineText("🎉🎉🎉"), "🎉🎉🎉");
+  assert.equal(capitalizeLineText("123 ..."), "123 ...");
+  // The badge count agrees: accented-first lines are now fixable, CJK is not.
+  const seg = (id: string, text: string): TranscriptSegment => ({
+    id,
+    start_ms: 0,
+    end_ms: 1000,
+    raw_asr: "raw",
+    llm_draft: null,
+    text,
+    speaker: null,
+    words: [],
+  });
+  const lines = [seg("a", "éclair"), seg("b", "日本語"), seg("c", "hello")];
+  assert.deepEqual(countCapitalizableLines(lines), 2);
+  const result = capitalizeTranscriptSegments(lines);
+  assert.deepEqual(result.changedIds, ["a", "c"]);
+  assert.deepEqual(
+    result.segments.map((s) => s.text),
+    ["Éclair", "日本語", "Hello"]
+  );
+  // Re-running the fix is a no-op on the cleaned lines.
+  assert.equal(countCapitalizableLines(result.segments), 0);
+});
+
 test("capitalizeTranscriptSegments rewrites only lowercase-first lines and reports them", () => {
   const seg = (id: string, start: number, text: string): TranscriptSegment => ({
     id,
@@ -5388,6 +5441,9 @@ test("stripFillersText removes fillers, collapses the gap, and re-capitalizes", 
   assert.equal(stripFillersText("uh um"), "");
   // Clean text keeps its first letter capitalized by the shared rule.
   assert.equal(stripFillersText("we shipped it"), "We shipped it");
+  // The shared rule capitalizes a non-ASCII first letter in place instead of
+  // corrupting the word mid-way (regression: "um éclair" used to yield "éClair").
+  assert.equal(stripFillersText("um éclair"), "Éclair");
   assert.equal(stripFillersText(""), "");
 });
 

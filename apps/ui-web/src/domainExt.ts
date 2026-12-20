@@ -1963,34 +1963,66 @@ export function countSplitLineMerges(
 // ============================================================================
 
 /**
- * Capitalizes the first ASCII letter of a subtitle line, leaving everything
- * else untouched. Leading quotes, dashes, and bracketed cues (`"hello…`,
+ * A character that can *open* a word: any Unicode letter. Everything else the
+ * scan skips over (quotes, dashes, brackets, whitespace, emoji, symbols)
+ * cannot start a word, so the first letter it meets is the line's true first
+ * letter — the same target the Rust subtitle fixer capitalizes
+ * (`first.to_uppercase()` in `tinycut-ai-audio`).
+ */
+const WORD_START_LETTER_RE = /\p{L}/u;
+
+/**
+ * Capitalizes the first letter of a subtitle line, leaving everything else
+ * untouched. Leading quotes, dashes, and bracketed cues (`"hello…`,
  * `— hello…`, `[music]`) get their first real letter capitalized too, while
  * lines that already start with a capital letter, that open with a digit or
- * number unit (`1080p footage`, `5k clip`), or that contain no ASCII letter
- * at all (CJK, emoji) are returned unchanged, and camelCase brand spellings
- * (`iPhone`, `eBay`) are recognized and preserved. Mid-line proper nouns and
- * acronyms are never touched — only the very first letter is adjusted, so the
- * pass is always safe on hand-edited text.
+ * number unit (`1080p footage`, `5k clip`), or that carry no letter at all
+ * (emoji-only, `...`) are returned unchanged. A line whose first real letter
+ * is a non-ASCII letter (`éclair`, `über`, `đi`) has *that* letter
+ * capitalized — the same `to_uppercase` the Rust fixer applies — instead of
+ * hunting for the first ASCII letter and capitalizing it mid-word (`"éclair"`
+ * used to become `"éClair"`); caseless scripts (CJK) uppercase to themselves
+ * and come back byte-identical. camelCase brand spellings (`iPhone`, `eBay`)
+ * are recognized and preserved. Mid-line proper nouns and acronyms are never
+ * touched — only the very first letter is adjusted, so the pass is always
+ * safe on hand-edited text.
  */
 export function capitalizeLineText(text: string): string {
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
+  // Code-point-wise scan: a line can open with an astral letter (Deseret 𐐀,
+  // mathematical 𝐚 — `\p{L}` covers them) or an emoji, and `text[i]` would
+  // split a surrogate pair in half and hand the halves to the case checks.
+  const chars = Array.from(text);
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i] as string;
     if (ch >= "a" && ch <= "z") {
       // camelCase acronym spelling (iPhone, eBay): the second letter
       // being uppercase marks a brand name — leave the line alone.
-      const next = text[i + 1];
-      if (next >= "A" && next <= "Z") return text;
-      return text.slice(0, i) + ch.toUpperCase() + text.slice(i + 1);
+      const next = chars[i + 1];
+      if (next !== undefined && next >= "A" && next <= "Z") return text;
+      return (
+        chars.slice(0, i).join("") +
+        ch.toUpperCase() +
+        chars.slice(i + 1).join("")
+      );
     }
-    if (ch >= "A" && ch <= "Z") {
-      return text; // already capitalized
+    if ((ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9")) {
+      return text; // already capitalized, or number/measure first (1080p, 5k)
     }
-    if (ch >= "0" && ch <= "9") {
-      return text; // number/measure first (1080p, 5k) — not a sentence start
+    if (WORD_START_LETTER_RE.test(ch)) {
+      // The line's first real letter is a non-ASCII letter: capitalize it at
+      // its true position, exactly like the Rust fixer's `first.to_uppercase()`
+      // (`"éclair"` → `"Éclair"`, `"đi"` → `"Đi"`). Caseless letters (CJK)
+      // uppercase to themselves, so those lines come back byte-identical.
+      return (
+        chars.slice(0, i).join("") +
+        ch.toUpperCase() +
+        chars.slice(i + 1).join("")
+      );
     }
+    // Quotes, dashes, brackets, whitespace, emoji, symbols: not a word start,
+    // keep scanning for the first real letter.
   }
-  return text; // no ASCII letter at all
+  return text; // no letter at all
 }
 
 export interface CapitalizeSegmentsResult {
