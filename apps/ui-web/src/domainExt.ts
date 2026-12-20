@@ -120,7 +120,14 @@ function withSpeakerLabel(text: string, speaker: string): string {
  * drop or reject.
  */
 function orderedNleCues(transcript: Transcript, fps: number): NleCue[] {
-  const frameMs = Math.max(1, Math.round(1000 / Math.max(1, fps)));
+  // The minimum cue length is one whole frame at the *safe* media rate — parity
+  // with the Rust `frame_duration_ms` helper, which resolves the rate through
+  // `safe_fps` and never clamps it. A `Math.max(1, fps)` clamp here (as this
+  // line used to) would read a sub-1 fps VFR capture — a rate `safeFrameRate`
+  // deliberately preserves — as a 1 fps grid, so a zero-length cue would be held
+  // for 1000 ms instead of the true 1000/fps and the NLE would import captions
+  // at a fraction of the length the Rust exporter writes.
+  const frameMs = Math.max(1, Math.round(1000 / safeExportFps(fps)));
   const cues: NleCue[] = transcript.segments
     .map((seg) => ({
       start_ms: Math.max(0, Math.round(seg.start_ms)),

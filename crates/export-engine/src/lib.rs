@@ -3306,6 +3306,34 @@ mod tests {
         assert_eq!(outs[2], 151);
     }
 
+    /// A sub-1 fps VFR capture is a legal rate the safe-rate rule preserves (it is
+    /// finite and positive, so `resolve_export_fps` keeps it and `frame_duration_ms`
+    /// resolves it through `safe_fps` without clamping). One frame at 0.5 fps is
+    /// therefore 2000 ms, so a zero-length cue must be held for a full 2 s.
+    ///
+    /// ui-web's `orderedNleCues` used to clamp the rate with `Math.max(1, fps)` while
+    /// computing this minimum, reading 0.5 fps as a 1 fps grid and holding the cue for
+    /// 1000 ms — so the web preview would import captions at half the length this
+    /// Rust exporter writes. This pins the Rust side so the two cannot drift apart on
+    /// sub-1 fps media; the TypeScript twin asserts the same 2000 ms in
+    /// `apps/ui-web/tests/domainExt.test.ts`.
+    #[test]
+    fn nle_exports_hold_sub_one_fps_cues_for_their_true_frame() {
+        let tr = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![seg(5_000, 5_000, "Zero-length cue")],
+        };
+        let mut media = sample_media();
+        media.fps = 0.5;
+        let fcp = export_fcpxml(&tr, &media);
+        // One true 0.5 fps frame is 2000 ms, not the 1000 ms a 1 fps clamp yields.
+        assert!(fcp.contains(
+            "name=\"Sub 1\" offset=\"5000/1000s\" duration=\"2000/1000s\""
+        ));
+    }
+
     fn cut(start_ms: u64, end_ms: u64) -> CutSpan {
         CutSpan {
             start_ms,

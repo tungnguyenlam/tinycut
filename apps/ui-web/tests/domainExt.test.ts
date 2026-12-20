@@ -2276,6 +2276,41 @@ test("renderExportLocal fcpxml sorts titles, skips blanks, and never goes sub-fr
   assert.ok(!fcpxml.includes("Sub 4"));
 });
 
+test("renderExportLocal fcpxml holds a sub-1 fps cue for its true frame length", () => {
+  // A VFR capture tagged below 1 fps is legal (the stepFrameSeek sub-1 fps test
+  // pins 0.5 fps), and the safe-rate policy preserves it instead of clamping.
+  // One frame at 0.5 fps is therefore 2000 ms. The old `Math.max(1, fps)` clamp
+  // in `orderedNleCues` read it as a 1 fps grid and held a zero-length cue for
+  // 1000 ms, so FCP/Premiere/Resolve would import a caption at half the length
+  // the Rust `frame_duration_ms` exporter writes. The web preview must hold the
+  // cue for the full true frame to stay in parity.
+  const transcript = {
+    segments: [
+      {
+        id: "s1",
+        start_ms: 5000,
+        end_ms: 5000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "Zero-length cue",
+        speaker: null,
+        words: [],
+      },
+    ],
+  };
+  const fcpxml = renderExportLocal(
+    transcript as never,
+    nleMedia(0.5) as never,
+    "fcpxml"
+  );
+  assert.ok(
+    fcpxml.includes(
+      'name="Sub 1" offset="5000/1000s" duration="2000/1000s"'
+    ),
+    `sub-1 fps cue should be held for one true 2000 ms frame:\n${fcpxml}`
+  );
+});
+
 test("renderExportLocal fcpxml grows the sequence to cover a bumped title end", () => {
   const transcript = {
     segments: [
