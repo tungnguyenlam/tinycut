@@ -56,3 +56,29 @@ test("detectSpokenPiiSpans narrows to standalone numbers only", () => {
   assert.equal(span.kind, "Phone #");
   assert.equal(text.slice(span.charStart, span.charEnd), "415 555 0132");
 });
+
+// A spoken dictation run whose kind belongs to a disabled detection category
+// must not mask a *different* spoken run in the same cue whose category is
+// enabled: the label authority skips the disabled run and keeps scanning,
+// exactly like the written-span loop, so the cue can never export un-beeped
+// while `detectSpokenPiiSpans` still spans the surviving run.
+test("detectSpokenPii falls through a disabled-category spoken run to the next run", () => {
+  // Two dictated numbers in one cue: a 12-digit +44 phone run (longest) and
+  // an 11-digit account run that classifies as `ID / Number`.
+  const text =
+    "call plus four four two zero seven nine four six zero one two three " +
+    "or my account nine eight seven six five four three two one zero one";
+  // With every category enabled the longest run still wins, as before.
+  assert.equal(detectSpokenPii(text), "Phone #");
+  // With Phone # disabled the label authority must fall through to the
+  // account run instead of returning null and shipping the cue un-beeped.
+  assert.equal(
+    detectSpokenPii(text, { phone: false }),
+    "ID / Number"
+  );
+  // The span authority agrees: the disabled phone run contributes no span,
+  // the surviving ID run does, so label and spans can never disagree.
+  const spans = detectSpokenPiiSpans(text, { phone: false });
+  const kinds = spans.map((s) => s.kind);
+  assert.deepEqual(kinds, ["ID / Number"]);
+});

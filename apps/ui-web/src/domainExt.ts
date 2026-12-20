@@ -3495,7 +3495,7 @@ function trimTokenDelimiters(token: string): string {
  * tokens work as well as pre-normalized ones. Returns `null` when the run
  * collapses to fewer than `SPOKEN_DIGIT_RUN_MIN_DIGITS` digits.
  *
- * Shared by the detection path (`collapseSpokenDigitRun`) and the local PII
+ * Shared by the detection path (`collapseAllSpokenDigitRuns`) and the local PII
  * scrubber (`scrubPiiLocal`), mirroring `scan_spoken_digit_run` in
  * `tinycut_sync_client`.
  */
@@ -3570,33 +3570,40 @@ function scanSpokenDigitRun(
 }
 
 /**
- * Collapses a run of spoken digit words — "zero nine one two triple four five
- * six seven eight nine", "double oh", "plus one four one five …" — into the
- * digit string they dictate. Only runs of at least
- * `SPOKEN_DIGIT_RUN_MIN_DIGITS` collapsed digits count, so ordinary sentences
- * like "I counted one two three items" are never flagged. Any token that is
- * not a digit word, repetition, or separator ends the run; the longest run in
- * the text wins.
+ * Collapses every spoken-digit run in `text` — "zero nine one two triple four
+ * five six seven eight nine", "double oh", "plus one four one five …" — into
+ * the digit string each dictates, longest run first (ties keep transcript
+ * order). Only runs of at least `SPOKEN_DIGIT_RUN_MIN_DIGITS` collapsed digits
+ * count, so ordinary sentences like "I counted one two three items" are never
+ * flagged. Any token that is not a digit word, repetition, or separator ends a
+ * run.
+ *
+ * Every run is returned, not just the longest one: `detectSpokenPii` skips a
+ * run whose kind falls under a disabled detection category and keeps looking,
+ * exactly like the written-span loop, so a disabled category can never mask a
+ * *different* spoken number sharing the same cue.
  */
-function collapseSpokenDigitRun(
+function collapseAllSpokenDigitRuns(
   text: string
-): { digits: string; international: boolean } | null {
+): { digits: string; international: boolean }[] {
   const normalized = text.toLowerCase().replace(/_+/g, " ");
   const tokens = normalized.match(/[a-z0-9]+/g) ?? [];
-  let best: { digits: string; international: boolean } | null = null;
+  const runs: { digits: string; international: boolean }[] = [];
   let i = 0;
   while (i < tokens.length) {
     const run = scanSpokenDigitRun(tokens, i);
     if (run !== null) {
-      if (best === null || run.digits.length > best.digits.length) {
-        best = { digits: run.digits, international: run.international };
-      }
+      runs.push({ digits: run.digits, international: run.international });
       i = run.end;
     } else {
       i += 1;
     }
   }
-  return best;
+  // Longest run first, transcript order within equal lengths (`Array#sort` is
+  // stable), preserving the old "the longest run in the text wins" preference
+  // whenever every category is enabled.
+  runs.sort((a, b) => b.digits.length - a.digits.length);
+  return runs;
 }
 
 /**
@@ -3806,14 +3813,16 @@ export function detectSpokenPii(
   }
   // No written digits left: try numbers dictated digit by digit ("zero nine
   // one two …", "double oh", "plus one four one five …"), which ASR writes as
-  // plain words rather than numerals.
-  const spokenRun = collapseSpokenDigitRun(text);
-  if (spokenRun !== null) {
-    const label = labelSpokenNumber(
-      spokenRun.digits,
-      spokenRun.international,
-      options
-    );
+  // plain words rather than numerals. Longest run first, and a run whose kind
+  // belongs to a disabled category is skipped rather than ending the scan —
+  // the same per-category fall-through the written-span loop above applies.
+  // Stopping at the longest run instead let a disabled category hide a
+  // *different* spoken number in the same cue (an enabled `ID / Number`
+  // dictation shadowed by a longer `Phone #` one): the label authority would
+  // say "no PII" while `detectSpokenPiiSpans` still spanned the run, and the
+  // cue's audio would export un-beeped.
+  for (const run of collapseAllSpokenDigitRuns(text)) {
+    const label = labelSpokenNumber(run.digits, run.international, options);
     if (label !== null) {
       return label;
     }
