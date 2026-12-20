@@ -13,8 +13,9 @@
  *  - a spoken digit dictation span covers exactly the dictated tokens,
  *  - narrowing unions only the matched words' timings, clamps to the cue
  *    bounds, and returns null (whole-cue fallback) whenever the timing map
- *    cannot be trusted: no words, a token/word count mismatch, non-finite
- *    timings, or spans that touch no word.
+ *    cannot be trusted: no words, a token/word count mismatch, a touched
+ *    token whose text no longer matches its word, non-finite timings, or
+ *    spans that touch no word.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -501,6 +502,85 @@ test("untrusted timings on non-PII words still narrow safely", () => {
   assert.ok(window !== null);
   assert.equal(window.start_ms, 3 * 400); // "0912"
   assert.equal(window.end_ms, 5 * 400 + 300); // "678"
+});
+
+test("an edit that restores the token count but shifts the pairing voids narrowing", () => {
+  // The leak this guards: "uh call 0912 345 678 now" cleaned of its filler
+  // ("call 0912 345 678 now", 5 tokens) and then a find & replace turning
+  // "now" into "right now" restores 6 tokens — equal to the 6 stale ASR word
+  // timings — while shifting every token after the deletion one slot left.
+  // The phone span would pair with "call"/"0912"/"345"'s timings and beep
+  // the wrong speech, exporting "678" un-beeped. The count gate alone
+  // cannot see this: the touched-token content check must reject the
+  // shifted map so the whole cue is beeped instead.
+  const text = "call 0912 345 678 right now";
+  const s = {
+    start_ms: 0,
+    end_ms: 10_000,
+    text,
+    words: [
+      { word: "uh", start_ms: 0, end_ms: 300 },
+      { word: "call", start_ms: 300, end_ms: 600 },
+      { word: "0912", start_ms: 600, end_ms: 900 },
+      { word: "345", start_ms: 900, end_ms: 1200 },
+      { word: "678", start_ms: 1200, end_ms: 1500 },
+      { word: "now", start_ms: 1500, end_ms: 1800 },
+    ],
+  };
+  const spans = detectSpokenPiiSpans(text);
+  assert.ok(
+    spans.some((sp) => sp.kind === "Phone #"),
+    `phone span missing: ${JSON.stringify(spans)}`
+  );
+  assert.equal(narrowBeepWindowToPiiWords(s, spans), null);
+});
+
+test("a capitalized PII word still narrows (case-insensitive content gate)", () => {
+  // The "Capitalize" cleanup rewrites text in place and keeps the ASR word
+  // record, so a capitalized email token must still pair with its own word
+  // timing: the content gate compares case-insensitively.
+  const text = "Reach Tung@Example.com now";
+  const s = {
+    start_ms: 0,
+    end_ms: 10_000,
+    text,
+    words: ["reach", "tung@example.com", "now"].map((w, i) => ({
+      word: w,
+      start_ms: i * 500,
+      end_ms: i * 500 + 400,
+    })),
+  };
+  const spans = detectSpokenPiiSpans(text);
+  assert.ok(
+    spans.some((sp) => sp.kind === "Email"),
+    `email span missing: ${JSON.stringify(spans)}`
+  );
+  const window = narrowBeepWindowToPiiWords(s, spans);
+  assert.ok(window !== null);
+  assert.equal(window.start_ms, 500); // "Tung@Example.com"
+  assert.equal(window.end_ms, 1 * 500 + 400);
+});
+
+test("replacing a non-PII word in place keeps the PII pairing trusted", () => {
+  // A find & replace that swaps one word for another keeps one token per
+  // word, so the phone tokens still sit on their own ASR words and
+  // narrowing stays exact — the content gate must not over-reject here.
+  const text = "ring 0912 345 678 now";
+  const s = {
+    start_ms: 0,
+    end_ms: 10_000,
+    text,
+    words: ["call", "0912", "345", "678", "now"].map((w, i) => ({
+      word: w,
+      start_ms: i * 500,
+      end_ms: i * 500 + 400,
+    })),
+  };
+  const spans = detectSpokenPiiSpans(text);
+  const window = narrowBeepWindowToPiiWords(s, spans);
+  assert.ok(window !== null);
+  assert.equal(window.start_ms, 1 * 500); // "0912"
+  assert.equal(window.end_ms, 3 * 500 + 400); // "678"
 });
 
 test("the narrowed window never escapes the cue bounds", () => {

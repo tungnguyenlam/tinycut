@@ -4198,7 +4198,12 @@ export interface NarrowedBeepWindow {
  * zero/negative length — a degenerate ASR word or an edited/restored
  * workspace JSON) also voids the map: skipping just that word would narrow
  * the beep window *around* the sensitive word and export its audio un-beeped,
- * so the whole cue is beeped instead. The `±150 ms` zero-leak padding still
+ * so the whole cue is beeped instead. So does a touched token whose text no
+ * longer matches the word its slot describes (compared case-insensitively):
+ * an edit that both drops a token and adds one elsewhere in the cue can
+ * restore the token count while shifting every token between the two edit
+ * points, and the count gate alone would then pair the PII span with a
+ * neighbour's timing. The `±150 ms` zero-leak padding still
  * grows whatever window comes back at the FFmpeg choke point, so a narrowed
  * window never leaks a leading or trailing phoneme either.
  */
@@ -4213,6 +4218,11 @@ export function narrowBeepWindowToPiiWords(
   // Whitespace-delimited tokens paired one-to-one with the word timings —
   // the same gate `buildKaraokeLine` applies before trusting the mapping.
   // `matchAll` always sets `index`; normalise the optional type once here.
+  // The count gate is necessary but not sufficient: an edit that both drops
+  // a token and adds one elsewhere in the cue (clean a filler, then replace
+  // one word with two) restores the count while shifting every token between
+  // the two edit points, so the per-token content check below re-validates
+  // each touched pairing before its timing is trusted.
   const tokens = [...seg.text.matchAll(/\S+/g)].map((m) => ({
     start: m.index ?? 0,
     text: m[0],
@@ -4241,6 +4251,15 @@ export function narrowBeepWindowToPiiWords(
         // its timing cannot say *where* that audio is. Skipping the word
         // would narrow the window around the sensitive word and export its
         // audio un-beeped; the zero-leak bias voids the whole map instead.
+        return null;
+      }
+      // The touched token must still be the word this timing describes.
+      // Compared case-insensitively so a capitalized line (the "Capitalize"
+      // cleanup rewrites text in place and keeps the ASR word record) keeps
+      // narrowing; a different word at this slot means the text was edited
+      // after transcription in a way the count gate cannot see, and this
+      // slot's timing belongs to some other speech.
+      if (token.text.toLowerCase() !== (w.word ?? "").toLowerCase()) {
         return null;
       }
       if (startMs === null || w.start_ms < startMs) startMs = w.start_ms;
