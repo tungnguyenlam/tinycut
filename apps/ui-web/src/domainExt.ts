@@ -4900,14 +4900,26 @@ export interface DragRedactionTrackResult {
  * keyframe spacing, clamped so the track can never run before t=0 or past the
  * end of the media (`totalFrames`). A track wider than the media pins to t=0
  * instead of being allowed a negative start, mirroring `dragTranscriptSegment`.
+ *
+ * The clamp window spans the **temporally** first/last keyframe, not the stored
+ * array's ends: the keyframes are read through `orderedKeyframes`, the same
+ * defensive read the Stage/Timeline interpolators use. A workspace restored out
+ * of temporal order (`load_workspace_state` hands the stored rows back as-is —
+ * only the import path sorts) would otherwise clamp against the wrong span and
+ * push a keyframe to a negative `frame_index`, which the Rust `u64` field then
+ * refuses to deserialize — making the whole workspace unsavable. Shifting the
+ * ordered array also repairs the order for every downstream consumer; a sorted
+ * track keeps its exact stored order.
  */
 export function dragRedactionTrack(
   track: RedactionTrack,
   deltaFrames: number,
   totalFrames: number
 ): DragRedactionTrackResult {
-  const kfs = track.keyframes;
   const rounded = Math.round(deltaFrames);
+  // Read through the temporal-order guard before the emptiness early-out: the
+  // clamp window and the shifted output below both consume the ordered array.
+  const kfs = orderedKeyframes(track);
   if (kfs.length === 0 || !Number.isFinite(deltaFrames) || rounded === 0) {
     return { track, appliedDeltaFrames: 0, clamped: false, changed: false };
   }

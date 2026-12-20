@@ -9,6 +9,7 @@ import type {
 import {
   PROJECT_TRANSFER_FORMAT,
   PROJECT_TRANSFER_VERSION,
+  dragRedactionTrack,
   interpolateTrackAt,
   planProjectTransferImport,
   trackFrameBounds,
@@ -133,4 +134,77 @@ test("a single-keyframe or empty track is untouched by the ordering guard", () =
   const empty = track([]);
   assert.equal(interpolateTrackAt(empty, 0, CFG), null);
   assert.equal(trackFrameBounds(empty, CFG, 100), null);
+});
+
+// ---------------------------------------------------------------------------
+// Drag-to-retime over out-of-order keyframes
+//
+// `dragRedactionTrack` clamps the shift so the track stays inside [0,
+// totalFrames]. Reading the clamp window from the stored array's ends instead
+// of the temporal span let a drag push a keyframe to a negative `frame_index`
+// — which the Rust `u64` field refuses to deserialize, making the whole
+// workspace unsavable (autosave fails on every persist). A workspace restored
+// out of order is reachable: only the import path sorts, `load_workspace_state`
+// hands the stored rows back as-is.
+// ---------------------------------------------------------------------------
+
+test("dragRedactionTrack clamps shuffled keyframes on their temporal span, never negative", () => {
+  // Stored out of temporal order: 90, 10, 150, 40. The temporal span is
+  // [10, 150]; the stored array's ends (90 / 40) are the wrong clamp window.
+  const shuffled = track(SHUFFLED);
+
+  // A big leftward drag must clamp on the temporal first frame (10), not the
+  // stored head (90): the old window allowed applied = -90, pushing the
+  // frame-10 keyframe to -80 — an unsavable negative frame_index.
+  const left = dragRedactionTrack(shuffled, -500, 300);
+  assert.equal(left.changed, true);
+  assert.equal(left.clamped, true);
+  assert.equal(left.appliedDeltaFrames, -10);
+  const leftFrames = left.track.keyframes.map((k) => k.frame_index);
+  assert.ok(
+    leftFrames.every((f) => f >= 0),
+    `no keyframe may go negative, got ${leftFrames.join(", ")}`
+  );
+  assert.equal(Math.min(...leftFrames), 0);
+  assert.ok(leftFrames.every((f) => f <= 300));
+  // The shift repairs the order and each keyframe keeps its own box.
+  assert.deepEqual(leftFrames, [0, 30, 80, 140]);
+  assert.deepEqual(
+    left.track.keyframes.map((k) => k.bbox.x),
+    [0.1, 0.3, 0.5, 0.7]
+  );
+
+  // A big rightward drag clamps on the temporal last frame (150), not the
+  // stored tail (40): the old window allowed applied = +260, pushing the
+  // frame-90 keyframe to 350 — past the end of the media.
+  const right = dragRedactionTrack(shuffled, 500, 300);
+  assert.equal(right.changed, true);
+  assert.equal(right.clamped, true);
+  assert.equal(right.appliedDeltaFrames, 150);
+  const rightFrames = right.track.keyframes.map((k) => k.frame_index);
+  assert.deepEqual(rightFrames, [160, 190, 240, 300]);
+  assert.ok(
+    rightFrames.every((f) => f <= 300),
+    `no keyframe may pass the media end, got ${rightFrames.join(", ")}`
+  );
+  assert.equal(Math.max(...rightFrames), 300);
+
+  // A sorted track keeps its exact stored order — the guard only ever copies
+  // when the array is genuinely disordered.
+  const sorted = track([...SHUFFLED].sort((a, b) => a.frame_index - b.frame_index));
+  const shifted = dragRedactionTrack(sorted, 10, 300);
+  assert.equal(shifted.clamped, false);
+  assert.deepEqual(
+    shifted.track.keyframes.map((k) => k.frame_index),
+    [20, 50, 100, 160]
+  );
+
+  // A pinned drag over a shuffled track is a no-op that leaves the stored
+  // track untouched (no reorder, no history step).
+  const pinned = dragRedactionTrack(shuffled, 0, 300);
+  assert.equal(pinned.changed, false);
+  assert.deepEqual(
+    pinned.track.keyframes.map((k) => k.frame_index),
+    [90, 10, 150, 40]
+  );
 });
