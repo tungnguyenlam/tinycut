@@ -3317,6 +3317,68 @@ test("mergeTranscriptSegments joins text, raw ASR, timings, and LLM draft semant
   assert.equal(noDraft.llm_draft, null);
 });
 
+test("a merged cue never ends before the parts it spans", () => {
+  // List-adjacent lines do not have to end later: an ASR overlap, a hand
+  // edge-trim, a chip drag, or a reorder can leave the next line temporally
+  // CONTAINED in the current one. The merged cue must still span both parts,
+  // so its end is the later of the two ends — taking the next line's end
+  // verbatim regressed the merged cue to the contained line's end: the cue's
+  // tail vanished from the display and every export while the joined word
+  // timings (absolute stamps) ran past the claimed end, leaving karaoke
+  // highlight and beep-window narrowing reading timings the cue no longer
+  // covered.
+  const cur = {
+    id: "seg-1",
+    start_ms: 0,
+    end_ms: 5000,
+    raw_asr: "the quick brown fox",
+    llm_draft: null,
+    text: "the quick brown fox",
+    speaker: "Host",
+    words: [
+      { word: "the", start_ms: 0, end_ms: 400, confidence: 0.9 },
+      { word: "fox", start_ms: 4200, end_ms: 5000, confidence: 0.9 },
+    ],
+  };
+  const contained = {
+    id: "seg-2",
+    start_ms: 1000,
+    end_ms: 3000,
+    raw_asr: "jumps over",
+    llm_draft: null,
+    text: "jumps over",
+    speaker: null,
+    words: [
+      { word: "jumps", start_ms: 1000, end_ms: 1800, confidence: 0.9 },
+      { word: "over", start_ms: 1900, end_ms: 3000, confidence: 0.9 },
+    ],
+  };
+
+  const merged = mergeTranscriptSegments(cur, contained);
+  assert.equal(merged.start_ms, 0);
+  // The contained line ends at 3000, the kept line at 5000 — the merged cue
+  // must keep the LATER end, never regress to the contained one.
+  assert.equal(merged.end_ms, 5000);
+  assert.equal(merged.text, "the quick brown fox jumps over");
+  // Every part's word timings survive the merge, and none of them can run
+  // past the merged cue's end.
+  assert.deepEqual(
+    merged.words.map((w) => w.word),
+    ["the", "fox", "jumps", "over"]
+  );
+  for (const word of merged.words) {
+    assert.ok(word.end_ms <= merged.end_ms, `word ${word.word} past the cue end`);
+  }
+
+  // A same-breath overlap (the next line ends later) is unchanged: the merged
+  // cue still spans to the later end.
+  const seam = mergeTranscriptSegments(
+    { ...cur, end_ms: 2000, words: [] },
+    { ...contained, start_ms: 1500, end_ms: 3000, words: [] }
+  );
+  assert.equal(seam.end_ms, 3000);
+});
+
 test("normalizeStudioSettings sanitizes persisted subtitle styles", () => {
   const defaults = createDefaultStudioSettings();
   assert.deepEqual(defaults.subtitleStyle.fontName, "Inter");

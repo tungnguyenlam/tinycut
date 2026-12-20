@@ -111,6 +111,29 @@ test("overlapping cues count as the same breath", () => {
   assert.equal(plan.merges.length, 1);
 });
 
+test("a contained following line merges without shrinking the kept cue", () => {
+  // The planner folds overlapping cues on purpose ("same breath"), but the
+  // merged cue must span BOTH parts: a following line temporally contained in
+  // the earlier one (ASR overlap, hand trim, drag, reorder) must never pull
+  // the kept cue's end backwards. Merging b [1000,3000] into a [0,5000] keeps
+  // the end at 5000 — the later of the two — instead of regressing to 3000
+  // and stranding a's tail (and a's word timings) past the claimed end.
+  const plan = planSplitLineMerges([
+    seg("a", "the quick brown fox", 0, 5_000),
+    seg("b", "jumps over", 1_000, 3_000),
+  ]);
+  assert.equal(plan.merges.length, 1);
+  const merged = plan.segments[0] as TranscriptSegment;
+  assert.equal(merged.id, "a");
+  assert.equal(merged.start_ms, 0);
+  assert.equal(merged.end_ms, 5_000);
+  assert.equal(merged.text, "the quick brown fox jumps over");
+  assert.equal(merged.words.length, 2);
+  for (const word of merged.words) {
+    assert.ok(word.end_ms <= merged.end_ms, "no word past the merged cue end");
+  }
+});
+
 test("time-reversed list neighbours are never merged", () => {
   // Alt+↑/↓ reordering can leave list-adjacent lines time-reversed. Their
   // gap reads as negative — the same-breath check alone would fold them —

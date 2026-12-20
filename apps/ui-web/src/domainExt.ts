@@ -1070,8 +1070,8 @@ export function splitTranscriptSegmentAtMs(
 
 /**
  * Merges `next` into `cur`, mirroring the inspector's Merge button: the merged line keeps
- * `cur`'s id and speaker, spans to `next.end_ms`, joins text/raw-ASR/word timings, and
- * only preserves an LLM draft when one of the two lines has one.
+ * `cur`'s id and speaker, spans to the *later* of the two ends, joins text/raw-ASR/word
+ * timings, and only preserves an LLM draft when one of the two lines has one.
  */
 export function mergeTranscriptSegments(
   cur: TranscriptSegment,
@@ -1083,7 +1083,19 @@ export function mergeTranscriptSegments(
       : null;
   return {
     ...cur,
-    end_ms: next.end_ms,
+    // The merged cue must span BOTH parts, so its end is the LATER of the two
+    // ends — not blindly `next.end_ms`. List-adjacent lines do not have to end
+    // later: ASR overlaps, hand edge-trims (`[` / `]`), chip drags, and
+    // Alt+↑/↓ reorders can leave `next` temporally *contained* in `cur` (e.g.
+    // cur [0, 5000], next [1000, 3000]). Taking `next.end_ms` verbatim then
+    // regressed the merged cue's end to the contained line's — the cue's tail
+    // silently vanished from the subtitle display and every export, while the
+    // merged cue's own joined word timings (which keep their absolute stamps)
+    // ran past its claimed end, leaving karaoke highlight and beep-window
+    // narrowing reading timings the cue no longer covers. `Math.max` keeps
+    // every seam/overlap merge byte-identical (the following line always ends
+    // later there) and only changes the contained case, which never grows.
+    end_ms: Math.max(cur.end_ms, next.end_ms),
     text: `${cur.text.trim()} ${next.text.trim()}`.trim(),
     raw_asr: `${cur.raw_asr.trim()} ${next.raw_asr.trim()}`.trim(),
     llm_draft: mergedDraft,
