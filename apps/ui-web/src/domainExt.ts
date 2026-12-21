@@ -5825,6 +5825,33 @@ function isSafeVoiceSpanName(name: string): boolean {
 }
 
 /**
+ * Repairs a user-typed speaker label into the one shape every TinyCut
+ * consumer can represent: the `isSafeVoiceSpanName` / Rust `safe_vtt_voice`
+ * contract — non-empty, at most 64 **code points**, no `<`, `>`, or any
+ * `\p{Cc}` control character.
+ *
+ * The Subtitles inspector's speaker editor commits whatever the user types,
+ * but the WebVTT `<v Name>` span, the ASS `Name` field, and the TinyCut JSON
+ * round-trip can only carry a label that passes the rule above — an over-long
+ * or angle-bracket / control-character label was accepted, displayed, and
+ * then silently dropped at every one of those boundaries (and nulled on
+ * re-import of TinyCut's own JSON export). Clamping at the input boundary
+ * means the label the editor commits is exactly the label every export and
+ * importer carries. Characters that can never appear in a voice-span name are
+ * stripped, the label is trimmed (Rust `str::trim` semantics via `rustTrim`,
+ * so the stored label equals what `safe_vtt_voice` would emit for it), and
+ * the remainder is clipped to the cap **by code point** (Rust
+ * `chars().count()`, not UTF-16 units — an emoji name is clipped at 64 emoji,
+ * never mid-pair). Returns `null` for empty / whitespace-only / fully-stripped
+ * input, matching the importers' "no speaker" contract.
+ */
+export function sanitizeSpeakerLabel(raw: string): string | null {
+  const cleaned = rustTrim(raw.replace(/[<>\p{Cc}]/gu, ""));
+  const clipped = rustTrim([...cleaned].slice(0, 64).join(""));
+  return clipped.length > 0 ? clipped : null;
+}
+
+/**
  * Longest preview the export sheet renders before collapsing the tail.
  *
  * The preview box is ~220 px tall (~10 visible rows), so a window of a few

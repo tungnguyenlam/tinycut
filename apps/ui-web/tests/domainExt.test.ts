@@ -84,6 +84,7 @@ import {
   resolveZoomReset,
   resolveSpokenPii,
   sanitizeFileTitle,
+  sanitizeSpeakerLabel,
   scrubPiiLocal,
   shiftAllTranscriptTimes,
   shiftTranscriptSegment,
@@ -5833,4 +5834,31 @@ test("resolveModelIntegrityNotice never reports a corrupt cache as clean", () =>
   const nothingCached = resolveModelIntegrityNotice(summarizeModelIntegrity([]));
   assert.equal(nothingCached.tone, "info");
   assert.match(nothingCached.message, /No cached models to check yet/);
+});
+
+// ---------------------------------------------------------------------------
+// Speaker-label repair (the Subtitles inspector's input-boundary clamp)
+// ---------------------------------------------------------------------------
+
+test("sanitizeSpeakerLabel clips to the 64-code-point voice-span cap", () => {
+  assert.equal(sanitizeSpeakerLabel("A".repeat(70)), "A".repeat(64));
+  // The cap counts code points, not UTF-16 units (Rust `chars().count()`):
+  // 70 surrogate-pair emoji clip to 64 emoji, never mid-pair.
+  const clipped = sanitizeSpeakerLabel("👩".repeat(70));
+  assert.equal(clipped, "👩".repeat(64));
+  assert.equal(clipped?.length, 128);
+});
+
+test("sanitizeSpeakerLabel strips angle brackets and control characters", () => {
+  assert.equal(sanitizeSpeakerLabel("A<B>C"), "ABC");
+  assert.equal(sanitizeSpeakerLabel("Ho\u0085st"), "Host"); // NEL (C1 range)
+  assert.equal(sanitizeSpeakerLabel("\tHost\n"), "Host");
+  assert.equal(sanitizeSpeakerLabel("<  >"), null);
+});
+
+test("sanitizeSpeakerLabel trims and returns null when nothing remains", () => {
+  assert.equal(sanitizeSpeakerLabel("  Host  "), "Host");
+  assert.equal(sanitizeSpeakerLabel(""), null);
+  assert.equal(sanitizeSpeakerLabel("   \t  "), null);
+  assert.equal(sanitizeSpeakerLabel("\u0000\u0001\u007f"), null);
 });

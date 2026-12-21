@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   describeSubtitleImport,
   parseSubtitleImport,
+  sanitizeSpeakerLabel,
 } from "../src/domainExt.ts";
 
 // ---------------------------------------------------------------------------
@@ -191,4 +192,51 @@ test("the import toast names the restored word-level timings", () => {
   const msg = describeSubtitleImport(result, "transcript.json");
   assert.match(msg, /Imported 2 subtitle cues from transcript\.json\./);
   assert.match(msg, /1 cue restored word-level timings\./);
+});
+
+test("a speaker the editor repairs survives the app's own JSON round-trip", () => {
+  // The Subtitles inspector's speaker editor clamps typed labels through
+  // `sanitizeSpeakerLabel` to the voice-span contract (64 code points, no
+  // `<`/`>` or control characters). Every label it can produce must come back
+  // intact through TinyCut's own JSON export -> import path (BASELINE: the
+  // `.json` export round-trips completely — "speakers … come back"). Before
+  // the clamp, the exporter wrote a 65+ char or angle-bracket label verbatim
+  // and the importer's `safeSpeakerLabel` then nulled it — the speaker the
+  // UI had just displayed silently vanished.
+  const nasty = [
+    "A".repeat(70),
+    "Dr. <María> Fernández",
+    "Ho\u0085st",
+    "\u{1F469}".repeat(70),
+    "  Bob  ",
+    "\tAlice\n",
+  ];
+  for (const raw of nasty) {
+    const repaired = sanitizeSpeakerLabel(raw);
+    if (repaired === null) {
+      throw new Error(
+        `sanitizeSpeakerLabel returned null for ${JSON.stringify(raw.slice(0, 12))}…`
+      );
+    }
+    const doc = JSON.stringify({
+      version: 1,
+      locale: "en-US",
+      cues: [
+        {
+          index: 1,
+          start_ms: 0,
+          end_ms: 1000,
+          start_timecode: "00:00:00.000",
+          end_timecode: "00:00:01.000",
+          speaker: repaired,
+          text: "Hello.",
+          words: [],
+        },
+      ],
+    });
+    const result = parseSubtitleImport(doc);
+    assert.equal(result.ok, true);
+    assert.equal(result.cues.length, 1);
+    assert.equal(result.cues[0].speaker, repaired);
+  }
 });

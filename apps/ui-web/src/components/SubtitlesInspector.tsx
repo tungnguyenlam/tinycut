@@ -38,6 +38,7 @@ import {
   RECOMMENDED_MAX_LINE_CHARS,
   RECOMMENDED_MIN_CUE_DURATION_MS,
   resolveSpokenPii,
+  sanitizeSpeakerLabel,
   splitTranscriptSegment,
   stepMatchCursor,
   stripFillersText,
@@ -238,10 +239,19 @@ const SegmentTimingEditor: Component<{
   }
 
   function commitSpeaker(): void {
-    const trimmed = speakerDraft().trim();
-    const nextSpeaker = trimmed.length > 0 ? trimmed : null;
+    // Clamp the typed label into the voice-span contract every TinyCut
+    // consumer enforces (`isSafeVoiceSpanName` / Rust `safe_vtt_voice`):
+    // angle brackets and control characters stripped, trimmed, clipped to 64
+    // code points. Without this the editor could store a label the WebVTT
+    // `<v Name>` span silently drops and the TinyCut JSON round-trip nulls.
+    const nextSpeaker = sanitizeSpeakerLabel(speakerDraft());
     if (nextSpeaker !== props.segment.speaker) {
       props.onCommitSpeaker(nextSpeaker);
+    } else {
+      // Nothing to persist (a cosmetic edit, e.g. extra spaces): snap the
+      // field back to the stored label so the input never shows text that
+      // differs from what every export will carry.
+      setSpeakerDraft(nextSpeaker ?? "");
     }
   }
 
