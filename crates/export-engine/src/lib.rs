@@ -5,8 +5,8 @@ use tinycut_core_domain::{
     TranscriptSegment, WordTiming,
 };
 use tinycut_media_engine::{
-    AUDIO_REDACT_ZERO_LEAK_PAD_MS, FfmpegMediaExtractor, normalize_keep_ranges_ms,
-    pad_audio_redaction_ranges,
+    AUDIO_REDACT_ZERO_LEAK_PAD_MS, FfmpegMediaExtractor, apply_keep_range_frame_floor,
+    normalize_keep_ranges_ms, pad_audio_redaction_ranges,
 };
 
 fn format_srt_timestamp(ms: u64) -> String {
@@ -1780,21 +1780,27 @@ pub fn render_alpha_mask_frame_rgba(width: u32, height: u32, boxes: &[Normalized
     buf
 }
 
-// The one keep-plan rule lives in `tinycut_media_engine::normalize_keep_ranges_ms` — the very
-// rule the smart-cut video/audio renders apply — so the NLE-format exporters and the FFmpeg
-// exports can never disagree about what a plan removes.
+// The one keep-plan rule lives in `tinycut_media_engine::apply_keep_range_frame_floor` — the
+// very rule the smart-cut video/audio renders, the burn-in/alpha-mask writers and the censor
+// report apply — so the NLE-format exporters and the FFmpeg exports can never disagree about
+// what a plan removes: a sub-frame sliver drops from every format alike.
 
 /// Exports Smart Auto-Cut keep ranges `(start_ms, end_ms)` as a CMX 3600 EDL with source IN/OUT
 /// timecodes and contiguous record IN/OUT timecodes for DaVinci Resolve and Premiere Pro.
 pub fn export_cut_edl(keep_ranges_ms: &[(u64, u64)], fps: f32) -> String {
     let fps_f = safe_fps(fps);
     let fps_int = fps_int_of(fps_f);
+    // The same sub-frame sliver floor every render path applies. Without it a keep range under
+    // one frame at the resolved rate would be inflated to a 1-frame event here (the OUT clamp
+    // below) and survive in the EDL, while the jump-cut video drops it — two timelines for one
+    // project. Flooring first makes the EDL describe exactly what the render plays.
+    let valid_ranges = apply_keep_range_frame_floor(keep_ranges_ms, fps_f);
 
     let mut out = String::from("TITLE: TinyCut Auto-Cut\nFCM: NON-DROP FRAME\n\n");
     let mut record_cursor_frames = 0_u64;
     let mut event_idx = 0_usize;
 
-    for &(start_ms, end_ms) in &normalize_keep_ranges_ms(keep_ranges_ms) {
+    for &(start_ms, end_ms) in &valid_ranges {
         event_idx += 1;
 
         let src_in_frames = ms_to_frames_f(start_ms, fps_f);
@@ -1824,7 +1830,10 @@ pub fn export_cut_edl(keep_ranges_ms: &[(u64, u64)], fps: f32) -> String {
 pub fn export_cut_fcpxml(keep_ranges_ms: &[(u64, u64)], media: &MediaRef) -> String {
     let (width, height, fps_f, fps_int) = media_dims_and_fps(media);
     let frame_duration = fcpxml_frame_duration(fps_f, fps_int);
-    let valid_ranges = normalize_keep_ranges_ms(keep_ranges_ms);
+    // Drop sub-frame slivers at the same resolved rate the timecodes use, so the FCPXML sequence
+    // and its total duration describe exactly the timeline the jump-cut video renders instead of
+    // carrying a sub-frame clip the video never plays.
+    let valid_ranges = apply_keep_range_frame_floor(keep_ranges_ms, fps_f);
 
     let total_keep_ms: u64 = valid_ranges.iter().map(|&(s, e)| e - s).sum();
     let max_range_end = valid_ranges.iter().map(|&(_, e)| e).max().unwrap_or(0);
@@ -3817,6 +3826,65 @@ mod tests {
     fn fully_degenerate_keep_plan_exports_header_only() {
         let edl = export_cut_edl(&[(5000, 5000), (7000, 6000)], 30.0);
         assert_eq!(edl, "TITLE: TinyCut Auto-Cut\nFCM: NON-DROP FRAME\n\n");
+    }
+
+    #[test]
+    fn cut_exports_drop_sub_frame_slivers_like_every_render_path() {
+        // A keep range shorter than one frame at the resolved rate is a sliver the jump-cut
+        // video, the burn-in/alpha-mask writers and the censor report all drop. The Cut EDL and
+        // the cut FCPXML must drop it too: before they shared that floor, a 20 ms sliver was
+        // inflated to a 1-frame EDL event (and kept at its exact ms in FCPXML) while the render
+        // played without it — one project, two timelines.
+        let media = MediaRef {
+            id: Uuid::new_v4(),
+            path: "/tmp/talk.mp4".into(),
+            duration_ms: 5_000,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+        };
+        // 20 ms sliver at 30 fps (one frame = ceil(1000/30) = 34 ms) wedged between two keeps.
+        let with_sliver = vec![(0, 2_000), (2_020, 2_040), (2_060, 4_000)];
+        let sliver_dropped = vec![(0, 2_000), (2_060, 4_000)];
+
+        // Both NLE files must be byte-identical to the plan with the sliver already removed.
+        assert_eq!(
+            export_cut_edl(&with_sliver, 30.0),
+            export_cut_edl(&sliver_dropped, 30.0)
+        );
+        assert_eq!(
+            export_cut_fcpxml(&with_sliver, &media),
+            export_cut_fcpxml(&sliver_dropped, &media)
+        );
+
+        // Pin the shape: two contiguous events, no third one from the sliver.
+        let edl = export_cut_edl(&with_sliver, 30.0);
+        assert!(edl.contains("001  AX"));
+        assert!(edl.contains("002  AX"));
+        assert!(!edl.contains("003  AX"));
+        // FCPXML total = 2000 + (4000 - 2060) = 3940 ms; the 20 ms sliver is absent.
+        let xml = export_cut_fcpxml(&with_sliver, &media);
+        assert!(xml.contains("<sequence format=\"r1\" duration=\"3940/1000s\">"));
+        assert!(xml.contains("offset=\"2000/1000s\" start=\"2060/1000s\" duration=\"1940/1000s\""));
+        assert!(!xml.contains("#3"));
+    }
+
+    #[test]
+    fn cut_edl_sliver_floor_is_one_whole_frame_at_the_resolved_rate() {
+        // At 30 fps one frame is ceil(1000/30) = 34 ms: a 34 ms keep range is a real frame and
+        // survives, a 33 ms one is a sub-frame sliver and drops — the exact threshold the
+        // jump-cut video render applies, so the EDL and the render agree frame for frame.
+        let at_floor = vec![(0, 1_000), (1_034, 1_068), (1_100, 2_000)]; // middle = 34 ms
+        let edl = export_cut_edl(&at_floor, 30.0);
+        assert!(edl.contains("001  AX"));
+        assert!(edl.contains("002  AX"));
+        assert!(edl.contains("003  AX"));
+
+        let under_floor = vec![(0, 1_000), (1_034, 1_067), (1_100, 2_000)]; // middle = 33 ms
+        let edl2 = export_cut_edl(&under_floor, 30.0);
+        assert!(edl2.contains("001  AX"));
+        assert!(edl2.contains("002  AX"));
+        assert!(!edl2.contains("003  AX"));
     }
 
     #[test]
