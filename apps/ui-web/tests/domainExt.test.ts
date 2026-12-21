@@ -2094,6 +2094,113 @@ test("renderExportLocal txt/markdown/csv/json trim and split with Rust White_Spa
   }
 });
 
+test("renderExportLocal fcpxml/premiere/edl/vtt keep Rust White_Space parity for BOM/NEL speakers and text", () => {
+  // The NLE exporters (FCPXML/Premiere/EDL) share `orderedNleCues`, which must
+  // mirror Rust `ordered_frame_cues` (text via `str::trim`) and `speaker_label`
+  // (via `split_whitespace`); the EDL clip name mirrors Rust's
+  // `split_whitespace().join(" ")`; the WebVTT `<v>` span mirrors Rust
+  // `safe_vtt_voice`'s `str::trim`. Rust's White_Space set counts U+0085 NEL as
+  // whitespace but NOT U+FEFF BOM. JS-native `.trim()` / `.split(/\s+/)` invert
+  // this — they drop a leading BOM yet keep a NEL — so before this fix the NLE
+  // preview dropped a BOM-led speaker/text the saved file keeps and kept a NEL
+  // the file trims away (the preview lied about the file). These segments carry
+  // a BOM-led speaker, a NEL-led speaker, and a BOM-led text line.
+  const transcript = {
+    locale: "en",
+    segments: [
+      {
+        id: "s1",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "alpha",
+        speaker: "\u{FEFF}Host",
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 1000,
+        end_ms: 2000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "beta",
+        speaker: "\u{0085}Guest",
+        words: [],
+      },
+      {
+        id: "s3",
+        start_ms: 2000,
+        end_ms: 3000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "\u{FEFF}gamma",
+        speaker: "Host",
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 3000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const render = (fmt: string) =>
+    renderExportLocal(transcript as never, media as never, fmt);
+
+  // Premiere marker comment and EDL clip name are both `Speaker: text`.
+  for (const fmt of ["premiere_xml", "edl"]) {
+    const out = render(fmt);
+    // BOM-led speaker survives (Rust keeps U+FEFF; JS `\s` would drop it).
+    assert.ok(
+      out.includes("\u{FEFF}Host: alpha"),
+      `${fmt}: BOM speaker must survive`
+    );
+    // NEL-led speaker trims to a plain label (Rust split_whitespace drops
+    // U+0085; JS keeps it, which would smuggle a C1 control into the field).
+    assert.ok(
+      out.includes("Guest: beta"),
+      `${fmt}: NEL speaker must trim to Guest`
+    );
+    // BOM-led text survives (Rust str::trim / split_whitespace keep U+FEFF).
+    assert.ok(
+      out.includes("Host: \u{FEFF}gamma"),
+      `${fmt}: BOM text must survive`
+    );
+    // NEL is whitespace to Rust and is trimmed away (JS would keep it).
+    assert.ok(!out.includes("\u{0085}"), `${fmt}: NEL must be trimmed`);
+  }
+
+  // FCPXML: speaker rides the title name, text the caption body.
+  const fcpxml = render("fcpxml");
+  assert.ok(
+    fcpxml.includes("\u{FEFF}Host"),
+    "fcpxml: BOM speaker must survive in title name"
+  );
+  assert.ok(
+    fcpxml.includes("\u{FEFF}gamma"),
+    "fcpxml: BOM text must survive in caption body"
+  );
+  assert.ok(!fcpxml.includes("\u{0085}"), "fcpxml: NEL must be trimmed");
+
+  // WebVTT `<v>` voice span: BOM speaker kept, NEL speaker trims to a safe
+  // label (Rust safe_vtt_voice trims U+0085 then accepts; JS would drop the
+  // whole span on the untrimmed C1 control).
+  const vtt = render("vtt");
+  assert.ok(
+    vtt.includes("<v \u{FEFF}Host>"),
+    "vtt: BOM speaker must survive in voice span"
+  );
+  assert.ok(
+    vtt.includes("<v Guest>"),
+    "vtt: NEL speaker must trim to Guest voice span"
+  );
+  assert.ok(!vtt.includes("\u{0085}"), "vtt: NEL must be trimmed");
+});
+
 test("renderExportLocal ass sorts chronologically and guards zero-length cues", () => {
   const transcript = {
     segments: [

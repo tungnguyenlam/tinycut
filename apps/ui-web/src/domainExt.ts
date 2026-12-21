@@ -132,10 +132,13 @@ function orderedNleCues(transcript: Transcript, fps: number): NleCue[] {
     .map((seg) => ({
       start_ms: Math.max(0, Math.round(seg.start_ms)),
       end_ms: Math.max(0, Math.round(seg.end_ms)),
-      text: seg.text.trim(),
+      text: rustTrim(seg.text),
       // Whitespace-collapsed so a multi-word name never breaks a one-line
-      // metadata field (parity with the Rust `speaker_label` helper).
-      speaker: (seg.speaker ?? "").split(/\s+/).filter(Boolean).join(" "),
+      // metadata field (parity with the Rust `speaker_label` helper). Text and
+      // speaker both use Rust's White_Space set via rustTrim/rustSplitWords,
+      // not JS `\s`, which drops a leading U+FEFF BOM yet keeps a U+0085 NEL —
+      // the inverse of the Rust writers this preview mirrors.
+      speaker: rustSplitWords(seg.speaker ?? "").join(" "),
     }))
     .filter((cue) => cue.text.length > 0)
     .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
@@ -6076,7 +6079,7 @@ export function renderExportLocal(
         const s = formatSmpteFromFrames(inFrame, fps);
         const e = formatSmpteFromFrames(outFrame, fps);
         const clipName = withSpeakerLabel(
-          cue.text.replace(/\s+/g, " "),
+          rustSplitWords(cue.text).join(" "),
           cue.speaker
         );
         out += `${pad3(eventIdx)}  AX       V     C        ${s} ${e} ${s} ${e}\n* FROM CLIP NAME: ${clipName}\n\n`;
@@ -6176,7 +6179,7 @@ export function renderExportLocal(
       // Safe BCP-47 tag check mirrors Rust `is_safe_vtt_language`: 2-3 letter
       // primary language plus alphanumeric subtags, so arbitrary metadata can
       // never corrupt the header line.
-      const locale = (transcript.locale ?? "").trim();
+      const locale = rustTrim(transcript.locale ?? "");
       const safeLocale =
         locale.length > 0 &&
         locale.length <= 16 &&
@@ -6193,7 +6196,7 @@ export function renderExportLocal(
       for (const c of readableCues) {
         const end = c.end_ms > c.start_ms ? c.end_ms : c.start_ms + 1;
         const lines = [...c.lines];
-        const voice = safeVoice((transcript.segments[c.sourceIdx]?.speaker ?? "").trim());
+        const voice = safeVoice(rustTrim(transcript.segments[c.sourceIdx]?.speaker ?? ""));
         if (voice) {
           lines[0] = `<v ${voice}>${lines[0]}`;
         }
