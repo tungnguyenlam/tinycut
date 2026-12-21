@@ -1041,6 +1041,43 @@ test("scrubPiiLocal redacts digit-by-digit dictated numbers", () => {
   }
 });
 
+test("scrubPiiLocal preserves digit-dense certificate and public-key bodies", () => {
+  // 10 of the 64 base64 characters are digits, so a realistic wrapped PEM body routinely
+  // carries 9+ digits. `redactArmoredPrivateKeys` deliberately preserves certificates and
+  // public keys, so the bare-number rule must not re-destroy that body (mirrors the Rust
+  // `scrubs_pem_private_key_blocks_end_to_end` regression).
+  const certBody = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1234567890";
+  const cert = scrubPiiLocal(
+    `-----BEGIN CERTIFICATE-----\n${certBody}\n-----END CERTIFICATE-----`
+  );
+  assert.ok(
+    !cert.includes("[REDACTED"),
+    `a public certificate body must not be scrubbed as a number: ${cert}`
+  );
+  assert.ok(
+    cert.includes(certBody),
+    `the certificate base64 body must survive verbatim: ${cert}`
+  );
+  assert.ok(cert.includes("BEGIN"));
+
+  // A digit-dense public-key body is preserved the same way.
+  const pubkey = scrubPiiLocal(
+    "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA987654321\n-----END PUBLIC KEY-----"
+  );
+  assert.ok(
+    !pubkey.includes("[REDACTED"),
+    `a public key body must not be scrubbed as a number: ${pubkey}`
+  );
+  assert.ok(pubkey.includes("BEGIN"));
+
+  // Regression guard: a bare run of 9+ digits (phone, card, CCCD) is still a number and must
+  // still be scrubbed — the base64 exemption only covers letter-bearing armor bodies.
+  assert.equal(
+    scrubPiiLocal("call 1234567890123456 now"),
+    "call [REDACTED_NUMBER] now"
+  );
+});
+
 test("scrubPiiLocal redacts spoken email addresses", () => {
   // An address read word by word collapses to one marker, matching the detector that flags it.
   assert.equal(

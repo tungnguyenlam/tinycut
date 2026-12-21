@@ -4801,6 +4801,22 @@ function isMaskedPlaceholder(value: string): boolean {
 }
 
 /**
+ * `true` when `token` is shaped like a base64 armor body — the payload of a PEM
+ * `-----BEGIN CERTIFICATE-----` / `PUBLIC KEY` block that
+ * `redactArmoredPrivateKeys` deliberately preserves. Such a body is alphanumeric
+ * base64 (at least 24 chars, mixing letters with digits, because 10 of the 64 base64
+ * characters are digits) and must never be collapsed to `[REDACTED_NUMBER]` by the bare
+ * digit rule below, or a digit-dense certificate would be destroyed. Pure-digit runs
+ * (phone, card, CCCD numbers) contain no letter and are still scrubbed; the 24-char floor
+ * matches `has_wrapped_base64_body` on the Rust side so the two scrubbers stay in parity.
+ */
+function isBase64ArmorBody(token: string): boolean {
+  if (token.length < 24) return false;
+  if (!/^[A-Za-z0-9+/=]+$/.test(token)) return false;
+  return /[A-Za-z]/.test(token);
+}
+
+/**
  * Client-side mirror of `tinycut_sync_client::scrub_pii` used for browser preview mode
  * and UI transparency previews. Rust backend always runs `scrub_pii` independently.
  * Redacts emails, URLs, credential-bearing connection strings, API key prefixes, PEM
@@ -4880,7 +4896,12 @@ export function scrubPiiLocal(input: string): string {
       return "[REDACTED_KEY]";
     }
     const digits = (trimmed.match(/\d/g) ?? []).length;
-    if (digits >= 9) {
+    // A long digit run is a phone / card / CCCD number — EXCEPT when the token is a base64
+    // armor body. `redactArmoredPrivateKeys` preserves certificates and public keys, but 10 of
+    // the 64 base64 characters are digits, so a realistic wrapped body routinely carries 9+ of
+    // them; without this guard the scrubber would collapse a preserved certificate body to
+    // `[REDACTED_NUMBER]` and destroy the very block it meant to keep.
+    if (digits >= 9 && !isBase64ArmorBody(trimmed)) {
       return "[REDACTED_NUMBER]";
     }
     return null;

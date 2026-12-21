@@ -71,7 +71,7 @@
 {"input":"xoxb-fixtureprefix-not-a-real-token","scrubbed":"[REDACTED_KEY]"}
 {"input":"xapp-fixtureprefix-not-a-real-token","scrubbed":"[REDACTED_KEY]"}
 {"input":"-----BEGIN PRIVATE KEY-----","scrubbed":"[REDACTED_KEY]"}
-{"input":"MIIEowIBAAKCAQEA1234567890abcdef","scrubbed":"[REDACTED_NUMBER]"}
+{"input":"MIIEowIBAAKCAQEA1234567890abcdef","scrubbed":"MIIEowIBAAKCAQEA1234567890abcdef"}
 {"input":"line1\n-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----\nline2","scrubbed":"line1 [REDACTED_KEY] line2"}
 {"input":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----","scrubbed":"-----BEGIN CERTIFICATE----- MIIB -----END CERTIFICATE-----"}
 {"input":"=sk-1234567890abcdef","scrubbed":"=[REDACTED_KEY]"}

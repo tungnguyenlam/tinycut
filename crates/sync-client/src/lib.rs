@@ -657,6 +657,19 @@ fn has_url_userinfo_password(lower: &str) -> bool {
     false
 }
 
+/// True for a PEM armor body line: long enough to be wrapped base64, drawn only from the base64
+/// alphabet (`A-Za-z0-9+/=`), and carrying at least one letter. Pure-digit runs (phone numbers,
+/// card numbers, IDs) carry no letters and short tokens fall below the length floor, so the
+/// bare-number scrubber still catches them; only letter-bearing base64 — a certificate's or a
+/// public key's body — is exempt. The 24-character floor matches `has_wrapped_base64_body`.
+fn is_base64_armor_body(token: &str) -> bool {
+    token.len() >= 24
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        && token.chars().any(|c| c.is_ascii_alphabetic())
+}
+
 fn scrub_value_kind(trimmed: &str) -> Option<&'static str> {
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("://") && has_url_userinfo_password(&lower) {
@@ -679,7 +692,12 @@ fn scrub_value_kind(trimmed: &str) -> Option<&'static str> {
         return Some("[REDACTED_KEY]");
     }
     let digit_count = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
-    if digit_count >= 9 {
+    // A PEM armor body (a certificate's or public key's base64) is digit-dense — 10 of the 64
+    // base64 characters are digits — so a wrapped line routinely carries 9+ digits.
+    // `redact_armored_private_keys` deliberately preserves certificates and public keys so an
+    // innocuous paste is not destroyed, so the bare-number rule must not re-destroy that body.
+    // Pure-digit runs (phone, card, CCCD) carry no letters and are still scrubbed here.
+    if digit_count >= 9 && !is_base64_armor_body(trimmed) {
         return Some("[REDACTED_NUMBER]");
     }
     None
@@ -3421,6 +3439,42 @@ mod tests {
         );
         assert!(!cert.contains("[REDACTED"));
         assert!(cert.contains("CERTIFICATE"));
+        assert!(cert.contains("BEGIN"));
+
+        // A real certificate wraps a digit-dense base64 body: 10 of the 64 base64 characters are
+        // digits, so a wrapped line routinely carries 9+ digits and used to trip the bare-number
+        // scrubber, collapsing the body to `[REDACTED_NUMBER]`. `redact_armored_private_keys`
+        // preserves certificates and public keys on purpose, so the body must survive verbatim.
+        let cert_body = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1234567890";
+        let cert_digits = scrub_pii(&format!(
+            "-----BEGIN CERTIFICATE-----\n{cert_body}\n-----END CERTIFICATE-----"
+        ));
+        assert!(
+            !cert_digits.contains("[REDACTED"),
+            "a public certificate body must not be scrubbed as a number: {cert_digits}"
+        );
+        assert!(
+            cert_digits.contains(cert_body),
+            "the certificate base64 body must survive verbatim: {cert_digits}"
+        );
+        assert!(cert_digits.contains("BEGIN"));
+
+        // A digit-dense public-key body is preserved the same way.
+        let pubkey = scrub_pii(
+            "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA987654321\n-----END PUBLIC KEY-----",
+        );
+        assert!(
+            !pubkey.contains("[REDACTED"),
+            "a public key body must not be scrubbed as a number: {pubkey}"
+        );
+        assert!(pubkey.contains("BEGIN"));
+
+        // Regression guard: a bare run of 9+ digits (phone, card, CCCD) is still a number and must
+        // still be scrubbed — the base64 exemption only covers letter-bearing armor bodies.
+        assert_eq!(
+            scrub_pii("call 1234567890123456 now"),
+            "call [REDACTED_NUMBER] now"
+        );
     }
 
     #[test]
