@@ -3865,16 +3865,19 @@ function isPlaintextSecretValue(value: string): boolean {
  * (`tinycut-vision-shield::image_ops`): OpenAI/Anthropic-style `sk-`, Stripe
  * `sk_live_`/`rk_live_`/`pk_live_`, GitHub `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`/
  * `github_pat_`, Google `AIza`, AWS `AKIA`, Slack `xox*`/`xapp-`, and real-length
- * Hugging Face tokens. `AIza`/`AKIA` collide with ordinary words (the surname
- * "Aizawa"), and `hf_` is too common in ordinary identifiers, so both only count
- * with a token-length floor: `AIza`/`AKIA` need 12+ characters after the prefix
- * (16+ total — the floor `has_secret_token` uses, since a real AWS access key id
- * is 20 characters), and `hf_` needs 17+ (20+ total). These are the exact floors
- * `scrub_pii` and `scrubPiiLocal` also use — a real HF token is 37 characters, and
- * an identifier like `hf_model_checkpoint` (19 total) is not one.
+ * Hugging Face tokens. Three prefixes only count with a token-length floor — the
+ * exact floors `has_secret_token`, `scrub_pii`, and `scrubPiiLocal` also use — so
+ * the detector never offers for beeping a token that every scrubber and the
+ * screen classifier treat as ordinary: `sk-` needs 9+ characters after the prefix
+ * (12+ total, so a short `sk-` code or hyphenated word stays ordinary while a real
+ * OpenAI/Anthropic key is `sk-` plus far more); `AIza`/`AKIA` need 12+ (16+ total
+ * — they collide with ordinary words like the surname "Aizawa", and a real AWS
+ * access key id is 20 characters); and `hf_` needs 17+ (20+ total — it is too
+ * common in identifiers like `hf_model_checkpoint`, 19 total, while a real HF
+ * token is 37 characters).
  */
 const PROVIDER_SECRET_PREFIX_PATTERN =
-  "(?:sk-|sk_live_|rk_live_|pk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|AIza\\S{12,}|AKIA\\S{12,}|xox[baprs]-|xapp-|hf_\\S{17,})";
+  "(?:sk-\\S{9,}|sk_live_|rk_live_|pk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|AIza\\S{12,}|AKIA\\S{12,}|xox[baprs]-|xapp-|hf_\\S{17,})";
 
 function detectSecretLeak(text: string): "API Key" | "Sensitive" | null {
   const tokens = text.split(/\s+/);

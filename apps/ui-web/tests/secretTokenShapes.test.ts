@@ -159,6 +159,42 @@ test("the akia/aiza detector floor matches the scrubber and classifier at 16 cha
   );
 });
 
+test("the sk- detector floor matches the scrubber and classifier at 12 characters", () => {
+  // `sk-` is the classic provider prefix, and a bare `sk-` in the detector would
+  // offer any short hyphenated token for beeping. `has_secret_token`, `scrub_pii`,
+  // and `scrubPiiLocal` all count an `sk-` token only at 12+ total characters (9+
+  // after the prefix), so the floor is a parity surface — if the detector drifts,
+  // a short `sk-` code is offered for beeping while every scrubber and the screen
+  // classifier treat it as an ordinary word. A real OpenAI/Anthropic key is `sk-`
+  // plus far more, so the floor never hides a real secret.
+  const skBelowFloor = `sk-${"a".repeat(8)}`; // 11 total — one short of the floor
+  const skAtFloor = `sk-${"a".repeat(9)}`; //   12 total — exactly the floor
+  assert.equal(skBelowFloor.length, 11);
+  assert.equal(skAtFloor.length, 12);
+
+  // Below the floor: flagged by nothing, spanned by nothing, scrubbed by nothing —
+  // short `sk-` codes and hyphenated words stay ordinary.
+  for (const text of [
+    `load ${skBelowFloor} early`,
+    "the SK-123 batch shipped",
+    "Sk-Array released a patch",
+  ]) {
+    assert.equal(detectSpokenPii(text), null, `must not flag: ${text}`);
+    assert.deepEqual(detectSpokenPiiSpans(text), [], `must not span: ${text}`);
+    assert.equal(scrubPiiLocal(text), text, `must not scrub: ${text}`);
+  }
+
+  // At the floor: a real key shape is flagged and scrubbed identically.
+  assert.equal(detectSpokenPii(`leaked ${skAtFloor} here`), "API Key");
+  assert.notEqual(
+    scrubPiiLocal(`leaked ${skAtFloor} here`),
+    `leaked ${skAtFloor} here`,
+    "must scrub the at-floor token"
+  );
+  // A realistic project key (the `sk-proj-` shape) stays flagged well past the floor.
+  assert.equal(detectSpokenPii("leaked sk-proj-abcdefghijklmnop here"), "API Key");
+});
+
 const GLUED_JWT =
   "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.SflKxwRJSMeKKF2QT4fwpM";
 
