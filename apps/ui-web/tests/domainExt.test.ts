@@ -2039,6 +2039,61 @@ test("renderExportLocal ass escapes override braces, sanitizes speakers, skips e
   assert.ok(dialogues[1].includes(",Guest,0,0,0,,first line\\Nsecond line"));
 });
 
+test("renderExportLocal txt/markdown/csv/json trim and split with Rust White_Space parity, not JS whitespace", () => {
+  // The Rust file writers in crates/export-engine trim speaker/text with
+  // `str::trim` / `split_whitespace` (Unicode White_Space: U+0085 NEL counts,
+  // U+FEFF BOM does not). The on-screen preview must render the same bytes the
+  // saved file gets. JS-native `.trim()` / `.split(/\s+/)` use a different set
+  // (they trim U+FEFF but NOT U+0085), so before this fix a leading BOM
+  // silently vanished from the preview while a stray NEL survived it — the exact
+  // inverse of the file. These segments carry a BOM-led speaker, a NEL-led
+  // speaker, and a BOM-led text line so all four formats' divergence shows.
+  const transcript = {
+    locale: "en",
+    segments: [
+      {
+        id: "s1",
+        start_ms: 0,
+        end_ms: 1000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "alpha",
+        speaker: "\u{FEFF}Host",
+        words: [],
+      },
+      {
+        id: "s2",
+        start_ms: 1000,
+        end_ms: 2000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "\u{FEFF}beta",
+        speaker: "\u{0085}Guest",
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 2000,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  for (const fmt of ["txt", "markdown", "csv", "json"]) {
+    const out = renderExportLocal(transcript as never, media as never, fmt);
+    // A leading BOM on the speaker survives (Rust keeps U+FEFF; JS would drop it).
+    assert.ok(out.includes("\u{FEFF}Host"), `${fmt}: speaker BOM must survive`);
+    // A leading BOM on a text line survives (Rust str::trim keeps U+FEFF).
+    assert.ok(out.includes("\u{FEFF}beta"), `${fmt}: text-line BOM must survive`);
+    // NEL is whitespace to Rust and is trimmed/split away (JS would keep it).
+    assert.ok(!out.includes("\u{0085}"), `${fmt}: NEL must be trimmed as whitespace`);
+    // The NEL-led speaker cue still renders as a plain label (not dropped).
+    assert.ok(out.includes("Guest"), `${fmt}: NEL-speaker cue still renders`);
+  }
+});
+
 test("renderExportLocal ass sorts chronologically and guards zero-length cues", () => {
   const transcript = {
     segments: [

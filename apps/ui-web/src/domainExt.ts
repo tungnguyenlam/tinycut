@@ -6093,12 +6093,12 @@ export function renderExportLocal(
         .map((seg) => ({
           start_ms: seg.start_ms,
           end_ms: seg.end_ms,
-          speaker: (seg.speaker ?? "").split(/\s+/).filter(Boolean).join(" "),
+          speaker: rustSplitWords(seg.speaker ?? "").join(" "),
           text: seg.text
             .replace(/\r\n/g, "\n")
             .replace(/\r/g, "\n")
             .split("\n")
-            .map((l) => l.trim())
+            .map((l) => rustTrim(l))
             .filter((l) => l.length > 0)
             .join(" "),
         }))
@@ -6128,11 +6128,11 @@ export function renderExportLocal(
         .map((seg) => ({
           start_ms: seg.start_ms,
           end_ms: seg.end_ms,
-          speaker: (seg.speaker ?? "").split(/\s+/).filter(Boolean).join(" "),
+          speaker: rustSplitWords(seg.speaker ?? "").join(" "),
           text: seg.text
             .replace(/\r\n?/g, "\n")
             .split("\n")
-            .map((l) => l.trim())
+            .map((l) => rustTrim(l))
             .filter((l) => l.length > 0)
             .join(" "),
         }))
@@ -6228,11 +6228,11 @@ export function renderExportLocal(
         .map((seg) => ({
           start_ms: seg.start_ms,
           end_ms: seg.end_ms,
-          speaker: (seg.speaker ?? "").trim(),
+          speaker: rustTrim(seg.speaker ?? ""),
           text: seg.text
             .replace(/\r\n?/g, "\n")
             .split("\n")
-            .map((l) => l.trim())
+            .map((l) => rustTrim(l))
             .filter((l) => l.length > 0)
             .join("\n"),
         }))
@@ -6259,11 +6259,11 @@ export function renderExportLocal(
         .map((seg) => ({
           start_ms: seg.start_ms,
           end_ms: seg.end_ms,
-          speaker: (seg.speaker ?? "").trim(),
+          speaker: rustTrim(seg.speaker ?? ""),
           text: seg.text
             .replace(/\r\n?/g, "\n")
             .split("\n")
-            .map((l) => l.trim())
+            .map((l) => rustTrim(l))
             .filter((l) => l.length > 0)
             .join("\n"),
           words: (seg.words ?? []).map((w) => ({
