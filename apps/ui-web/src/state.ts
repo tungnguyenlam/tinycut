@@ -64,6 +64,7 @@ import {
   resolveSaveSettle,
   guardBlocksAutomaticWrite,
   guardWritePausedNotice,
+  blockedSwitchNotice,
   workspaceLoadGuardNotice,
   tidyCutSpans,
   totalEnabledCutMs,
@@ -2602,11 +2603,34 @@ export function createStudioState() {
   /**
    * Loads a project's workspace. Resolves `true` only when a workspace was really
    * read back from the local store, so a resume toast can tell the user whether
-   * their edits came back or they landed on a fresh workspace.
+   * their edits came back or they landed on a fresh workspace. Resolves `false`
+   * for a fresh workspace *and* for a switch the pending-flush safety net
+   * blocked (see below); callers that announce success therefore verify the
+   * project actually changed instead of trusting this return value alone.
    */
   async function loadProjectWorkspace(proj: Project): Promise<boolean> {
     if (dirty() && !isDemoMedia() && isTauriRuntime() && project().id !== proj.id) {
-      await persistWorkspaceNow(true);
+      const flushed = await persistWorkspaceNow(true);
+      if (!flushed) {
+        // The flush did not fully persist: the load guard is holding the
+        // unreadable row back, the store just refused the write, or newer
+        // edits landed mid-write. Switching now would drop the in-memory
+        // edits, so the switch is blocked instead — nothing is mutated and
+        // the toast carries the manual-save escape hatch ("Save & switch")
+        // that the guard itself points to. The underlying save machinery has
+        // already announced its first failure or give-up verbatim, so this
+        // notice only has to explain the block and the way through it.
+        const blocked = blockedSwitchNotice(project().title, proj.title);
+        notify("warning", blocked.message, {
+          label: "Save & switch",
+          direction: "undo",
+          shortcut: "",
+          onActivate: () => {
+            void saveAndSwitchTo(proj);
+          },
+        });
+        return false;
+      }
     }
     setProject(proj);
     const isDemo = proj.media.path === DEMO_MEDIA_PATH;
@@ -2698,6 +2722,19 @@ export function createStudioState() {
     return false;
   }
 
+  /**
+   * The "Save & switch" toast action behind a blocked project switch: saves the
+   * current project by hand — the user's explicit intent, so it passes the load
+   * guard and clears it on success — then performs the switch the blocked
+   * request wanted. A failed save reports its own error verbatim and the user
+   * stays put with the edits intact; a stale write leaves the newest edits to
+   * the pending autosave, and the next attempt re-runs the same safe path.
+   */
+  async function saveAndSwitchTo(target: Project): Promise<void> {
+    if (!(await persistWorkspaceNow(false))) return;
+    await loadProjectWorkspace(target);
+  }
+
   async function openMediaPath(path: string, isNdaPrivate: boolean): Promise<boolean> {
     const p = path.trim();
     if (!p) {
@@ -2709,6 +2746,13 @@ export function createStudioState() {
         const proj = await commands.openProjectFromPath(p, isNdaPrivate);
         setRecentProjects((rec) => [proj, ...rec.filter((x) => x.id !== proj.id)]);
         await loadProjectWorkspace(proj);
+        if (project().id !== proj.id) {
+          // The switch was blocked: the previous project's unsaved edits are
+          // not safely on disk. The block notice already told the user and
+          // carries the "Save & switch" retry; the newly opened project stays
+          // in recents for the next attempt.
+          return false;
+        }
         notify(
           "success",
           `Opened ${proj.title} (${proj.media.width}×${proj.media.height} · ${Math.round(safeFrameRate(proj.media.fps))}fps)`

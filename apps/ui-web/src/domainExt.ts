@@ -7450,6 +7450,27 @@ export function guardWritePausedNotice(title: string): AutosaveNotice {
   };
 }
 
+/**
+ * One-time toast for a project switch the pending-flush safety net refused:
+ * the outgoing project's unsaved edits are not safely on disk — the load
+ * guard is holding the unreadable row back, the store just refused the
+ * write, or newer edits landed mid-write — so switching now would drop them.
+ * The switch is blocked instead (nothing is mutated), and the toast carries
+ * the one-click "Save & switch" escape hatch: the same manual save the guard
+ * itself points to, so a blocked switch is never a dead end.
+ */
+export function blockedSwitchNotice(
+  savedTitle: string,
+  targetTitle: string
+): AutosaveNotice {
+  return {
+    tone: "warning",
+    message:
+      `Unsaved edits in “${savedTitle}” are not saved yet, so switching to “${targetTitle}” was blocked — ` +
+      `save by hand (${SAVE_SHORTCUT}) or use “Save & switch” to keep them`,
+  };
+}
+
 // ============================================================================
 // Default Lightweight Models Catalog (browser demo fallback; live Tauri uses listModels)
 // ============================================================================

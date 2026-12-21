@@ -193,6 +193,12 @@ export const MediaInspector: Component = () => {
       if (wasCurrent) {
         if (updated.length > 0) {
           setPathInput(updated[0].media.path);
+          // Deleting a project wipes its row *and* workspace, and the Restore
+          // toast holds the last saved snapshot — so the deleted project's
+          // unsaved edits are abandoned on purpose. Clearing the dirty flag
+          // here also keeps the switch's flush from re-saving (resurrecting)
+          // the row that was just deleted.
+          state.setDirty(false);
           void state.loadProjectWorkspace(updated[0]);
         } else {
           state.loadDemo();
@@ -767,9 +773,14 @@ export const MediaInspector: Component = () => {
               return (
                 <div
                   class={isCur() ? "tc-row tc-row--active" : "tc-row"}
-                  onClick={() => {
+                  onClick={async () => {
+                    await state.loadProjectWorkspace(proj);
+                    // Only claim the switch when it actually happened — a
+                    // blocked one (unsaved edits not safely on disk) already
+                    // announced itself with a "Save & switch" retry, and the
+                    // path input still names the project on screen.
+                    if (state.project().id !== proj.id) return;
                     setPathInput(proj.media.path);
-                    void state.loadProjectWorkspace(proj);
                     state.notify("info", `Switched to ${proj.title}`);
                   }}
                 >

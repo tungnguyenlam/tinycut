@@ -319,10 +319,15 @@ export const StudioBar: Component = () => {
                       ? "tc-popover__item tc-popover__item--active"
                       : "tc-popover__item"
                   }
-                  onClick={() => {
-                    void state.loadProjectWorkspace(proj);
+                  onClick={async () => {
+                    await state.loadProjectWorkspace(proj);
                     state.setShowProjectMenu(false);
-                    state.notify("info", `Opened ${proj.title}`);
+                    // The switch can be blocked (unsaved edits not safely on
+                    // disk); the block notice already said so, so only claim
+                    // success when the project actually changed.
+                    if (state.project().id === proj.id) {
+                      state.notify("info", `Opened ${proj.title}`);
+                    }
                   }}
                 >
                   <div>
