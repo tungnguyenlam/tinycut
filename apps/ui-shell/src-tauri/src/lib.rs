@@ -12,7 +12,8 @@ use tinycut_core_domain::{
     InferenceMode, JobProgressUpdate, LabelCorrectionFeedback, LabelCorrectionTelemetryBatch,
     MediaRef, ModelIntegrityReport, ModelInstallStatus, ModelManifest, ModelType, NormalizedBox,
     Project, ProjectWorkspaceState, RedactionKind, RedactionTrack, ServerErasureOutcome,
-    ShieldConfig, SubtitleStyle, TelemetryErasureReceipt, TelemetryStatus, TextDiffTelemetryBatch,
+    ShieldConfig, SubtitleStyle, TelemetryErasureReceipt, TelemetryIngestReceipt, TelemetryStatus,
+    TextDiffTelemetryBatch,
     Transcript, VisionHardNegativeRequest, WhitelistedFaceInfo, default_model_spec,
 };
 use tinycut_export_engine::{
@@ -168,6 +169,30 @@ fn sendable_row_id_chunks<T>(
     chunks
 }
 
+/// The subset of a chunk's queued row ids that a successful telemetry upload confirms the
+/// server persisted — the only ids the drain may delete.
+///
+/// The published contract lets a backend persist **fewer** rows than the chunk carried (a
+/// deduplicating or trimming backend says so through `TelemetryIngestReceipt::accepted`), and
+/// the receipt API's documented drain rule is "delete exactly `accepted_of(sent)` rows, keep
+/// the rest". Deleting on the 2xx alone would silently drop the unconfirmed rows, so:
+///
+/// * `Some(receipt)` — delete the first `receipt.accepted_of(sent)` ids, in send order; the
+///   receipt clamps a poisoned or oversized count to `sent`, so the kept tail is exactly what
+///   the server did not confirm and the next drain retries it.
+/// * `None` — a bare success the server accepted without quantifying: the documented reading
+///   is *accepted-but-unquantified, never `0`*, so the whole chunk may go.
+fn confirmed_row_ids(
+    ids: &[i64],
+    sent: usize,
+    receipt: Option<&TelemetryIngestReceipt>,
+) -> Vec<i64> {
+    match receipt {
+        Some(receipt) => ids.iter().take(receipt.accepted_of(sent)).copied().collect(),
+        None => ids.to_vec(),
+    }
+}
+
 /// Flushes the offline opt-in telemetry queues to a compatible `/v1` server:
 /// queued PII-scrubbed text diffs and label corrections are grouped by their
 /// enqueue-time project context, uploaded, and only then deleted from SQLite.
@@ -193,6 +218,11 @@ fn sendable_row_id_chunks<T>(
 /// serialized bytes) and refuse an over-limit batch **whole** with a non-retryable code. Sending a
 /// group as one oversized request would therefore wedge that group on every sync cycle for the
 /// life of the queue; draining it in windows means each accepted window deletes only its own rows.
+///
+/// Within an accepted window the server's [`TelemetryIngestReceipt`] decides what may be deleted:
+/// the published contract lets a backend persist **fewer** rows than the window carried, so the
+/// drain deletes exactly the confirmed rows and keeps the unconfirmed tail queued (reported in
+/// `last_flush_failures`) instead of losing it on the strength of the status code alone.
 async fn flush_telemetry_queue_impl(
     store: &SqliteStore,
     endpoint: Option<ApiEndpointConfig>,
@@ -289,10 +319,23 @@ async fn flush_telemetry_queue_impl(
             &chunks.iter().map(|c| c.corrections.len()).collect::<Vec<_>>(),
         );
         for (chunk, ids) in chunks.into_iter().zip(id_chunks) {
-            match client.submit_text_diff_batch(&chunk).await {
-                Ok(()) => {
-                    if !ids.is_empty() {
-                        store.delete_telemetry_ids(&ids).map_err(|e| e.to_string())?;
+            match client.submit_text_diff_batch_receipt(&chunk).await {
+                Ok(receipt) => {
+                    // A 2xx alone does not mean the server stored every row: the receipt
+                    // names how many it kept, and the unconfirmed tail stays queued instead
+                    // of being deleted on the strength of the status code alone.
+                    let confirmed =
+                        confirmed_row_ids(&ids, chunk.corrections.len(), receipt.as_ref());
+                    if confirmed.len() < ids.len() {
+                        failures.push(format!(
+                            "{group_label}: the server confirmed {} of {} uploaded row(s); {} row(s) stay queued for the next sync",
+                            confirmed.len(),
+                            ids.len(),
+                            ids.len() - confirmed.len(),
+                        ));
+                    }
+                    if !confirmed.is_empty() {
+                        store.delete_telemetry_ids(&confirmed).map_err(|e| e.to_string())?;
                     }
                 }
                 Err(e) => {
@@ -346,11 +389,23 @@ async fn flush_telemetry_queue_impl(
             &chunks.iter().map(|c| c.corrections.len()).collect::<Vec<_>>(),
         );
         for (chunk, ids) in chunks.into_iter().zip(id_chunks) {
-            match client.submit_label_correction_batch(&chunk).await {
-                Ok(()) => {
-                    if !ids.is_empty() {
+            match client.submit_label_correction_batch_receipt(&chunk).await {
+                Ok(receipt) => {
+                    // Same partial-ingest rule as the text-diff drain: delete exactly what
+                    // the receipt confirms, keep the rest queued.
+                    let confirmed =
+                        confirmed_row_ids(&ids, chunk.corrections.len(), receipt.as_ref());
+                    if confirmed.len() < ids.len() {
+                        failures.push(format!(
+                            "{group_label}: the server confirmed {} of {} uploaded row(s); {} row(s) stay queued for the next sync",
+                            confirmed.len(),
+                            ids.len(),
+                            ids.len() - confirmed.len(),
+                        ));
+                    }
+                    if !confirmed.is_empty() {
                         store
-                            .delete_label_correction_ids(&ids)
+                            .delete_label_correction_ids(&confirmed)
                             .map_err(|e| e.to_string())?;
                     }
                 }
@@ -2750,6 +2805,20 @@ mod tests {
         statuses: &'static [&'static str],
         max_requests: usize,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<(String, String)>>) {
+        spawn_telemetry_replies(
+            statuses.iter().map(|s| (*s, "")).collect(),
+            max_requests,
+        )
+        .await
+    }
+
+    /// Like [`spawn_telemetry_server`], but each reply is a `(status line, body)` pair so a test
+    /// can answer with a payload — e.g. a `TelemetryIngestReceipt` body such as
+    /// `("202 Accepted", "{\"accepted\": 1}")`. An empty body reproduces a bare success.
+    async fn spawn_telemetry_replies(
+        replies: Vec<(&'static str, &'static str)>,
+        max_requests: usize,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<(String, String)>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -2781,11 +2850,18 @@ mod tests {
                 // Right-to-Erasure request.
                 let head_joined = head.replace("\r\n", "\n");
                 recorded.push((head_joined, String::from_utf8_lossy(&body).to_string()));
-                let status_line =
-                    statuses[recorded.len().saturating_sub(1).min(statuses.len() - 1)];
-                let response = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
+                let (status_line, reply_body) =
+                    replies[recorded.len().saturating_sub(1).min(replies.len() - 1)];
+                let response = if reply_body.is_empty() {
+                    format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                        reply_body.len()
+                    )
+                };
                 let _ = sock.write_all(response.as_bytes()).await;
                 let _ = sock.shutdown().await;
             }
@@ -2975,6 +3051,100 @@ mod tests {
             .find(|(_, body)| body.contains("raw gb"))
             .expect("healthy en-GB group must still be uploaded");
         assert!(gb_post.1.contains(&anonymous_client_id(&store).unwrap()));
+    }
+
+    #[test]
+    fn confirmed_row_ids_follows_the_receipt_drain_rule() {
+        let ids = [10i64, 20, 30, 40];
+
+        // No receipt: a bare success deletes the whole chunk.
+        assert_eq!(confirmed_row_ids(&ids, 4, None), vec![10, 20, 30, 40]);
+
+        // A partial receipt deletes exactly what the server confirmed, in send order.
+        let partial = TelemetryIngestReceipt::new(2);
+        assert_eq!(confirmed_row_ids(&ids, 4, Some(&partial)), vec![10, 20]);
+
+        // A zero receipt keeps every row queued.
+        let zero = TelemetryIngestReceipt::new(0);
+        assert!(confirmed_row_ids(&ids, 4, Some(&zero)).is_empty());
+
+        // A poisoned or oversized count clamps to what was sent — never past it.
+        let poisoned = TelemetryIngestReceipt::new(u64::MAX);
+        assert_eq!(confirmed_row_ids(&ids, 3, Some(&poisoned)), vec![10, 20, 30]);
+
+        // Fewer ids than the receipt counted: `take` never runs off the end.
+        assert_eq!(confirmed_row_ids(&ids, 1, Some(&partial)), vec![10]);
+    }
+
+    #[tokio::test]
+    async fn flush_telemetry_queue_keeps_rows_the_server_did_not_confirm() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_telemetry_opt_in(true).unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw a", "final a"), "en-US", None)
+            .unwrap();
+        store
+            .enqueue_text_diff(&make_text_diff("raw b", "final b"), "en-US", None)
+            .unwrap();
+
+        // The server stores only the first of the two rows and says so in the receipt.
+        let (addr, server) =
+            spawn_telemetry_replies(vec![("202 Accepted", "{\"accepted\": 1}")], 2).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
+
+        // The unconfirmed row stays queued and the flush says so, instead of deleting
+        // both rows on the strength of the 202 alone.
+        assert_eq!(store.pending_telemetry_count().unwrap(), 1);
+        assert_eq!(status.pending_text_diffs, 1);
+        assert_eq!(status.last_flush_failures.len(), 1);
+        assert!(
+            status.last_flush_failures[0].contains("confirmed 1 of 2"),
+            "unexpected failure: {}",
+            status.last_flush_failures[0]
+        );
+        server.abort();
+
+        // The next flush retries exactly the kept row — the second one — and a
+        // full receipt drains it.
+        let (addr2, server2) =
+            spawn_telemetry_replies(vec![("202 Accepted", "{\"accepted\": 1}")], 1).await;
+        let endpoint2 = ApiEndpointConfig::new(format!("http://{addr2}"), None);
+        let status2 = flush_telemetry_queue_impl(&store, Some(endpoint2)).await.unwrap();
+        assert_eq!(store.pending_telemetry_count().unwrap(), 0);
+        assert!(status2.last_flush_failures.is_empty());
+        let requests = server2.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].1.contains("raw b"), "the kept row must be retried");
+        assert!(
+            !requests[0].1.contains("raw a"),
+            "the confirmed row must not be resent"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_telemetry_queue_keeps_label_rows_on_partial_receipt() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_telemetry_opt_in(true).unwrap();
+        store
+            .enqueue_label_correction(&make_label_feedback("en-US", None))
+            .unwrap();
+
+        // A zero receipt: the server accepted the request but stored nothing.
+        let (addr, server) =
+            spawn_telemetry_replies(vec![("202 Accepted", "{\"accepted\": 0}")], 1).await;
+        let endpoint = ApiEndpointConfig::new(format!("http://{addr}"), None);
+        let status = flush_telemetry_queue_impl(&store, Some(endpoint)).await.unwrap();
+
+        assert_eq!(store.pending_label_correction_count().unwrap(), 1);
+        assert_eq!(status.pending_label_corrections, 1);
+        assert_eq!(status.last_flush_failures.len(), 1);
+        assert!(
+            status.last_flush_failures[0].contains("confirmed 0 of 1"),
+            "unexpected failure: {}",
+            status.last_flush_failures[0]
+        );
+        server.abort();
     }
 
     /// A single over-wide queued row must not be able to stall a flush group forever.

@@ -162,10 +162,12 @@ Every row above answers a rejection with the shared failure envelope described b
 bare status. These details are worth pinning because they surprise:
 
 - **A correction batch reports how much was stored.** Both correction POSTs answer `202` with a
-  `TelemetryIngestReceipt` — `{ "accepted": u64 }` — not an opaque acknowledgement. The client
-  deletes queued corrections only after the server accepts a batch, so the count is what separates
-  "the server stored my batch" from "the server stored nothing", and it lets a backend that
-  deduplicates or trims say so. `TelemetryClient::submit_text_diff_batch_receipt` /
+  `TelemetryIngestReceipt` — `{ "accepted": u64 }` — not an opaque acknowledgement. The offline
+  queue drain therefore deletes exactly the `accepted` rows the server confirms (clamped to the
+  rows actually sent, in send order) and keeps the unconfirmed tail queued for the next sync,
+  reported in `last_flush_failures` — a backend that deduplicates or trims says so, and those
+  rows are never deleted on the strength of the status code alone.
+  `TelemetryClient::submit_text_diff_batch_receipt` /
   `submit_label_correction_batch_receipt` return `None` when a backend answered success without
   that shape, which a caller must read as *accepted, count unknown* and never as `0`.
 - **A batch is bounded, and over-limit is refused whole.** `MAX_CORRECTIONS_PER_BATCH` (500)
