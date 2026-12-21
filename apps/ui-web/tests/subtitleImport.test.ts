@@ -320,6 +320,47 @@ test("ASS import strips override tags, keeps \\N breaks, and reads the Name spea
   assert.equal(result.cues[0].text, "Hello there,\nsecond line done.");
 });
 
+test("ASS import restores the exporters' literal-brace escapes instead of eating them", () => {
+  // Both ASS writers (Rust `export_ass_with_style` and the web previewer)
+  // escape `{`/`}` as `\{`/`\}` so literal braces in technical transcripts
+  // survive the file. The importer must undo exactly that escape: the old
+  // stripper matched `{a: 1\}` inside `const x = \{a: 1\}` and left the
+  // braces gone with a stray backslash behind.
+  const raw = [
+    "[Script Info]",
+    "Title: braces",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,const x = \\{a: 1\\}; type Pair = \\{first: string\\};",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "ass");
+  assert.equal(result.cues.length, 1);
+  assert.equal(
+    result.cues[0].text,
+    "const x = {a: 1}; type Pair = {first: string};"
+  );
+});
+
+test("ASS import drops override blocks but keeps escaped braces in the same cue", () => {
+  const raw = [
+    "[Script Info]",
+    "Title: mixed",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\i1}say \\{hi\\}{\\i0} then {\\an8}done",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues.length, 1);
+  assert.equal(result.cues[0].text, "say {hi} then done");
+});
+
 test("ASS import drops a C1 control character in the Name speaker field", () => {
   // U+009B (CSI) is a C1 control char; `safeSpeakerLabel` shares the
   // `isSafeVoiceSpanName` (\p{Cc}) rule, so it must reject the label just like

@@ -8037,12 +8037,24 @@ function safeSpeakerLabel(raw: string): string | null {
  * Plain text of an ASS/SSA Dialogue payload: hard spaces become spaces, `\N`
  * line breaks split lines, override blocks `{…}` (positioning, karaoke, style
  * overrides) are dropped, and HTML-ish tags (`<i>`) are stripped like WebVTT.
+ *
+ * Both ASS writers — Rust `export_ass_with_style` and the web previewer —
+ * escape literal braces as `\{`/`\}` so code-flavoured transcript text cannot
+ * corrupt the Dialogue fields. The stripper therefore runs in one
+ * left-to-right pass that restores `\{`/`\}` to literal braces *before* the
+ * same pass can read a `{` as an override-block start. Without it an exported
+ * cue like `if a \{b\} then` re-imported as `if a \ then` (the old override
+ * regex matched `{b\}` and left a stray backslash behind, silently eating the
+ * braces the exporter deliberately escaped). An unescaped `{…}` is still an
+ * override block and drops exactly as before.
  */
 function assDialogueTextToPlain(text: string): string {
   return text
     .replace(/\\h/g, " ")
     .replace(/\\[nN]/g, "\n")
-    .replace(/\{[^}]*\}/g, "")
+    .replace(/\\([{}])|\{[^}]*\}/g, (_match: string, escaped: string | undefined) =>
+      escaped !== undefined ? escaped : ""
+    )
     .split("\n")
     .map((l) => stripSubtitleMarkup(l).trim())
     .filter((l) => l.length > 0)
