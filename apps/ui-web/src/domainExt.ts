@@ -3929,6 +3929,35 @@ function detectSecretLeak(text: string): "API Key" | "Sensitive" | null {
       }
     }
   }
+  // Bearer credentials: the on-screen classifier (`has_secret_token` in
+  // vision-shield) judges every `bearer ` occurrence on its own — a
+  // non-alphanumeric boundary (or the start of the line) before it, and at
+  // least 8 characters left on the line after it. Spoken and pasted text must
+  // flag the same shape, or a bearer token the shield blurs on screen would
+  // ride through the auto-beep path unlabelled. The scan mirrors the
+  // classifier exactly, including the one-character search advance that keeps
+  // a mid-word `xbearer` or a too-short first occurrence from masking a real
+  // `Bearer <token>` later on the same line.
+  const lowerAll = lowerAscii(text);
+  let bearerSearchFrom = 0;
+  for (;;) {
+    // `indexOf` with a start offset returns an ABSOLUTE match index — unlike
+    // the Rust classifier's sliced `find` (whose `rel` is relative to
+    // `search_from..`), so there is no offset to add here. The search still
+    // resumes one character past this occurrence's start, so every occurrence
+    // is judged on its own.
+    const idx = lowerAll.indexOf("bearer ", bearerSearchFrom);
+    if (idx < 0) break;
+    bearerSearchFrom = idx + 1;
+    const beforeOk = idx === 0 || !/[A-Za-z0-9]/.test(lowerAll.charAt(idx - 1));
+    // `rustTrim` is the `str::trim` parity helper; the floor counts the
+    // trimmed remainder like the classifier's `after.len() >= 8` — byte vs
+    // UTF-16 units, identical for the ASCII alphabet real credentials use.
+    const after = rustTrim(text.slice(idx + 7));
+    if (beforeOk && after.length >= 8) {
+      return "API Key";
+    }
+  }
   return null;
 }
 
@@ -4270,6 +4299,36 @@ function detectSecretLeakSpans(text: string): SpokenPiiSpan[] {
         });
       }
     }
+  }
+  // Bearer credentials: span every `bearer ` occurrence the on-screen
+  // classifier would flag — same boundary check, same rest-of-line floor, and
+  // same one-character search advance as `has_secret_token` — from the
+  // credential word through the value token that follows it. Spanning *every*
+  // passing occurrence (an earlier one whose "value" is only line residue
+  // included) keeps word-level narrowing from ever beeping around the real
+  // token: over-beep is the safe direction, narrowing away from a credential
+  // is the leak direction.
+  const lowerAll = lowerAscii(text);
+  let bearerSearchFrom = 0;
+  for (;;) {
+    // `indexOf` with a start offset returns an ABSOLUTE match index (the Rust
+    // classifier's sliced `find` returns a slice-relative offset) — no offset
+    // to add here.
+    const idx = lowerAll.indexOf("bearer ", bearerSearchFrom);
+    if (idx < 0) break;
+    bearerSearchFrom = idx + 1;
+    const beforeOk = idx === 0 || !/[A-Za-z0-9]/.test(lowerAll.charAt(idx - 1));
+    const after = rustTrim(text.slice(idx + 7));
+    if (!beforeOk || after.length < 8) continue;
+    // The value token runs to the next Rust `White_Space` character — the same
+    // class `rustSplitWords` splits on. A flagged occurrence always has one
+    // (the floor guarantees non-whitespace in the remainder); the fallback
+    // spans to the end of the text rather than risk a zero-width span.
+    const valueMatch = new RegExp(
+      `^[${RUST_WS_CLASS}]*[^${RUST_WS_CLASS}]+`
+    ).exec(text.slice(idx + 7));
+    const valueEnd = valueMatch ? idx + 7 + valueMatch[0].length : text.length;
+    spans.push({ kind: "API Key", charStart: idx, charEnd: valueEnd });
   }
   return spans;
 }

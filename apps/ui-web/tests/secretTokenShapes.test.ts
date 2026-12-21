@@ -195,6 +195,57 @@ test("the sk- detector floor matches the scrubber and classifier at 12 character
   assert.equal(detectSpokenPii("leaked sk-proj-abcdefghijklmnop here"), "API Key");
 });
 
+test("bearer credentials: the detector mirrors the on-screen classifier's occurrence scan", () => {
+  // `has_secret_token` (crates/vision-shield/src/image_ops.rs) judges every
+  // `bearer ` occurrence on its own: a non-alphanumeric boundary (or the start
+  // of the line) before it, and at least 8 characters left on the line after
+  // it. A bearer token the shield blurs on screen must also be labelled when
+  // spoken or pasted, or the auto-beep path lets it ride through unflagged.
+  assert.equal(detectSpokenPii("paste Bearer abcdefgh12345 into the log"), "API Key");
+  assert.equal(detectSpokenPii("bearer abcdefgh12345"), "API Key"); // line start counts
+  assert.equal(detectSpokenPii("BeArEr zX9#kQ2vT4pL"), "API Key"); // case-insensitive
+  assert.equal(detectSpokenPii("auth: none - Bearer zX9#kQ2vT4pL"), "API Key");
+
+  // The classifier's own negative cases: a mid-word `xbearer` fails the
+  // boundary check, and a too-short rest of line fails the 8-character floor.
+  assert.equal(detectSpokenPii("xbearer token"), null);
+  assert.equal(detectSpokenPii("bearer short"), null);
+
+  // A failed occurrence must not mask a real credential later on the same
+  // line — every occurrence is judged on its own.
+  assert.equal(detectSpokenPii("xbearer short1 bearer abcdefgh12345"), "API Key");
+  assert.equal(detectSpokenPii("bearer short. Bearer abcdefgh12345"), "API Key");
+
+  // The apiKey toggle governs bearer detection like every other secret shape.
+  assert.equal(
+    detectSpokenPii("paste Bearer abcdefgh12345 into the log", { apiKey: false }),
+    null
+  );
+});
+
+test("bearer credentials: spans cover the credential word plus its value, every passing occurrence", () => {
+  // Word-level narrowing beeps the union of the words a span touches, so a
+  // bearer span must cover the value token — and every passing occurrence —
+  // or the beep window could narrow away from the real credential.
+  const text = "log: bearer short. Bearer abcdefgh12345";
+  const covered = detectSpokenPiiSpans(text)
+    .filter((s) => s.kind === "API Key")
+    .map((s) => text.slice(s.charStart, s.charEnd));
+  // The real credential: the span runs from the credential word through the
+  // value token that follows it.
+  assert.ok(covered.includes("Bearer abcdefgh12345"), covered.join(" | "));
+  // The earlier occurrence passes the rest-of-line floor too and is spanned
+  // as well — over-beep is the safe direction, narrowing away is the leak.
+  assert.ok(covered.some((c) => c.startsWith("bearer short")), covered.join(" | "));
+
+  // A mid-word `xbearer` occurrence is never spanned; the real one after it is.
+  const glued = "xbearer short1 bearer abcdefgh12345";
+  const gluedCovered = detectSpokenPiiSpans(glued)
+    .filter((s) => s.kind === "API Key")
+    .map((s) => glued.slice(s.charStart, s.charEnd));
+  assert.deepEqual(gluedCovered, ["bearer abcdefgh12345"]);
+});
+
 const GLUED_JWT =
   "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.SflKxwRJSMeKKF2QT4fwpM";
 
