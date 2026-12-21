@@ -2637,7 +2637,10 @@ impl CloudBoostBackend {
         // Step 1 (retried): POST create job. A *retryable* rejection — `service_unavailable`, or
         // a 5xx from a peer that never spoke `/v1` — means nothing was recorded, so the same
         // request is repeated within a bounded budget instead of failing the user's export on one
-        // transient blip. Every other rejection stays fatal on the first answer.
+        // transient blip. A transport-level failure (connection reset, refused, or timed out
+        // before any HTTP answer) is the same "nothing recorded" blip and rides the same budget;
+        // only the final attempt's failure is the job's failure. Every other rejection stays fatal
+        // on the first answer.
         let create_attempts = self.create_max_attempts.max(1);
         let mut create_job: Option<CreateCloudBoostJobResponse> = None;
         for attempt in 1..=create_attempts {
@@ -2665,9 +2668,23 @@ impl CloudBoostBackend {
             {
                 create_request = create_request.header(ANONYMOUS_CLIENT_ID_HEADER, id);
             }
-            let create_resp = create_request.send().await.map_err(|e| {
-                DomainError::Inference(format!("cloud boost create job {create_url} failed: {e}"))
-            })?;
+            let create_resp = match create_request.send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    // No HTTP answer ever arrived — a transport blip, not a server decision.
+                    // Repeat within the bounded budget; on the last attempt the error is the
+                    // job's failure. (Had the server recorded the job and lost the answer, the
+                    // job_id is unrecoverable either way — repeating costs at most the orphan
+                    // the fatal path would orphan too, and buys a working export in the common
+                    // case the request never arrived.)
+                    if attempt < create_attempts {
+                        continue;
+                    }
+                    return Err(DomainError::Inference(format!(
+                        "cloud boost create job {create_url} failed: {e}"
+                    )));
+                }
+            };
 
             // Protocol gate: a backend that explicitly announces a different `/v1` version is
             // refused before its body is parsed — the mismatch is deterministic, so it is never
@@ -2692,9 +2709,21 @@ impl CloudBoostBackend {
                 ));
             }
 
-            let create_bytes = create_resp.bytes().await.map_err(|e| {
-                DomainError::Inference(format!("failed reading cloud boost job response: {e}"))
-            })?;
+            let create_bytes = match create_resp.bytes().await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    // The 200 answer's body never fully arrived — a transport blip, not a
+                    // contract violation. The job may exist server-side, but its job_id is
+                    // unrecoverable from a truncated body, so repeat the create within the
+                    // budget rather than failing the export on a half-read response.
+                    if attempt < create_attempts {
+                        continue;
+                    }
+                    return Err(DomainError::Inference(format!(
+                        "failed reading cloud boost job response: {e}"
+                    )));
+                }
+            };
             create_job = Some(serde_json::from_slice(&create_bytes).map_err(|e| {
                 DomainError::Inference(format!("invalid CreateCloudBoostJobResponse JSON: {e}"))
             })?);
@@ -2704,8 +2733,9 @@ impl CloudBoostBackend {
 
         // Step 2: Upload compact smart proxy to presigned ephemeral upload_url. A presigned PUT
         // is an idempotent overwrite, so the same bounded retry as job creation applies: a 5xx
-        // from the object store in front of it must not throw away a job the control plane just
-        // created.
+        // from the object store in front of it — or a connection reset mid-upload — must not
+        // throw away a job the control plane just created; the overwrite simply takes the bytes
+        // again.
         let upload_url = self.endpoint.resolve_url(&job.upload_url);
         if !is_safe_transport_url(&upload_url) {
             return Err(DomainError::Inference(format!(
@@ -2717,16 +2747,27 @@ impl CloudBoostBackend {
             if attempt > 1 && self.create_retry_backoff > Duration::ZERO {
                 tokio::time::sleep(self.create_retry_backoff).await;
             }
-            let put_resp = self
+            let put_resp = match self
                 .client
                 .put(&upload_url)
                 .header("content-type", &req.proxy_content_type)
                 .body(proxy_bytes.clone())
                 .send()
                 .await
-                .map_err(|e| {
-                    DomainError::Inference(format!("smart proxy upload {upload_url} failed: {e}"))
-                })?;
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    // Same bounded repeat as the create POST — and here the PUT is a documented
+                    // idempotent overwrite, so repeating a transport-blipped upload can never
+                    // duplicate anything: the object store simply takes the bytes again.
+                    if attempt < put_attempts {
+                        continue;
+                    }
+                    return Err(DomainError::Inference(format!(
+                        "smart proxy upload {upload_url} failed: {e}"
+                    )));
+                }
+            };
 
             if !put_resp.status().is_success() {
                 let status = put_resp.status().as_u16();
@@ -5900,6 +5941,112 @@ mod tests {
             .run_job_with_progress(&sample_create_job_request(), vec![0u8; 64], |_| {})
             .await
             .expect("a retryable rejection must not fail the job");
+        assert!(result.segments.is_empty());
+
+        server.await.unwrap();
+        assert_eq!(post_count.load(Ordering::SeqCst), 2);
+        assert_eq!(put_count.load(Ordering::SeqCst), 2);
+    }
+
+    /// A transport-level failure — the connection is closed before any HTTP answer — is the
+    /// same "nothing recorded" blip the bounded retry exists for: the create POST and the
+    /// idempotent upload PUT are repeated within the budget and the job still completes,
+    /// instead of one connection reset failing the whole export.
+    #[cfg(feature = "cloud-boost")]
+    #[tokio::test]
+    async fn create_and_upload_retry_transport_failures_and_still_complete() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let job_id = Uuid::new_v4();
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let server_post = Arc::clone(&post_count);
+        let server_put = Arc::clone(&put_count);
+
+        let server = tokio::spawn(async move {
+            // POST #1: the client's request is fully received, then the connection drops
+            // before any answer — a transport blip, not a server decision.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/v1/jobs/cloud-boost");
+                server_post.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            }
+            // POST #2: the repeat is accepted.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/v1/jobs/cloud-boost");
+                server_post.fetch_add(1, Ordering::SeqCst);
+                let dto = CreateCloudBoostJobResponse {
+                    job_id,
+                    upload_url: format!("/uploads/{job_id}"),
+                    upload_expires_in_secs: 300,
+                    stream_path: format!("/v1/jobs/{job_id}/stream"),
+                };
+                let body = serde_json::to_string(&dto).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(body.as_bytes()).await.unwrap();
+            }
+            // PUT #1: the connection drops before the object store answers.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "PUT");
+                assert_eq!(path, format!("/uploads/{job_id}"));
+                server_put.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            }
+            // PUT #2: the idempotent overwrite succeeds.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "PUT");
+                assert_eq!(path, format!("/uploads/{job_id}"));
+                server_put.fetch_add(1, Ordering::SeqCst);
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            }
+            // Stream: the job delivers its final result immediately.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "GET");
+                assert_eq!(path, format!("/v1/jobs/{job_id}/stream"));
+                let body = "event: result\ndata: {\"locale\":\"en-US\",\"asr_model_version\":\"whisper-base\",\"segments\":[]}\n\n";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+
+        let backend =
+            CloudBoostBackend::new(&base_url, None).with_create_job_retry(3, Duration::ZERO);
+        let result: Transcript = backend
+            .run_job_with_progress(&sample_create_job_request(), vec![0u8; 64], |_| {})
+            .await
+            .expect("a transport failure must not fail the job while the retry budget has attempts left");
         assert!(result.segments.is_empty());
 
         server.await.unwrap();
