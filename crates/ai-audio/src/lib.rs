@@ -243,8 +243,9 @@ pub fn apply_glossary_and_cleanup(
         }
     }
 
-    // Normalize whitespace, tighten stray spaces before punctuation, and capitalize the first
-    // character unless the sentence starts with a case-sensitive glossary term (e.g., "iPhone", "macOS").
+    // Normalize whitespace, tighten stray spaces before punctuation, and capitalize the line's
+    // first real letter unless the sentence starts with a case-sensitive glossary term
+    // (e.g., "iPhone", "macOS").
     let collapsed = result.split_whitespace().collect::<Vec<_>>().join(" ");
     let punctuated = collapsed
         .replace(" ,", ",")
@@ -254,11 +255,56 @@ pub fn apply_glossary_and_cleanup(
     if starts_with_glossary_term {
         return punctuated;
     }
-    let mut chars = punctuated.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    capitalize_first_letter(&punctuated)
+}
+
+/// Capitalizes a line's first *real* letter, mirroring the web client's
+/// `capitalizeLineText` (`apps/ui-web/src/domainExt.ts`) so the deterministic
+/// offline fixer and the web preview can never disagree about a line's casing:
+///
+/// - leading quotes, dashes, brackets, whitespace, emoji, and symbols are
+///   skipped, so `"— hello"` becomes `"— Hello"` instead of staying lowercase;
+/// - a camelCase brand spelling (`iPhone`, `eBay` — a lowercase letter followed
+///   by an uppercase one) is left untouched, so the fixer never rewrites
+///   `"iPhone 15 pro"` into `"IPhone 15 pro"` when the Personal Glossary does
+///   not list the brand;
+/// - a line that already opens with a capital or a digit (`1080p footage`) is
+///   returned unchanged;
+/// - a non-ASCII first letter is uppercased in place with `to_uppercase`
+///   (`"éclair"` → `"Éclair"`, `"đi"` → `"Đi"`; caseless scripts such as CJK
+///   uppercase to themselves and come back byte-identical);
+/// - a line with no letter at all is returned unchanged.
+fn capitalize_first_letter(line: &str) -> String {
+    for (idx, ch) in line.char_indices() {
+        if ch.is_ascii_lowercase() {
+            // camelCase acronym spelling (iPhone, eBay): the next character
+            // being uppercase marks a brand name — leave the whole line alone.
+            if line[idx + ch.len_utf8()..].starts_with(|c: char| c.is_ascii_uppercase()) {
+                return line.to_string();
+            }
+            let mut out = String::with_capacity(line.len() + 4);
+            out.push_str(&line[..idx]);
+            out.push(ch.to_ascii_uppercase());
+            out.push_str(&line[idx + ch.len_utf8()..]);
+            return out;
+        }
+        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+            return line.to_string();
+        }
+        if ch.is_alphabetic() {
+            // The line's first real letter is a non-ASCII letter: uppercase it
+            // at its true position. `to_uppercase` can expand (`ß` → `SS`), so
+            // extend rather than push a single char.
+            let mut out = String::with_capacity(line.len() + 4);
+            out.push_str(&line[..idx]);
+            out.extend(ch.to_uppercase());
+            out.push_str(&line[idx + ch.len_utf8()..]);
+            return out;
+        }
+        // Quotes, dashes, brackets, whitespace, emoji, symbols: not a word start,
+        // keep scanning for the first real letter.
     }
+    line.to_string()
 }
 
 /// Single-word spoken fillers the deterministic fixer strips, mirroring the web client's
@@ -2095,6 +2141,56 @@ mod tests {
         // ... but a cue with real words next to the filler is cleaned normally.
         let cleaned = apply_glossary_and_cleanup("Um. Real line.", &[], true);
         assert_eq!(cleaned, "Real line.");
+    }
+
+    #[test]
+    fn capitalization_mirrors_the_web_clients_true_first_letter_rule() {
+        // The deterministic offline fixer and the web client's `capitalizeLineText`
+        // must never disagree about a line's casing. The old pass uppercased the
+        // very first character of the line, so a camelCase brand opening the line
+        // was rewritten (`"iPhone 15 pro"` → `"IPhone 15 pro"`) unless the
+        // Personal Glossary happened to list it, and a line opening with a dash
+        // or quote never got capitalized at all — both diverged from the web
+        // preview the same line went through.
+
+        // A camelCase brand survives without a glossary entry (the bug this pins).
+        let brand = apply_glossary_and_cleanup("iPhone 15 um pro", &[], true);
+        assert_eq!(brand, "iPhone 15 pro");
+        // ... even behind leading punctuation, and a mid-line brand is never touched.
+        let quoted_brand = apply_glossary_and_cleanup("\"iPhone 15 um pro", &[], true);
+        assert_eq!(quoted_brand, "\"iPhone 15 pro");
+        let mid_brand = apply_glossary_and_cleanup("on my eBay um listing", &[], true);
+        assert_eq!(mid_brand, "On my eBay listing");
+
+        // A plain lowercase line still gets capitalized, and a dash/quote opening
+        // hands the capital to the line's true first letter.
+        let plain = apply_glossary_and_cleanup("iphone 15 um pro", &[], true);
+        assert_eq!(plain, "Iphone 15 pro");
+        let dash = apply_glossary_and_cleanup("— hello um world", &[], true);
+        assert_eq!(dash, "— Hello world");
+
+        // Digit-first and already-capitalized lines are untouched.
+        let digit = apply_glossary_and_cleanup("1080p um footage", &[], true);
+        assert_eq!(digit, "1080p footage");
+        let caps = apply_glossary_and_cleanup("Hello um world", &[], true);
+        assert_eq!(caps, "Hello world");
+
+        // A non-ASCII first letter is uppercased in place, and a line with no
+        // letter at all comes back unchanged.
+        let accented = apply_glossary_and_cleanup("đi um shopping", &[], true);
+        assert_eq!(accented, "Đi shopping");
+        let no_letter = apply_glossary_and_cleanup("… um …", &[], true);
+        assert_eq!(no_letter, "… …");
+
+        // A case-sensitive glossary term at position 0 still short-circuits the
+        // pass entirely — "macOS" is not camelCase, so only the guard protects it.
+        let entries = vec![GlossaryEntry {
+            spoken_variant: "mac os".into(),
+            preferred_term: "macOS".into(),
+            hit_count: 1,
+        }];
+        let glossary_guard = apply_glossary_and_cleanup("mac os um rocks", &entries, true);
+        assert_eq!(glossary_guard, "macOS rocks");
     }
 
     #[test]
