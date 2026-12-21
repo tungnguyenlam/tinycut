@@ -193,6 +193,34 @@ pub fn normalize_keep_ranges_ms(keep_ranges_ms: &[(u64, u64)]) -> Vec<(u64, u64)
     merged
 }
 
+/// The one sub-frame sliver rule for every keep-plan consumer: normalizes with
+/// [`normalize_keep_ranges_ms`], then drops any surviving range shorter than one video frame
+/// at `fps` (`ceil(1000 / fps)` ms, at least 1 ms).
+///
+/// A keep range shorter than one frame cannot be rendered as video content at the export's
+/// rate: the jump-cut concat would splice an empty (or zero-frame) video segment, and the
+/// burn-in / alpha-mask / censor-report paths would each describe a different fragment of it
+/// than the plain jump-cut export plays. Applying the floor here — with the same resolved rate
+/// ([`FfmpegMediaExtractor::resolve_export_fps`]: ref fps → container probe →
+/// [`UNPROBED_FPS_FALLBACK`]) — makes every export path drop the same slivers, so one project
+/// produces one timeline in every format. A non-finite or non-positive `fps` falls back to the
+/// shared [`UNPROBED_FPS_FALLBACK`] rather than collapsing the floor to zero (or to infinity).
+pub fn apply_keep_range_frame_floor(
+    keep_ranges_ms: &[(u64, u64)],
+    fps: f32,
+) -> Vec<(u64, u64)> {
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps as f64
+    } else {
+        UNPROBED_FPS_FALLBACK as f64
+    };
+    let min_frame_ms = ((1000.0 / fps).ceil() as u64).max(1);
+    normalize_keep_ranges_ms(keep_ranges_ms)
+        .into_iter()
+        .filter(|&(start_ms, end_ms)| end_ms.saturating_sub(start_ms) >= min_frame_ms)
+        .collect()
+}
+
 /// Grows every censor window by `pad_ms` on both sides (clamped at 0), drops windows with no
 /// length, and coalesces windows that overlap or touch once grown.
 ///
@@ -2050,21 +2078,13 @@ impl FfmpegMediaExtractor {
                 "export_smart_cut_video requires a video stream (non-zero width/height)".into(),
             ));
         }
-        // The sliver floor is a frame-index consumer, so its rate resolves through the same
-        // one rule (`resolve_export_fps`) as the burn-in stream and the matte: reading the raw
-        // `media.fps` here collapsed the floor to 1 ms for an unprobed ref (`fps: 0`), letting
-        // the jump-cut export accept sub-frame keep plans every other path quantizes away —
-        // concatenating empty video segments or shipping audio-only slivers where the burn-in
-        // path refuses the plan cleanly.
-        let min_frame_ms =
-            ((1000.0 / self.resolve_export_fps(media) as f64).ceil() as u64).max(1);
-        // One keep-plan rule for every export path, then the video's own frame floor: a
-        // sub-frame sliver is still refused, but an unsorted or overlapping plan is sorted
-        // and merged first so the concat plays the union exactly once, in order.
-        let valid_ranges: Vec<(u64, u64)> = normalize_keep_ranges_ms(keep_ranges_ms)
-            .into_iter()
-            .filter(|&(start_ms, end_ms)| end_ms.saturating_sub(start_ms) >= min_frame_ms.max(1))
-            .collect();
+        // The one keep-plan rule for every export path — normalize, then the shared frame
+        // floor (`apply_keep_range_frame_floor`) — with the rate resolved through the same
+        // one rule (`resolve_export_fps`) as the burn-in stream and the matte. Reading the raw
+        // `media.fps` here once collapsed the floor to 1 ms for an unprobed ref (`fps: 0`),
+        // letting the jump-cut export accept sub-frame keep plans every other path drops —
+        // concatenating empty video segments or shipping audio-only slivers.
+        let valid_ranges = apply_keep_range_frame_floor(keep_ranges_ms, self.resolve_export_fps(media));
         if valid_ranges.is_empty() {
             return Err(DomainError::Media(
                 "export_smart_cut_video requires at least one valid keep range".into(),
@@ -2259,11 +2279,12 @@ impl FfmpegMediaExtractor {
 
         // The one keep-plan rule for every export path: an unsorted or overlapping plan is
         // sorted and merged here too, so the audio concat can never play an overlapping span
-        // twice or splice segments out of order.
-        let valid_ranges: Vec<(u64, u64)> = normalize_keep_ranges_ms(keep_ranges_ms)
-            .into_iter()
-            .filter(|&(start_ms, end_ms)| end_ms.saturating_sub(start_ms) >= 1)
-            .collect();
+        // twice or splice segments out of order — and the shared frame floor drops the same
+        // sub-frame slivers the jump-cut *video* export drops, so one project produces one
+        // timeline in both formats. An audio-only ref has no video stream to probe, so the
+        // rate resolves through the same chain (`resolve_export_fps`) to the shared fallback.
+        let valid_ranges =
+            apply_keep_range_frame_floor(keep_ranges_ms, self.resolve_export_fps(media));
         if valid_ranges.is_empty() {
             return Err(DomainError::Media(
                 "export_smart_cut_audio requires at least one valid keep range".into(),
@@ -4343,6 +4364,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    /// The sub-frame sliver floor is one rule for every keep-plan consumer: normalize first,
+    /// then drop ranges shorter than one frame at the resolved rate. The jump-cut video, the
+    /// jump-cut audio, the burn-in, the alpha-mask, and the censor-report paths all floor their
+    /// plans through this function, so a sliver one export drops is dropped by all of them.
+    #[test]
+    fn apply_keep_range_frame_floor_is_the_one_sliver_rule() {
+        // 30 fps → a 34 ms frame floor: the 20 ms sliver between two real ranges is dropped,
+        // everything at or above the floor survives untouched.
+        let plan = vec![(0, 500), (520, 540), (1000, 1500)];
+        assert_eq!(
+            apply_keep_range_frame_floor(&plan, 30.0),
+            vec![(0, 500), (1000, 1500)],
+            "a 20 ms sliver at 30 fps is below the 34 ms frame floor"
+        );
+
+        // A range exactly one frame long survives (>= the floor, not >).
+        assert_eq!(
+            apply_keep_range_frame_floor(&[(0, 34)], 30.0),
+            vec![(0, 34)],
+            "a 34 ms range at 30 fps is exactly one frame"
+        );
+        assert!(
+            apply_keep_range_frame_floor(&[(0, 33)], 30.0).is_empty(),
+            "33 ms at 30 fps is one sub-frame millisecond short"
+        );
+
+        // Normalization runs first: an unsorted or overlapping plan is merged before the floor
+        // is measured, so a sliver touching a real range becomes part of that span rather than
+        // being judged (and dropped) on its own.
+        assert_eq!(
+            apply_keep_range_frame_floor(&[(0, 500), (500, 515)], 30.0),
+            vec![(0, 515)],
+            "a sliver touching a real range merges into it before the floor applies"
+        );
+        assert_eq!(
+            apply_keep_range_frame_floor(&[(1000, 1500), (0, 500), (490, 525)], 30.0),
+            vec![(0, 525), (1000, 1500)],
+            "unsorted overlapping input is sorted and merged before the floor applies"
+        );
+        assert_eq!(
+            apply_keep_range_frame_floor(&[(0, 500), (400, 520)], 30.0),
+            vec![(0, 520)],
+            "an overlap extends the merged span, not the sliver"
+        );
+
+        // A non-finite or non-positive rate falls back to the shared 30 fps floor instead of
+        // collapsing the floor to zero (which would re-admit every sliver) or to infinity.
+        for bad_fps in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                apply_keep_range_frame_floor(&plan, bad_fps),
+                vec![(0, 500), (1000, 1500)],
+                "fps {bad_fps} must fall back to the shared {UNPROBED_FPS_FALLBACK} fps floor"
+            );
+        }
+
+        // Flooring an already-floored plan is a no-op: the rule is idempotent, so applying it
+        // at both the command and the renderer layers cannot compound.
+        let floored = apply_keep_range_frame_floor(&plan, 30.0);
+        assert_eq!(apply_keep_range_frame_floor(&floored, 30.0), floored);
+    }
+
     /// The sub-frame sliver floor of `export_smart_cut_video` resolves its rate through the
     /// shared rule too: an unprobed ref must refuse sub-frame keep plans exactly like a
     /// probed one, instead of collapsing the floor to 1 ms and concatenating empty video
@@ -4469,6 +4551,46 @@ mod tests {
             "error should name the rejected extension: {err}"
         );
         assert!(!bogus.exists(), "refused export must not create a file");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// The jump-cut audio export must drop the same sub-frame slivers the jump-cut video
+    /// export drops: before the shared frame floor, `export_smart_cut_audio` kept any range
+    /// ≥ 1 ms while `export_smart_cut_video` dropped anything under one frame, so one project
+    /// exported to a different timeline per button — the audio file ran longer than the video
+    /// and carried speech slivers the video had cut away. WAV output keeps the duration exact
+    /// (no AAC encoder padding) so the 20 ms difference is unambiguous.
+    #[test]
+    fn export_smart_cut_audio_drops_sub_frame_slivers_like_the_video_path() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tinycut_smart_cut_audio_sliver_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let src_m4a = tmp_dir.join("source_2s.m4a");
+        generate_test_audio(&src_m4a, 2);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let media = extractor
+            .probe_media(&src_m4a)
+            .expect("probe should succeed");
+        // An audio-only ref carries no fps: the shared chain resolves the 30 fps fallback,
+        // a 34 ms frame floor.
+        assert_eq!(extractor.resolve_export_fps(&media), UNPROBED_FPS_FALLBACK);
+
+        // (520, 540) is a 20 ms sliver between two real ranges: the video path drops it, so
+        // the audio path must too — the output is ~1000 ms, not ~1020 ms.
+        let keep_ranges = vec![(0, 500), (520, 540), (1000, 1500)];
+        let out_path = extractor
+            .export_smart_cut_audio(&media, &keep_ranges, &[], &tmp_dir.join("sliver.wav"))
+            .expect("export_smart_cut_audio should succeed");
+        let cut_media = extractor
+            .probe_media(&out_path)
+            .expect("probe on the sliver-dropped wav should succeed");
+        assert!(
+            (990..=1010).contains(&cut_media.duration_ms),
+            "expected ~1000ms cut duration (20 ms sliver dropped), got {}ms",
+            cut_media.duration_ms
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -27,8 +27,8 @@ use tinycut_export_engine::{
 use tinycut_gpu_compositor::{CompositorFrameTask, create_best_compositor};
 use tinycut_local_store::{GlossaryStore, SqliteStore, WhitelistedFace};
 use tinycut_media_engine::{
-    FfmpegMediaExtractor, MediaExtractor, preview_cache_usage as media_preview_cache_usage,
-    purge_preview_proxy_cache,
+    FfmpegMediaExtractor, MediaExtractor, apply_keep_range_frame_floor,
+    preview_cache_usage as media_preview_cache_usage, purge_preview_proxy_cache,
 };
 use tinycut_model_hub::ModelManager;
 use tinycut_sync_client::{
@@ -1187,26 +1187,38 @@ fn export_redaction_xml(
 /// Jump-cut exports trim the audio to the enabled cuts *after* the censor pass, so the report
 /// is cut-aware: when the caller's cut spans remove audio, windows swallowed by a cut are
 /// dropped and windows straddling a cut boundary are clipped to the surviving ranges, exactly
-/// as [`export_smart_cut_video`] / [`export_smart_cut_audio`] apply them.
+/// as [`export_smart_cut_video`] / [`export_smart_cut_audio`] apply them. The keep plan also
+/// goes through the one sub-frame sliver rule
+/// ([`tinycut_media_engine::apply_keep_range_frame_floor`]) at the export's resolved rate, so
+/// the report never describes a sliver window the jump-cut exports dropped. An all-sliver (or
+/// all-cut) plan floors to empty — the exports refuse such a plan outright, and the report then
+/// falls back to describing the source timeline, exactly as the all-cut case always did.
 #[tauri::command]
 #[specta::specta]
-fn export_pii_censor_report_cmd(
+async fn export_pii_censor_report_cmd(
+    state: State<'_, AppState>,
     audio_redactions: Vec<AudioRedactRange>,
     media: MediaRef,
     cut_spans: Vec<CutSpan>,
 ) -> Result<String, String> {
-    let has_enabled_cuts = cut_spans
-        .iter()
-        .any(|c| c.enabled && c.end_ms > c.start_ms);
-    let keep_ranges = if has_enabled_cuts {
-        compute_keep_ranges(media.duration_ms, &cut_spans)
-    } else {
-        Vec::new()
-    };
-    Ok(export_pii_censor_report_with_cuts(
-        &audio_redactions,
-        &keep_ranges,
-    ))
+    let extractor = state.media.clone();
+    tokio::task::spawn_blocking(move || {
+        let has_enabled_cuts = cut_spans
+            .iter()
+            .any(|c| c.enabled && c.end_ms > c.start_ms);
+        let keep_ranges = if has_enabled_cuts {
+            let plan = compute_keep_ranges(media.duration_ms, &cut_spans);
+            apply_keep_range_frame_floor(&plan, extractor.resolve_export_fps(&media))
+        } else {
+            Vec::new()
+        };
+        Ok(export_pii_censor_report_with_cuts(
+            &audio_redactions,
+            &keep_ranges,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1265,7 +1277,18 @@ async fn export_redacted_video(
             if ranges.is_empty() {
                 return Err("All timeline ranges are cut; disable at least one cut to export".into());
             }
-            ranges
+            // The one sub-frame sliver rule: the burn-in, the alpha mask and the plain
+            // jump-cut exports all drop the same keep ranges shorter than one frame at the
+            // stream's resolved rate, so one project produces one timeline in every format
+            // — and the audio atrim below can never keep a sliver the video dropped.
+            let floored = apply_keep_range_frame_floor(&ranges, fps);
+            if floored.is_empty() {
+                return Err(
+                    "Every kept range is shorter than one video frame; widen the gaps between cuts"
+                        .into(),
+                );
+            }
+            floored
         } else {
             Vec::new()
         };
@@ -1401,7 +1424,17 @@ async fn export_alpha_mask_video(
             if ranges.is_empty() {
                 return Err("All timeline ranges are cut; disable at least one cut to export".into());
             }
-            ranges
+            // The one sub-frame sliver rule, at the same resolved rate as the burn-in it
+            // mattes: the matte drops exactly the keep ranges the video export drops, so the
+            // overlay can never carry a mask frame for a sliver the video cut away.
+            let floored = apply_keep_range_frame_floor(&ranges, fps);
+            if floored.is_empty() {
+                return Err(
+                    "Every kept range is shorter than one video frame; widen the gaps between cuts"
+                        .into(),
+                );
+            }
+            floored
         } else {
             Vec::new()
         };

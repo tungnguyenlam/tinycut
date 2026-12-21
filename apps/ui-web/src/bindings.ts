@@ -69,7 +69,12 @@ export const commands = {
 	 *  Jump-cut exports trim the audio to the enabled cuts *after* the censor pass, so the report
 	 *  is cut-aware: when the caller's cut spans remove audio, windows swallowed by a cut are
 	 *  dropped and windows straddling a cut boundary are clipped to the surviving ranges, exactly
-	 *  as [`export_smart_cut_video`] / [`export_smart_cut_audio`] apply them.
+	 *  as [`export_smart_cut_video`] / [`export_smart_cut_audio`] apply them. The keep plan also
+	 *  goes through the one sub-frame sliver rule
+	 *  ([`tinycut_media_engine::apply_keep_range_frame_floor`]) at the export's resolved rate, so
+	 *  the report never describes a sliver window the jump-cut exports dropped. An all-sliver (or
+	 *  all-cut) plan floors to empty — the exports refuse such a plan outright, and the report then
+	 *  falls back to describing the source timeline, exactly as the all-cut case always did.
 	 */
 	exportPiiCensorReportCmd: (audioRedactions: AudioRedactRange[], media: MediaRef, cutSpans: CutSpan[], options?: InvokeOptions) => __TAURI_INVOKE<string>("export_pii_censor_report_cmd", { audioRedactions, media, cutSpans }, options),
 	exportRedactedVideo: (media: MediaRef, tracks: RedactionTrack[], config: ShieldConfig, audioRedactions: AudioRedactRange[], cutSpans: CutSpan[] | null, outputPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_redacted_video", { media, tracks, config, audioRedactions, cutSpans, outputPath }, options),
