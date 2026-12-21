@@ -404,11 +404,7 @@ impl OnnxDetectorBundle {
     ) -> DomainResult<Vec<FrameDetection>> {
         use ort::value::Tensor;
 
-        // Resize longest side <= 1280 with dimensions rounded to multiples of 32 so small UI text
-        // (emails, connection strings, API keys) remains legible for PP-OCRv3 recognition.
-        let scale = (1280.0 / frame.width.max(frame.height).max(1) as f32).min(1.0);
-        let det_w = (((frame.width as f32 * scale) / 32.0).round().max(1.0) as u32) * 32;
-        let det_h = (((frame.height as f32 * scale) / 32.0).round().max(1.0) as u32) * 32;
+        let (det_w, det_h) = ppocr_det_input_dims(frame.width, frame.height);
 
         let resized = resize_rgba_bilinear(&frame.rgba, frame.width, frame.height, det_w, det_h);
         let det_in = rgba_to_nchw_rgb_imagenet(&resized, det_w, det_h);
@@ -425,11 +421,25 @@ impl OnnxDetectorBundle {
                 .run(ort::inputs![det_in_name.as_str() => input])
                 .map_err(|e| DomainError::Inference(format!("ppocr det inference failed: {e}")))?;
 
-            let (_, prob_map) = det_out[0]
+            let (shape, prob_map) = det_out[0]
                 .try_extract_tensor::<f32>()
                 .map_err(|e| DomainError::Inference(format!("ppocr det output extract: {e}")))?;
 
-            extract_text_boxes_from_prob_map(prob_map, det_w as usize, det_h as usize, 0.30, 0.50)
+            // Read the probability-map grid off the tensor's *real* shape instead of the
+            // hard-coded `det_w`/`det_h` input dimensions: `extract_text_boxes_from_prob_map`
+            // quietly returns zero boxes when its buffer is shorter than `w * h`, so an
+            // input-sizing change that ever desynchronises from this call would silently
+            // disable screen-PII detection — the one failure direction that leaks instead of
+            // over-beeping. Deriving the grid from the output makes extractor and data agree
+            // by construction, and a grid that cannot tile its buffer now surfaces as an
+            // error instead of as missing detections.
+            let (map_w, map_h) = prob_map_grid(shape, prob_map.len()).ok_or_else(|| {
+                DomainError::Inference(format!(
+                    "ppocr det output grid is unreadable: shape {shape:?} with {} elements",
+                    prob_map.len()
+                ))
+            })?;
+            extract_text_boxes_from_prob_map(prob_map, map_w, map_h, 0.30, 0.50)
         };
         let mut filtered: Vec<(NormalizedBox, f32)> = candidate_boxes
             .into_iter()
@@ -572,5 +582,112 @@ pub fn detect_frame_non_onnx(
         Ok(detect_qr_codes(frame))
     } else {
         Ok(Vec::new())
+    }
+}
+
+/// PP-OCRv4 det input dimensions: longest side capped at 1280, every side rounded to a
+/// multiple of 32 (the model's stride contract) with a 32 px floor, so small UI text
+/// (emails, connection strings, API keys) remains legible for PP-OCRv3 recognition.
+#[cfg(feature = "onnx")]
+fn ppocr_det_input_dims(frame_width: u32, frame_height: u32) -> (u32, u32) {
+    let scale = (1280.0 / frame_width.max(frame_height).max(1) as f32).min(1.0);
+    let det_w = (((frame_width as f32 * scale) / 32.0).round().max(1.0) as u32) * 32;
+    let det_h = (((frame_height as f32 * scale) / 32.0).round().max(1.0) as u32) * 32;
+    (det_w, det_h)
+}
+
+/// Row-major grid dimensions `(w, h)` of a DBNet probability map read off the tensor's real
+/// shape: the last dimension is the row width and the height follows from the element count,
+/// so leading batch/channel dimensions of any rank are absorbed. `None` when the shape cannot
+/// tile the buffer (empty shape, a zero or negative width — ONNX spells dynamic dimensions
+/// -1 — or a width that does not divide the element count); a malformed grid must surface as
+/// an error, never as silently missing text.
+#[cfg(feature = "onnx")]
+fn prob_map_grid(shape: &[i64], numel: usize) -> Option<(usize, usize)> {
+    let w = *shape.last()?;
+    if w <= 0 {
+        return None;
+    }
+    let w = w as usize;
+    if !numel.is_multiple_of(w) {
+        return None;
+    }
+    Some((w, numel / w))
+}
+
+#[cfg(all(test, feature = "onnx"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ppocr_det_input_dims_hold_the_32_stride_and_1280_cap_contract() {
+        // 1080p landscape: the longest side lands exactly on the 1280 cap.
+        assert_eq!(ppocr_det_input_dims(1920, 1080), (1280, 736));
+        // Portrait parity: the cap follows the longest side, whatever its axis.
+        assert_eq!(ppocr_det_input_dims(1080, 1920), (736, 1280));
+        // Frames below the cap are never upscaled, and 720p already sits on the cap.
+        assert_eq!(ppocr_det_input_dims(640, 480), (640, 480));
+        assert_eq!(ppocr_det_input_dims(1280, 720), (1280, 736));
+        // Degenerate frames still clear the 32 px stride floor.
+        assert_eq!(ppocr_det_input_dims(1, 1), (32, 32));
+        // The invariants a resolution "optimisation" must not break, across the sizes the
+        // shield actually sees: stride multiples, the floor, and the 1280 cap.
+        for (fw, fh) in [
+            (1920, 1080),
+            (1080, 1920),
+            (3840, 2160),
+            (1280, 720),
+            (640, 480),
+            (320, 240),
+            (31, 577),
+            (1, 1),
+        ] {
+            let (dw, dh) = ppocr_det_input_dims(fw, fh);
+            assert_eq!(dw % 32, 0, "frame {fw}x{fh} width");
+            assert_eq!(dh % 32, 0, "frame {fw}x{fh} height");
+            assert!(dw >= 32 && dh >= 32, "frame {fw}x{fh} floor");
+            assert!(dw.max(dh) <= 1280, "frame {fw}x{fh} cap");
+        }
+    }
+
+    #[test]
+    fn prob_map_grid_reads_the_grid_off_the_real_tensor_shape() {
+        // Every rank PP-OCRv4 det can present resolves to the same 640x480 grid.
+        for shape in [&[1i64, 1, 480, 640][..], &[1, 480, 640], &[480, 640]] {
+            assert_eq!(prob_map_grid(shape, 480 * 640), Some((640, 480)));
+        }
+        // A buffer the width cannot tile is an error, not a guess.
+        assert_eq!(prob_map_grid(&[1, 1, 640], 100), None);
+        assert_eq!(prob_map_grid(&[1, 1, 0], 0), None);
+        assert_eq!(prob_map_grid(&[], 512), None);
+        // ONNX spells dynamic/unknown dimensions -1; a negative width must not wrap.
+        assert_eq!(prob_map_grid(&[1, -1], 512), None);
+    }
+
+    #[test]
+    fn the_full_resolution_prob_map_contract_survives_every_frame_size() {
+        // DBNet emits a full-resolution probability map: for every frame size the detector
+        // can be fed, a map shaped like the detector input must resolve to exactly the grid
+        // the call site used to hard-code. This is the regression pin behind the live-ONNX
+        // smoke test (which CI skips): a future input-resize change that desynchronises
+        // sizing from interpretation now fails here instead of silently blindfolding the
+        // screen-PII shield.
+        for (fw, fh) in [
+            (1920, 1080),
+            (1080, 1920),
+            (3840, 2160),
+            (1280, 720),
+            (640, 480),
+            (320, 240),
+            (31, 577),
+            (1, 1),
+        ] {
+            let (dw, dh) = ppocr_det_input_dims(fw, fh);
+            assert_eq!(
+                prob_map_grid(&[1, 1, dh as i64, dw as i64], (dw * dh) as usize),
+                Some((dw as usize, dh as usize)),
+                "frame {fw}x{fh}"
+            );
+        }
     }
 }
