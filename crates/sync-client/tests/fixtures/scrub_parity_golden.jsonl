@@ -115,3 +115,5 @@
 {"input":"\n\nzero nine one two three four five six seven eight\n\n","scrubbed":"[REDACTED_NUMBER]"}
 {"input":"trailing space password: hunter2 ","scrubbed":"trailing space password=[REDACTED_KEY]"}
 {"input":"  email me at   john dot doe at tinycut dot dev  ","scrubbed":"email me at [REDACTED_EMAIL]"}
+{"input":"aizawa","scrubbed":"aizawa"}
+{"input":"akia","scrubbed":"akia"}

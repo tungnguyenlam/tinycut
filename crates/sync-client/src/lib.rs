@@ -478,8 +478,13 @@ fn is_secret_value(val: &str) -> bool {
         || lower.starts_with("ghs_")
         || lower.starts_with("ghr_")
         || lower.starts_with("github_pat_")
-        || lower.starts_with("aiza")
-        || lower.starts_with("akia")
+        // `aiza`/`akia` collide with ordinary words (the surname "Aizawa", the brand
+        // "Akia"), and the on-screen classifier (`has_secret_token`) only counts them
+        // as keys at 16+ characters — a real AWS access key id is 20 characters and a
+        // Google API key is 39. Without this floor the scrubber would destroy such a
+        // word in the preview and telemetry while the classifier leaves it alone.
+        || (lower.starts_with("aiza") && trimmed.len() >= 16)
+        || (lower.starts_with("akia") && trimmed.len() >= 16)
         || lower.starts_with("xoxb-")
         || lower.starts_with("xoxp-")
         || lower.starts_with("xoxa-")
@@ -3600,6 +3605,46 @@ mod tests {
         let scrubbed = scrub_pii(&format!("leaked {at_floor} here"));
         assert!(!scrubbed.contains(&at_floor), "must scrub the at-floor token: {scrubbed}");
         assert!(scrubbed.contains("[REDACTED_KEY]"), "must mark the scrub: {scrubbed}");
+    }
+
+    #[test]
+    fn scrub_pii_akia_aiza_floor_is_sixteen_characters() {
+        // `aiza`/`akia` collide with ordinary words — the surname "Aizawa" above
+        // all — so, like `hf_`, they only count as keys at the length floor the
+        // on-screen classifier (`has_secret_token`) enforces: 16+ total, 12+ past
+        // the prefix (a real AWS access key id is 20 characters, a Google API key
+        // 39). The web detector (`PROVIDER_SECRET_PREFIX_PATTERN`) and scrubber
+        // (`scrubPiiLocal`) use the same floor, so pin it here too — or the
+        // scrubber destroys such a word in the preview and telemetry while every
+        // other path leaves it alone.
+        let below = format!("aiza{}", "a".repeat(11)); // 15 total — one short
+        assert_eq!(below.len(), 15);
+        let below_prose = format!("load {below} early");
+        assert_eq!(scrub_pii(&below_prose), below_prose);
+        let at_floor = format!("akia{}", "a".repeat(12)); // 16 total — the floor
+        assert_eq!(at_floor.len(), 16);
+        let scrubbed = scrub_pii(&format!("leaked {at_floor} here"));
+        assert!(
+            !scrubbed.contains(&at_floor),
+            "must scrub the at-floor token: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("[REDACTED_KEY]"),
+            "must mark the scrub: {scrubbed}"
+        );
+        // Ordinary surnames and brand names stay intact; real key shapes are scrubbed.
+        for safe in ["aizawa", "Akia", "director aizawa spoke", "the Akia brand"] {
+            assert_eq!(scrub_pii(safe), safe, "must not scrub: {safe}");
+        }
+        let google_shape = format!("AIza{}", "K".repeat(35)); // 39 — real Google shape
+        for leaked in ["AKIAIOSFODNN7EXAMPLE", google_shape.as_str()] {
+            let scrubbed = scrub_pii(&format!("leaked {leaked} here"));
+            assert!(!scrubbed.contains(leaked), "must scrub {leaked}: {scrubbed}");
+            assert!(
+                scrubbed.contains("[REDACTED_KEY]"),
+                "must mark the scrub: {scrubbed}"
+            );
+        }
     }
 
     #[test]

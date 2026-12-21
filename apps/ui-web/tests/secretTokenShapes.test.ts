@@ -118,6 +118,47 @@ test("the hf_ detector floor matches the scrubber and classifier at 20 character
   );
 });
 
+test("the akia/aiza detector floor matches the scrubber and classifier at 16 characters", () => {
+  // `aiza`/`akia` collide with ordinary words — the surname "Aizawa" above all —
+  // so, like `hf_`, the detector, both scrubbers, and the screen classifier only
+  // count them as keys at 16+ characters total (12+ past the prefix): a real AWS
+  // access key id is 20 characters and a Google API key is 39. The floor is a
+  // parity surface — if the detector or a scrubber drifts, an ordinary word like
+  // "aizawa" is flagged/beeped or destroyed in one path while the others leave it
+  // alone.
+  const aizaBelowFloor = `aiza${"a".repeat(11)}`; // 15 total — one short
+  const akiaAtFloor = `akia${"a".repeat(12)}`; //   16 total — exactly the floor
+  assert.equal(aizaBelowFloor.length, 15);
+  assert.equal(akiaAtFloor.length, 16);
+
+  // Below the floor: an ordinary word stays an ordinary word — flagged by nothing,
+  // spanned by nothing, scrubbed by nothing.
+  for (const text of [
+    `load ${aizaBelowFloor} early`,
+    "aizawa",
+    "director aizawa spoke",
+    "the Akia brand",
+  ]) {
+    assert.equal(detectSpokenPii(text), null, `must not flag: ${text}`);
+    assert.deepEqual(detectSpokenPiiSpans(text), [], `must not span: ${text}`);
+    assert.equal(scrubPiiLocal(text), text, `must not scrub: ${text}`);
+  }
+
+  // At or past the floor: a real key shape is flagged and scrubbed identically.
+  assert.equal(detectSpokenPii(`leaked ${akiaAtFloor} here`), "API Key");
+  assert.notEqual(
+    scrubPiiLocal(`leaked ${akiaAtFloor} here`),
+    `leaked ${akiaAtFloor} here`,
+    "must scrub the at-floor token"
+  );
+  assert.equal(detectSpokenPii("leaked AKIAIOSFODNN7EXAMPLE here"), "API Key");
+  assert.notEqual(
+    scrubPiiLocal("leaked AKIAIOSFODNN7EXAMPLE here"),
+    "leaked AKIAIOSFODNN7EXAMPLE here",
+    "must scrub a real AWS access key id"
+  );
+});
+
 const GLUED_JWT =
   "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.SflKxwRJSMeKKF2QT4fwpM";
 
