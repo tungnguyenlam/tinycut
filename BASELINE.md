@@ -395,7 +395,9 @@ bare status. These details are worth pinning because they surprise:
   merge reads the first artifact for a slot, so appending one would leave every device on the built-in
   weights while the registry reported the promotion live), an empty or zero field never clobbers the
   value it replaces (a blank `sha256` must not switch digest verification off, and a `size_bytes` of `0`
-  means "unknown", not "empty"), the device tier always comes from the catalog, and `cloud`-tier
+  means "unknown", not "empty"), the device tier always comes from the catalog — and the client's own
+  merge enforces that too, so a manifest that skipped the published merge (a self-hosted backend, a
+  hand-written cache file) cannot move a slot between device classes either — and `cloud`-tier
   releases are never served to a client at all.
 - **Every manifest door runs the one published artifact-safety rule.** `validate_model_manifest`
   (`tinycut-core-domain`) refuses a catalog or OTA manifest carrying an artifact whose

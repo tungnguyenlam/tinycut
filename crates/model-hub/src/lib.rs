@@ -574,7 +574,11 @@ impl ModelManager {
     /// Merges OTA manifest artifact overrides (`download_url`, `sha256`, `size_bytes`, `version`)
     /// onto the built-in catalog while keeping local filenames pinned (preventing path traversal).
     /// Empty override fields never clobber built-in values: an artifact that omits `sha256` keeps
-    /// the catalog's pinned digest so verification stays enforced for that model.
+    /// the catalog's pinned digest so verification stays enforced for that model. The artifact's
+    /// `tier` is never copied: the published catalog rule is that the device tier always comes
+    /// from the catalog, and this merge is the last gate before weights land — a manifest that
+    /// skipped `merge_model_releases` (a self-hosted backend, a hand-written cache file) must not
+    /// be able to move a slot between device classes.
     pub fn merge_manifest_specs(manifest: &ModelManifest) -> Vec<DefaultModelSpec> {
         default_lightweight_models()
             .into_iter()
@@ -595,7 +599,8 @@ impl ModelManager {
                     if ov.size_bytes > 0 {
                         spec.size_bytes = ov.size_bytes;
                     }
-                    spec.tier = ov.tier;
+                    // `tier` is deliberately not copied: the catalog owns the device tier (see the
+                    // doc comment), and artifact-safety validation never checks it.
                 }
                 spec
             })
@@ -1765,6 +1770,55 @@ mod tests {
             assert_eq!(spec.sha256, builtin.sha256, "{:?} drifted", spec.task);
             assert_eq!(spec.id, builtin.id, "{:?} drifted", spec.task);
         }
+    }
+
+    /// The client half of the catalog tier rule: a manifest that never went through
+    /// `merge_model_releases` — a self-hosted backend serving the raw registry shape, a
+    /// hand-written `manifest.json`, or a tampered cache file — must not be able to move a slot
+    /// between device classes. Artifact-safety validation only checks URL and digest shape, so
+    /// this merge is the gate that enforces "the device tier always comes from the catalog".
+    #[test]
+    fn a_served_manifest_cannot_move_a_slot_between_device_classes() {
+        use tinycut_core_domain::{DeviceTier, ModelArtifact};
+
+        let builtin = tinycut_core_domain::default_model_spec(ModelType::FaceDetector)
+            .expect("the pinned catalog carries a face-detector slot");
+        assert_eq!(builtin.tier, DeviceTier::Mobile);
+
+        // Built without `merge_model_releases`: same slot, valid overrides, but the artifact
+        // claims the other device class.
+        let tier_flipping = ModelManifest {
+            generated_at_unix: 1,
+            models: vec![ModelArtifact {
+                model_type: ModelType::FaceDetector,
+                tier: DeviceTier::Desktop,
+                version: "yunet-2024".into(),
+                download_url: "https://models.tinycut.app/face/2024/yunet.onnx".into(),
+                sha256: "a".repeat(64),
+                size_bytes: 1234,
+            }],
+        };
+        // The manifest passes the published artifact-safety rule — only the merge can refuse it.
+        ModelManager::validate_manifest(&tier_flipping)
+            .expect("a valid https URL and a well-formed digest pass artifact safety");
+
+        let specs = ModelManager::merge_manifest_specs(&tier_flipping);
+        let face = specs
+            .iter()
+            .find(|spec| spec.task == ModelType::FaceDetector)
+            .expect("the face-detector slot survives the merge");
+        assert_eq!(
+            face.tier, builtin.tier,
+            "the catalog tier is the only tier the client honors"
+        );
+        // The other overrides still land — the rule is about the tier, not about refusing the
+        // whole manifest.
+        assert_eq!(face.id, "yunet-2024");
+        assert_eq!(
+            face.download_url,
+            "https://models.tinycut.app/face/2024/yunet.onnx"
+        );
+        assert_eq!(face.size_bytes, 1234);
     }
 
     #[tokio::test]
