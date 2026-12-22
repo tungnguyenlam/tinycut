@@ -8027,13 +8027,16 @@ function stripSubtitleMarkup(text: string): string {
  * trim, at most 64 characters, no `<`, `>`, CR/LF, tab, or control
  * characters — anything else yields `null` so arbitrary file metadata never
  * becomes a speaker label. An empty name (`<v >`) is invalid WebVTT and
- * carries no speaker either.
+ * carries no speaker either. The separator after `<v` is ASCII space/tab
+ * only: JS `\s` — like JS `.trim()` — also matches U+FEFF, which the
+ * exporter's Rust `str::trim` keeps as part of the name, so swallowing it
+ * here would silently drop a BOM character the exporter deliberately wrote.
  */
 function extractSubtitleVoiceSpan(lines: string[]): string | null {
   for (const raw of lines) {
-    const m = /<v\s*([^<>\n]*)>/.exec(raw);
+    const m = /<v[ \t]*([^<>\n]*)>/.exec(raw);
     if (!m) continue;
-    const name = (m[1] ?? "").trim();
+    const name = rustTrim(m[1] ?? "");
     if (isSafeVoiceSpanName(name)) {
       return name;
     }
@@ -8042,13 +8045,20 @@ function extractSubtitleVoiceSpan(lines: string[]): string | null {
   return null;
 }
 
-/** Cue text of a block: markup stripped, blank lines dropped, lines joined with `\n`. */
+/**
+ * Cue text of a block: markup stripped, blank lines dropped, lines joined
+ * with `\n`. Line edges are trimmed with Rust White_Space parity
+ * (`rustTrim`), so a U+FEFF the exporters keep survives re-import — JS
+ * `.trim()` would silently drop it (see the U+FEFF tests in
+ * subtitleImport.test.ts).
+ */
 function subtitleBlockText(lines: string[]): string {
-  return lines
-    .map((l) => stripSubtitleMarkup(l).trim())
-    .filter((l) => l.length > 0)
-    .join("\n")
-    .trim();
+  return rustTrim(
+    lines
+      .map((l) => rustTrim(stripSubtitleMarkup(l)))
+      .filter((l) => l.length > 0)
+      .join("\n")
+  );
 }
 
 /** Parses one ASS/SSA `H:MM:SS.cc` timestamp into milliseconds. */
@@ -8068,7 +8078,7 @@ function parseAssTimestamp(raw: string): number | null {
 
 /** Sanitizes a candidate ASS `Name` speaker label like `extractSubtitleVoiceSpan` does. */
 function safeSpeakerLabel(raw: string): string | null {
-  const name = raw.trim();
+  const name = rustTrim(raw);
   return isSafeVoiceSpanName(name) ? name : null;
 }
 
@@ -8086,19 +8096,24 @@ function safeSpeakerLabel(raw: string): string | null {
  * regex matched `{b\}` and left a stray backslash behind, silently eating the
  * braces the exporter deliberately escaped). An unescaped `{…}` is still an
  * override block and drops exactly as before.
+ *
+ * Line edges are trimmed with Rust White_Space parity (`rustTrim`), so a
+ * U+FEFF the exporters keep survives re-import, exactly like
+ * `subtitleBlockText`.
  */
 function assDialogueTextToPlain(text: string): string {
-  return text
-    .replace(/\\h/g, " ")
-    .replace(/\\[nN]/g, "\n")
-    .replace(/\\([{}])|\{[^}]*\}/g, (_match: string, escaped: string | undefined) =>
-      escaped !== undefined ? escaped : ""
-    )
-    .split("\n")
-    .map((l) => stripSubtitleMarkup(l).trim())
-    .filter((l) => l.length > 0)
-    .join("\n")
-    .trim();
+  return rustTrim(
+    text
+      .replace(/\\h/g, " ")
+      .replace(/\\[nN]/g, "\n")
+      .replace(/\\([{}])|\{[^}]*\}/g, (_match: string, escaped: string | undefined) =>
+        escaped !== undefined ? escaped : ""
+      )
+      .split("\n")
+      .map((l) => rustTrim(stripSubtitleMarkup(l)))
+      .filter((l) => l.length > 0)
+      .join("\n")
+  );
 }
 
 /** Splits an ASS Dialogue line into its 9 fixed fields plus the raw text tail. */
@@ -8362,7 +8377,7 @@ function parseTinyCutJsonImport(normalized: string): SubtitleImportResult {
     const text = rawCue.text
       .replace(/\r\n?/g, "\n")
       .split("\n")
-      .map((l) => l.trim())
+      .map((l) => rustTrim(l))
       .filter((l) => l.length > 0)
       .join("\n");
     if (text.length === 0) {

@@ -240,3 +240,34 @@ test("a speaker the editor repairs survives the app's own JSON round-trip", () =
     assert.equal(result.cues[0].speaker, repaired);
   }
 });
+
+// ---------------------------------------------------------------------------
+// U+FEFF round-trip parity — mirrors the SRT/VTT/ASS importer contract: Rust
+// `str::trim` (and therefore every export writer) keeps U+FEFF in cue text and
+// speaker labels, so the importer must too (JS-native `.trim()` silently
+// drops it — see subtitleImport.test.ts for the full rationale).
+// ---------------------------------------------------------------------------
+
+test("JSON import keeps U+FEFF in cue text and speaker labels", () => {
+  const doc = JSON.stringify({
+    version: 1,
+    locale: "en-US",
+    cues: [
+      {
+        index: 1,
+        start_ms: 0,
+        end_ms: 1000,
+        start_timecode: "00:00:00.000",
+        end_timecode: "00:00:01.000",
+        speaker: "\u{FEFF}Host",
+        text: "\u{FEFF}Hello there.",
+        words: [],
+      },
+    ],
+  });
+  const result = parseSubtitleImport(doc);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues.length, 1);
+  assert.equal(result.cues[0].text, "\u{FEFF}Hello there.");
+  assert.equal(result.cues[0].speaker, "\u{FEFF}Host");
+});

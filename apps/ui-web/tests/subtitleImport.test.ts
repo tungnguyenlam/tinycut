@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   describeSubtitleImport,
   parseSubtitleImport,
+  renderExportLocal,
 } from "../src/domainExt.ts";
 
 // ---------------------------------------------------------------------------
@@ -581,4 +582,94 @@ test("ASS import keeps literal angle-bracket text while dropping overrides", () 
   assert.equal(result.format, "ass");
   assert.equal(result.cues.length, 1);
   assert.equal(result.cues[0].text, "if a < b then c > d");
+});
+
+// ---------------------------------------------------------------------------
+// U+FEFF round-trip parity — the importer must mirror the exporters' Rust trim
+// ---------------------------------------------------------------------------
+// U+FEFF (zero-width no-break space / BOM) is *not* Unicode White_Space, so
+// Rust `str::trim` — and every export writer, the Rust writers and the
+// `rustTrim`-based web previewer alike — keeps it inside cue text and speaker
+// labels. JS-native `.trim()` strips it (ECMAScript WhiteSpace explicitly
+// includes U+FEFF), so before this fix re-importing a TinyCut export silently
+// dropped those characters from the stored text and speaker labels. U+FEFF is
+// ubiquitous in text copied from Word/Teams/PDF, and the importer is the exact
+// inverse of the exporters: it must put back what they wrote.
+
+test("SRT import keeps U+FEFF at cue-text edges", () => {
+  const raw = [
+    "1",
+    "00:00:01,000 --> 00:00:04,000",
+    "\u{FEFF}Hello there,",
+    "second line\u{FEFF}",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.cues.map((c) => c.text), [
+    "\u{FEFF}Hello there,\nsecond line\u{FEFF}",
+  ]);
+});
+
+test("WebVTT import keeps a U+FEFF-prefixed <v> voice-span speaker", () => {
+  const raw = [
+    "WEBVTT",
+    "",
+    "00:00:01.000 --> 00:00:04.000",
+    "<v \u{FEFF}Host>hello",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.cues[0].speaker, "\u{FEFF}Host");
+  assert.equal(result.cues[0].text, "hello");
+});
+
+test("ASS import keeps U+FEFF in the Dialogue Name and text", () => {
+  const raw = [
+    "[Script Info]",
+    "Title: feff",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    "Dialogue: 0,0:00:01.00,0:00:03.00,Default,\u{FEFF}Host,0,0,0,,\u{FEFF}Hello",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "ass");
+  assert.equal(result.cues[0].speaker, "\u{FEFF}Host");
+  assert.equal(result.cues[0].text, "\u{FEFF}Hello");
+});
+
+test("VTT export re-imports U+FEFF text and speakers byte-identically", () => {
+  const transcript = {
+    locale: "en-US",
+    segments: [
+      {
+        id: "s1",
+        start_ms: 0,
+        end_ms: 1500,
+        raw_asr: "",
+        llm_draft: null,
+        text: "\u{FEFF}Hello there.",
+        speaker: "\u{FEFF}Host",
+        words: [],
+      },
+    ],
+  };
+  const media = {
+    id: "m1",
+    path: "/tmp/demo.mp4",
+    duration_ms: 1500,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+  };
+  const vtt = renderExportLocal(transcript as never, media as never, "vtt");
+  const parsed = parseSubtitleImport(vtt);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.cues.length, 1);
+  assert.equal(parsed.cues[0].text, "\u{FEFF}Hello there.");
+  assert.equal(parsed.cues[0].speaker, "\u{FEFF}Host");
 });

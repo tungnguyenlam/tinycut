@@ -2082,6 +2082,53 @@ mod tests {
     }
 
     #[test]
+    fn u_feff_survives_every_export_trim_semantics() {
+        // U+FEFF (zero-width no-break space / BOM) is *not* Unicode
+        // White_Space, so `str::trim` — and every writer here — keeps it
+        // inside cue text and speaker labels. The web importer mirrors this
+        // with `rustTrim`; a JS-native `.trim()` would silently drop those
+        // characters when a TinyCut export is re-imported (they are
+        // ubiquitous in text copied from Word/Teams/PDF). Pins the export
+        // side of that round-trip contract; the import side is pinned by
+        // `apps/ui-web/tests/subtitleImport.test.ts`.
+        let mut tr = sample_transcript();
+        tr.segments[0].text = "\u{feff}Hello there".into();
+        tr.segments[0].speaker = Some("\u{feff}Host".into());
+        let srt = export_srt(&tr);
+        assert!(
+            srt.contains("\u{feff}Hello there"),
+            "SRT dropped U+FEFF: {srt:?}"
+        );
+        let vtt = export_webvtt(&tr);
+        assert!(
+            vtt.contains("<v \u{feff}Host>"),
+            "VTT voice span lost U+FEFF: {vtt:?}"
+        );
+        assert!(
+            vtt.contains("\u{feff}Hello there"),
+            "VTT dropped U+FEFF: {vtt:?}"
+        );
+        let ass = export_ass(&tr);
+        assert!(
+            ass.contains("Default,\u{feff}Host,"),
+            "ASS Name lost U+FEFF: {ass:?}"
+        );
+        assert!(
+            ass.contains("\u{feff}Hello"),
+            "ASS text lost U+FEFF: {ass:?}"
+        );
+        let json = export_json(&tr);
+        assert!(
+            json.contains("\u{feff}Hello there"),
+            "JSON text lost U+FEFF: {json:?}"
+        );
+        assert!(
+            json.contains("\u{feff}Host"),
+            "JSON speaker lost U+FEFF: {json:?}"
+        );
+    }
+
+    #[test]
     fn srt_exports_chronologically_sorted_and_renumbered() {
         let mut tr = sample_transcript();
         tr.segments.push(TranscriptSegment {
