@@ -1535,6 +1535,34 @@ impl FfprobeStream {
     }
 }
 
+/// The one container reading that every path stamping or verifying a `MediaRef` shares: the
+/// first non-attached-picture video stream, with a 90°/270° display matrix applied — the
+/// orientation FFmpeg's auto-rotating decode emits — and both frame rates capped at
+/// [`MAX_PROBED_VIDEO_FPS`]. A mistagged average must not be ingested into the workspace ref,
+/// because `resolve_export_fps` trusts a ref's own fps verbatim and would otherwise feed the
+/// mistag straight into the CFR resampler on every later export. `None` = no usable video
+/// stream: callers map it to an unprobed ref, never to a guessed reading.
+fn video_stream_reading(parsed: &FfprobeOutput) -> Option<(u32, u32, f32)> {
+    let video = parsed
+        .streams
+        .iter()
+        .find(|s| s.codec_type.as_deref() == Some("video") && !s.is_attached_pic())?;
+    let raw_w = video.width.unwrap_or(0);
+    let raw_h = video.height.unwrap_or(0);
+    let rot = video.rotation_degrees().abs() % 180;
+    // FFmpeg auto-rotates decoded video frames according to displaymatrix/rotate tags.
+    let (w, h) = if rot == 90 {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
+    let avg =
+        parse_fps(video.avg_frame_rate.as_deref()).filter(|&rate| rate <= MAX_PROBED_VIDEO_FPS);
+    let r_fps =
+        parse_fps(video.r_frame_rate.as_deref()).filter(|&rate| rate <= MAX_PROBED_VIDEO_FPS);
+    Some((w, h, avg.or(r_fps).unwrap_or(30.0)))
+}
+
 #[derive(Debug, Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
@@ -1746,12 +1774,62 @@ impl FfmpegMediaExtractor {
         }
     }
 
+    /// The display dimensions a fresh [`Self::probe_media`] would stamp for `path` — the same
+    /// single reading ([`video_stream_reading`]), minus the rate. `None` means *unknown*: an
+    /// unrunnable ffprobe, an unreadable file, or a video stream with no usable dimensions.
+    /// Callers verifying a persisted ref against this must read unknown as "cannot check",
+    /// never as a mismatch — a missing ffprobe must not break an export whose ref is fine.
+    fn probe_video_stream_dims(&self, path: &Path) -> Option<(u32, u32)> {
+        let path_str = path.to_str()?;
+        let output = detached_stdin(Command::new(&self.ffprobe_bin))
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                path_str,
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout).ok()?;
+        let (w, h, _) = video_stream_reading(&parsed)?;
+        // A stream reporting no usable dimensions reads as unknown, like every other probe
+        // failure: the zero-dimension export guards already refuse such a ref outright.
+        if w == 0 || h == 0 {
+            None
+        } else {
+            Some((w, h))
+        }
+    }
+
     /// The `-vf fps=` normalization is **always** applied, at [`Self::resolve_export_fps`]'s
     /// rate. [`SampledFrameStream::effective_fps`] reports the rate actually applied so the
     /// writer downstream encodes at exactly the rate `frame_index` counts.
     pub fn stream_all_frames_rgba(&self, media: &MediaRef) -> DomainResult<SampledFrameStream> {
         if media.width == 0 || media.height == 0 {
             return Err(DomainError::Media("media has no video dimensions".into()));
+        }
+
+        // The rawvideo pipe carries no header: the `frame_bytes` computed from the media ref
+        // below are the only thing keeping the stream aligned, so a ref whose width/height was
+        // hand-edited, carried over from an older workspace, or predates a same-path file
+        // replacement misaligns every frame after the first — the export "succeeds" and writes
+        // a garbled video. The fps cap defends the ref-supplied *rate* this way; this defends
+        // the ref-supplied *pixels*. Best-effort like every other probe-backed check: an
+        // unrunnable ffprobe reads as unknown and must never break an export whose ref is fine.
+        if let Some((actual_w, actual_h)) = self.probe_video_stream_dims(Path::new(&media.path))
+            && (actual_w != media.width || actual_h != media.height)
+        {
+            return Err(DomainError::Media(format!(
+                "{}'s video stream is {actual_w}x{actual_h} but the project records {}x{}; \
+                 re-import the media so its dimensions are refreshed before exporting",
+                media.path, media.width, media.height
+            )));
         }
 
         let effective_fps = self.resolve_export_fps(media);
@@ -2470,40 +2548,16 @@ impl MediaExtractor for FfmpegMediaExtractor {
         let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout)
             .map_err(|e| DomainError::Media(format!("invalid ffprobe json: {e}")))?;
 
+        // The stream reading borrows all of `parsed`, so it runs before the `format` field is
+        // partially moved out for the duration below.
+        let (width, height, fps) = video_stream_reading(&parsed).unwrap_or((0, 0, 0.0));
+
         let duration_ms = parsed
             .format
             .and_then(|f| f.duration)
             .and_then(|d| d.parse::<f64>().ok())
             .map(|secs| (secs * 1000.0).round() as u64)
             .unwrap_or(0);
-
-        let video = parsed
-            .streams
-            .iter()
-            .find(|s| s.codec_type.as_deref() == Some("video") && !s.is_attached_pic());
-
-        let (width, height, fps) = match video {
-            Some(v) => {
-                let raw_w = v.width.unwrap_or(0);
-                let raw_h = v.height.unwrap_or(0);
-                let rot = v.rotation_degrees().abs() % 180;
-                // FFmpeg auto-rotates decoded video frames according to displaymatrix/rotate tags.
-                let (w, h) = if rot == 90 {
-                    (raw_h, raw_w)
-                } else {
-                    (raw_w, raw_h)
-                };
-                // Both readings carry [`MAX_PROBED_VIDEO_FPS`]: a mistagged average must not
-                // be ingested into the workspace ref, because `resolve_export_fps` trusts a
-                // ref's own fps verbatim and would otherwise feed the mistag straight into
-                // the CFR resampler on every later export.
-                let avg =
-                    parse_fps(v.avg_frame_rate.as_deref()).filter(|&rate| rate <= MAX_PROBED_VIDEO_FPS);
-                let r_fps = parse_fps(v.r_frame_rate.as_deref()).filter(|&rate| rate <= MAX_PROBED_VIDEO_FPS);
-                (w, h, avg.or(r_fps).unwrap_or(30.0))
-            }
-            None => (0, 0, 0.0),
-        };
 
         Ok(MediaRef {
             id: Uuid::new_v4(),
@@ -2866,6 +2920,134 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    /// A workspace ref whose `width`/`height` was hand-edited, carried over from an older
+    /// workspace build, or simply predates a same-path file replacement must not decode into a
+    /// garbled export: the rawvideo pipe carries no header, so `frame_bytes` derived from the
+    /// ref is the only thing keeping the stream aligned, and a disagreeing container silently
+    /// shears every frame after the first while the export still "succeeds". The stream must
+    /// refuse loudly — the same defence the ref-supplied fps already has at
+    /// [`MAX_PROBED_VIDEO_FPS`], applied to the ref-supplied pixels.
+    #[test]
+    fn stream_all_frames_rgba_refuses_a_mistagged_ref_dimensions() {
+        let tmp_mp4 =
+            std::env::temp_dir().join(format!("tinycut_dims_mismatch_{}.mp4", Uuid::new_v4()));
+        generate_test_video(&tmp_mp4, 160, 120, 10, 1);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let mut media = extractor
+            .probe_media(&tmp_mp4)
+            .expect("probe should succeed");
+        assert_eq!((media.width, media.height), (160, 120));
+
+        // A hand-edited workspace JSON: the file is 160x120, the ref claims 640x360.
+        media.width = 640;
+        media.height = 360;
+        match extractor.stream_all_frames_rgba(&media) {
+            Ok(_) => panic!("a mistagged-dimensions ref must fail loudly, not decode garbage"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("160x120"),
+                    "the error must name the container's real dims: {msg}"
+                );
+                assert!(
+                    msg.contains("640x360"),
+                    "the error must name the recorded dims: {msg}"
+                );
+                assert!(msg.contains("re-import"), "the error must say how to fix it: {msg}");
+            }
+        }
+
+        let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    /// [`video_stream_reading`] is the one container reading that stamps fresh refs (via
+    /// `probe_media`) and verifies persisted ones (via `probe_video_stream_dims` → the
+    /// `stream_all_frames_rgba` guard), so its rotation swap, attached-pic skip, and fps cap
+    /// are contract, not implementation detail.
+    #[test]
+    fn video_stream_reading_applies_rotation_skips_attached_pics_and_caps_rates() {
+        let reading = |json: &str| -> Option<(u32, u32, f32)> {
+            let parsed: FfprobeOutput = serde_json::from_str(json).expect("valid ffprobe json");
+            video_stream_reading(&parsed)
+        };
+
+        // A 90° display matrix decodes auto-rotated: the ref records portrait display dims.
+        assert_eq!(
+            reading(r#"{"streams":[{"codec_type":"video","width":1920,"height":1080,"side_data_list":[{"rotation":-90}],"avg_frame_rate":"30/1"}],"format":{}}"#),
+            Some((1080, 1920, 30.0))
+        );
+        // 270° swaps the same way; 180° does not (dimensions unchanged).
+        assert_eq!(
+            reading(r#"{"streams":[{"codec_type":"video","width":1920,"height":1080,"tags":{"rotate":"270"}}],"format":{}}"#),
+            Some((1080, 1920, 30.0))
+        );
+        assert_eq!(
+            reading(r#"{"streams":[{"codec_type":"video","width":1920,"height":1080,"side_data_list":[{"rotation":180}]}],"format":{}}"#),
+            Some((1920, 1080, 30.0))
+        );
+        // An album-art thumbnail stream ahead of the real video must not be read as the dims.
+        assert_eq!(
+            reading(r#"{"streams":[{"codec_type":"video","width":512,"height":512,"disposition":{"attached_pic":1}},{"codec_type":"video","width":640,"height":360,"avg_frame_rate":"25/1"}],"format":{}}"#),
+            Some((640, 360, 25.0))
+        );
+        // An over-cap mistagged average falls through to the sane second reading, exactly as
+        // `probe_media` always did.
+        assert_eq!(
+            reading(r#"{"streams":[{"codec_type":"video","width":320,"height":240,"avg_frame_rate":"90000/1","r_frame_rate":"30/1"}],"format":{}}"#),
+            Some((320, 240, 30.0))
+        );
+        // An audio-only container has no video reading at all.
+        assert_eq!(reading(r#"{"streams":[{"codec_type":"audio"}],"format":{}}"#), None);
+    }
+
+    /// The `stream_all_frames_rgba` dims guard must read the container exactly the way
+    /// `probe_media` stamps refs — display-matrix rotation included — or every rotated phone
+    /// clip (stored landscape, displayed portrait) would be refused as a "mistag" on export.
+    /// A ref matching the rotated reading passes; the pre-rotation storage dims a hand-edit
+    /// would carry are refused loudly.
+    #[cfg(unix)]
+    #[test]
+    fn stream_all_frames_rgba_dims_guard_is_rotation_aware() {
+        let (dir, script) = write_fake_ffprobe(
+            r#"{"streams":[{"codec_type":"video","width":1920,"height":1080,"side_data_list":[{"rotation":-90}],"avg_frame_rate":"30/1"}],"format":{}}"#,
+        );
+        let extractor = FfmpegMediaExtractor::new("ffmpeg", script.to_str().unwrap());
+        let media_path = "/tmp/tinycut-rotated-phone.mp4";
+        let media_ref = |w: u32, h: u32| MediaRef {
+            id: Uuid::new_v4(),
+            path: media_path.to_string(),
+            duration_ms: 1_000,
+            width: w,
+            height: h,
+            fps: 30.0,
+        };
+
+        // The display dims `probe_media` would stamp for this container.
+        assert_eq!(
+            extractor.probe_video_stream_dims(std::path::Path::new(media_path)),
+            Some((1080, 1920))
+        );
+        assert!(
+            extractor
+                .stream_all_frames_rgba(&media_ref(1080, 1920))
+                .is_ok(),
+            "a portrait ref matching the rotated container reading must not be refused"
+        );
+
+        // The pre-rotation storage dims: the guard refuses loudly.
+        match extractor.stream_all_frames_rgba(&media_ref(1920, 1080)) {
+            Ok(_) => panic!("a pre-rotation mistag must fail loudly, not decode garbage"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains("1080x1920"), "error must name the real dims: {msg}");
+                assert!(msg.contains("1920x1080"), "error must name the recorded dims: {msg}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// [`Self::resolve_export_fps`] is the single frame-rate rule every frame-index export path
