@@ -7963,12 +7963,16 @@ export interface SubtitleImportResult {
 /**
  * Parses one SubRip/WebVTT timestamp into milliseconds. Accepts the SRT
  * `HH:MM:SS,mmm` shape, the WebVTT `HH:MM:SS.mmm` shape, and WebVTT's
- * hour-optional `MM:SS.mmm`. Returns `null` for anything else.
+ * hour-optional `MM:SS.mmm`. The fraction (`[.,]` + 1–3 digits) is optional:
+ * WebVTT's own parsers (browsers, ffmpeg) treat `.mmm` as optional, so
+ * real-world captions like `00:01 --> 00:03` import instead of having every
+ * block rejected as an invalid timing line; the shared SRT grammar gains the
+ * same tolerance. Returns `null` for anything else.
  */
 function parseSubtitleTimestamp(raw: string): number | null {
   const m =
-    /^(\d{1,2}):(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/.exec(raw) ??
-    /^(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/.exec(raw);
+    /^(\d{1,2}):(\d{1,2}):(\d{1,2})(?:[,.](\d{1,3}))?$/.exec(raw) ??
+    /^(\d{1,2}):(\d{1,2})(?:[,.](\d{1,3}))?$/.exec(raw);
   if (!m) return null;
   let hours: number;
   let minutes: number;
@@ -7978,20 +7982,25 @@ function parseSubtitleTimestamp(raw: string): number | null {
     hours = Number(m[1]);
     minutes = Number(m[2]);
     seconds = Number(m[3]);
-    millis = Number(m[4].padEnd(3, "0"));
+    millis = m[4] ? Number(m[4].padEnd(3, "0")) : 0;
   } else {
     hours = 0;
     minutes = Number(m[1]);
     seconds = Number(m[2]);
-    millis = Number(m[3].padEnd(3, "0"));
+    millis = m[3] ? Number(m[3].padEnd(3, "0")) : 0;
   }
   if (minutes > 59 || seconds > 59 || millis > 999) return null;
   return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
 }
 
-/** `HH:MM:SS[,.]mmm` or `MM:SS[,.]mmm` on both sides of a `-->` separator. */
+/**
+ * `HH:MM:SS[,.]mmm` or `MM:SS[,.]mmm` — either shape with or without the
+ * fraction — on both sides of a `-->` separator. The fraction stays
+ * optional here for the same reason as in `parseSubtitleTimestamp`; the
+ * embedded-timestamp tag regex below has always been equally lenient.
+ */
 const SUBTITLE_TIMING_RE =
-  /^(\d{1,2}:\d{1,2}:\d{1,2}[,.]\d{1,3}|\d{1,2}:\d{1,2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{1,2}:\d{1,2}[,.]\d{1,3}|\d{1,2}:\d{1,2}[,.]\d{1,3})/;
+  /^(\d{1,2}:\d{1,2}:\d{1,2}(?:[,.]\d{1,3})?|\d{1,2}:\d{1,2}(?:[,.]\d{1,3})?)\s*-->\s*(\d{1,2}:\d{1,2}:\d{1,2}(?:[,.]\d{1,3})?|\d{1,2}:\d{1,2}(?:[,.]\d{1,3})?)/;
 
 /**
  * Inline presentation tags (`<i>`, `<v Name>`, `<c.yellow>`) are dropped; the

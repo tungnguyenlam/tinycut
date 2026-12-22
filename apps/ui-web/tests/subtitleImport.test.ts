@@ -156,6 +156,72 @@ test("counts malformed blocks as skipped without failing the good ones", () => {
   assert.equal(result.skipped, 3);
 });
 
+test("imports WebVTT cues whose timestamps omit the fractional part", () => {
+  // WebVTT's own parsers (browsers, ffmpeg) treat `.mmm` as optional, so
+  // real-world captions like these must import instead of every block being
+  // skipped as "invalid timing". Both field shapes and a mixed file work.
+  const raw = [
+    "WEBVTT",
+    "",
+    "00:00:05 --> 00:00:07",
+    "Integer three-field",
+    "",
+    "01:30 --> 02:00",
+    "Integer two-field",
+    "",
+    "00:00:09.5 --> 00:00:11",
+    "Mixed fraction",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, true);
+  assert.equal(result.format, "vtt");
+  assert.equal(result.skipped, 0);
+  // Sorted by start_ms: 5s, 9.5s, 90s.
+  assert.deepEqual(
+    result.cues.map((c) => [c.start_ms, c.end_ms]),
+    [
+      [5000, 7000],
+      [9500, 11000],
+      [90000, 120000],
+    ]
+  );
+});
+
+test("tolerates an SRT timing line that omits the milliseconds fraction", () => {
+  // The SRT/WebVTT timing grammar is shared on purpose, so SRT gains the same
+  // leniency: an integer-second timestamp is unambiguous and imports rather
+  // than failing the whole file as malformed.
+  const result = parseSubtitleImport(
+    "1\n00:00:01 --> 00:00:03\nInteger SRT cue\n"
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.cues.length, 1);
+  assert.equal(result.cues[0].start_ms, 1000);
+  assert.equal(result.cues[0].end_ms, 3000);
+  assert.equal(result.skipped, 0);
+});
+
+test("still rejects timestamps that only look fractionless-shaped", () => {
+  const raw = [
+    "WEBVTT",
+    "",
+    "00:00:01. --> 00:00:02",
+    "Trailing dot with no digits",
+    "",
+    "01:23:45.1234 --> 01:23:47",
+    "Four fraction digits",
+    "",
+    "not a timestamp --> 00:00:09",
+    "No digits at all",
+    "",
+  ].join("\n");
+  const result = parseSubtitleImport(raw);
+  assert.equal(result.ok, false);
+  assert.equal(result.skipped, 3);
+  assert.match(result.error ?? "", /timing/);
+});
+
 test("drops empty-text cues silently", () => {
   const raw = "1\n00:00:01,000 --> 00:00:02,000\n\n2\n00:00:03,000 --> 00:00:04,000\nReal text\n";
   const result = parseSubtitleImport(raw);
