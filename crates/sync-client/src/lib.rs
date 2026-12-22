@@ -1531,6 +1531,19 @@ async fn ingest_receipt(
     Ok(serde_json::from_slice::<TelemetryIngestReceipt>(&body).ok())
 }
 
+/// The bounded retry budget the hard-negative upload handshake rides: three attempts with one
+/// second between them — the same blip tolerance the Cloud Boost handshake got, because a
+/// user-confirmed false-positive report is exactly as easy to lose to a Wi-Fi blip as a job
+/// upload is. Both legs (the slot POST and the presigned PUT) are safe to repeat: a repeat only
+/// fires when no HTTP answer arrived or the answer invited one, and the presigned PUT is an
+/// idempotent overwrite.
+#[cfg(feature = "telemetry")]
+pub const DEFAULT_HARD_NEGATIVE_ATTEMPTS: usize = 3;
+
+/// The backoff between hard-negative upload retries. See [`DEFAULT_HARD_NEGATIVE_ATTEMPTS`].
+#[cfg(feature = "telemetry")]
+pub const DEFAULT_HARD_NEGATIVE_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Strictly opt-in HTTP client for TinyCut's open `/v1/telemetry/*` contract.
 /// Never sends anything unless the caller explicitly invokes it and passes NDA + opt-in checks.
 #[cfg(feature = "telemetry")]
@@ -1538,6 +1551,8 @@ async fn ingest_receipt(
 pub struct TelemetryClient {
     pub endpoint: ApiEndpointConfig,
     client: reqwest::Client,
+    upload_attempts: usize,
+    upload_retry_backoff: Duration,
 }
 
 #[cfg(feature = "telemetry")]
@@ -1546,6 +1561,8 @@ impl TelemetryClient {
         Self {
             endpoint,
             client: build_http_client(),
+            upload_attempts: DEFAULT_HARD_NEGATIVE_ATTEMPTS,
+            upload_retry_backoff: DEFAULT_HARD_NEGATIVE_RETRY_BACKOFF,
         }
     }
 
@@ -1648,6 +1665,15 @@ impl TelemetryClient {
 
     /// Uploads a user-confirmed visual false-positive ("hard negative") crop (`<= 256x256px`)
     /// after verifying opt-in consent and the project's NDA lock.
+    ///
+    /// The two-leg handshake — `POST /v1/telemetry/vision-negatives` for the slot, then the
+    /// presigned `PUT` — rides the bounded retry of
+    /// [`DEFAULT_HARD_NEGATIVE_ATTEMPTS`]: a retryable rejection (`service_unavailable`, or a 5xx
+    /// from a peer that never spoke `/v1`) or a transport failure before any HTTP answer repeats
+    /// within the budget, because a user-confirmed report must not die on one transient blip. A
+    /// truncated `201` body repeats too (the slot it described is unreadable). Every other
+    /// rejection — `validation_failed`, any 4xx — stays fatal on the first answer, per the same
+    /// published policy the Cloud Boost handshake follows.
     pub async fn upload_vision_hard_negative(
         &self,
         user_opted_in: bool,
@@ -1687,26 +1713,82 @@ impl TelemetryClient {
             DomainError::Inference(format!("failed serializing hard-negative request: {e}"))
         })?;
         let slot_url = self.endpoint.endpoint("/v1/telemetry/vision-negatives");
-        let slot_resp = with_optional_auth(
-            self.client
-                .post(&slot_url)
-                .header("content-type", "application/json")
-                .body(body),
-            self.endpoint.auth_token.as_deref(),
-        )
-        .send()
-        .await
-        .map_err(|e| DomainError::Inference(format!("hard-negative slot request failed: {e}")))?;
-
-        if !slot_resp.status().is_success() {
-            return Err(rejection_error("hard-negative slot", &slot_url, slot_resp).await);
-        }
-        let slot_bytes = slot_resp
-            .bytes()
+        // Step 1 (retried): POST the slot request. A *retryable* rejection — `service_unavailable`,
+        // or a 5xx from a peer that never spoke `/v1` — means nothing was recorded, so the same
+        // request is repeated within a bounded budget instead of losing a user-confirmed report on
+        // one transient blip. A transport-level failure (connection reset, refused, or timed out
+        // before any HTTP answer) is the same "nothing recorded" blip and rides the same budget;
+        // only the final attempt's failure is the upload's failure. Every other rejection stays
+        // fatal on the first answer. (Had the server recorded the slot and lost the answer, the
+        // upload_url is unrecoverable either way — repeating costs at most the orphan the fatal
+        // path would orphan too, and buys a delivered report in the common case the request never
+        // arrived.)
+        let slot_attempts = self.upload_attempts.max(1);
+        let mut attempt = 0usize;
+        let slot: VisionHardNegativeUploadResponse = loop {
+            attempt += 1;
+            if attempt > 1 && self.upload_retry_backoff > Duration::ZERO {
+                tokio::time::sleep(self.upload_retry_backoff).await;
+            }
+            let slot_resp = match with_optional_auth(
+                self.client
+                    .post(&slot_url)
+                    .header("content-type", "application/json")
+                    .body(body.clone()),
+                self.endpoint.auth_token.as_deref(),
+            )
+            .send()
             .await
-            .map_err(|e| DomainError::Inference(format!("failed reading slot response: {e}")))?;
-        let slot: VisionHardNegativeUploadResponse = serde_json::from_slice(&slot_bytes)
-            .map_err(|e| DomainError::Inference(format!("invalid slot response JSON: {e}")))?;
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    // No HTTP answer ever arrived — a transport blip, not a server decision.
+                    if attempt < slot_attempts {
+                        continue;
+                    }
+                    return Err(DomainError::Inference(format!(
+                        "hard-negative slot request failed: {e}"
+                    )));
+                }
+            };
+
+            if !slot_resp.status().is_success() {
+                let status = slot_resp.status().as_u16();
+                let err_body = read_error_body(slot_resp).await;
+                let rejection = decode_server_error(status, &err_body);
+                if rejection.retryable && attempt < slot_attempts {
+                    continue;
+                }
+                return Err(rejection_domain_error(
+                    "hard-negative slot",
+                    &slot_url,
+                    rejection,
+                ));
+            }
+
+            let slot_bytes = match slot_resp.bytes().await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    // The 201 answer's body never fully arrived — the slot it described is
+                    // unreadable, so ask for a fresh one within the budget rather than failing
+                    // the report on a half-read response.
+                    if attempt < slot_attempts {
+                        continue;
+                    }
+                    return Err(DomainError::Inference(format!(
+                        "failed reading slot response: {e}"
+                    )));
+                }
+            };
+            match serde_json::from_slice::<VisionHardNegativeUploadResponse>(&slot_bytes) {
+                Ok(parsed) => break parsed,
+                Err(e) => {
+                    return Err(DomainError::Inference(format!(
+                        "invalid slot response JSON: {e}"
+                    )));
+                }
+            }
+        };
 
         let upload_url = self.endpoint.resolve_url(&slot.upload_url);
         if !is_safe_transport_url(&upload_url) {
@@ -1714,21 +1796,57 @@ impl TelemetryClient {
                 "refusing hard-negative upload to unsafe URL: {upload_url}"
             )));
         }
-        let put_resp = self
-            .client
-            .put(&upload_url)
-            .header("content-type", content_type)
-            .body(crop_bytes.to_vec())
-            .send()
-            .await
-            .map_err(|e| DomainError::Inference(format!("hard-negative crop PUT failed: {e}")))?;
+        // Step 2 (retried): fill the presigned URL. A presigned PUT is an idempotent overwrite,
+        // so the same bounded retry applies: a 5xx from the object store in front of it — or a
+        // connection reset mid-upload — must not throw away the slot the control plane just
+        // published; the overwrite simply takes the bytes again. The slot is not re-POSTed.
+        let put_attempts = self.upload_attempts.max(1);
+        let mut put_attempt = 0usize;
+        loop {
+            put_attempt += 1;
+            if put_attempt > 1 && self.upload_retry_backoff > Duration::ZERO {
+                tokio::time::sleep(self.upload_retry_backoff).await;
+            }
+            let put_resp = match self
+                .client
+                .put(&upload_url)
+                .header("content-type", content_type)
+                .body(crop_bytes.to_vec())
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    // Same bounded repeat — and here the PUT is a documented idempotent
+                    // overwrite, so repeating is always safe.
+                    if put_attempt < put_attempts {
+                        continue;
+                    }
+                    return Err(DomainError::Inference(format!(
+                        "hard-negative crop PUT failed: {e}"
+                    )));
+                }
+            };
 
-        if !put_resp.status().is_success() {
+            if put_resp.status().is_success() {
+                return Ok(slot);
+            }
             // A presigned object-store `PUT` answers in the store's own vocabulary (S3/R2 XML),
-            // never the `/v1` envelope, so this normally decodes to `http_<status>`.
-            return Err(rejection_error("hard-negative crop upload", &upload_url, put_resp).await);
+            // never the `/v1` envelope, so this normally decodes to `http_<status>`: a 5xx is the
+            // peer's fault and worth one repeat; a 4xx is this request's fault and repeating
+            // cannot help.
+            let status = put_resp.status().as_u16();
+            let err_body = read_error_body(put_resp).await;
+            let rejection = decode_server_error(status, &err_body);
+            if rejection.retryable && put_attempt < put_attempts {
+                continue;
+            }
+            return Err(rejection_domain_error(
+                "hard-negative crop upload",
+                &upload_url,
+                rejection,
+            ));
         }
-        Ok(slot)
     }
 
     /// Invokes Right-to-Erasure (`DELETE /v1/telemetry/me`) for all telemetry tied to
@@ -5277,6 +5395,175 @@ mod tests {
         assert_eq!(slot.expires_in_secs, 300);
 
         server.await.unwrap();
+    }
+
+    /// A transient connection drop or an object-store 5xx must not silently lose a
+    /// user-confirmed false-positive report: the slot POST and the presigned PUT ride the same
+    /// bounded retry budget as the Cloud Boost handshake — repeated only when the server invites
+    /// it (a 5xx that never spoke `/v1`) or when no HTTP answer ever arrived. The PUT retry does
+    /// not re-POST the slot: the overwrite simply takes the same bytes to the same presigned URL.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn hard_negative_upload_retries_transport_blips_and_store_errors() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let upload_id = "9f1b0c2e-54a4-4a5b-8f2f-6a3d0f0c1d2e";
+        let upload_path = format!("/crops/{upload_id}");
+        let upload_url = format!("http://{addr}{upload_path}");
+        let slot_body = format!(
+            r#"{{"upload_id":"{upload_id}","upload_url":"{upload_url}","expires_in_secs":300}}"#
+        );
+
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let server_post = Arc::clone(&post_count);
+        let server_put = Arc::clone(&put_count);
+
+        let server = tokio::spawn(async move {
+            // POST #1: the request is fully received, then the connection drops before any
+            // answer — a transport blip, not a server decision.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/v1/telemetry/vision-negatives");
+                server_post.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            }
+            // POST #2: the repeat is answered with the published slot.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/v1/telemetry/vision-negatives");
+                server_post.fetch_add(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{slot_body}",
+                    slot_body.len()
+                );
+                sock.write_all(response.as_bytes()).await.unwrap();
+            }
+            // PUT #1: the object store answers a 5xx without a `/v1` envelope — the peer's
+            // fault, worth one repeat.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, body) = read_http_request(&mut sock).await;
+                assert_eq!(method, "PUT");
+                assert_eq!(path, upload_path);
+                assert_eq!(body, vec![1u8, 2, 3, 4]);
+                server_put.fetch_add(1, Ordering::SeqCst);
+                sock.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            }
+            // PUT #2: the idempotent overwrite lands the crop.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, body) = read_http_request(&mut sock).await;
+                assert_eq!(method, "PUT");
+                assert_eq!(path, upload_path);
+                assert_eq!(body, vec![1u8, 2, 3, 4]);
+                server_put.fetch_add(1, Ordering::SeqCst);
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let client = TelemetryClient::new(ApiEndpointConfig::new(&base_url, None));
+        let open_proj = sample_project(false);
+        let req = VisionHardNegativeRequest {
+            anonymous_client_id: "anon-42".into(),
+            app_version: "0.1.0".into(),
+            model_version: "rtdetrv2-r18-plate".into(),
+            rejected_label: "license_plate".into(),
+            crop_width: 64,
+            crop_height: 64,
+        };
+        let slot: VisionHardNegativeUploadResponse = client
+            .upload_vision_hard_negative(true, &open_proj, &req, &[1, 2, 3, 4], "image/jpeg")
+            .await
+            .expect(
+                "a transient blip must not lose a user-confirmed report while the retry budget has attempts left",
+            );
+        assert_eq!(slot.upload_id.to_string(), upload_id);
+
+        server.await.unwrap();
+        assert_eq!(post_count.load(Ordering::SeqCst), 2);
+        assert_eq!(put_count.load(Ordering::SeqCst), 2);
+    }
+
+    /// A rejection the contract marks non-retryable (`validation_failed`) is fatal on the first
+    /// answer for the slot POST: the report is handed back to the user, never repeated.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn hard_negative_upload_never_repeats_a_non_retryable_slot_rejection() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let server_post = Arc::clone(&post_count);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/v1/telemetry/vision-negatives");
+            server_post.fetch_add(1, Ordering::SeqCst);
+            let body =
+                r#"{"error":{"code":"validation_failed","message":"crop dimensions exceed the bound","details":null}}"#;
+            let head = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(body.as_bytes()).await.unwrap();
+        });
+
+        let client = TelemetryClient::new(ApiEndpointConfig::new(&base_url, None));
+        let open_proj = sample_project(false);
+        let req = VisionHardNegativeRequest {
+            anonymous_client_id: "anon-42".into(),
+            app_version: "0.1.0".into(),
+            model_version: "rtdetrv2-r18-plate".into(),
+            rejected_label: "license_plate".into(),
+            crop_width: 64,
+            crop_height: 64,
+        };
+        let err = client
+            .upload_vision_hard_negative(true, &open_proj, &req, &[1, 2, 3, 4], "image/jpeg")
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("validation_failed"), "{text}");
+        assert!(text.contains("crop dimensions exceed the bound"), "{text}");
+
+        server.await.unwrap();
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            1,
+            "a non-retryable rejection must be reported, never repeated"
+        );
     }
 
     /// The client-side gate and the published rule can never disagree: an id the rule accepts,
