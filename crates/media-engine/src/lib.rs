@@ -1610,6 +1610,11 @@ impl FfmpegMediaExtractor {
 
     /// Streams sampled RGBA video frames one frame at a time via a piped `ffmpeg` child process,
     /// keeping memory O(1) with respect to video duration.
+    ///
+    /// Like the burn-in stream, a mistagged-dimensions ref is refused by
+    /// [`Self::refuse_mistagged_dims`] before the child spawns: the `scale=` filter would
+    /// otherwise stretch the decode to the ref's declared aspect and the detectors would run on
+    /// the distorted image.
     pub fn stream_sampled_frames_rgba(
         &self,
         media: &MediaRef,
@@ -1624,6 +1629,10 @@ impl FfmpegMediaExtractor {
                 "sample_fps must be positive and finite".into(),
             ));
         }
+        // The same pixels defence the burn-in stream carries: a mistagged-dimensions ref would
+        // stretch the decode to the ref's declared aspect and the detectors would run on the
+        // distorted image — a missed face is an unblurred face.
+        self.refuse_mistagged_dims(media, "before scanning")?;
         let effective_max_w = if max_width == 0 {
             media.width
         } else {
@@ -1807,6 +1816,32 @@ impl FfmpegMediaExtractor {
         }
     }
 
+    /// Refuses a media ref whose recorded display dimensions contradict a fresh container probe.
+    ///
+    /// The one pixels defence shared by both decode choke points — the burn-in stream
+    /// ([`Self::stream_all_frames_rgba`]) and the sampled scan stream
+    /// ([`Self::stream_sampled_frames_rgba`]): the rawvideo pipe carries no header and the
+    /// sampled stream's `scale=` filter stretches to the ref's declared aspect, so a ref whose
+    /// dimensions were hand-edited, carried over from an older workspace, or predate a same-path
+    /// file replacement corrupts the decode either way — a sheared export, or a distorted scan
+    /// whose detectors lose recall on exactly the shapes they exist to catch. Best-effort like
+    /// every other probe-backed check: an unrunnable ffprobe reads as *unknown* and must never
+    /// break a flow whose ref is fine. Rotation-aware for free — the reading is
+    /// [`Self::probe_video_stream_dims`], the same display dimensions `probe_media` stamps fresh
+    /// refs with.
+    fn refuse_mistagged_dims(&self, media: &MediaRef, purpose: &str) -> DomainResult<()> {
+        if let Some((actual_w, actual_h)) = self.probe_video_stream_dims(Path::new(&media.path))
+            && (actual_w != media.width || actual_h != media.height)
+        {
+            return Err(DomainError::Media(format!(
+                "{}'s video stream is {actual_w}x{actual_h} but the project records {}x{}; \
+                 re-import the media so its dimensions are refreshed {purpose}",
+                media.path, media.width, media.height
+            )));
+        }
+        Ok(())
+    }
+
     /// The `-vf fps=` normalization is **always** applied, at [`Self::resolve_export_fps`]'s
     /// rate. [`SampledFrameStream::effective_fps`] reports the rate actually applied so the
     /// writer downstream encodes at exactly the rate `frame_index` counts.
@@ -1820,17 +1855,8 @@ impl FfmpegMediaExtractor {
         // hand-edited, carried over from an older workspace, or predates a same-path file
         // replacement misaligns every frame after the first — the export "succeeds" and writes
         // a garbled video. The fps cap defends the ref-supplied *rate* this way; this defends
-        // the ref-supplied *pixels*. Best-effort like every other probe-backed check: an
-        // unrunnable ffprobe reads as unknown and must never break an export whose ref is fine.
-        if let Some((actual_w, actual_h)) = self.probe_video_stream_dims(Path::new(&media.path))
-            && (actual_w != media.width || actual_h != media.height)
-        {
-            return Err(DomainError::Media(format!(
-                "{}'s video stream is {actual_w}x{actual_h} but the project records {}x{}; \
-                 re-import the media so its dimensions are refreshed before exporting",
-                media.path, media.width, media.height
-            )));
-        }
+        // the ref-supplied *pixels*.
+        self.refuse_mistagged_dims(media, "before exporting")?;
 
         let effective_fps = self.resolve_export_fps(media);
 
@@ -2959,6 +2985,69 @@ mod tests {
                 assert!(msg.contains("re-import"), "the error must say how to fix it: {msg}");
             }
         }
+
+        let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    /// The scan-side decode choke point must carry the same pixels defence as the export side:
+    /// a mistagged-dimensions ref makes the `scale=` filter stretch the decode to the ref's
+    /// declared aspect, so the detectors run on a distorted image and lose recall on exactly the
+    /// shapes they exist to catch — a missed face is an unblurred face. The scan must refuse the
+    /// ref loudly instead of scanning a stretched copy.
+    #[test]
+    fn stream_sampled_frames_rgba_refuses_a_mistagged_ref_dimensions() {
+        let tmp_mp4 = std::env::temp_dir()
+            .join(format!("tinycut_scan_dims_mismatch_{}.mp4", Uuid::new_v4()));
+        generate_test_video(&tmp_mp4, 160, 120, 10, 1);
+
+        let extractor = FfmpegMediaExtractor::default();
+        let mut media = extractor
+            .probe_media(&tmp_mp4)
+            .expect("probe should succeed");
+        assert_eq!((media.width, media.height), (160, 120));
+
+        // A hand-edited workspace JSON: the file is 160x120, the ref claims 640x360.
+        media.width = 640;
+        media.height = 360;
+        match extractor.stream_sampled_frames_rgba(&media, 6.0, 320) {
+            Ok(_) => panic!("a mistagged-dimensions ref must fail loudly, not scan a stretched copy"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("160x120"),
+                    "the error must name the container's real dims: {msg}"
+                );
+                assert!(
+                    msg.contains("640x360"),
+                    "the error must name the recorded dims: {msg}"
+                );
+                assert!(msg.contains("re-import"), "the error must say how to fix it: {msg}");
+            }
+        }
+
+        let _ = std::fs::remove_file(&tmp_mp4);
+    }
+
+    /// The scan-side dims guard is best-effort like every other probe-backed check: an unrunnable
+    /// ffprobe reads as *unknown* and must never break a scan whose ref is fine — even when the
+    /// ref's dimensions are in fact mistagged, an undetectable mistag must not block the scan.
+    #[test]
+    fn stream_sampled_frames_rgba_dims_guard_tolerates_an_unrunnable_probe() {
+        let tmp_mp4 =
+            std::env::temp_dir().join(format!("tinycut_scan_no_probe_{}.mp4", Uuid::new_v4()));
+        generate_test_video(&tmp_mp4, 160, 120, 10, 1);
+
+        let extractor = FfmpegMediaExtractor::new("ffmpeg", "tinycut-definitely-not-ffprobe");
+        let mut media = FfmpegMediaExtractor::default()
+            .probe_media(&tmp_mp4)
+            .expect("probe should succeed");
+        media.width = 640;
+        media.height = 360;
+
+        let stream = extractor
+            .stream_sampled_frames_rgba(&media, 5.0, 80)
+            .expect("stream should open with an unrunnable probe too");
+        assert_eq!(stream.width(), 80);
 
         let _ = std::fs::remove_file(&tmp_mp4);
     }
