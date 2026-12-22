@@ -2719,6 +2719,62 @@ test("renderExportLocal NLE exports fall back to 30 fps for a bogus frame rate",
   assert.ok(!fcpxml.includes("NaN"));
 });
 
+test("renderExportLocal XML previews drop codepoints XML 1.0 cannot carry", () => {
+  // Parity with Rust `xml_exports_drop_codepoints_xml_1_0_cannot_carry` and
+  // `escape_xml_drops_codepoints_xml_cannot_carry_and_keeps_legal_ones`:
+  // legacy projects, hand-edited project JSON, and ANSI-pasted control
+  // characters must not make the whole FCPXML/Premiere document ill-formed.
+  // `escapeXml` (Rust `escape_xml`) escapes the five metacharacters and drops
+  // every code point the XML 1.0 `Char` production cannot carry, keeping
+  // tab/LF/CR and all legal Unicode.
+  const illformed = (s: string): string[] =>
+    Array.from(s).filter((ch) => {
+      if (ch === "\t" || ch === "\n" || ch === "\r") return false;
+      const u = ch.codePointAt(0) ?? 0;
+      const inRange =
+        (u >= 0x20 && u <= 0xd7ff) ||
+        (u >= 0xe000 && u <= 0xfffd) ||
+        (u >= 0x10000 && u <= 0x10ffff);
+      const noncharacter = (u & 0xfffe) === 0xfffe || (u >= 0xfdd0 && u <= 0xfdef);
+      return !inRange || noncharacter;
+    });
+
+  const hostile = {
+    segments: [
+      {
+        id: "a",
+        start_ms: 0,
+        end_ms: 2_000,
+        raw_asr: "",
+        llm_draft: null,
+        text: "a & b\u{0}line\u{1b}[31mred\u{7}\ttail",
+        speaker: "A\u{1b}B",
+        words: [],
+      },
+    ],
+  };
+
+  for (const fmt of ["fcpxml", "premiere_xml"] as const) {
+    const out = renderExportLocal(hostile as never, nleMedia(30) as never, fmt);
+    assert.deepStrictEqual(
+      illformed(out),
+      [],
+      `${fmt} preview carries XML-illformed codepoints`
+    );
+  }
+
+  const fcp = renderExportLocal(hostile as never, nleMedia(30) as never, "fcpxml");
+  assert.ok(fcp.includes('name="Sub 1 — AB"'));
+  assert.ok(fcp.includes("a &amp; b"));
+  assert.ok(fcp.includes("\ttail"));
+  const prem = renderExportLocal(
+    hostile as never,
+    nleMedia(30) as never,
+    "premiere_xml"
+  );
+  assert.ok(prem.includes("AB: a &amp; b"));
+});
+
 test("renderExportLocal NLE exports are NTSC-aware at 29.97 fps", () => {
   // Parity with Rust `export_premiere_xml` / `export_fcpxml` / `export_edl`
   // on pull-down media: the rate element declares NTSC, frame indices round

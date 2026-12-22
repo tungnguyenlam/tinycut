@@ -5552,13 +5552,57 @@ function formatAssTsFromCs(totalCs: number): string {
   return `${h}:${pad2(m)}:${pad2(s)}.${pad2(cs)}`;
 }
 
+/**
+ * Escapes the five XML metacharacters and drops every code point the XML 1.0
+ * `Char` production cannot carry — parity with Rust `escape_xml`. Escaping
+ * alone let the C0 controls (NUL, BEL, VT, FF, ESC — from an ANSI paste, a
+ * corrupted file, or a hand-edited project) and the XML noncharacters
+ * through raw, so one invisible byte made the whole FCPXML/Premiere document
+ * ill-formed for xmllint ("PCDATA invalid Char value"), Final Cut Pro, and
+ * Premiere. Tab/LF/CR, DEL, the C1 controls, and all legal Unicode survive.
+ */
 function escapeXml(input: string): string {
-  return input
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+  let out = "";
+  for (const ch of input) {
+    switch (ch) {
+      case "&":
+        out += "&amp;";
+        break;
+      case "<":
+        out += "&lt;";
+        break;
+      case ">":
+        out += "&gt;";
+        break;
+      case '"':
+        out += "&quot;";
+        break;
+      case "'":
+        out += "&apos;";
+        break;
+      case "\t":
+      case "\n":
+      case "\r":
+        out += ch;
+        break;
+      default:
+        if (xmlCharIsLegal(ch)) out += ch;
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether `ch` is inside the XML 1.0 `Char` production (noncharacters
+ * excluded). Parity twin: the Rust `xml_char_is_legal` in `export-engine`.
+ */
+function xmlCharIsLegal(ch: string): boolean {
+  const u = ch.codePointAt(0) ?? 0;
+  const inRange =
+    (u >= 0x20 && u <= 0xd7ff) ||
+    (u >= 0xe000 && u <= 0xfffd) ||
+    (u >= 0x10000 && u <= 0x10ffff);
+  return inRange && (u & 0xfffe) !== 0xfffe && !(u >= 0xfdd0 && u <= 0xfdef);
 }
 
 function wrapChars(text: string, maxChars: number): string {

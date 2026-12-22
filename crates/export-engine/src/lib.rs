@@ -717,12 +717,40 @@ fn split_cues_for_readability(
 }
 
 fn escape_xml(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(ch),
+            c if xml_char_is_legal(c) => out.push(c),
+            // XML 1.0 §2.2 allows only #x9 | #xA | #xD | [#x20-#xD7FF] |
+            // [#xE000-#xFFFD] | [#x10000-#x10FFFF], noncharacters excluded.
+            // Everything else — the C0 controls (NUL, BEL, VT, FF, ESC) an
+            // ANSI paste, a corrupted subtitle file, or a hand-edited project
+            // can smuggle in, plus the XML noncharacters — would make the
+            // whole document ill-formed for xmllint ("PCDATA invalid Char
+            // value"), Final Cut Pro, and Premiere, so one invisible byte
+            // must not reject the entire export. Drop it. DEL and the C1
+            // controls are inside [#x20-#xD7FF] and stay: legal data is
+            // never destroyed.
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether `c` is inside the XML 1.0 `Char` production (noncharacters
+/// excluded). Parity twin: the TS `xmlCharIsLegal` in `domainExt.ts`.
+fn xml_char_is_legal(c: char) -> bool {
+    let u = c as u32;
+    let in_range = (0x20..=0xD7FF).contains(&u)
+        || (0xE000..=0xFFFD).contains(&u)
+        || (0x10000..=0x10FFFF).contains(&u);
+    in_range && (u & 0xFFFE) != 0xFFFE && !(0xFDD0..=0xFDEF).contains(&u)
 }
 
 /// Exports a `Transcript` to standard SubRip (`.srt`) format.
@@ -3122,6 +3150,102 @@ mod tests {
         let edl = export_edl(&sample_transcript(), 30.0);
         assert!(edl.contains("TITLE: TinyCut Subtitles"));
         assert!(edl.contains("001  AX       V     C        00:00:01:08 00:00:04:15"));
+    }
+
+    /// Code points the XML 1.0 `Char` production (#x9 | #xA | #xD |
+    /// [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF], noncharacters
+    /// excluded) cannot carry. Any one of them makes a whole document
+    /// ill-formed for xmllint, Final Cut Pro, and Premiere.
+    fn xml_illformed_codepoints(text: &str) -> Vec<char> {
+        text.chars()
+            .filter(|c| {
+                if matches!(c, '\t' | '\n' | '\r') {
+                    return false;
+                }
+                let u = *c as u32;
+                let in_range = (0x20..=0xD7FF).contains(&u)
+                    || (0xE000..=0xFFFD).contains(&u)
+                    || (0x10000..=0x10FFFF).contains(&u);
+                let noncharacter = (u & 0xFFFE) == 0xFFFE || (0xFDD0..=0xFDEF).contains(&u);
+                !in_range || noncharacter
+            })
+            .collect()
+    }
+
+    #[test]
+    fn escape_xml_drops_codepoints_xml_cannot_carry_and_keeps_legal_ones() {
+        // Entity escaping is unchanged…
+        assert_eq!(
+            escape_xml("a & b <c> \"d\" 'e'"),
+            "a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;"
+        );
+        // …the three control characters XML 1.0 allows survive…
+        assert_eq!(escape_xml("tab\there\nnew\rline"), "tab\there\nnew\rline");
+        // …legal Unicode survives, including the last legal BMP code point…
+        assert_eq!(escape_xml("héllo \u{1F3AC} \u{fffd}"), "héllo \u{1F3AC} \u{fffd}");
+        // …and everything else XML 1.0 cannot carry is dropped: the C0
+        // controls (NUL, BEL, VT, FF, ESC) an ANSI paste, a corrupted file,
+        // or a hand-edited project can smuggle in, plus the noncharacters
+        // libxml2 and stricter NLE parsers reject.
+        assert_eq!(
+            escape_xml("\u{0}\u{1}\u{7}\u{8}\u{b}\u{c}\u{e}\u{1b}\u{fdd0}\u{fffe}\u{1fffe}gone"),
+            "gone"
+        );
+        // DEL and the C1 controls sit inside the `Char` production's
+        // [#x20-#xD7FF] and libxml2 accepts them, so they survive: the
+        // fix must not destroy data XML can legally carry.
+        assert_eq!(escape_xml("\u{7f}\u{80}\u{9f}"), "\u{7f}\u{80}\u{9f}");
+    }
+
+    #[test]
+    fn xml_exports_drop_codepoints_xml_1_0_cannot_carry() {
+        // A legacy project saved before the speaker editor clamped its input,
+        // a hand-edited project JSON, or a subtitle file with control
+        // characters in its cue text (an ANSI escape pasted from a terminal,
+        // say) can carry C0/C1 bytes into a transcript. The XML writers
+        // escaped the five metacharacters but passed control characters
+        // through untouched, so one invisible ESC byte made the whole
+        // FCPXML/Premiere document ill-formed: the export "succeeded" while
+        // the NLE rejected the entire file.
+        let hostile = Transcript {
+            locale: "en-US".into(),
+            asr_model_version: "test".into(),
+            llm_model_version: None,
+            segments: vec![TranscriptSegment {
+                id: Uuid::new_v4(),
+                start_ms: 0,
+                end_ms: 2_000,
+                raw_asr: String::new(),
+                llm_draft: None,
+                text: "a & b\u{0}line\u{1b}[31mred\u{7}\ttail".into(),
+                speaker: Some("A\u{1b}B".into()),
+                words: vec![],
+            }],
+        };
+
+        let fcp = export_fcpxml(&hostile, &sample_media());
+        assert!(
+            xml_illformed_codepoints(&fcp).is_empty(),
+            "FCPXML carries XML-illformed codepoints: {:?}",
+            xml_illformed_codepoints(&fcp)
+        );
+        assert!(
+            fcp.contains("name=\"Sub 1 — AB\""),
+            "the speaker label keeps its visible characters"
+        );
+        assert!(fcp.contains("a &amp; b"), "entity escaping is unchanged");
+        assert!(fcp.contains("\ttail"), "legal control characters survive");
+
+        let prem = export_premiere_xml(&hostile, &sample_media());
+        assert!(
+            xml_illformed_codepoints(&prem).is_empty(),
+            "Premiere XMEML carries XML-illformed codepoints: {:?}",
+            xml_illformed_codepoints(&prem)
+        );
+        assert!(
+            prem.contains("AB: a &amp; b"),
+            "the marker comment keeps label and escaped text"
+        );
     }
 
     fn seg(start_ms: u64, end_ms: u64, text: &str) -> TranscriptSegment {
