@@ -58,29 +58,49 @@ function formatSmpteFromFrames(totalFrames: number, fps: number): string {
  * ([`msToNearestExportFrame`]). Counting at the rounded rate instead made the
  * transport readout drift ~108 frames (~3.6 s) per hour on real NTSC footage,
  * so the on-screen timecode no longer matched the footage's timecode in an NLE
- * or in an exported EDL. A non-finite or non-positive rate falls back to
- * 30 fps (parity with the Rust `safe_fps` helper).
+ * or in an exported EDL. The label reads the same resolved rate as the count
+ * (never the raw argument), so a mistagged over-cap ref cannot count at the
+ * capped rate and label at the raw one. A non-finite, non-positive, or over-cap
+ * rate falls back to 30 fps (parity with the Rust `safe_fps` helper and
+ * [`safeFrameRate`]).
  */
 export function formatSmpte(ms: number, fps: number): string {
   const exactFps = safeFrameRate(fps);
   const totalFrames = Math.floor((Math.max(0, ms) / 1000) * exactFps);
-  return formatSmpteFromFrames(totalFrames, fps);
+  return formatSmpteFromFrames(totalFrames, exactFps);
 }
 
 /**
+ * The rate cap the live UI trusts on a media ref — the mirror of the Rust
+ * `MAX_PROBED_VIDEO_FPS` that `resolve_export_fps` re-applies at the point of
+ * use. A project importer accepts any `fps > 0` verbatim, so a hand-edited or
+ * mistagged ref (`fps: 90000`) reaches the UI intact; an over-cap rate is read
+ * as unknown (the 30 fps fallback), never clamped to the cap — the container
+ * may hold a perfectly sane rate the preview cannot probe for synchronously.
+ */
+const MAX_TRUSTED_UI_FPS = 240;
+
+/**
  * The one frame-rate policy every live-UI frame↔time computation shares: a non-finite
- * (`NaN` / `±Infinity`) or non-positive rate — the `fps: 0` / `NaN` an unprobed media ref
- * carries from an older workspace build — falls back to 30 fps, the same fallback the Rust
- * `safe_fps` helper and [`formatSmpte`] apply.
+ * (`NaN` / `±Infinity`), non-positive, or over-cap mistagged rate — the `fps: 0` /
+ * `NaN` an unprobed media ref carries from an older workspace build, or the `fps: 90000`
+ * a hand-edited project can smuggle past the importer's bare positive check — falls back
+ * to 30 fps, the same fallback the Rust `safe_fps` helper and [`formatSmpte`] apply, and
+ * the same point-of-use refusal `resolve_export_fps` makes of an over-cap ref.
  *
  * Callers must not clamp with `Math.max(1, fps)` instead: that turns a broken rate into a
  * 1 fps frame grid (30× coarser than the transport readout, the EDL, and every export path,
  * which all read a broken rate as 30 fps), and `Math.max(1, NaN)` is `NaN`, so a `NaN` rate
  * propagated `NaN` frames into timeline widths, scrub readouts, and label-correction
- * telemetry instead of falling back.
+ * telemetry instead of falling back. Nor may they drop the cap: an uncapped live grid runs
+ * the preview on a 90,000 fps clock while the export runs at the probed rate, so a
+ * keyframe pinned from the preview lands at 3600× the intended exported frame — the face
+ * it guards never gets redacted.
  */
 export function safeFrameRate(fps: number): number {
-  return Number.isFinite(fps) && fps > 0 ? fps : 30;
+  return Number.isFinite(fps) && fps > 0 && fps <= MAX_TRUSTED_UI_FPS
+    ? fps
+    : 30;
 }
 
 /**

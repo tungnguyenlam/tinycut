@@ -25,6 +25,31 @@ test("safeFrameRate keeps a usable rate and falls back to 30 for a broken one", 
   assert.equal(safeFrameRate(Number.NEGATIVE_INFINITY), 30);
 });
 
+test("safeFrameRate refuses an over-cap mistagged rate like Rust resolve_export_fps does", () => {
+  // A hand-edited or mistagged project can carry `fps: 90000` — the project
+  // importer accepts any `fps > 0` verbatim (a bare positive check, no cap),
+  // so the mistag reaches the live UI intact. Rust refuses an over-cap ref at
+  // the point of use (`resolve_export_fps` re-applies `MAX_PROBED_VIDEO_FPS`
+  // and falls through to a fresh container probe, ultimately the 30 fps
+  // fallback). The live-UI grid must read the same mistag the same way, or
+  // the preview runs on a 90,000 fps frame grid while the export runs at the
+  // probed rate: a keyframe pinned from the preview lands at 3600× the
+  // intended exported frame — the face it guards never gets redacted — and
+  // the SMPTE readout counts an absurd FF field.
+  assert.equal(safeFrameRate(90000), 30);
+  assert.equal(safeFrameRate(241), 30); // just over the cap: unknown, not clamped
+  assert.equal(safeFrameRate(240), 240); // the cap itself stays trusted
+  assert.equal(msToFrame(5000, 90000), 150); // the preview grid is the capped one
+  assert.equal(frameToMs(150, 90000), 5000);
+  // Counting and labelling read one and the same rate: a mistagged ref must
+  // not count at the capped rate and label at the raw one (a 10 s clip used
+  // to read 00:00:00:300 once the count was capped but the label was not).
+  assert.equal(formatSmpte(10_000, 90000), "00:00:10:00");
+  assert.equal(formatSmpte(1_000, 90000), formatSmpte(1_000, 30));
+  // Usable rates are untouched: the cap only refuses what Rust refuses.
+  assert.equal(formatSmpte(60_000, 29.97), "00:00:59:28");
+});
+
 test("msToFrame reads an unprobed or NaN rate as 30 fps, never 1 fps or NaN", () => {
   const oneSecond = 1_000;
   // Parity: broken rates behave exactly like an explicit 30 fps.
