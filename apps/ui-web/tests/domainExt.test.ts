@@ -991,6 +991,79 @@ test("findAdjacentSpokenPiiSegment jumps between lines that still speak PII", ()
   assert.equal(findAdjacentSpokenPiiSegment([], {}, 0, -1), null);
 });
 
+test("findAdjacentSpokenPiiSegment forward lands on the temporally nearest line after a reorder", () => {
+  const seg = (
+    id: string,
+    start: number,
+    end: number,
+    text: string
+  ): TranscriptSegment => ({
+    id,
+    start_ms: start,
+    end_ms: end,
+    raw_asr: text,
+    llm_draft: null,
+    text,
+    speaker: null,
+    words: [],
+  });
+  // The same sorted fixture the neighbour test above uses.
+  const sorted: TranscriptSegment[] = [
+    seg("a", 0, 2_000, "Call me at 0901 234 567"), // Phone #
+    seg("b", 2_000, 4_000, "and the price is 12 dong"), // clean
+    seg("c", 4_000, 6_000, "gửi mail alice@tinycut.dev"), // Email
+    seg("d", 6_000, 8_000, "see you tomorrow"), // clean
+    seg("e", 8_000, 10_000, "4111 1111 1111 1111"), // Card #
+  ];
+
+  // Reorder with the real Alt+↑ primitive: the card line walks to the top of
+  // the list. `moveTranscriptSegment` keeps each line's own timings, so list
+  // order and time order are now independent — the module's own contract says
+  // anything reasoning about temporal neighbours must select by timing, not
+  // by array adjacency.
+  let reordered: Transcript = {
+    locale: "en-US",
+    asr_model_version: "whisper-base-q5_1",
+    llm_model_version: null,
+    segments: sorted,
+  };
+  for (let i = 0; i < 4; i += 1) {
+    const moved = moveTranscriptSegment(reordered, "e", -1);
+    assert.ok(moved);
+    reordered = moved.transcript;
+  }
+  assert.deepEqual(
+    reordered.segments.map((s) => s.id),
+    ["e", "a", "b", "c", "d"]
+  );
+
+  // Forward from the gap between the phone and the email line: the nearest
+  // flagged line after the playhead is the email cue (4 s), even though the
+  // card cue (8 s) now leads the array. Forward must not leap over the closer
+  // line just because a farther one sits earlier in the list.
+  assert.equal(
+    findAdjacentSpokenPiiSegment(reordered.segments, {}, 3_000, 1)?.id,
+    "c"
+  );
+  // The same playhead backward still lands on the phone line — the backward
+  // branch always selected by timing; both directions agree on one fixture.
+  assert.equal(
+    findAdjacentSpokenPiiSegment(reordered.segments, {}, 3_000, -1)?.id,
+    "a"
+  );
+  // Past the last flag forward stops instead of wrapping, same as before.
+  assert.equal(findAdjacentSpokenPiiSegment(reordered.segments, {}, 9_500, 1), null);
+
+  // Two flagged cues sharing a start time: the tie resolves to the line that
+  // leads the list, keeping the walk deterministic (mirrors the sorted
+  // findAdjacentShieldTrack scan).
+  const tied: TranscriptSegment[] = [
+    seg("x", 5_000, 6_000, "Call me at 0901 234 567"),
+    seg("y", 5_000, 7_000, "4111 1111 1111 1111"),
+  ];
+  assert.equal(findAdjacentSpokenPiiSegment(tied, {}, 4_000, 1)?.id, "x");
+});
+
 test("scrubPiiLocal redacts emails, URLs, API keys, and spaced phone numbers", () => {
   assert.equal(
     scrubPiiLocal("Email alice@tinycut.dev or call 0901 234 567 with token=sk-1234567890abcd"),

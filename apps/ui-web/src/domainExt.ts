@@ -4657,13 +4657,20 @@ export function buildAudioRedactionRanges(
 
 /**
  * Finds the nearest subtitle line that still speaks PII aloud (`P` / `⇧P`, or the
- * palette's "Jump to next/previous spoken-PII flag"): the first flagged cue that
- * starts strictly after the playhead (`direction: 1`) or the last one that ends
- * at or before it (`direction: -1`). A cue the playhead is currently inside is
- * never returned by `next`, so repeated presses sweep forward past it instead of
- * re-selecting it; `prev` skips a cue that is still sounding at the playhead.
- * Only
- * lines carrying an effective Spoken PII label count — dismissed false
+ * palette's "Jump to next/previous spoken-PII flag"): the flagged cue that starts
+ * strictly after the playhead and is nearest to it in time (`direction: 1`), or
+ * the one that ends at or before the playhead and is latest in time
+ * (`direction: -1`). Both directions select by timing, never by list position:
+ * a subtitle-line reorder (`moveTranscriptSegment`) keeps a moved line's own
+ * timings, so list order and time order are independent after an Alt+↑/↓ move,
+ * and forward navigation must not leap over a closer line just because a
+ * farther one leads the array — the same sort-by-start-time scan
+ * `findAdjacentShieldTrack` applies on the Shield side. Ties on start time
+ * resolve to the line that leads the list, keeping the walk deterministic.
+ * A cue the playhead is currently inside is never returned by `next`, so
+ * repeated presses sweep forward past it instead of re-selecting it; `prev`
+ * skips a cue that is still sounding at the playhead. Only lines carrying an
+ * effective Spoken PII label count — dismissed false
  * positives (`override === null`) and unflagged lines are skipped, whether the
  * redaction is armed or not, because reviewing an armed line is as much a part
  * of the pass as arming it. Returns `null` when no flagged line remains in that
@@ -4680,10 +4687,14 @@ export function findAdjacentSpokenPiiSegment(
     (seg) => resolveSpokenPii(seg.id, seg.text, overrides, options).kind !== null
   );
   if (direction >= 0) {
+    // Nearest in TIME, not first in the array: after a reorder the list leads
+    // with lines whose timings sit anywhere on the timeline.
+    let next: TranscriptSegment | null = null;
     for (const seg of flagged) {
-      if (seg.start_ms > fromMs) return seg;
+      if (seg.start_ms <= fromMs) continue;
+      if (next === null || seg.start_ms < next.start_ms) next = seg;
     }
-    return null;
+    return next;
   }
   let best: TranscriptSegment | null = null;
   for (const seg of flagged) {
